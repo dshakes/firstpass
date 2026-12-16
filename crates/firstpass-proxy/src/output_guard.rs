@@ -490,6 +490,10 @@ mod tests {
             "-----BEGIN CERTIFICATE-----".to_owned(),
             "-----BEGIN PUBLIC KEY-----".to_owned(),
             "eyJhbGciOiJIUzI1NiJ9.notajwt".to_owned(),
+            // three segments but each too short to be a real JWT
+            "eyJab.eyJcd.efgh".to_owned(),
+            "eyJab.eyJzdWIiOiJ4eHh4eHgifQ.c2lnbmF0dXJl1234".to_owned(),
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4eHh4eHgifQ.abc".to_owned(),
             "the quick brown fox jumps over the lazy dog; fn main() { let x = 1; }".to_owned(),
             // embedded in a longer token: no left boundary
             format!("x{}", aws()),
