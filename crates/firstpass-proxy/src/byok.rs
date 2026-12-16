@@ -84,11 +84,48 @@ pub struct Admit {
     reserved_usd: f64,
 }
 
+/// One principal's spend for the current UTC day. The admit/settle arithmetic is shared with the
+/// virtual-key meter (ADR 0017 D4) so the two budgets cannot drift apart.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub(crate) struct Tally {
+    /// Settled spend today.
+    pub(crate) spent: f64,
+    /// Estimates held for admitted, unsettled requests.
+    pub(crate) reserved: f64,
+    /// Cost of the last settled request with a positive cost.
+    pub(crate) last_cost: f64,
+}
+
+impl Tally {
+    /// Refuse when `spent + reserved` already reached `cap`, or when something is committed and
+    /// another `est` would not fit. With nothing committed a request is always admitted.
+    pub(crate) fn refuses(&self, cap: f64, est: f64) -> bool {
+        let committed = self.spent + self.reserved;
+        committed >= cap || (committed > 0.0 && committed + est > cap)
+    }
+
+    /// Release a `reserved` estimate and debit the actual `cost` (already [`billable`]).
+    pub(crate) fn settle(&mut self, reserved: f64, cost: f64) {
+        self.reserved = (self.reserved - reserved).max(0.0);
+        self.spent += cost;
+        if cost > 0.0 {
+            self.last_cost = cost;
+        }
+    }
+}
+
+/// A trace's cost as a debit: finite and positive, else 0.
+pub(crate) fn billable(cost: f64) -> f64 {
+    if cost.is_finite() && cost > 0.0 {
+        cost
+    } else {
+        0.0
+    }
+}
+
 #[derive(Debug)]
 struct Entry {
-    spent: f64,
-    reserved: f64,
-    last_cost: f64,
+    t: Tally,
     head: String,
 }
 
@@ -112,9 +149,7 @@ impl Ledger {
 
     fn entry(&mut self, key: &str) -> &mut Entry {
         self.keys.entry(key.to_owned()).or_insert_with(|| Entry {
-            spent: 0.0,
-            reserved: 0.0,
-            last_cost: 0.0,
+            t: Tally::default(),
             head: GENESIS_HASH.to_owned(),
         })
     }
@@ -164,18 +199,17 @@ impl ByokMeter {
         }
         let global = g.last_cost;
         let e = g.entry(&key);
-        let est = if e.last_cost > 0.0 {
-            e.last_cost
+        let est = if e.t.last_cost > 0.0 {
+            e.t.last_cost
         } else {
             global
         };
-        if let Some(cap) = cap_usd {
-            let committed = e.spent + e.reserved;
-            if committed >= cap || (committed > 0.0 && committed + est > cap) {
-                return Err(Refusal::Exhausted);
-            }
+        if let Some(cap) = cap_usd
+            && e.t.refuses(cap, est)
+        {
+            return Err(Refusal::Exhausted);
         }
-        e.reserved += est;
+        e.t.reserved += est;
         Ok(Some(Admit {
             key,
             reserved_usd: est,
@@ -188,21 +222,12 @@ impl ByokMeter {
         let mut g = self.inner.lock().ok()?;
         g.roll(crate::shadow::day_of(trace.ts));
         let day = g.day;
-        let cost = trace.final_.total_cost_usd;
-        let cost = if cost.is_finite() && cost > 0.0 {
-            cost
-        } else {
-            0.0
-        };
+        let cost = billable(trace.final_.total_cost_usd);
         if cost > 0.0 {
             g.last_cost = cost;
         }
         let e = g.entry(&admit.key);
-        e.reserved = (e.reserved - admit.reserved_usd).max(0.0);
-        e.spent += cost;
-        if cost > 0.0 {
-            e.last_cost = cost;
-        }
+        e.t.settle(admit.reserved_usd, cost);
         let a = trace.attempts.first();
         let receipt = Receipt {
             key_hash: admit.key.clone(),
@@ -212,7 +237,7 @@ impl ByokMeter {
             in_tokens: a.map_or(0, firstpass_core::Attempt::billable_input),
             out_tokens: a.map_or(0, |a| a.out_tokens),
             cost_usd: cost,
-            day_spent_usd: e.spent,
+            day_spent_usd: e.t.spent,
             prev_hash: e.head.clone(),
         };
         e.head = record_hash(&receipt).ok()?;
@@ -318,6 +343,7 @@ mod tests {
             .lock()
             .unwrap()
             .entry(&sha256_hex(b"real"))
+            .t
             .spent = 1.0;
         let h = hdr(&[
             ("authorization", "Bearer real"),
