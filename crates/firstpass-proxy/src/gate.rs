@@ -43,6 +43,13 @@ pub trait Gate: Send + Sync + std::fmt::Debug {
     fn reads_request_text(&self) -> bool {
         false
     }
+    /// Whether a **Fail** from this gate withholds the response (ADR 0015, `[guard]
+    /// block_on_fail`): an attempt that fails it is never served, whatever the serve rule says.
+    /// Default `false` = the gate only informs the serve decision. An Abstain is never a block
+    /// here; it follows [`Gate::abstain_fails_closed`].
+    fn blocks_on_fail(&self) -> bool {
+        false
+    }
 }
 
 /// True when the request's `tools` field is a non-empty array (Anthropic or OpenAI format).
@@ -301,7 +308,7 @@ impl Gate for SchemaGate {
 /// Malformed entries (missing `name` in Anthropic, missing `function` in OpenAI) are recorded
 /// with an empty name so `ToolArgsValidGate` fails the hallucinated-tool check rather than
 /// silently skipping the entry and treating the call list as empty.
-fn extract_response_tool_calls(raw: &serde_json::Value) -> Vec<(String, String)> {
+pub(crate) fn extract_response_tool_calls(raw: &serde_json::Value) -> Vec<(String, String)> {
     // OpenAI Responses (native path): `function_call` / `custom_tool_call` output items.
     if let Some(calls) = crate::responses::output_tool_calls(raw) {
         return calls;
@@ -632,6 +639,46 @@ impl Gate for FailClosed {
     }
 }
 
+/// Wraps a gate so a Fail from it withholds the response (`[guard] block_on_fail`, ADR 0015).
+/// Pure delegation except [`Gate::blocks_on_fail`]; verdicts are recorded unchanged.
+#[derive(Debug)]
+struct Blocking(Box<dyn Gate>);
+
+#[async_trait]
+impl Gate for Blocking {
+    fn id(&self) -> &str {
+        self.0.id()
+    }
+    async fn evaluate(&self, req: &ModelRequest, resp: &ModelResponse) -> GateResult {
+        self.0.evaluate(req, resp).await
+    }
+    fn abstain_fails_closed(&self) -> bool {
+        self.0.abstain_fails_closed()
+    }
+    fn blocks_on_fail(&self) -> bool {
+        true
+    }
+}
+
+/// Mark every gate whose id is in `block_on_fail` as blocking (see [`Blocking`]). With an empty
+/// list the gates are returned untouched, so behaviour is byte-identical to before.
+#[must_use]
+pub fn mark_blocking(gates: Vec<Box<dyn Gate>>, block_on_fail: &[String]) -> Vec<Box<dyn Gate>> {
+    if block_on_fail.is_empty() {
+        return gates;
+    }
+    gates
+        .into_iter()
+        .map(|g| {
+            if block_on_fail.iter().any(|b| b == g.id()) {
+                Box::new(Blocking(g)) as Box<dyn Gate>
+            } else {
+                g
+            }
+        })
+        .collect()
+}
+
 /// Resolve a route's gate ids into runnable gates. Built-in ids (`non-empty`, `json-valid`) map to
 /// inline gates; any other id is looked up among the config's `[[gate]]` definitions and built as a
 /// [`SubprocessGate`] (`cmd`, SPEC §8.1), a [`JudgeGate`] (`judge`, §8.3), a [`ConsistencyGate`]
@@ -665,6 +712,9 @@ pub fn resolve_gates(
             "non-empty" => push(Box::new(NonEmptyGate), None),
             "json-valid" => push(Box::new(JsonValidGate), None),
             "tool-args-valid" => push(Box::new(ToolArgsValidGate), None),
+            "no-secrets" => push(Box::new(crate::output_guard::NoSecretsGate), None),
+            "no-pii" => push(Box::new(crate::output_guard::NoPiiGate), None),
+            "injection-markers" => push(Box::new(crate::output_guard::InjectionMarkersGate), None),
             other => match defs.iter().find(|d| d.id == other) {
                 Some(def) if def.judge.is_some() => {
                     // `Config::parse` guarantees exactly one kind, so this `if let` always binds.

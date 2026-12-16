@@ -138,6 +138,20 @@ judge = { model = "anthropic/claude-opus-4-8", threshold = 0.7, rubric = "The re
 # decision = { provider = "typesafe", model = "jev-latest", threshold = 0.6 }
 # # api_key_env defaults to TYPESAFE_API_KEY; base_url defaults to https://api.typesafe.ai
 
+# Output guard gates (ADR 0015). Built-in, deterministic, no `[[gate]]` block needed: add them to a
+# route's `gates` list.
+#   "no-secrets"        — well-known credential formats in the text or tool-call arguments
+#   "no-pii"            — email addresses and Luhn-valid payment card numbers
+#   "injection-markers" — literal prompt-injection phrases (low recall; use a classifier gate for more)
+# By default a hit is record-only: the verdict and rule id (never the matched text) land on the
+# receipt and the response may still be served. List a gate id here to make it BLOCKING: a response
+# that fails it is never served (the request ends as a 502 if no rung is clean). Nothing is ever
+# redacted or rewritten. Any gate id works, including a subprocess `[[gate]]` classifier. A blocking
+# gate must also be on the route's `gates`, and cannot be in `escalation.elastic.expensive_gates`.
+#
+# [guard]
+# block_on_fail = ["no-secrets"]
+
 [budget]
 per_request_usd = 0.50
 per_session_usd = 10.00
