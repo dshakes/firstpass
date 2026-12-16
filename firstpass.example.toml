@@ -308,3 +308,21 @@ speculation = 0
 # min_n    = 200
 # action   = "demote"        # demote | alarm
 # guardrail_cooldown_secs = 3600
+#
+# 4. MCP gateway upstreams (ADR 0018, experimental, OFF by default). Parsed and validated
+#    today; nothing reads these until the gateway ships behind FIRSTPASS_MCP_GATEWAY=1. The
+#    upstream URL comes from here only, never from a request. `auth_env` names an env var
+#    (never the token itself); the gateway sends it to this one server, and never forwards the
+#    caller's own credential. `tenants` is required; ["*"] admits every tenant and they would
+#    all share this server's one upstream identity.
+#
+# [[mcp_server]]
+# id                    = "github"                       # ^[a-z0-9_-]{1,64}$, unique
+# url                   = "https://mcp.example.com/mcp"  # https unless loopback; link-local is always rejected
+# tenants               = ["acme"]                       # required; ["*"] = every tenant
+# auth_env              = "GITHUB_MCP_TOKEN"
+# allow_tools           = ["search_*", "get_issue"]      # exact names or a trailing-* prefix
+# deny_tools            = ["delete_*"]                   # deny wins over allow
+# on_tool_change        = "warn"                         # warn | deny
+# on_unsupported_schema = "allow"                        # allow | deny
+# allow_private_network = false                          # true to reach a loopback/private host
