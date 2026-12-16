@@ -3493,7 +3493,17 @@ mod tests {
             (StatusCode::OK, json!(-32602)),
             "tenant b unaffected"
         );
-        drop(sh.rx);
+        // Writing (here: draining) a's receipts returns its share.
+        let mut rx = sh.rx;
+        while let Ok(q) = rx.try_recv() {
+            drop(q);
+        }
+        let (st, _, _) = post(a, "/mcp/gh", &[], &call("nope", json!({}))).await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "share released once receipts are written"
+        );
     }
 
     #[test]
