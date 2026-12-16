@@ -2395,7 +2395,7 @@ mod tests {
     #[tokio::test]
     async fn m14_sse_notifications_stream_through_before_the_final_response() {
         let (m, tx, _) = sse_mock().await;
-        let mut g = gw(&server("gh", &m.url, ""));
+        let mut g = gw(&server("gh", &m.url, "idle_timeout_secs = 5"));
         post(&g.app, "/mcp/gh", &[], &rpc("tools/list", 1, json!({}))).await;
         let r = send(
             &g.app,
