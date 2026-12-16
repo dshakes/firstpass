@@ -434,6 +434,7 @@ mod tests {
                 counterfactual_baseline_usd: 0.001,
                 savings_usd: 0.0,
                 cache_source: None,
+                cache_similarity: None,
             },
             probe: None,
             rollout: None,

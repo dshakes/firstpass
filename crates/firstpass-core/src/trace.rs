@@ -475,6 +475,13 @@ pub struct FinalOutcome {
     /// byte-identically and re-derive the same hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_source: Option<Uuid>,
+    /// Jaccard similarity between this request and the one `cache_source` answered, when the hit
+    /// came from `[escalation.verified_cache.similar]` rather than an exact/canonical key match.
+    /// Absent for exact hits and non-cache decisions, so existing receipts re-derive the same hash.
+    /// A similar hit carries one re-gate `Attempt` (the cached model, zero model cost) showing the
+    /// gates that were re-run for *this* request before the answer was served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_similarity: Option<f64>,
     /// `counterfactual_baseline_usd - total_cost_usd` — the savings this decision proves.
     pub savings_usd: f64,
 }
@@ -586,6 +593,7 @@ mod tests {
                 counterfactual_baseline_usd: 0.0630,
                 savings_usd: 0.0,
                 cache_source: None,
+                cache_similarity: None,
             },
             probe: None,
             rollout: None,

@@ -84,6 +84,11 @@ impl Gate for SubprocessGate {
         &self.id
     }
 
+    /// Reads the request text (see `Gate::reads_request_text`).
+    fn reads_request_text(&self) -> bool {
+        true
+    }
+
     async fn evaluate(&self, req: &ModelRequest, resp: &ModelResponse) -> GateResult {
         let start = Instant::now();
         let input = GateInput {

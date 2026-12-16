@@ -194,6 +194,7 @@ fn cache_hit_trace(
             counterfactual_baseline_usd: entry.original_cost_usd,
             savings_usd: entry.original_cost_usd,
             cache_source: Some(entry.source),
+            cache_similarity: None,
         },
         deferred: Vec::new(),
         predicted_pass: None,
@@ -219,6 +220,12 @@ pub async fn build_verified_cache(
     else {
         return Ok(None);
     };
+    if c.redis_url.is_some() && c.similar.is_some() {
+        tracing::warn!(
+            "[escalation.verified_cache.similar] is disabled: similarity lookup is in-memory only \
+             in this release and redis_url is set. Exact/canonical caching still works."
+        );
+    }
     if let Some(url) = c.redis_url.as_deref() {
         #[cfg(feature = "redis-cache")]
         {
@@ -3058,8 +3065,33 @@ async fn enforce_pipeline_inner(
         ),
         None => (String::new(), None),
     };
-    if let Some(cache) = state.verified_cache.as_ref()
-        && let Some(entry) = cache
+    // Similarity (ADR 0016) is attempted only after the exact/canonical lookup misses, only on an
+    // in-memory store, and only on a route with a gate that reads the request text: a response-only
+    // gate cannot say whether a cached answer fits a different prompt.
+    let sim_cfg = state
+        .config
+        .routing
+        .as_ref()
+        .and_then(|r| r.escalation.verified_cache.as_ref())
+        .and_then(|c| c.similar.as_ref());
+    let sim_frame = match (state.verified_cache.as_ref(), sim_cfg) {
+        (Some(c), Some(cfg))
+            if c.supports_similar() && gates.iter().any(|g| g.reads_request_text()) =>
+        {
+            crate::verified_cache::frame_of(&state.config.prompt_salt, &ctx.tenant_id, ladder, body)
+                .map(|(frame, sh)| (frame, sh, cfg))
+        }
+        _ => None,
+    };
+    // (entry, Some((similarity, re-gate)) for a similar hit, metric kind)
+    type CacheHit = (
+        crate::verified_cache::Entry,
+        Option<(f64, crate::router::Regate)>,
+        &'static str,
+    );
+    let mut hit: Option<CacheHit> = None;
+    if let Some(cache) = state.verified_cache.as_ref() {
+        if let Some(entry) = cache
             .get(
                 &crate::verified_cache::VerifiedCache::compose_key(
                     &ctx.tenant_id,
@@ -3071,9 +3103,47 @@ async fn enforce_pipeline_inner(
                 std::time::Instant::now(),
             )
             .await
-    {
-        metrics::counter!("firstpass_cache_hits_total").increment(1);
+        {
+            let kind = if cache_key.is_some() {
+                "canonical"
+            } else {
+                "exact"
+            };
+            hit = Some((entry, None, kind));
+        } else if let Some((frame, sh, cfg)) = &sim_frame
+            && let Some((entry, j)) = cache
+                .find_similar(
+                    frame,
+                    sh,
+                    cfg.threshold,
+                    cfg.max_candidates,
+                    std::time::Instant::now(),
+                )
+                .await
+        {
+            // NOT served directly: the gates run again, against the cached answer, for THIS request.
+            let rg = crate::router::regate_cached(&ctx, &entry.response).await;
+            if rg.serve {
+                hit = Some((entry, Some((j, rg)), "similar"));
+            } else {
+                metrics::counter!("firstpass_cache_regate_rejections_total").increment(1);
+            }
+        }
+    }
+    if let Some((entry, similar, kind)) = hit {
+        metrics::counter!("firstpass_cache_hits_total", "kind" => kind).increment(1);
         let mut trace = cache_hit_trace(&ctx, &entry, mode_now(), cache_key.clone());
+        if let Some((j, rg)) = similar {
+            // The receipt shows what was checked: one attempt (cached model, $0 model cost) with
+            // the real gate results; the only spend is the gates', and `cache_source` still names
+            // the decision that originally passed.
+            trace.final_.cache_similarity = Some(j);
+            trace.final_.total_cost_usd = rg.gate_cost_usd;
+            trace.final_.gate_cost_usd = rg.gate_cost_usd;
+            trace.final_.total_latency_ms = rg.attempt.latency_ms;
+            trace.attempts.push(rg.attempt);
+            trace.recompute_savings();
+        }
         if let Some((_, rec)) = &experiment {
             // A replay is still a request of that arm (it cost ~nothing, which is the honest
             // per-request cost). `route_ix` is stamped here too — only for experiment routes, so
@@ -3326,6 +3396,17 @@ async fn enforce_pipeline_inner(
                 now,
             )
             .await;
+        if let Some((frame, sh, cfg)) = &sim_frame {
+            // Shingles are computed once here (in `frame_of`), never per lookup.
+            cache
+                .put_similar(
+                    frame,
+                    sh.clone(),
+                    crate::verified_cache::Entry::new(resp.clone(), &trace, now),
+                    cfg.max_candidates,
+                )
+                .await;
+        }
         metrics::counter!("firstpass_cache_stores_total").increment(1);
     }
 
@@ -4732,6 +4813,7 @@ fn build_trace(
         counterfactual_baseline_usd: cost_usd,
         savings_usd: 0.0,
         cache_source: None,
+        cache_similarity: None,
     };
     trace.recompute_savings();
     trace
@@ -4879,6 +4961,7 @@ fn build_stream_trace_from_usage(
         counterfactual_baseline_usd: cost_usd,
         savings_usd: 0.0,
         cache_source: None,
+        cache_similarity: None,
     };
     trace.recompute_savings();
     trace
@@ -4943,6 +5026,7 @@ fn build_error_trace(
         counterfactual_baseline_usd: 0.0,
         savings_usd: 0.0,
         cache_source: None,
+        cache_similarity: None,
     };
     trace.recompute_savings();
     trace
@@ -4992,6 +5076,7 @@ fn base_trace(
             counterfactual_baseline_usd: 0.0,
             savings_usd: 0.0,
             cache_source: None,
+            cache_similarity: None,
         },
         probe: None,
         rollout: None,

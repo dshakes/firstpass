@@ -2021,6 +2021,7 @@ mod tests {
                 counterfactual_baseline_usd: cost,
                 savings_usd: 0.0,
                 cache_source: None,
+                cache_similarity: None,
             },
             probe: None,
             rollout: None,

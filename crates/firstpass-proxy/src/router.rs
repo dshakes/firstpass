@@ -245,6 +245,7 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
             counterfactual_baseline_usd: baseline,
             savings_usd: 0.0,
             cache_source: None,
+            cache_similarity: None,
         },
         probe: None,
         rollout: None,
@@ -322,6 +323,64 @@ async fn eval_gates(
         out.push(r);
     }
     out
+}
+
+/// Outcome of re-running the route's gates against a cached answer for a new request.
+#[derive(Debug)]
+pub struct Regate {
+    /// What was checked, as a receipt attempt: the cached model, zero model cost, the real gate
+    /// results.
+    pub attempt: Attempt,
+    /// Gate spend (judge/consistency calls), already inside `attempt.gates`.
+    pub gate_cost_usd: f64,
+    /// Whether the answer clears the same serve rule a fresh attempt would face.
+    pub serve: bool,
+}
+
+/// Re-gate a cached `resp` against the NEW request (`ctx.base_request`) for a similarity hit.
+///
+/// Uses [`eval_gates`] (all gates, no elastic skipping: a skipped gate would weaken the check) and
+/// [`should_serve`], the same rule `run_serial` applies, so the two cannot disagree.
+pub async fn regate_cached(ctx: &EnforceCtx<'_>, resp: &ModelResponse) -> Regate {
+    let start = Instant::now();
+    let mut req = ctx.base_request.clone();
+    req.model = resp.model.clone();
+    let gate_results = eval_gates(ctx, &req, resp, |_| true).await;
+    let fail_closed: std::collections::HashSet<&str> = ctx
+        .gates
+        .iter()
+        .filter(|g| g.abstain_fails_closed())
+        .map(|g| g.id())
+        .collect();
+    let verdict = aggregate_with_policy(&gate_results, &fail_closed);
+    let serve = should_serve(ctx.serve_threshold, &gate_results, verdict);
+    let gate_cost_usd: f64 = gate_results.iter().map(|g| g.cost_usd).sum();
+    let rung = ctx
+        .ladder
+        .iter()
+        .position(|m| *m == resp.model)
+        .unwrap_or(0) as u32;
+    let provider = ModelRef::parse(&resp.model)
+        .map(|m| m.provider)
+        .unwrap_or_else(|_| "unknown".to_owned());
+    Regate {
+        attempt: Attempt {
+            rung,
+            model: resp.model.clone(),
+            provider,
+            in_tokens: 0,
+            cache_write_tokens: 0,
+            cache_read_tokens: 0,
+            out_tokens: 0,
+            cost_usd: 0.0,
+            latency_ms: elapsed_ms(start),
+            gates: gate_results,
+            verdict,
+            truncated: false,
+        },
+        gate_cost_usd,
+        serve,
+    }
 }
 
 /// Serial engine: one rung at a time — call, gate, serve the first pass, escalate on fail. This is

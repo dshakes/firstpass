@@ -32,6 +32,17 @@ pub trait Gate: Send + Sync + std::fmt::Debug {
     fn abstain_fails_closed(&self) -> bool {
         false
     }
+    /// Whether this gate's verdict depends on the **text of the request**, not just the response.
+    ///
+    /// Default `false`. Only a gate that reads the prompt can say whether a cached answer fits a
+    /// *different* prompt, which is the one question a similarity cache hit raises; the verified
+    /// cache's similarity path therefore requires at least one such gate to pass on the re-gate.
+    /// `non-empty` / `json-valid` / `schema` read `req.tools` only to apply the tool-turn rule, and
+    /// the similarity frame pins the tools identical, so they are response-only here;
+    /// `tool-args-valid` likewise validates against those same pinned tools.
+    fn reads_request_text(&self) -> bool {
+        false
+    }
 }
 
 /// True when the request's `tools` field is a non-empty array (Anthropic or OpenAI format).
@@ -612,6 +623,9 @@ impl Gate for FailClosed {
     }
     async fn evaluate(&self, req: &ModelRequest, resp: &ModelResponse) -> GateResult {
         self.0.evaluate(req, resp).await
+    }
+    fn reads_request_text(&self) -> bool {
+        self.0.reads_request_text()
     }
     fn abstain_fails_closed(&self) -> bool {
         true
