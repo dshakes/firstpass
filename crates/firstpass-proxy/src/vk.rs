@@ -1536,6 +1536,15 @@ mod serving_tests {
 
     const DECOY: &str = "caller-decoy";
 
+    /// Every credential-bearing header, spelled out here rather than read from
+    /// [`CREDENTIAL_HEADERS`], so shrinking that list cannot shrink what the tests send.
+    const CALLER_CRED_HEADERS: [&str; 4] = [
+        "authorization",
+        "x-api-key",
+        "x-goog-api-key",
+        "x-firstpass-key",
+    ];
+
     #[derive(Debug, Clone)]
     struct Hit {
         path: String,
@@ -1585,7 +1594,7 @@ mod serving_tests {
         let body = axum::body::to_bytes(body, 1 << 20)
             .await
             .unwrap_or_default();
-        let creds = CREDENTIAL_HEADERS
+        let creds = CALLER_CRED_HEADERS
             .iter()
             .flat_map(|h| parts.headers.get_all(*h).iter().map(move |v| (h, v)))
             .map(|(h, v)| ((*h).to_owned(), v.to_str().unwrap_or("").to_owned()))
@@ -2028,7 +2037,7 @@ mod serving_tests {
                 .uri(format!("{path}?alt=sse&key={DECOY}&%6Bey={DECOY}&limit=5"))
                 .body(Body::empty())
                 .unwrap();
-            for h in CREDENTIAL_HEADERS {
+            for h in CALLER_CRED_HEADERS {
                 req.headers_mut()
                     .append(h, format!("Bearer {DECOY}-{h}").parse().unwrap());
             }
@@ -2245,6 +2254,123 @@ mod serving_tests {
             1,
             "the refused request was not forwarded"
         );
+    }
+
+    /// T5 under concurrency (correction 6): with the key's last cost `c` already spent and a cap
+    /// of `2.5c`, a burst of 8 concurrent requests admits exactly one: each admission reserves
+    /// its estimate before the upstream call, so the burst cannot all pass one unpaid check.
+    #[tokio::test]
+    async fn t5_concurrent_burst_cannot_overshoot_the_key_cap() {
+        let mock = Mock {
+            delay_ms: 200,
+            ..Mock::default()
+        };
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let mut h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let probe = mk_key(&db, 100.0, &KeySpec::default());
+        assert_eq!(h.send(msg_req(probe.plaintext())).await.0, StatusCode::OK);
+        let c = h.trace().await.final_.total_cost_usd;
+        let k = mk_key(
+            &db,
+            100.0,
+            &KeySpec {
+                daily: 2.5 * c,
+                ..KeySpec::default()
+            },
+        );
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+        h.trace().await;
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let router = app(h.state.clone()).unwrap();
+                let req = msg_req(k.plaintext());
+                tokio::spawn(async move { router.oneshot(req).await.unwrap().status() })
+            })
+            .collect();
+        let mut ok = 0;
+        for t in tasks {
+            match t.await.unwrap() {
+                StatusCode::OK => ok += 1,
+                s => assert_eq!(s, StatusCode::PAYMENT_REQUIRED),
+            }
+        }
+        assert_eq!(
+            ok, 1,
+            "only the request that fits under the cap is admitted"
+        );
+        h.trace().await;
+        let (spent, reserved, inflight) = h.grants().key_usage(&k.key_id);
+        assert!(spent <= 2.5 * c + 1e-12, "spent {spent} > cap {}", 2.5 * c);
+        assert_eq!((reserved, inflight), (0.0, 0));
+    }
+
+    /// Correction 6: the reservation and in-flight slot are released on every exit path: an
+    /// upstream transport error, a client that drops a stream mid-way, and an enforce request
+    /// rejected before any trace (bad body).
+    #[tokio::test]
+    async fn reservation_is_released_on_error_disconnect_and_rejection() {
+        // (a) Upstream unreachable: an error receipt ($0) is still written and the slot freed.
+        let db = temp_db();
+        let mut h = harness(vk_config(
+            &db,
+            "http://127.0.0.1:1",
+            None,
+            &["anthropic"],
+            &[],
+        ))
+        .await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let (status, _) = h.send(msg_req(k.plaintext())).await;
+        assert!(status.is_server_error(), "{status}");
+        let t = h.trace().await;
+        assert_eq!(t.key_id.as_deref(), Some(k.key_id.as_str()));
+        assert_eq!(h.grants().key_usage(&k.key_id), (0.0, 0.0, 0));
+
+        // (b) Client disconnects mid-stream.
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let mock = Mock {
+            hold: Some(Arc::clone(&hold)),
+            ..Mock::default()
+        };
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let mut h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let body = r#"{"model":"claude-haiku-4-5","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+        let req = post("/v1/messages")
+            .header("x-api-key", k.plaintext())
+            .body(Body::from(body))
+            .unwrap();
+        let resp = app(h.state.clone()).unwrap().oneshot(req).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(h.grants().key_usage(&k.key_id).2, 1);
+        drop(resp);
+        let t = h.trace().await;
+        assert_eq!(t.key_id.as_deref(), Some(k.key_id.as_str()));
+        let (spent, reserved, inflight) = h.grants().key_usage(&k.key_id);
+        assert_eq!((reserved, inflight), (0.0, 0));
+        assert!(
+            (spent - t.final_.total_cost_usd).abs() < 1e-12,
+            "partial stream debited"
+        );
+        hold.notify_one();
+
+        // (c) Enforce rejects the body before any trace.
+        let db = temp_db();
+        let toml = enforce_toml(r#"["anthropic/claude-haiku-4-5"]"#, "");
+        let mut h = harness(vk_config(&db, &upstream, Some(toml), &["anthropic"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        // Warm up first, so the rejected request holds a non-zero reservation to release.
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+        let spent = h.trace().await.final_.total_cost_usd;
+        let req = post("/v1/messages")
+            .header("x-api-key", k.plaintext())
+            .body(Body::from(r#"{"model":"claude-haiku-4-5"}"#))
+            .unwrap();
+        let (status, _) = h.send(req).await;
+        assert!(status.is_client_error(), "{status}");
+        assert_eq!(h.grants().key_usage(&k.key_id), (spent, 0.0, 0));
     }
 
     /// T6: two keys of one team exhaust the team cap; a third key of the team gets 402 although
@@ -2642,11 +2768,14 @@ mod serving_tests {
         ))
         .await;
         let legacy = format!("acme.{secret}");
-        let req = post("/v1/messages")
-            .header("x-firstpass-key", &legacy)
-            .body(Body::from(MSG))
-            .unwrap();
-        assert_eq!(h.send(req).await.0, StatusCode::UNAUTHORIZED);
+        // count_tokens too: it has no handler-level grant check behind the middleware.
+        for uri in ["/v1/messages", "/v1/messages/count_tokens"] {
+            let req = post(uri)
+                .header("x-firstpass-key", &legacy)
+                .body(Body::from(MSG))
+                .unwrap();
+            assert_eq!(h.send(req).await.0, StatusCode::UNAUTHORIZED, "{uri}");
+        }
         let req = axum::http::Request::builder()
             .uri("/v1/receipts")
             .header("x-firstpass-key", &legacy)
