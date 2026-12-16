@@ -218,6 +218,8 @@ Vendors can be crossed mid-ladder: `reasoning_effort` is carried to Anthropic ru
 
 Brought-your-own keys are metered on observe passthrough: spend is tracked per caller key (a SHA-256, never the key), and `[budget] per_day_usd` caps each key per UTC day. A key over its cap gets HTTP 402 and increments `firstpass_byok_over_budget_total`. Counters are in memory and reset on restart.
 
+Each attempt on an enforce receipt records `reported_model`, the model id the provider's response says it served. It is the provider's own statement, not proof of which weights ran. A disagreement with the requested model (version and date suffixes aside) logs a warning and increments `firstpass_reported_model_mismatch_total{provider}`; routing is unchanged.
+
 ### Gates
 
 | Effort | You get |
@@ -227,7 +229,9 @@ Brought-your-own keys are metered on observe passthrough: spend is tracked per c
 | **One config line** (consistency gate) | The model answers *k* times; agreement is the confidence (self-consistency, Wang et al. 2022). |
 | **Your existing tests** | The strongest gate: generated code ships only if your suite passes. |
 
-Built-in gates are `non-empty`, `json-valid` and `tool-args-valid` (agent tool calls); everything else is a `[[gate]]` block. On Codex turns `tool-args-valid` also checks `apply_patch` against Codex's own patch grammar, including its lenient `<<EOF` heredoc form. Flaky gates auto-disable on an error budget. Your test runner becomes a gate via `scripts/gates/run-tests.py` ([Gates](https://dshakes.github.io/firstpass/guide/gates.html#wrapper)).
+Built-in gates are `non-empty`, `json-valid` and `tool-args-valid` (agent tool calls), plus three output guards, `no-secrets`, `no-pii` and `injection-markers`; everything else is a `[[gate]]` block. On Codex turns `tool-args-valid` also checks `apply_patch` against Codex's own patch grammar, including its lenient `<<EOF` heredoc form. Flaky gates auto-disable on an error budget. Your test runner becomes a gate via `scripts/gates/run-tests.py` ([Gates](https://dshakes.github.io/firstpass/guide/gates.html#wrapper)).
+
+The output guards scan response text and tool-call arguments with deterministic, precision-first patterns (credential formats, email addresses and Luhn-valid card numbers, a short literal phrase list). A hit fails the attempt like any gate failure, so it escalates, and the rule ids land on the receipt, never the matched text. By default a hit is not withheld: the best attempt can still be served. `[guard] block_on_fail = ["no-secrets"]` makes a listed gate blocking, so a failing attempt is never served and a request with no clean rung ends as a 502. Nothing is redacted. Observe passthrough is not scanned, there is no input-side check, and `injection-markers` is a low-recall heuristic, not a classifier. Blocked attempts increment `firstpass_guard_blocked_total{gate}` ([ADR 0015](docs/adr/0015-guard-gates.md)).
 
 <div align="center"><img src="assets/gate-wrapper.svg" alt="How a test suite becomes a Firstpass gate. The model's reply arrives as JSON on stdin; run-tests.py extracts the code, writes it to a temp directory with your tests, and runs your real command. All tests pass: the gate returns pass and the answer is served. Some fail: it returns fail with the pass fraction as a graded score and the ladder escalates. Runner missing: it abstains rather than fabricating a verdict." width="900"></div>
 
@@ -288,6 +292,8 @@ redis_url      = "redis://cache:6379/0"
 ```
 
 Setting `redis_url` without the feature, or pointing it at an unreachable server, fails at startup rather than silently falling back.
+
+The verified cache key defaults to the raw request bytes; `key = "canonical"` hashes the parsed body minus `stream`, `stream_options`, `metadata` and `user`. An opt-in `[escalation.verified_cache.similar]` (`threshold`, `max_candidates`) nominates a cached answer for a lexically close prompt (not a semantic match), then re-runs the route's gates on it for the new request and serves it only if a gate that reads the request passes. It needs such a gate on the route and is in-memory only: with `redis_url` set it is disabled with a startup warning. Receipts record `request.cache_key` and `final.cache_similarity`; metrics are `firstpass_cache_hits_total{kind}` and `firstpass_cache_regate_rejections_total` ([ADR 0016](docs/adr/0016-cache-canonical-and-similar.md)).
 
 ### Modes
 
