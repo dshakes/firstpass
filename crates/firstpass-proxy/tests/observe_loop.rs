@@ -58,6 +58,7 @@ async fn spawn_proxy(upstream: &str) -> (String, std::path::PathBuf) {
         gate_health: Arc::new(firstpass_proxy::gate::GateHealthRegistry::new()),
         shadow_ledger: std::sync::Arc::new(firstpass_proxy::shadow::ShadowLedger::new()),
         byok: Default::default(),
+        mcp_gateway: None,
         paired_ledger: std::sync::Arc::new(firstpass_proxy::shadow::ShadowLedger::new()),
         experiments: std::sync::Arc::default(),
         guardrails: std::sync::Arc::new(firstpass_proxy::guard::GuardrailRegistry::new()),

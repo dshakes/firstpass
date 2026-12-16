@@ -43,6 +43,7 @@ pub mod key_custody;
 pub mod kiosk;
 pub mod launch;
 pub mod mcp;
+pub mod mcp_gateway;
 pub mod metrics;
 pub mod onboard;
 pub mod ope;
