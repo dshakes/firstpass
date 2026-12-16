@@ -174,6 +174,9 @@ pub struct Config {
     /// served-failure rate and behaviour is byte-identical to before.
     #[serde(default)]
     pub guardrail: Option<crate::guardrail::Guardrail>,
+    /// Output guard gates (ADR 0015). Empty (the default) means guard hits are record-only.
+    #[serde(default)]
+    pub guard: GuardConfig,
     /// Seconds a demoted route stays demoted before the guardrail will consider it again.
     /// Deliberately long: re-promoting on one good window makes routing flap, and every flap is
     /// a visible behaviour change for real users.
@@ -194,6 +197,17 @@ pub struct Config {
     /// `[[provider]]` sections; a ladder rung is then `<id>/<model>`.
     #[serde(rename = "provider", default)]
     pub providers: Vec<ProviderDef>,
+}
+
+/// `[guard]` (ADR 0015): which gates are **blocking**. A response that fails a gate listed in
+/// `block_on_fail` is never served, whatever the rest of the ladder does. Gates not listed stay
+/// record-only (verdict on the receipt, serving unchanged).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuardConfig {
+    /// Gate ids (built-in or `[[gate]]`) whose failure withholds the response.
+    #[serde(default)]
+    pub block_on_fail: Vec<String>,
 }
 
 /// The wire API a provider speaks. `anthropic` = Messages API; `openai` = Chat Completions API
@@ -314,7 +328,14 @@ pub struct PriceDef {
 /// Gate ids the proxy provides without a `[[gate]]` block. Any other id in a route's `gates` or in
 /// `escalation.elastic.expensive_gates` must be defined by a `[[gate]]` block, or
 /// [`Config::parse`] rejects it. `deferred_gates` are exempt: they name feedback sources.
-pub const BUILTIN_GATES: &[&str] = &["non-empty", "json-valid", "tool-args-valid"];
+pub const BUILTIN_GATES: &[&str] = &[
+    "non-empty",
+    "json-valid",
+    "tool-args-valid",
+    "no-secrets",
+    "no-pii",
+    "injection-markers",
+];
 
 /// A user-defined gate (SPEC §8.1). Exactly one kind per definition:
 /// - **subprocess** (`cmd`): any executable that reads the candidate as JSON on **stdin** (never
@@ -1265,6 +1286,27 @@ impl Config {
                 }
             }
         }
+        for g in &config.guard.block_on_fail {
+            if !BUILTIN_GATES.contains(&g.as_str()) && !config.gate_defs.iter().any(|d| d.id == *g)
+            {
+                return Err(Error::InvalidConfig(format!(
+                    "guard.block_on_fail: gate {g:?} is neither a built-in ({}) nor defined in a \
+                     [[gate]] block",
+                    BUILTIN_GATES.join(", ")
+                )));
+            }
+            if config
+                .escalation
+                .elastic
+                .as_ref()
+                .is_some_and(|e| e.expensive_gates.contains(g))
+            {
+                return Err(Error::InvalidConfig(format!(
+                    "guard.block_on_fail gate {g:?} is also in escalation.elastic.expensive_gates — \
+                     elastic verification could skip a blocking gate"
+                )));
+            }
+        }
         if let Some(g) = &config.guardrail {
             g.validate().map_err(Error::InvalidConfig)?;
         }
@@ -2005,6 +2047,64 @@ project = "my-gcp-project"
         ] {
             assert!(Config::parse(&ok).is_ok(), "{ok}");
         }
+    }
+
+    #[test]
+    fn guard_block_on_fail_is_validated_at_parse() {
+        let base = "[[route]]\nmatch = {}\nmode = \"enforce\"\nladder = [\"anthropic/claude-haiku-4-5\"]\ngates = [\"no-secrets\"]\n";
+        let err = |t: &str| {
+            Config::parse(t)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
+        };
+        // Absent or empty `[guard]` is the default: record-only.
+        assert!(Config::parse(base).unwrap().guard.block_on_fail.is_empty());
+        let empty = format!("[guard]\n{base}");
+        assert!(
+            Config::parse(&empty)
+                .unwrap()
+                .guard
+                .block_on_fail
+                .is_empty()
+        );
+        // Built-in and `[[gate]]`-defined ids are accepted.
+        let ok = format!(
+            "[guard]\nblock_on_fail = [\"no-secrets\", \"clf\"]\n[[gate]]\nid = \"clf\"\ncmd = [\"true\"]\n{base}"
+        );
+        assert_eq!(
+            Config::parse(&ok).unwrap().guard.block_on_fail,
+            ["no-secrets", "clf"]
+        );
+        // A typo would silently leave a response unblocked.
+        let e = err(&format!("[guard]\nblock_on_fail = [\"no-secrts\"]\n{base}"));
+        assert!(
+            e.contains("no-secrts") && e.contains("block_on_fail"),
+            "{e}"
+        );
+        // Elastic must not be able to skip a blocking gate.
+        let overlap = format!(
+            "[guard]\nblock_on_fail = [\"no-secrets\"]\n[escalation.elastic]\nexpensive_gates = [\"no-secrets\"]\nlambda = 0.5\n{base}"
+        );
+        let e = err(&overlap);
+        assert!(
+            e.contains("no-secrets") && e.contains("expensive_gates"),
+            "{e}"
+        );
+        // A different elastic gate is fine.
+        let disjoint = format!(
+            "[guard]\nblock_on_fail = [\"no-secrets\"]\n[escalation.elastic]\nexpensive_gates = [\"json-valid\"]\nlambda = 0.5\n{base}"
+        );
+        assert!(Config::parse(&disjoint).is_ok());
+        // Unknown keys under [guard] are a hard failure like everywhere else.
+        assert!(Config::parse(&format!("[guard]\nblok = []\n{base}")).is_err());
+    }
+
+    #[test]
+    fn guard_gates_are_builtin_route_gates() {
+        let base = "[[route]]\nmatch = {}\nmode = \"enforce\"\nladder = [\"anthropic/claude-haiku-4-5\"]\n";
+        let t = format!("{base}gates = [\"no-secrets\", \"no-pii\", \"injection-markers\"]\n");
+        assert!(Config::parse(&t).is_ok(), "{t}");
     }
 
     #[test]
