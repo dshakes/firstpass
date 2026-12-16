@@ -31,7 +31,7 @@ use uuid::Uuid;
 
 use crate::config::ProxyConfig;
 use crate::error::ProxyError;
-use crate::gate::{GateHealthRegistry, aggregate_with_policy, resolve_gates};
+use crate::gate::{GateHealthRegistry, aggregate_with_policy, mark_blocking, resolve_gates};
 use crate::provider::{Auth, ChatMessage, ModelRequest, ModelResponse, ProviderRegistry};
 use crate::router::{EnforceCtx, EngineOutcome, route_enforce};
 use crate::store;
@@ -1480,13 +1480,16 @@ async fn evaluate_shadow(
         .routing
         .as_ref()
         .map_or(&[][..], |cfg| &cfg.gate_defs);
-    let gates = resolve_gates(
-        &route.gates,
-        gate_defs,
-        &state.providers,
-        &auth,
-        &state.config.prices,
-        &state.http,
+    let gates = mark_blocking(
+        resolve_gates(
+            &route.gates,
+            gate_defs,
+            &state.providers,
+            &auth,
+            &state.config.prices,
+            &state.http,
+        ),
+        block_on_fail(state),
     );
     let (budget, max_rungs) = state
         .config
@@ -1554,6 +1557,15 @@ async fn evaluate_shadow(
         actual_cost_usd,
         skipped: None,
     }
+}
+
+/// Gate ids the operator made blocking (`[guard] block_on_fail`, ADR 0015); empty without config.
+fn block_on_fail(state: &AppState) -> &[String] {
+    state
+        .config
+        .routing
+        .as_ref()
+        .map_or(&[][..], |cfg| cfg.guard.block_on_fail.as_slice())
 }
 
 /// The incumbent's outcome in a pair: 1.0 when a rung passed its gates, 0.0 when only a best
@@ -1671,13 +1683,16 @@ fn spawn_paired_challenger(
             .routing
             .as_ref()
             .map_or(&[][..], |cfg| &cfg.gate_defs);
-        let gates = resolve_gates(
-            &route.gates,
-            gate_defs,
-            &state.providers,
-            &auth,
-            &state.config.prices,
-            &state.http,
+        let gates = mark_blocking(
+            resolve_gates(
+                &route.gates,
+                gate_defs,
+                &state.providers,
+                &auth,
+                &state.config.prices,
+                &state.http,
+            ),
+            block_on_fail(&state),
         );
         let (budget, max_rungs) = state
             .config
@@ -2682,13 +2697,16 @@ async fn enforce_pipeline_inner(
         .routing
         .as_ref()
         .map_or(&[][..], |cfg| &cfg.gate_defs);
-    let gates = resolve_gates(
-        &route.gates,
-        gate_defs,
-        &state.providers,
-        &auth,
-        &state.config.prices,
-        &state.http,
+    let gates = mark_blocking(
+        resolve_gates(
+            &route.gates,
+            gate_defs,
+            &state.providers,
+            &auth,
+            &state.config.prices,
+            &state.http,
+        ),
+        block_on_fail(state),
     );
     let session_id = session_header.unwrap_or_else(|| Uuid::now_v7().to_string());
 
@@ -3076,6 +3094,20 @@ async fn enforce_pipeline_inner(
     }
 
     let (outcome, mut trace) = route_enforce(ctx).await;
+
+    // One count per withheld response: an attempt that failed a blocking gate was never served.
+    // (Shadow and paired-challenger runs serve nobody, so they are not counted.)
+    for g in block_on_fail(state) {
+        let n = trace
+            .attempts
+            .iter()
+            .flat_map(|a| a.gates.iter())
+            .filter(|r| r.verdict == Verdict::Fail && r.gate_id == *g)
+            .count() as u64;
+        if n > 0 {
+            metrics::counter!("firstpass_guard_blocked_total", "gate" => g.clone()).increment(n);
+        }
+    }
 
     // Stamp which route produced this decision, so a downstream outcome arriving minutes later
     // can be attributed back to it (ADR 0009 D3). Without it the guardrail pools every outcome
