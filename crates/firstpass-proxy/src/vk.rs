@@ -2926,6 +2926,23 @@ mod serving_tests {
         );
     }
 
+    /// A Gemini action that writes no receipt (anything but generate / countTokens) would spend
+    /// the operator's key unmetered: refused for a VK, nothing forwarded.
+    #[tokio::test]
+    async fn unmetered_gemini_action_is_refused_for_virtual_keys() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(&db, &upstream, None, &["gemini"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let req = post("/v1beta/models/gemini-2.0-flash:embedContent")
+            .header("x-goog-api-key", k.plaintext())
+            .body(Body::from("{}"))
+            .unwrap();
+        assert_eq!(h.send(req).await.0, StatusCode::BAD_REQUEST);
+        assert!(mock.hits().is_empty());
+    }
+
     /// With `FIRSTPASS_VIRTUAL_KEYS` unset nothing changes: the caller's own credentials reach
     /// the upstream untouched (BYOK), a `vk_`-looking value is just a caller key, and the
     /// receipt carries no `key_id`.
