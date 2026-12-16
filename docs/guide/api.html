@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>API &amp; MCP — Firstpass docs</title>
-<meta name="description" content="HTTP endpoints — both inbound dialects, deferred feedback, capabilities, health, and Prometheus metrics — plus the MCP stdio server tools for agent-native inspection.">
+<meta name="description" content="HTTP endpoints — the four inbound endpoints, deferred feedback, capabilities, health, and Prometheus metrics — plus the MCP stdio server tools for agent-native inspection.">
 <meta name="theme-color" content="#ffffff">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7.5' fill='%2319E3B1'/><path d='M6.5 25.2H14.4V17.2H22.2V9.2H26.4' fill='none' stroke='%23041410' stroke-width='2.5' stroke-opacity='.38' stroke-linecap='round' stroke-linejoin='round'/><path d='M6.5 25.2H14.4' stroke='%23041410' stroke-width='4.6' stroke-linecap='round'/></svg>">
@@ -58,14 +58,14 @@
 <button class="btn sidebar-toggle" aria-label="Open docs menu" aria-expanded="false" type="button" style="margin-bottom:18px">☰ Menu</button>
 <p class="crumb"><a href="index.html">Docs</a> / API &amp; MCP</p>
 <h1>API &amp; MCP</h1>
-<p class="page-sub">Firstpass exposes a small HTTP surface — both inbound dialects, deferred feedback, capabilities, health, and Prometheus metrics — plus an MCP stdio server so agents can inspect the router as native tools.</p>
+<p class="page-sub">Firstpass exposes a small HTTP surface — the four inbound endpoints, deferred feedback, capabilities, health, and Prometheus metrics — plus an MCP stdio server so agents can inspect the router as native tools.</p>
 
 <div class="tldr">The core HTTP endpoints: <b>two inbound dialects</b> (<code>POST /v1/messages</code> and <code>POST /v1/chat/completions</code>) that are <b>drop-in replacements</b> for direct provider calls, plus feedback, capabilities, health, and Prometheus metrics. Separately, <code>firstpass mcp</code> is a <b>stdio MCP server for self-audit</b> — it reads the router's own trace store so agents can inspect routing decisions, verify receipts, and rehearse policy changes. It is <b>not</b> an MCP proxy on the routed data plane.</div>
 
 <div class="note"><span class="nt">How to read this page</span> The first four sections cover the HTTP surface you point your client at. The <a href="#mcp">MCP server</a> section covers the audit-and-inspection tool — a distinct surface that is easy to confuse with the inbound proxy. Each section has a TL;DR up top and a one-line recap at the bottom.</div>
 
 <div class="chips" style="margin-top:26px">
-  <div class="chip good"><div class="cn">2</div><div class="cl">inbound dialects — Anthropic + OpenAI, drop-in</div></div>
+  <div class="chip good"><div class="cn">4</div><div class="cl">inbound endpoints — Anthropic, OpenAI Chat + Responses, Gemini</div></div>
   <div class="chip"><div class="cn">POST</div><div class="cl">/v1/feedback closes the calibration loop</div></div>
   <div class="chip"><div class="cn">stdio</div><div class="cl">firstpass mcp — self-audit, not a data-plane proxy</div></div>
   <div class="chip good"><div class="cn">9</div><div class="cl">MCP tools for inspection, rehearsal, and audit</div></div>
@@ -91,12 +91,12 @@
     <tr><td><code>GET /metrics</code></td><td>Prometheus exposition.</td></tr>
   </tbody>
 </table></div>
-<div class="recap">The surface: <b>two inbound proxies</b>, one feedback intake, one capability query, and the standard health + metrics pair.</div>
+<div class="recap">The surface: <b>four inbound proxies</b>, one feedback intake, one capability query, and the standard health + metrics pair.</div>
 
 <h2 id="messages">Chat &amp; messages<a class="anchor" href="#messages" aria-label="Link to this section">#</a></h2>
-<div class="tldr">Both inbound endpoints are <b>drop-in replacements</b> for direct provider calls. Send the exact same request body you were already sending; Firstpass rewrites only the <code>model</code> field to whichever rung is selected and forwards everything else verbatim — tools, <code>cache_control</code>, streaming, all of it.</div>
-<p class="subh">Drop-in for both dialects</p>
-<p>Both inbound endpoints are drop-in: keep your existing request body, point it at Firstpass, and it routes, gates, and serves. Override the mode per request with a header (<a href="routing.html#precedence">precedence</a>).</p>
+<div class="tldr">The inbound endpoints are <b>drop-in replacements</b> for direct provider calls. Send the exact same request body you were already sending; Firstpass rewrites only the <code>model</code> field to whichever rung is selected and forwards everything else verbatim — tools, <code>cache_control</code>, streaming, all of it.</div>
+<p class="subh">Drop-in for each dialect</p>
+<p>The inbound endpoints are drop-in: keep your existing request body, point it at Firstpass, and it routes, gates, and serves. Override the mode per request with a header (<a href="routing.html#precedence">precedence</a>).</p>
 <div class="codeblock"><div class="cb-head"><span>bash</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>curl http://localhost:8080/v1/messages \
   -H &quot;content-type: application/json&quot; \
   -H &quot;x-firstpass-mode: quality&quot; \
@@ -106,7 +106,7 @@
   }&#x27;</code></pre></div>
 <div class="note"><span class="nt">Key idea</span> The forwarding is <strong>verbatim except for <code>model</code></strong>. Firstpass reads <code>model</code>, <code>tools</code> count, and image blocks to decide the rung; it then rewrites <code>model</code> to the selected rung's model string and forwards the entire request body unchanged. Tool schemas, <code>cache_control</code> blocks, and all other fields pass through byte-for-byte. If you set <code>cache_control</code>, provider-side prompt caching still works — Firstpass doesn't interfere with it.</div>
 <div class="note info"><span class="nt">Under the hood</span> SSE streaming is <strong>buffered to the gate</strong> before the response is served, then <strong>re-emitted as SSE</strong>. From the client's perspective the response format is identical to what the provider would send — you see the same streaming chunks. The buffering is what lets the gate run on the complete output before it is committed as the served answer.</div>
-<div class="recap">Both inbound endpoints are <b>drop-in</b>: change only the base URL; the request body is forwarded verbatim with only the <code>model</code> field rewritten to the selected rung.</div>
+<div class="recap">The inbound endpoints are <b>drop-in</b>: change only the base URL; the request body is forwarded verbatim with only the <code>model</code> field rewritten to the selected rung.</div>
 
 <h2 id="feedback">Feedback<a class="anchor" href="#feedback" aria-label="Link to this section">#</a></h2>
 <div class="tldr">When a request's true outcome becomes known after the fact — CI green, reviewer approved, user rejected — <b>report it via <code>POST /v1/feedback</code></b>. This is what drives adaptive calibration: without outcome signals the serve threshold is static; with them it self-tunes to your real workload.</div>
