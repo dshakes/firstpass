@@ -133,6 +133,13 @@ curl http://localhost:8080/healthz           # 200 when ready</code></pre></div>
   <div class="row"><div class="k">firstpass_serve_threshold</div><div class="v">Current serve threshold; moves with adaptive conformal.</div></div>
   <div class="row"><div class="k">firstpass_realized_served_failure</div><div class="v">Measured served-failure rate from reported outcomes — alert on this.</div></div>
 </div>
+<p>Counters for the output guard, the verified cache and provider-reported models:</p>
+<div class="defs">
+  <div class="row"><div class="k">firstpass_guard_blocked_total{gate}</div><div class="v">Attempts withheld because a gate in <code>[guard] block_on_fail</code> failed them, one per attempt per gate (<a href="configuration.html#guard">details</a>). A later clean rung may still serve the request, so this is not a count of failed requests.</div></div>
+  <div class="row"><div class="k">firstpass_cache_hits_total{kind}</div><div class="v">Verified-cache hits, labelled <code>exact</code>, <code>canonical</code> or <code>similar</code> (<a href="configuration.html#verified-cache">details</a>).</div></div>
+  <div class="row"><div class="k">firstpass_cache_regate_rejections_total</div><div class="v">Similar-cache candidates that the re-run gates refused.</div></div>
+  <div class="row"><div class="k">firstpass_reported_model_mismatch_total{provider}</div><div class="v">Attempts whose provider-reported model disagrees with the requested one (<a href="receipts.html#optional">details</a>). It is the provider's self-report; routing is unchanged.</div></div>
+</div>
 <p>One counter covers per-key budgets (<a href="configuration.html#byok">details</a>):</p>
 <div class="defs">
   <div class="row"><div class="k">firstpass_byok_over_budget_total</div><div class="v">Passthrough requests refused with HTTP 402 because the caller's key was over its daily budget, or because too many distinct keys were already metered that day.</div></div>

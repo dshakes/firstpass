@@ -187,6 +187,14 @@
 <div class="note warn"><span class="nt">Common mistake</span> Reading only <code>total_cost_usd</code> and ignoring <code>gate_cost_usd</code>. Gate cost is the overhead Firstpass added to verify the output; it is already folded into <code>total_cost_usd</code>, but isolating it lets you measure the verification tax against the savings shown in <code>savings_usd</code>.</div>
 <div class="recap">A receipt is a <b>Trace</b> — an <code>attempts[]</code> array with per-rung costs and gate verdicts, and a <code>final{}</code> block with savings accounting — plus the two hash links that make it chain-verifiable.</div>
 
+<p class="subh" id="optional">Optional fields</p>
+<p>These fields are omitted when absent, so a receipt written without them hashes the same as before.</p>
+<div class="defs">
+  <div class="row"><div class="k">attempts[].reported_model</div><div class="v">The model id the provider's response says it served. It is the provider's own statement, not proof of which weights ran, and a provider that misreports is not detected. Enforce receipts only. When it disagrees with the requested model (version and date suffixes aside), the proxy logs a warning and increments <code>firstpass_reported_model_mismatch_total{provider}</code>; routing does not change.</div></div>
+  <div class="row"><div class="k">request.cache_key</div><div class="v">The verified-cache key, set only when <code>[escalation.verified_cache] key</code> is not <code>raw</code>. It is recorded on the decision that fills the cache and on each hit, so an auditor can match them.</div></div>
+  <div class="row"><div class="k">final.cache_similarity</div><div class="v">The Jaccard score of a hit served through <code>[escalation.verified_cache.similar]</code>. Absent for exact and canonical hits. Such a receipt carries one re-gate attempt at zero model cost showing the gates that ran for this request.</div></div>
+</div>
+
 <h2 id="export">Export &amp; verify<a class="anchor" href="#export" aria-label="Link to this section">#</a></h2>
 <div class="tldr"><code>firstpass export</code> seals the live log to a portable JSONL file; <code>firstpass verify</code> re-derives every hash from genesis and <b>exits non-zero at the first broken link</b>. The verifier needs only the file — no proxy, no database, no Firstpass running. Hand it to any third party and the math delivers the same verdict.</div>
 <p>Two commands, and the guarantee is independent of the running system:</p>
