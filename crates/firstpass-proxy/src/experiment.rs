@@ -2044,6 +2044,7 @@ mod tests {
     #[test]
     fn arm_health_is_rebuilt_from_receipts() {
         let attempt = |truncated| firstpass_core::trace::Attempt {
+            reported_model: None,
             rung: 0,
             model: "anthropic/claude-sonnet-5".to_owned(),
             provider: "anthropic".to_owned(),

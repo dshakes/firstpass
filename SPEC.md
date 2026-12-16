@@ -513,6 +513,9 @@ a wrong promotion costs money, never correctness — and the probe bounds even t
       "in_tokens": 8123, "cache_write_tokens": 0, "cache_read_tokens": 0, "out_tokens": 512,
       "cost_usd": 0.0031, "latency_ms": 1740,
       // `truncated`: present (true) only when the model stopped at the output-token limit.
+      // `reported_model`: the model id the provider's response said it served (Anthropic/OpenAI
+      // `model`, Gemini `modelVersion`); omitted when absent. Provider self-report: it pins the
+      // snapshot and flags declared substitution, it does not detect a provider that misreports.
       "gates": [
         { "gate_id": "schema@v1",     "verdict": "pass", "score": 1.0,  "cost_usd": 0, "ms": 2 },
         { "gate_id": "judge-diff@v2", "verdict": "fail", "score": 0.31, "cost_usd": 0.004, "ms": 2600,
