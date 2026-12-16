@@ -3342,7 +3342,13 @@ async fn enforce_pipeline_inner(
     }
 
     // The trace is already built; enqueue it off-path (non-blocking `try_send`, so no spawn needed).
-    offer_trace(&state.traces, state.spill.as_ref(), trace);
+    // Not when every rung rejected a native Responses request's shape: the caller falls back to
+    // passthrough, which writes the one receipt, and nothing failed from the caller's view (the
+    // 4xx rungs cost $0, so no spend is lost). `offer_trace` also drives the failure metric.
+    let shape_fallback = matches!(&outcome, EngineOutcome::Failed(m) if m == crate::router::RESPONSES_SHAPE_UNSUPPORTED);
+    if !shape_fallback {
+        offer_trace(&state.traces, state.spill.as_ref(), trace);
+    }
 
     match outcome {
         EngineOutcome::Served(resp) => Ok(resp),
@@ -14264,7 +14270,8 @@ mod tests {
             tokio::spawn(async move {
                 let _ = axum::serve(listener, app).await;
             });
-            let (state, _traces) = native_state(r#"["openai/cheap", "openai/strong"]"#, &upstream);
+            let (state, mut traces) =
+                native_state(r#"["openai/cheap", "openai/strong"]"#, &upstream);
             let resp = responses(
                 State(state),
                 Extension(TenantId("default".to_owned())),
@@ -14285,6 +14292,24 @@ mod tests {
                 models,
                 ["cheap", "strong", "gpt-5-codex"],
                 "stream={stream}"
+            );
+            // Exactly one receipt: the passthrough one. The rejected native attempt writes none
+            // (`offer_trace` also drives `firstpass_upstream_failures_total`, so that stays flat
+            // too; the metrics recorder is process-global and not observable per test, so the
+            // trace count is the assertion that covers both).
+            let t = tokio::time::timeout(Duration::from_secs(5), traces.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(t.final_.served_from, ServedFrom::Error, "stream={stream}");
+            assert_eq!(
+                t.request.api, "openai.chat_completions",
+                "the passthrough receipt, not the native one (stream={stream})"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(
+                traces.try_recv().is_err(),
+                "one trace only, stream={stream}"
             );
         }
     }
