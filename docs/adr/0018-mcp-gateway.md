@@ -499,3 +499,62 @@ records the headers and bodies it receives and can answer with JSON, SSE, redire
   type and the spill format, and risks invariant 1 for no audit gain.
 - **Adopt the `jsonschema` crate now.** Deferred: it is a supply-chain decision (ADR 0006 precedent),
   and pass 1's `partial` marking makes the gap visible on every receipt.
+
+## Implementation notes (PR 2)
+
+Deviations from, and choices within, the decision above. Code: `crates/firstpass-proxy/src/mcp_gateway.rs`.
+
+- **Check order (D2).** Origin → server/tenant `404` → per-server `max_request_bytes` `413` → JSON
+  shape → headers → method. The `404` runs before the size check so a size probe cannot reveal a
+  server the caller is not admitted to. Bodies over the global 16 MiB limit get axum's `413` first.
+- **Receipt slot (D3 step 6).** The slot is reserved *before* evaluating policy, not after, so
+  every denial is receipted. No slot ⇒ `-32013 audit_backlog`, which cannot be receipted itself. A
+  failed append marks the writer unhealthy and every later `tools/call` is `audit_backlog` until
+  restart.
+- **Credential (D4).** Read once at startup, not per request. The process environment does not
+  change after start, so behaviour is the same. A missing or empty `auth_env`, or a value that is
+  not a legal header value, **refuses startup**. `auth_header` must be a legal header name that is
+  not hop-by-hop/framing/`host` and not a header the gateway forwards from the caller.
+- **Connect-time address policy (D5 residual closed).** Each server gets its own client with
+  `redirect(none)`, `no_proxy()` (a proxy would resolve the target itself), and a DNS resolver that
+  drops every forbidden resolved address. The connector dials only what the resolver returns, so
+  there is no check-then-connect gap. Never allowed: link-local, `100.100.100.200`,
+  `fd00:ec2::254`, multicast, broadcast, `240/4`, `::`. Allowed only with
+  `allow_private_network`: loopback, RFC 1918, CGNAT, `198.18/15`, ULA, `0/8`. IPv4-mapped, NAT64
+  and 6to4 addresses are classified by their embedded IPv4 address. IP-literal URLs never reach a
+  resolver, so they are checked once at startup with the same classifier.
+- **`max_streams_per_tenant`.** Counts every in-flight upstream exchange per (tenant, server), not
+  only SSE, because the gateway cannot know a response will stream until after it has forwarded.
+  Over the cap ⇒ `429` `-32010` `reason: "stream_limit"` with no receipt, like a rate limit.
+- **Tool cache.** A listed tool without an object `inputSchema`, or with a name over 128 bytes, is
+  dropped from the list (no schema means it cannot be checked). `list_changed` marks the cache
+  stale; the next first-page `tools/list` (no `cursor`) clears entries but keeps pins.
+- **Unsupported-schema detection.** `schema_violation` also enforces `pattern` and an
+  `additionalProperties` subschema, so those count as checked. `title`, `description`, `default`,
+  `examples`, `$schema`, `$id`, `$comment`, `format`, `deprecated`, `readOnly` and `writeOnly` are
+  treated as annotations. Anything else is `partial`, and so is a non-object subschema, an unknown
+  `type` name, or a `pattern` that does not compile.
+- **`inputRequests`.** Accepted as an array or an object of `{method, …}`. Any other shape, or a
+  method not in `input_requests`, is blocked.
+- **SSE.** Relayed per event, as each event completes; comment lines outside an event are relayed
+  immediately. Bare-CR line endings are not recognised. An oversize line/event, idle timeout or
+  upstream error ends the relayed stream with a body error (the client sees an aborted stream).
+- **Upstream JSON bodies.** A 2xx JSON body that does not parse, or whose `id` is not the request's,
+  becomes `502` `-32011` (`transport_error`). It is never relayed unfiltered. A `3xx` is relayed as a
+  status without `Location`.
+- **`key_id`** is always absent until ADR 0017 lands. The tenant comes from the same `TenantId`
+  extension that virtual keys will set.
+
+**Not built in PR 2:**
+- Legacy server→client requests are always dropped, even if `input_requests` allows the kind.
+  Client JSON-RPC responses are always `400`. Relaying them needs id tracking per session.
+- `Mcp-Param-*` headers are forwarded unparsed but **not validated against the body**.
+- The `firstpass_mcp_*` metrics are counters only: `tool_changed_total`,
+  `server_requests_dropped_total`, `sse_events_dropped_total`.
+- M21's 10-minute keep-alive case is tested on the tap directly with a paused clock, not through
+  `app()`. The stalled-stream case does go through `app()`.
+
+**ADR vs code:** line references in Context have drifted: `schema_violation` is now `gate.rs:120`,
+`app()` is `proxy.rs:695`, `SseTap` is `proxy.rs:4395`, `header_session` is `proxy.rs:2306` and the
+shared client is `run.rs:260`. The Context list of keywords `schema_violation` supports omits
+`pattern`.
