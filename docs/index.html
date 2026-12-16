@@ -274,7 +274,7 @@
     </article>
   </div>
   <div class="story-foot">
-    <span>Compatibility as measured, in observe mode against a fake upstream: Claude Code and aider completed a turn, Codex was covered by a fixture request only, and Gemini CLI is not supported.</span>
+    <span>Compatibility as measured, in observe mode against a fake upstream: Claude Code and aider completed a turn, Codex was covered by a fixture request only, and Gemini CLI was exercised only against a fake upstream, not as a binary. Gemini CLI is served on <code>:generateContent</code> and <code>:streamGenerateContent</code> and started with <code>firstpass launch gemini</code>; <code>:countTokens</code>, and content with <code>inlineData</code>, <code>executableCode</code>, <code>fileData</code> or an unrecognised part, is relayed ungated.</span>
     <a href="guide/agents.html">Coding agents guide →</a>
     <a href="https://github.com/dshakes/firstpass/blob/main/docs/benchmarks/agent-granularity.md" rel="noopener">The granularity eval →</a>
     <a href="https://github.com/dshakes/firstpass/blob/main/docs/benchmarks/agent-compat.md" rel="noopener">The compatibility matrix →</a>

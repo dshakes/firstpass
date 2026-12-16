@@ -78,6 +78,8 @@ cargo install --git https://github.com/dshakes/firstpass</code></pre></div>
 <div class="tblwrap"><table>
   <thead><tr><th>Command</th><th>Does</th></tr></thead>
   <tbody>
+    <tr><td><code>firstpass kiosk</code></td><td>One press, no questions: finds a provider key in your environment, writes a config, routes one real request and prints the receipt. With no key set it falls through to the keyless demo.</td></tr>
+    <tr><td><code>firstpass handshake</code></td><td>The setup report as one JSON document: provider keys found, the config that would run, a keyless self-test of the whole path, and the env vars to route and to undo. Prints JSON on stdout and exits 0.</td></tr>
     <tr><td><code>firstpass onboard --apply</code></td><td>One-command agentic setup — detects your provider config and wires the proxy in. Reversible.</td></tr>
     <tr><td><code>firstpass offboard</code></td><td>Reverses onboarding cleanly — removes the proxy from the path.</td></tr>
     <tr><td><code>firstpass up</code></td><td>Start the proxy.</td></tr>
@@ -94,18 +96,20 @@ firstpass up</code></pre></div>
 <div class="recap">Onboard once, doctor to confirm, <b><code>up</code></b> to start — <b><code>offboard</code></b> if you ever need to cleanly remove the proxy.</div>
 
 <h2 id="inspect">Inspect<a class="anchor" href="#inspect" aria-label="Link to this section">#</a></h2>
-<div class="tldr">Two concerns: <b>per-request visibility</b> (<code>trace</code>, <code>explain</code>) and <b>aggregate performance</b> (<code>savings</code>, <code>evals</code>, <code>modes</code>). Reach for <code>trace &lt;id&gt;</code> when a specific decision looks wrong; reach for <code>savings</code> to see whether routing is paying off overall.</div>
+<div class="tldr">Two concerns: <b>per-request visibility</b> (<code>trace</code>, <code>explain</code>) and <b>aggregate performance</b> (<code>savings</code>, <code>evals</code>, <code>modes</code>). Reach for <code>explain &lt;trace-id&gt;</code> when a specific decision looks wrong; reach for <code>savings</code> to see whether routing is paying off overall.</div>
 <div class="tblwrap"><table>
   <thead><tr><th>Command</th><th>Does</th></tr></thead>
   <tbody>
-    <tr><td><code>firstpass trace &lt;request_id&gt;</code></td><td>Show the full decision for one request — rungs, gate verdicts, cost, chain link.</td></tr>
-    <tr><td><code>firstpass explain</code></td><td>Explain why a request routed the way it did.</td></tr>
+    <tr><td><code>firstpass trace [--limit N] [--tenant ID]</code></td><td>Print recent audit traces as JSON lines (default 20): rungs, gate verdicts, cost, chain link.</td></tr>
+    <tr><td><code>firstpass explain &lt;trace-id&gt; [--json]</code></td><td>Explain why one request routed the way it did.</td></tr>
     <tr><td><code>firstpass savings</code></td><td>Net savings vs always-top-rung, with gate cost already subtracted.</td></tr>
+    <tr><td><code>firstpass latency [--json]</code></td><td>p50, p95 and p99 of the time this proxy adds, from your own receipts.</td></tr>
+    <tr><td><code>firstpass predictor-eval [--json] [--lr L] [--l2 R]</code></td><td>Prequential AUC and Brier score of the per-query P(pass) predictor.</td></tr>
     <tr><td><code>firstpass evals</code></td><td>Aggregate gate outcomes and served-failure across recorded traffic.</td></tr>
     <tr><td><code>firstpass modes</code></td><td>Show the resolved preset for each mode.</td></tr>
   </tbody>
 </table></div>
-<div class="note"><span class="nt">Key idea</span> <code>trace &lt;id&gt;</code> gives you the raw receipt — rungs attempted, gate verdicts, per-rung cost and latency, hash chain link. <code>explain</code> translates that same receipt into a sentence: why the cheap rung, why this gate triggered, why escalation fired. Start with <code>explain</code> for the human answer; use <code>trace</code> when you want to verify the numbers or export the receipt.</div>
+<div class="note"><span class="nt">Key idea</span> <code>trace</code> prints the raw receipts — rungs attempted, gate verdicts, per-rung cost and latency, hash chain link. <code>explain &lt;trace-id&gt;</code> translates one receipt into a sentence: why the cheap rung, why this gate triggered, why escalation fired. Start with <code>explain</code> for the human answer; use <code>trace</code> when you want to verify the numbers or export the receipt.</div>
 <div class="recap">Use <b><code>trace</code></b> for the raw numbers, <b><code>explain</code></b> for the plain-English why, <b><code>savings</code></b> to see if it's paying off in aggregate.</div>
 
 <h2 id="audit">Audit &amp; calibrate<a class="anchor" href="#audit" aria-label="Link to this section">#</a></h2>
