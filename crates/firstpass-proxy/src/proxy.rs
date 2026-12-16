@@ -3114,7 +3114,8 @@ async fn enforce_pipeline_inner(
 
     let (outcome, mut trace) = route_enforce(ctx).await;
 
-    // One count per withheld response: an attempt that failed a blocking gate was never served.
+    // One count per withheld attempt per gate: an attempt that failed a blocking gate was never
+    // served. A later clean rung may still serve the request, so this is not a count of 502s.
     // (Shadow and paired-challenger runs serve nobody, so they are not counted.)
     for g in block_on_fail(state) {
         let n = trace

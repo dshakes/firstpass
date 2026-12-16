@@ -78,8 +78,9 @@ returned as verbatim JSON that clients execute; a redacted token inside them sil
 action taken. Withhold or serve, never edit.
 
 **4. Receipt and metric.** No schema change: the verdict and rule ids already fit in
-`attempts[].gates`. A counter `firstpass_guard_blocked_total{gate}` counts responses withheld
-because of a blocking gate (one per attempt per gate).
+`attempts[].gates`. A counter `firstpass_guard_blocked_total{gate}` counts attempts withheld
+because of a blocking gate (one per attempt per gate; a later clean rung may still serve the
+request, so it is not a count of failed requests).
 
 ## What is deterministic and what needs a classifier
 

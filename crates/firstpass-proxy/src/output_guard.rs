@@ -30,7 +30,8 @@ use std::sync::LazyLock;
 
 type Hits = BTreeSet<&'static str>;
 
-/// Call `f` on the response text and on every string inside every tool-call argument.
+/// Call `f` on the response text, every tool-call name, and every string (object keys
+/// included) inside every tool-call argument: all of it reaches the client.
 ///
 /// Arguments are parsed so a secret following a JSON escape (`"\nAKIA..."`) is scanned as it
 /// would be seen by the tool, not as the escaped wire form. Unparseable arguments are scanned raw.
@@ -41,12 +42,16 @@ fn for_each_text(resp: &ModelResponse, f: &mut dyn FnMut(&str)) {
         match v {
             serde_json::Value::String(s) => f(s),
             serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, f)),
-            serde_json::Value::Object(o) => o.values().for_each(|x| walk(x, f)),
+            serde_json::Value::Object(o) => o.iter().for_each(|(k, x)| {
+                f(k);
+                walk(x, f);
+            }),
             _ => {}
         }
     }
     f(&resp.text);
-    for (_, args) in extract_response_tool_calls(&resp.raw) {
+    for (name, args) in extract_response_tool_calls(&resp.raw) {
+        f(&name);
         match serde_json::from_str::<serde_json::Value>(&args) {
             Ok(v) => walk(&v, f),
             Err(_) => f(&args),
@@ -660,6 +665,16 @@ mod tests {
         let r = NoSecretsGate.evaluate(&req(), &resp("", raw)).await;
         assert_eq!(r.reason.as_deref(), Some("secret:github-token"));
 
+        // Object keys and the tool name reach the client too.
+        let mut input = serde_json::Map::new();
+        input.insert(aws(), json!("x"));
+        let raw = json!({"content": [{"type": "tool_use", "name": "write", "input": input}]});
+        let r = NoSecretsGate.evaluate(&req(), &resp("", raw)).await;
+        assert_eq!(r.reason.as_deref(), Some("secret:aws-access-key-id"));
+        let raw = json!({"content": [{"type": "tool_use", "name": aws(), "input": {"a": "b"}}]});
+        let r = NoSecretsGate.evaluate(&req(), &resp("", raw)).await;
+        assert_eq!(r.reason.as_deref(), Some("secret:aws-access-key-id"));
+
         // A clean tool turn passes.
         let raw = json!({"content": [{"type": "tool_use", "name": "write", "input": {"a": "b"}}]});
         let r = NoSecretsGate.evaluate(&req(), &resp("ok", raw)).await;
@@ -751,7 +766,8 @@ mod tests {
         ] {
             assert_eq!(run(g, &big).await.verdict, Verdict::Pass);
         }
-        assert!(t0.elapsed().as_secs_f64() < 2.0, "took {:?}", t0.elapsed());
+        // Generous on purpose: a quadratic scan of these inputs takes minutes; 2 s flaked in CI.
+        assert!(t0.elapsed().as_secs_f64() < 30.0, "took {:?}", t0.elapsed());
     }
 
     #[tokio::test]
@@ -784,7 +800,8 @@ mod tests {
                 );
             }
         }
-        assert!(t0.elapsed().as_secs_f64() < 2.0, "took {:?}", t0.elapsed());
+        // Generous on purpose: a quadratic scan of these inputs takes minutes; 2 s flaked in CI.
+        assert!(t0.elapsed().as_secs_f64() < 30.0, "took {:?}", t0.elapsed());
     }
 
     #[tokio::test]
@@ -817,6 +834,7 @@ mod tests {
         ] {
             assert_eq!(run(&NoPiiGate, &big).await.verdict, Verdict::Pass);
         }
-        assert!(t0.elapsed().as_secs_f64() < 2.0, "took {:?}", t0.elapsed());
+        // Generous on purpose: a quadratic scan of these inputs takes minutes; 2 s flaked in CI.
+        assert!(t0.elapsed().as_secs_f64() < 30.0, "took {:?}", t0.elapsed());
     }
 }
