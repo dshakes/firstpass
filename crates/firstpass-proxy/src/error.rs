@@ -46,6 +46,21 @@ pub enum ProxyError {
     /// opaque — no bucket state or limit value is disclosed.
     #[error("rate limited")]
     RateLimited,
+
+    /// A virtual key, or its team, is out of today's budget or at its in-flight bound (ADR 0017
+    /// D4). One message for every cause, so no figure about the key or the team is disclosed.
+    #[error("budget exceeded")]
+    BudgetExceeded,
+
+    /// A virtual key's allow-list does not cover a model this request can be served by (ADR 0017
+    /// D3). The body names no model, so the allow-list is not disclosed.
+    #[error("model not allowed")]
+    ModelNotAllowed,
+
+    /// The operator credential this request needs is not configured (ADR 0017 D2). Nothing is
+    /// forwarded.
+    #[error("upstream credential unavailable")]
+    CredentialUnavailable,
 }
 
 impl ProxyError {
@@ -58,6 +73,9 @@ impl ProxyError {
             ProxyError::Unauthorized => "unauthorized",
             ProxyError::Internal(_) => "internal_error",
             ProxyError::RateLimited => "rate_limited",
+            ProxyError::BudgetExceeded => "budget_exceeded",
+            ProxyError::ModelNotAllowed => "model_not_allowed",
+            ProxyError::CredentialUnavailable => "upstream_credential_unavailable",
         }
     }
 
@@ -69,6 +87,9 @@ impl ProxyError {
             ProxyError::Unauthorized => StatusCode::UNAUTHORIZED,
             ProxyError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             ProxyError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            ProxyError::BudgetExceeded => StatusCode::PAYMENT_REQUIRED,
+            ProxyError::ModelNotAllowed => StatusCode::FORBIDDEN,
+            ProxyError::CredentialUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 
@@ -85,6 +106,15 @@ impl ProxyError {
             ProxyError::Unauthorized => "unauthorized".to_owned(),
             ProxyError::Internal(_) => "internal error".to_owned(),
             ProxyError::RateLimited => "rate limited".to_owned(),
+            ProxyError::BudgetExceeded => {
+                "this key's daily budget or concurrency limit is reached; daily budgets reset at \
+                 00:00 UTC"
+                    .to_owned()
+            }
+            ProxyError::ModelNotAllowed => "this key is not allowed to use this model".to_owned(),
+            ProxyError::CredentialUnavailable => {
+                "no upstream credential is configured for this endpoint".to_owned()
+            }
         }
     }
 

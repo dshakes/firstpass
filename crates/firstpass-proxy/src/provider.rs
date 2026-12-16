@@ -247,6 +247,10 @@ pub struct Auth {
     /// ladder's `@batch` rungs eligible and bounds how long a batch call may poll; `None` (the
     /// default, header absent or unparsable) skips batch rungs entirely.
     pub latency: Option<std::time::Duration>,
+    /// Virtual-key mode (ADR 0017): never fall back to an ambient server env key. Operator keys
+    /// then reach a rung only as the credential the auth middleware injected for the inbound
+    /// path, or through a provider's own `api_key_env`. `false` (the default) is today's behavior.
+    pub no_ambient: bool,
 }
 
 impl std::fmt::Debug for Auth {
@@ -262,6 +266,7 @@ impl std::fmt::Debug for Auth {
             .field("anthropic_version", &self.anthropic_version)
             .field("gemini_key", &self.gemini_key.as_ref().map(|_| "***"))
             .field("latency", &self.latency)
+            .field("no_ambient", &self.no_ambient)
             .finish()
     }
 }
@@ -366,6 +371,7 @@ impl Auth {
             anthropic_version,
             gemini_key,
             latency,
+            no_ambient: false,
         }
     }
 }
@@ -778,7 +784,9 @@ impl AnthropicProvider {
         match anthropic_credential(
             self.api_key_env.as_deref().map(|e| std::env::var(e).ok()),
             auth,
-            std::env::var("ANTHROPIC_API_KEY").ok(),
+            (!auth.no_ambient)
+                .then(|| std::env::var("ANTHROPIC_API_KEY").ok())
+                .flatten(),
         ) {
             Some(AnthropicCredential::ApiKey(key)) => builder = builder.header("x-api-key", key),
             Some(AnthropicCredential::Bearer(token)) => {
@@ -3218,6 +3226,7 @@ mod tests {
             anthropic_version: None,
             gemini_key: None,
             latency: None,
+            no_ambient: false,
         };
         let debug = format!("{auth:?}");
         assert!(!debug.contains("super-secret"));
@@ -3607,6 +3616,7 @@ mod tests {
             anthropic_version: Some("2024-01-01".to_owned()),
             gemini_key: None,
             latency: None,
+            no_ambient: false,
         };
         provider.complete(&req, &auth).await.expect("must succeed");
 
@@ -4021,6 +4031,7 @@ mod tests {
             anthropic_version: None,
             gemini_key: None,
             latency: None,
+            no_ambient: false,
         };
         provider.complete(&req, &auth).await.expect("must succeed");
 
@@ -4087,6 +4098,7 @@ mod tests {
             anthropic_version: None,
             gemini_key: None,
             latency: None,
+            no_ambient: false,
         };
         provider.complete(&req, &auth).await.expect("must succeed");
 
@@ -4117,6 +4129,7 @@ mod tests {
             anthropic_version: None,
             gemini_key: None,
             latency: None,
+            no_ambient: false,
         };
         // configured = Option<Option<String>>
         //   None           → api_key_env not set → use client creds + ambient
@@ -4218,6 +4231,7 @@ mod tests {
             anthropic_version: None,
             gemini_key: None,
             latency: None,
+            no_ambient: false,
         };
         provider.complete(&req, &auth).await.expect("must succeed");
 
