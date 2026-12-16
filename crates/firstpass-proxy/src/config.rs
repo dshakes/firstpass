@@ -88,6 +88,36 @@ pub struct ProxyConfig {
     /// `routing_mode` and the per-request `x-firstpass-mode` header. Default `Balanced` is
     /// byte-identical to existing behaviour (no knob changes at all).
     pub default_routing_mode: RoutingMode,
+    /// Virtual-key mode (`FIRSTPASS_VIRTUAL_KEYS`, ADR 0017). Default `false`. Parsed here but NOT
+    /// yet served: [`crate::run::serve`] refuses to start with it set until the serving change
+    /// lands, so today it can only ever be off on a running proxy.
+    pub virtual_keys: bool,
+    /// The operator's own provider credentials, read once from the environment (ADR 0017 D2).
+    /// Unused until virtual-key serving lands; `Debug` redacts them.
+    pub operator_keys: OperatorKeys,
+}
+
+/// The operator's provider API keys, as read from `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and
+/// `GEMINI_API_KEY`. An unset or empty variable is `None`. `Debug` never prints a value.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct OperatorKeys {
+    /// `ANTHROPIC_API_KEY`.
+    pub anthropic: Option<String>,
+    /// `OPENAI_API_KEY`.
+    pub openai: Option<String>,
+    /// `GEMINI_API_KEY`.
+    pub gemini: Option<String>,
+}
+
+impl std::fmt::Debug for OperatorKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let p = |k: &Option<String>| if k.is_some() { "<set>" } else { "<unset>" };
+        f.debug_struct("OperatorKeys")
+            .field("anthropic", &p(&self.anthropic))
+            .field("openai", &p(&self.openai))
+            .field("gemini", &p(&self.gemini))
+            .finish()
+    }
 }
 
 /// Default for [`ProxyConfig::max_concurrency`] when `FIRSTPASS_MAX_CONCURRENCY` is unset.
@@ -121,6 +151,16 @@ pub enum ConfigError {
     /// message never echoes hash material — only the structural problem.
     #[error("tenant auth config error: {0}")]
     Auth(#[from] crate::tenant_auth::AuthConfigError),
+
+    /// `FIRSTPASS_VIRTUAL_KEYS` is set but virtual-key serving is not implemented yet (ADR 0017
+    /// phase 1 ships the data model and `firstpass key` only). Refusing to start is deliberate:
+    /// starting without enforcing the keys' budgets would be a silent fail-open.
+    #[error(
+        "FIRSTPASS_VIRTUAL_KEYS is set but virtual-key serving is not yet enabled in this build \
+         (ADR 0017: `firstpass key` can manage keys, but the proxy does not accept them yet); \
+         unset FIRSTPASS_VIRTUAL_KEYS"
+    )]
+    VirtualKeysNotEnabled,
 }
 
 impl ProxyConfig {
@@ -251,6 +291,20 @@ impl ProxyConfig {
             }
         };
 
+        // Virtual keys (ADR 0017) -- default OFF; same truthy set as FIRSTPASS_REQUIRE_AUTH.
+        let virtual_keys = lookup("FIRSTPASS_VIRTUAL_KEYS").is_some_and(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        });
+        let operator_key = |name: &str| lookup(name).filter(|v| !v.trim().is_empty());
+        let operator_keys = OperatorKeys {
+            anthropic: operator_key("ANTHROPIC_API_KEY"),
+            openai: operator_key("OPENAI_API_KEY"),
+            gemini: operator_key("GEMINI_API_KEY"),
+        };
+
         Ok(Self {
             bind,
             upstream_anthropic,
@@ -283,6 +337,8 @@ impl ProxyConfig {
             tenant_rate_per_sec,
             receipts_mode,
             default_routing_mode,
+            virtual_keys,
+            operator_keys,
         })
     }
 }
@@ -449,5 +505,42 @@ gates = ["non-empty"]
             .cost_usd("anthropic/claude-haiku-4-5", 1000, 1000)
             .unwrap();
         assert!((cost - 0.012).abs() < 1e-9, "override must win: {cost}");
+    }
+
+    #[test]
+    fn virtual_keys_default_off_and_parse_truthy() {
+        assert!(!ProxyConfig::from_lookup(|_| None).unwrap().virtual_keys);
+        for (v, want) in [
+            ("1", true),
+            ("TRUE", true),
+            (" on ", true),
+            ("0", false),
+            ("no", false),
+            ("", false),
+        ] {
+            let cfg =
+                ProxyConfig::from_lookup(|k| (k == "FIRSTPASS_VIRTUAL_KEYS").then(|| v.to_owned()))
+                    .unwrap();
+            assert_eq!(cfg.virtual_keys, want, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn operator_keys_read_via_lookup_and_debug_redacts() {
+        let secret = ["operator", "-secret", "-value"].concat();
+        let s2 = secret.clone();
+        let cfg = ProxyConfig::from_lookup(move |k| match k {
+            "ANTHROPIC_API_KEY" => Some(s2.clone()),
+            "OPENAI_API_KEY" => Some("  ".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            cfg.operator_keys.anthropic.as_deref(),
+            Some(secret.as_str())
+        );
+        assert_eq!(cfg.operator_keys.openai, None, "blank counts as unset");
+        assert_eq!(cfg.operator_keys.gemini, None);
+        assert!(!format!("{cfg:?}").contains(&secret));
     }
 }
