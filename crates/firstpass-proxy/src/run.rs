@@ -44,13 +44,22 @@ pub fn build_gate_health(config: &ProxyConfig) -> GateHealthRegistry {
 /// Returns any error from opening the store, building the HTTP client, binding the listener, or
 /// serving.
 pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>> {
-    // ADR 0017 phase 1: the flag parses but serving is not built. Fail closed before touching
-    // the store or binding a port, rather than run with budgets nobody enforces.
-    if config.virtual_keys {
-        let err = crate::config::ConfigError::VirtualKeysNotEnabled;
-        // `main` prints the Debug form of the returned error, which drops the message.
-        tracing::error!("{err}");
-        return Err(err.into());
+    // Virtual keys (ADR 0017): validate the startup rules before touching the store or binding a
+    // port, then re-seed today's spend. This runs BEFORE the trace writer starts draining the
+    // spill file, so a spilled receipt is counted exactly once. `None` with the flag unset.
+    let vk = match crate::vk::build(&config, |k| std::env::var(k).ok(), jiff::Timestamp::now()) {
+        Ok(vk) => vk,
+        Err(err) => {
+            // `main` prints the Debug form of the returned error, which drops the message.
+            tracing::error!("{err}");
+            return Err(err as Box<dyn std::error::Error>);
+        }
+    };
+    if vk.is_some() {
+        tracing::warn!(
+            "virtual keys are ON (experimental): budgets are per process; N replicas allow N x \
+             each cap"
+        );
     }
     let (traces, spill, writer) = store::open_with_receipts(&config.db_path, config.receipts_mode)?;
     let bind = config.bind.clone();
@@ -281,6 +290,7 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
         prior,
         tenant_rate_limiter,
         spill,
+        vk,
     };
 
     let listener = tokio::net::TcpListener::bind(&bind).await?;
@@ -307,8 +317,8 @@ async fn shutdown_signal() {
 mod tests {
     use super::*;
 
-    /// With `FIRSTPASS_VIRTUAL_KEYS` set the server refuses to start, before it opens the store
-    /// or binds a port (ADR 0017 phase 1: parsed, not served).
+    /// T16 end to end: with `FIRSTPASS_VIRTUAL_KEYS` set and a startup rule violated (here: auth
+    /// off), the server refuses to start before it opens the store or binds a port.
     #[tokio::test]
     async fn serve_refuses_when_virtual_keys_flag_is_set() {
         let db =
@@ -326,7 +336,7 @@ mod tests {
             .expect("serve must refuse, not start")
             .unwrap_err()
             .to_string();
-        assert!(err.contains("not yet enabled"), "{err}");
+        assert!(err.contains("FIRSTPASS_REQUIRE_AUTH"), "{err}");
         assert!(!db.exists(), "must refuse before opening the store");
     }
 }

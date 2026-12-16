@@ -97,6 +97,11 @@ impl TenantKeys {
         Ok(Self { hashes, decoy })
     }
 
+    /// The configured tenant ids (never a hash).
+    pub fn tenant_ids(&self) -> impl Iterator<Item = &str> {
+        self.hashes.keys().map(String::as_str)
+    }
+
     /// Whether any tenant keys are configured.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -153,11 +158,16 @@ impl TenantKeys {
 /// - `require_auth = true`: reads the key from `Authorization: Bearer <key>` (or `x-firstpass-key`),
 ///   verifies it against the configured tenant hashes, and injects the resolved tenant. A missing
 ///   or invalid key returns `401` with an opaque body — no "unknown tenant" oracle.
-pub async fn auth_middleware(
-    State(state): State<AppState>,
-    mut req: Request,
-    next: Next,
-) -> Response {
+pub async fn auth_middleware(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    // Virtual-key mode (ADR 0017). `None` = flag unset: the tenant-key path below is untouched.
+    if let Some(vk) = state.vk.clone() {
+        return vk_auth(state, vk, req, next).await;
+    }
+    tenant_auth(state, req, next).await
+}
+
+/// The tenant-key (ADR 0004 §D1) half of [`auth_middleware`].
+async fn tenant_auth(state: AppState, mut req: Request, next: Next) -> Response {
     if !state.config.require_auth {
         req.extensions_mut()
             .insert(TenantId(state.config.tenant_id.clone()));
@@ -191,6 +201,67 @@ pub async fn auth_middleware(
         }
         None => ProxyError::Unauthorized.into_response(),
     }
+}
+
+/// Virtual-key branch of [`auth_middleware`] (ADR 0017 D1-D5), in order: find the key (two
+/// different `vk_` values: 401); verify it (one SHA-256 compare, row re-read every request, so
+/// revocation and expiry apply on the next request; any store error is a 401, never an allow);
+/// per-key rps (429); strip every caller credential and inject the operator key for this path
+/// (503 if unset); admit against the key and team budgets with a reservation (402). The tenant
+/// comes only from the key's row. A request without a VK on a model route is a 401 (OQ2); on any
+/// other route it falls through to the tenant-key path.
+async fn vk_auth(
+    state: AppState,
+    vk: std::sync::Arc<crate::vk::VkState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    use crate::vk::{Presented, RouteClass};
+    let class = crate::vk::route_class(req.uri().path());
+    let presented = match crate::vk::presented_key(req.headers(), req.uri().query()) {
+        Presented::One(k) => k,
+        Presented::None if class == RouteClass::Other => {
+            return tenant_auth(state, req, next).await;
+        }
+        Presented::None | Presented::Conflict => return ProxyError::Unauthorized.into_response(),
+    };
+    let now = jiff::Timestamp::now();
+    let v = std::sync::Arc::clone(&vk);
+    let verified = tokio::task::spawn_blocking(move || v.verify(&presented, now)).await;
+    let (key, team_cap) = match verified {
+        Ok(Ok(Some(found))) => found,
+        Ok(Ok(None)) => return ProxyError::Unauthorized.into_response(),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "virtual key verification failed; denying");
+            return ProxyError::Unauthorized.into_response();
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "virtual key verification task failed; denying");
+            return ProxyError::Unauthorized.into_response();
+        }
+    };
+    if !vk.rate_ok(&key) {
+        return ProxyError::RateLimited.into_response();
+    }
+    if class == RouteClass::Unmetered {
+        return ProxyError::BadRequest(
+            "this Gemini action is not available with a virtual key".to_owned(),
+        )
+        .into_response();
+    }
+    if let Err(e) = crate::vk::rewrite_credentials(&mut req, &state.config.operator_keys) {
+        return e.into_response();
+    }
+    if let RouteClass::Model(_) = class {
+        let Some(grant) = vk.meter().admit(&key, team_cap, now) else {
+            metrics::counter!("firstpass_vk_over_budget_total").increment(1);
+            tracing::warn!(key_id = %key.key_id, "virtual key over budget or in-flight bound: blocked");
+            return ProxyError::BudgetExceeded.into_response();
+        };
+        req.extensions_mut().insert(std::sync::Arc::new(grant));
+    }
+    req.extensions_mut().insert(TenantId(key.tenant));
+    next.run(req).await
 }
 
 /// Read the tenant API key from `x-firstpass-key` (preferred) or `Authorization: Bearer <key>`.
@@ -435,6 +506,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         }
     }
 

@@ -110,6 +110,9 @@ pub struct AppState {
     /// (the default) — behavior is byte-identical to before. When `Some`, `offer_trace` appends
     /// to `<db_path>.spill.jsonl` on channel-full instead of dropping.
     pub spill: Option<store::SpillHandle>,
+    /// Virtual keys (ADR 0017, experimental). `None` (the default, `FIRSTPASS_VIRTUAL_KEYS`
+    /// unset) leaves every request path byte-identical. Built by [`crate::vk::build`].
+    pub vk: Option<Arc<crate::vk::VkState>>,
     /// Per-BYOK-key daily spend and receipt-chain heads for observe passthrough (#284).
     pub byok: Arc<crate::byok::ByokMeter>,
 }
@@ -483,6 +486,123 @@ fn offer_trace(traces: &store::TraceSender, spill: Option<&store::SpillHandle>, 
             tracing::warn!("trace writer is gone; dropping trace");
         }
     }
+}
+
+/// [`offer_trace`] after metering: a BYOK debit, or a VK debit that also stamps `key_id`
+/// (ADR 0017 D4/D7). With [`crate::vk::Meter::None`] this is exactly `offer_trace`.
+fn emit_trace(
+    traces: &store::TraceSender,
+    spill: Option<&store::SpillHandle>,
+    byok: &crate::byok::ByokMeter,
+    meter: &crate::vk::Meter,
+    mut trace: Trace,
+) {
+    meter.record(byok, &mut trace);
+    offer_trace(traces, spill, trace);
+}
+
+/// How an observe passthrough is metered: the VK grant when there is one (VK requests skip
+/// `byok_gate`: the injected operator key is not a BYOK key), else the BYOK gate as before.
+fn observe_meter(
+    state: &AppState,
+    vk: Option<Arc<crate::vk::Grant>>,
+    headers: &HeaderMap,
+    creds: &[&str],
+) -> Result<crate::vk::Meter, Box<Response>> {
+    if let Some(grant) = vk {
+        return Ok(crate::vk::Meter::Vk(grant));
+    }
+    Ok(byok_gate(state, headers, creds)?.map_or(crate::vk::Meter::None, crate::vk::Meter::Byok))
+}
+
+/// ADR 0017 D3, checked once per request before any branch. With VK mode off: `Ok`, nothing
+/// parsed. With it on: a model handler without an admitted grant is refused (fail closed), and
+/// a restricted key must cover `{inbound} ∪ matched route ladder ∪ its challenger ladder`.
+/// `features` is the same feature extraction the handler routes on.
+fn vk_check(
+    state: &AppState,
+    grant: Option<&crate::vk::Grant>,
+    provider: &str,
+    inbound: Option<&str>,
+    features: impl FnOnce() -> Option<Features>,
+) -> Result<(), ProxyError> {
+    if state.vk.is_none() {
+        return Ok(());
+    }
+    let Some(grant) = grant else {
+        return Err(ProxyError::Unauthorized);
+    };
+    if grant.any_model() {
+        return Ok(());
+    }
+    let Some(inbound) = inbound.map(|m| format!("{provider}/{m}")) else {
+        return Err(ProxyError::ModelNotAllowed);
+    };
+    let route = state
+        .config
+        .routing
+        .as_ref()
+        .and_then(|r| features().and_then(|f| r.route_for(&f)));
+    let rungs = route.into_iter().flat_map(|r| {
+        r.ladder
+            .iter()
+            .chain(r.challenger.iter().flat_map(|c| c.ladder.iter()))
+    });
+    if grant.allows(std::iter::once(inbound.as_str()).chain(rungs.map(String::as_str))) {
+        Ok(())
+    } else {
+        Err(ProxyError::ModelNotAllowed)
+    }
+}
+
+/// The request body's top-level `model`, for [`vk_check`].
+fn body_model(body: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct M {
+        model: String,
+    }
+    serde_json::from_slice::<M>(body).ok().map(|m| m.model)
+}
+
+/// [`Auth::from_headers`], scoped for VK mode (ADR 0017, correction 4): no ambient env key ever
+/// fills a gap, so an operator key reaches a rung only as the credential injected for this
+/// inbound path, or through a provider's own `api_key_env`. VK mode off: unchanged.
+fn scoped_auth(state: &AppState, headers: &HeaderMap, dialect: Dialect) -> Auth {
+    let mut auth = Auth::from_headers(headers, dialect);
+    if state.vk.is_some() {
+        auth.no_ambient = true;
+        auth.openai_key = match dialect {
+            Dialect::Openai => headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(str::to_owned),
+            Dialect::Anthropic | Dialect::Gemini => None,
+        };
+    }
+    auth
+}
+
+/// [`scoped_auth`] for an enforce pipeline. In VK mode, a route with a rung that would get no
+/// credential on this inbound dialect is refused before any upstream call (D2: never reach an
+/// upstream with no credential).
+fn enforce_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+    dialect: Dialect,
+    route: &Route,
+) -> Result<Auth, ProxyError> {
+    if state.vk.is_some() {
+        let providers = state
+            .config
+            .routing
+            .as_ref()
+            .map_or(&[][..], |r| r.providers.as_slice());
+        if !crate::vk::route_credentials_ok(route, dialect, providers) {
+            return Err(ProxyError::CredentialUnavailable);
+        }
+    }
+    Ok(scoped_auth(state, headers, dialect))
 }
 
 /// Record the real signals every trace carries: enforce-mode latency/escalations (observe mode
@@ -1987,9 +2107,20 @@ async fn count_tokens_passthrough(
 async fn messages(
     State(state): State<AppState>,
     Extension(TenantId(tenant)): Extension<TenantId>,
+    vk: Option<Extension<Arc<crate::vk::Grant>>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let vk = vk.map(|Extension(g)| g);
+    if let Err(denied) = vk_check(
+        &state,
+        vk.as_deref(),
+        "anthropic",
+        body_model(&body).as_deref(),
+        || Some(extract_features(&headers, &body)),
+    ) {
+        return denied.into_response();
+    }
     // Header-only here: an observe-only deployment does zero on-path parsing.
     let mut session_header = header_session(&headers, &state.config.prompt_salt);
 
@@ -2020,7 +2151,15 @@ async fn messages(
             let routing_mode = resolve_mode(&headers, &route, &state.config);
             // Observe mode forces the observe passthrough path — no gating, no escalation.
             if routing_mode == RoutingMode::Observe {
-                return observe_passthrough(state, headers, body, session_header, tenant).await;
+                return observe_passthrough(
+                    state,
+                    headers,
+                    body,
+                    session_header,
+                    tenant,
+                    vk.clone(),
+                )
+                .await;
             }
             // Guardrail demotion (ADR 0009 D3). A route whose served-failure bound has breached
             // serves exactly as it would without Firstpass until the cooldown lapses. This is
@@ -2029,7 +2168,15 @@ async fn messages(
                 .guardrails
                 .is_demoted(&tenant, route_ix, jiff::Timestamp::now().as_second())
             {
-                return observe_passthrough(state, headers, body, session_header, tenant).await;
+                return observe_passthrough(
+                    state,
+                    headers,
+                    body,
+                    session_header,
+                    tenant,
+                    vk.clone(),
+                )
+                .await;
             }
             // Percentage rollout (ADR 0009 D1). Bucketing is a pure function of a STABLE key, so
             // a conversation stays in one arm for its whole life — a per-request draw would flip
@@ -2057,7 +2204,7 @@ async fn messages(
                     let shadow_ctx = route.shadow.map(|_| {
                         (
                             body.clone(),
-                            Auth::from_headers(&headers, firstpass_core::Dialect::Anthropic),
+                            scoped_auth(&state, &headers, Dialect::Anthropic),
                             features.clone(),
                             tenant.clone(),
                             session_header
@@ -2065,9 +2212,15 @@ async fn messages(
                                 .unwrap_or_else(|| Uuid::now_v7().to_string()),
                         )
                     });
-                    let resp =
-                        observe_passthrough(state.clone(), headers, body, session_header, tenant)
-                            .await;
+                    let resp = observe_passthrough(
+                        state.clone(),
+                        headers,
+                        body,
+                        session_header,
+                        tenant,
+                        vk.clone(),
+                    )
+                    .await;
                     // Strictly after the response object exists: shadow cannot affect what was
                     // served, only what we later know about what we would have served.
                     if let Some((b, auth, feats, ten, sess)) = shadow_ctx {
@@ -2104,6 +2257,7 @@ async fn messages(
                     session_header,
                     tenant,
                     routing_mode,
+                    vk.clone(),
                 )
                 .await;
             }
@@ -2115,7 +2269,7 @@ async fn messages(
             );
         }
     }
-    observe_passthrough(state, headers, body, session_header, tenant).await
+    observe_passthrough(state, headers, body, session_header, tenant, vk.clone()).await
 }
 
 /// Whether the enforce path can faithfully handle this request.
@@ -2653,6 +2807,7 @@ async fn handle_enforce(
     session_header: Option<String>,
     tenant: String,
     routing_mode: RoutingMode,
+    vk: Option<Arc<crate::vk::Grant>>,
 ) -> Response {
     // A streaming client gets its SSE connection opened IMMEDIATELY: the routing pipeline
     // (model call + gates + possible escalation) runs in a spawned task while the response body
@@ -2676,6 +2831,7 @@ async fn handle_enforce(
                 session_header,
                 tenant,
                 routing_mode,
+                vk.clone(),
             )
             .await;
             let _ = tx.send(out);
@@ -2692,6 +2848,7 @@ async fn handle_enforce(
         session_header,
         tenant,
         routing_mode,
+        vk.clone(),
     )
     .await
     {
@@ -2720,6 +2877,7 @@ async fn enforce_pipeline_inner(
     // the incumbent ladder unrecorded; callers set it from request properties only, never from
     // the arm, so excluding a request cannot bias the comparison.
     allow_challenger: bool,
+    vk: Option<Arc<crate::vk::Grant>>,
 ) -> Result<ModelResponse, ProxyError> {
     let gate_defs = state
         .config
@@ -3197,6 +3355,10 @@ async fn enforce_pipeline_inner(
                 trace.final_.total_cost_usd,
             );
         }
+        // A verified-cache hit is admitted like any request and debits its (gate-only) cost.
+        if let Some(grant) = &vk {
+            grant.debit(&mut trace);
+        }
         offer_trace(&state.traces, state.spill.as_ref(), trace);
         return Ok(entry.response);
     }
@@ -3500,6 +3662,9 @@ async fn enforce_pipeline_inner(
     // 4xx rungs cost $0, so no spend is lost). `offer_trace` also drives the failure metric.
     let shape_fallback = matches!(&outcome, EngineOutcome::Failed(m) if m == crate::router::RESPONSES_SHAPE_UNSUPPORTED);
     if !shape_fallback {
+        if let Some(grant) = &vk {
+            grant.debit(&mut trace);
+        }
         offer_trace(&state.traces, state.spill.as_ref(), trace);
     }
 
@@ -3523,13 +3688,14 @@ async fn enforce_pipeline(
     session_header: Option<String>,
     tenant: String,
     routing_mode: RoutingMode,
+    vk: Option<Arc<crate::vk::Grant>>,
 ) -> Result<Value, ProxyError> {
     let Some(base_request) = parse_model_request(body) else {
         return Err(ProxyError::BadRequest(
             "request body is not a valid Anthropic Messages request".to_owned(),
         ));
     };
-    let auth = Auth::from_headers(headers, firstpass_core::Dialect::Anthropic);
+    let auth = enforce_auth(state, headers, Dialect::Anthropic, route)?;
     let resp = enforce_pipeline_inner(
         state,
         body,
@@ -3543,6 +3709,7 @@ async fn enforce_pipeline(
         routing_mode,
         route_ix,
         true,
+        vk.clone(),
     )
     .await?;
     Ok(anthropic_response_json(&resp))
@@ -3562,6 +3729,7 @@ async fn enforce_pipeline_openai(
     session_header: Option<String>,
     tenant: String,
     routing_mode: RoutingMode,
+    vk: Option<Arc<crate::vk::Grant>>,
 ) -> Result<Value, ProxyError> {
     enforce_pipeline_openai_as(
         state,
@@ -3575,6 +3743,7 @@ async fn enforce_pipeline_openai(
         session_header,
         tenant,
         routing_mode,
+        vk.clone(),
     )
     .await
 }
@@ -3600,6 +3769,7 @@ async fn enforce_pipeline_openai_as(
     session_header: Option<String>,
     tenant: String,
     routing_mode: RoutingMode,
+    vk: Option<Arc<crate::vk::Grant>>,
 ) -> Result<Value, ProxyError> {
     // Decide between verbatim raw-carry (all-OpenAI ladder) and translation (Anthropic ladder).
     let providers = &state.providers;
@@ -3625,7 +3795,7 @@ async fn enforce_pipeline_openai_as(
             "request body is not a valid OpenAI Chat Completions request".to_owned(),
         ));
     };
-    let auth = Auth::from_headers(headers, firstpass_core::Dialect::Openai);
+    let auth = enforce_auth(state, headers, Dialect::Openai, route)?;
     let resp = enforce_pipeline_inner(
         state,
         receipt_body,
@@ -3639,6 +3809,7 @@ async fn enforce_pipeline_openai_as(
         routing_mode,
         route_ix,
         allow_challenger,
+        vk.clone(),
     )
     .await?;
     Ok(openai_response_json(&resp))
@@ -4112,8 +4283,9 @@ async fn observe_passthrough(
     body: Bytes,
     session_header: Option<String>,
     tenant: String,
+    vk: Option<Arc<crate::vk::Grant>>,
 ) -> Response {
-    let key = match byok_gate(&state, &headers, crate::byok::ANTHROPIC_CREDS) {
+    let key = match observe_meter(&state, vk, &headers, crate::byok::ANTHROPIC_CREDS) {
         Ok(k) => k,
         Err(blocked) => return *blocked,
     };
@@ -4181,7 +4353,7 @@ async fn observe_stream(
     body: Bytes,
     session_header: Option<String>,
     tenant: String,
-    key: Option<crate::byok::Admit>,
+    key: crate::vk::Meter,
 ) -> Response {
     let start = Instant::now();
     let result = forward_anthropic_streaming(
@@ -4246,7 +4418,7 @@ fn stream_trace_callback(
     upstream_success: bool,
     api: &'static str,
     model_hint: Option<String>,
-    key: Option<crate::byok::Admit>,
+    key: crate::vk::Meter,
 ) -> impl FnOnce(SseUsage, SseEndReason) + Send + 'static {
     let config = state.config.clone();
     let traces = state.traces.clone();
@@ -4335,10 +4507,7 @@ fn stream_trace_callback(
         // Stamp the resolved tenant identity — never the config default nor anything
         // request-borne.
         trace.tenant_id = tenant;
-        if let Some(key) = key {
-            crate::byok::meter(&byok, &key, &trace);
-        }
-        offer_trace(&traces, spill.as_ref(), trace);
+        emit_trace(&traces, spill.as_ref(), &byok, &key, trace);
     }
 }
 
@@ -4606,7 +4775,7 @@ fn spawn_trace(
     provider: &'static str,
     api: &'static str,
     model_hint: Option<String>,
-    key: Option<crate::byok::Admit>,
+    key: crate::vk::Meter,
 ) {
     let config = state.config.clone();
     let traces = state.traces.clone();
@@ -4635,10 +4804,7 @@ fn spawn_trace(
         };
         // Stamp the resolved tenant identity — never the config default nor anything request-borne.
         trace.tenant_id = tenant;
-        if let Some(key) = key {
-            crate::byok::meter(&byok, &key, &trace);
-        }
-        offer_trace(&traces, spill.as_ref(), trace);
+        emit_trace(&traces, spill.as_ref(), &byok, &key, trace);
     });
 }
 
@@ -5746,6 +5912,7 @@ async fn handle_enforce_openai(
     session_header: Option<String>,
     tenant: String,
     routing_mode: RoutingMode,
+    vk: Option<Arc<crate::vk::Grant>>,
 ) -> Response {
     if is_stream_request(body) {
         let include_usage = stream_options_include_usage(body);
@@ -5763,6 +5930,7 @@ async fn handle_enforce_openai(
                 session_header,
                 tenant,
                 routing_mode,
+                vk.clone(),
             )
             .await;
             let _ = tx.send(out);
@@ -5783,6 +5951,7 @@ async fn handle_enforce_openai(
         session_header,
         tenant,
         routing_mode,
+        vk.clone(),
     )
     .await
     {
@@ -5802,6 +5971,7 @@ async fn observe_passthrough_openai(
     body: Bytes,
     session_header: Option<String>,
     tenant: String,
+    vk: Option<Arc<crate::vk::Grant>>,
 ) -> Response {
     observe_passthrough_openai_path(
         state,
@@ -5810,6 +5980,7 @@ async fn observe_passthrough_openai(
         session_header,
         tenant,
         crate::upstream::OPENAI_CHAT_PATH,
+        vk.clone(),
     )
     .await
 }
@@ -5826,8 +5997,9 @@ async fn observe_passthrough_openai_path(
     session_header: Option<String>,
     tenant: String,
     path: &'static str,
+    vk: Option<Arc<crate::vk::Grant>>,
 ) -> Response {
-    let key = match byok_gate(&state, &headers, crate::byok::OPENAI_CREDS) {
+    let key = match observe_meter(&state, vk, &headers, crate::byok::OPENAI_CREDS) {
         Ok(k) => k,
         Err(blocked) => return *blocked,
     };
@@ -5890,7 +6062,7 @@ async fn observe_stream_openai_path(
     session_header: Option<String>,
     tenant: String,
     path: &'static str,
-    key: Option<crate::byok::Admit>,
+    key: crate::vk::Meter,
 ) -> Response {
     let start = Instant::now();
     let result = crate::upstream::forward_openai_streaming_path(
@@ -5945,9 +6117,20 @@ async fn observe_stream_openai_path(
 async fn chat_completions(
     State(state): State<AppState>,
     Extension(TenantId(tenant)): Extension<TenantId>,
+    vk: Option<Extension<Arc<crate::vk::Grant>>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let vk = vk.map(|Extension(g)| g);
+    if let Err(denied) = vk_check(
+        &state,
+        vk.as_deref(),
+        "openai",
+        body_model(&body).as_deref(),
+        || Some(extract_openai_features(&headers, &body)),
+    ) {
+        return denied.into_response();
+    }
     let mut session_header = header_session(&headers, &state.config.prompt_salt);
 
     if let Some(routing) = state.config.routing.as_ref() {
@@ -5971,8 +6154,15 @@ async fn chat_completions(
             let routing_mode = resolve_mode(&headers, &route, &state.config);
             // Observe mode forces the observe passthrough path — no gating, no escalation.
             if routing_mode == RoutingMode::Observe {
-                return observe_passthrough_openai(state, headers, body, session_header, tenant)
-                    .await;
+                return observe_passthrough_openai(
+                    state,
+                    headers,
+                    body,
+                    session_header,
+                    tenant,
+                    vk.clone(),
+                )
+                .await;
             }
             if enforce_can_handle_route(
                 &features,
@@ -5992,6 +6182,7 @@ async fn chat_completions(
                     session_header,
                     tenant,
                     routing_mode,
+                    vk.clone(),
                 )
                 .await;
             }
@@ -6000,7 +6191,7 @@ async fn chat_completions(
             );
         }
     }
-    observe_passthrough_openai(state, headers, body, session_header, tenant).await
+    observe_passthrough_openai(state, headers, body, session_header, tenant, vk.clone()).await
 }
 
 /// `POST /v1/responses` — the OpenAI Responses API, served by translating to and from the Chat
@@ -6022,9 +6213,26 @@ async fn chat_completions(
 async fn responses(
     State(state): State<AppState>,
     Extension(TenantId(tenant)): Extension<TenantId>,
+    vk: Option<Extension<Arc<crate::vk::Grant>>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let vk = vk.map(|Extension(g)| g);
+    // Routed on the Chat translation, as below. A body that does not parse matches no route and
+    // is checked on its inbound model alone (which it lacks, so a restricted key is refused).
+    if let Err(denied) = vk_check(
+        &state,
+        vk.as_deref(),
+        "openai",
+        body_model(&body).as_deref(),
+        || {
+            let parsed = serde_json::from_slice::<Value>(&body).ok()?;
+            let chat = Bytes::from(crate::responses::request_to_chat(&parsed).to_string());
+            Some(extract_openai_features(&headers, &chat))
+        },
+    ) {
+        return denied.into_response();
+    }
     let mut session_header = header_session(&headers, &state.config.prompt_salt);
 
     let Ok(parsed) = serde_json::from_slice::<Value>(&body) else {
@@ -6035,6 +6243,7 @@ async fn responses(
             session_header,
             tenant,
             crate::upstream::OPENAI_RESPONSES_PATH,
+            vk.clone(),
         )
         .await;
     };
@@ -6052,6 +6261,7 @@ async fn responses(
             session_header,
             tenant,
             crate::upstream::OPENAI_RESPONSES_PATH,
+            vk.clone(),
         )
         .await;
     }
@@ -6100,6 +6310,7 @@ async fn responses(
                         body.clone(),
                         session_header.clone(),
                         tenant.clone(),
+                        vk.clone(),
                     );
                     let run = async move {
                         enforce_pipeline_responses_native(
@@ -6115,6 +6326,7 @@ async fn responses(
                             session_header,
                             tenant,
                             routing_mode,
+                            vk.clone(),
                         )
                         .await
                     };
@@ -6138,7 +6350,7 @@ async fn responses(
                     return match run.await {
                         Ok(resp) => Json(resp).into_response(),
                         Err(e) if is_native_shape_failure(&e) => {
-                            let (state, headers, body, session, tenant) = fb;
+                            let (state, headers, body, session, tenant, vk) = fb;
                             observe_passthrough_openai_path(
                                 state,
                                 headers,
@@ -6146,6 +6358,7 @@ async fn responses(
                                 session,
                                 tenant,
                                 crate::upstream::OPENAI_RESPONSES_PATH,
+                                vk,
                             )
                             .await
                         }
@@ -6163,6 +6376,7 @@ async fn responses(
                         session_header,
                         tenant,
                         crate::upstream::OPENAI_RESPONSES_PATH,
+                        vk.clone(),
                     )
                     .await;
                 }
@@ -6181,6 +6395,7 @@ async fn responses(
                             session_header,
                             tenant,
                             routing_mode,
+                            vk.clone(),
                         )
                         .await;
                         let _ = tx.send(out);
@@ -6207,6 +6422,7 @@ async fn responses(
                     session_header,
                     tenant,
                     routing_mode,
+                    vk.clone(),
                 )
                 .await
                 {
@@ -6224,6 +6440,7 @@ async fn responses(
         session_header,
         tenant,
         crate::upstream::OPENAI_RESPONSES_PATH,
+        vk.clone(),
     )
     .await
 }
@@ -6237,8 +6454,16 @@ fn is_native_shape_failure(e: &ProxyError) -> bool {
 /// request through the observe passthrough (budget gate, metering and trace included) buffered,
 /// and hand the upstream's Responses object back to be re-emitted as events. An upstream error
 /// is what passthrough would have returned anyway.
+#[allow(clippy::type_complexity)]
 async fn native_fallback_value(
-    (state, headers, body, session, tenant): (AppState, HeaderMap, Bytes, Option<String>, String),
+    (state, headers, body, session, tenant, vk): (
+        AppState,
+        HeaderMap,
+        Bytes,
+        Option<String>,
+        String,
+        Option<Arc<crate::vk::Grant>>,
+    ),
 ) -> Result<Value, ProxyError> {
     let mut v: Value = serde_json::from_slice(&body)
         .map_err(|_| ProxyError::Engine("upstream http 400".to_owned()))?;
@@ -6253,6 +6478,7 @@ async fn native_fallback_value(
         session,
         tenant,
         crate::upstream::OPENAI_RESPONSES_PATH,
+        vk.clone(),
     )
     .await;
     let status = resp.status();
@@ -6304,6 +6530,7 @@ async fn enforce_pipeline_responses_native(
     session_header: Option<String>,
     tenant: String,
     routing_mode: RoutingMode,
+    vk: Option<Arc<crate::vk::Grant>>,
 ) -> Result<Value, ProxyError> {
     // A history with nothing translatable (compaction items only, say) still runs natively; it
     // just gives the judge/prior no text to read.
@@ -6320,7 +6547,7 @@ async fn enforce_pipeline_responses_native(
     });
     base_request.tools = crate::responses::native_gate_tools(&parsed);
     base_request.raw = parsed;
-    let auth = Auth::from_headers(headers, Dialect::Openai);
+    let auth = enforce_auth(state, headers, Dialect::Openai, route)?;
     let resp = enforce_pipeline_inner(
         state,
         body,
@@ -6334,6 +6561,7 @@ async fn enforce_pipeline_responses_native(
         routing_mode,
         route_ix,
         true,
+        vk.clone(),
     )
     .await?;
     // Served from a native rung: its object, untouched. Anything else (a condensed retry rebuilt
@@ -6440,9 +6668,11 @@ async fn gemini_generate_content(
     Extension(TenantId(tenant)): Extension<TenantId>,
     axum::extract::Path(model_action): axum::extract::Path<String>,
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+    vk: Option<Extension<Arc<crate::vk::Grant>>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let vk = vk.map(|Extension(g)| g);
     // Strip ?key= from the forwarded URL and inject it as x-goog-api-key header so
     // the key never appears in an upstream URL that could surface in server-side error logs.
     let (key_from_query, scrubbed_query) = parse_gemini_query(raw_query.as_deref());
@@ -6496,6 +6726,13 @@ async fn gemini_generate_content(
     }
 
     let is_streaming = action == "streamGenerateContent";
+    if let Err(denied) = vk_check(&state, vk.as_deref(), "gemini", Some(model), || {
+        let parsed = serde_json::from_slice::<Value>(&body).ok()?;
+        let chat = Bytes::from(crate::gemini::request_to_chat(&parsed, model).to_string());
+        Some(extract_openai_features(&headers, &chat))
+    }) {
+        return denied.into_response();
+    }
 
     let mut session_header = header_session(&headers, &state.config.prompt_salt);
 
@@ -6510,6 +6747,7 @@ async fn gemini_generate_content(
             is_streaming,
             scrubbed_query,
             Some(model_owned),
+            vk.clone(),
         )
         .await;
     };
@@ -6528,6 +6766,7 @@ async fn gemini_generate_content(
             is_streaming,
             scrubbed_query,
             Some(model_owned),
+            vk.clone(),
         )
         .await;
     }
@@ -6568,6 +6807,7 @@ async fn gemini_generate_content(
                     is_streaming,
                     scrubbed_query,
                     Some(model_owned.clone()),
+                    vk.clone(),
                 )
                 .await;
             }
@@ -6587,6 +6827,7 @@ async fn gemini_generate_content(
                     is_streaming,
                     scrubbed_query,
                     Some(model_owned.clone()),
+                    vk.clone(),
                 )
                 .await;
             }
@@ -6617,6 +6858,7 @@ async fn gemini_generate_content(
                         is_streaming,
                         scrubbed_query,
                         Some(model_owned.clone()),
+                        vk.clone(),
                     )
                     .await;
                 }
@@ -6644,6 +6886,7 @@ async fn gemini_generate_content(
                             session_header,
                             tenant,
                             routing_mode,
+                            vk.clone(),
                         )
                         .await;
                         let _ = tx.send(out);
@@ -6670,6 +6913,7 @@ async fn gemini_generate_content(
                     session_header,
                     tenant,
                     routing_mode,
+                    vk.clone(),
                 )
                 .await
                 {
@@ -6690,6 +6934,7 @@ async fn gemini_generate_content(
         is_streaming,
         scrubbed_query,
         Some(model_owned),
+        vk.clone(),
     )
     .await
 }
@@ -6712,8 +6957,9 @@ async fn observe_passthrough_gemini(
     is_streaming: bool,
     scrubbed_query: String,
     model_hint: Option<String>,
+    vk: Option<Arc<crate::vk::Grant>>,
 ) -> Response {
-    let key = match byok_gate(&state, &headers, crate::byok::GEMINI_CREDS) {
+    let key = match observe_meter(&state, vk, &headers, crate::byok::GEMINI_CREDS) {
         Ok(k) => k,
         Err(blocked) => return *blocked,
     };
@@ -6832,6 +7078,7 @@ async fn enforce_pipeline_gemini_as(
     session_header: Option<String>,
     tenant: String,
     routing_mode: RoutingMode,
+    vk: Option<Arc<crate::vk::Grant>>,
 ) -> Result<Value, ProxyError> {
     let providers = &state.providers;
     let all_openai_of = |ladder: &[String]| {
@@ -6854,7 +7101,7 @@ async fn enforce_pipeline_gemini_as(
     };
     // Gemini-scoped auth: x-goog-api-key → Auth::gemini_key only; never populates openai_key
     // from the inbound Gemini header, never sends the Google key to Anthropic/OpenAI rungs.
-    let auth = Auth::from_headers(headers, Dialect::Gemini);
+    let auth = enforce_auth(state, headers, Dialect::Gemini, route)?;
     let resp = enforce_pipeline_inner(
         state,
         receipt_body,
@@ -6868,6 +7115,7 @@ async fn enforce_pipeline_gemini_as(
         routing_mode,
         route_ix,
         allow_challenger,
+        vk.clone(),
     )
     .await?;
     Ok(openai_response_json(&resp))
@@ -7089,6 +7337,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
         let body = Bytes::from_static(
             br#"{"model":"claude-haiku-4-5","tools":[{"name":"t"}],"messages":[{"role":"user","content":"hi"}]}"#,
@@ -7102,6 +7351,7 @@ mod tests {
             let _ = messages(
                 State(state.clone()),
                 Extension(TenantId("default".to_owned())),
+                None,
                 headers,
                 body.clone(),
             )
@@ -7861,6 +8111,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
         (state, rx)
     }
@@ -7893,6 +8144,7 @@ mod tests {
         let resp = messages(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             headers,
             user_body(),
         )
@@ -7920,6 +8172,7 @@ mod tests {
         let resp = messages(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             user_body(),
         )
@@ -7971,6 +8224,7 @@ mod tests {
         let resp = messages(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             body_with_tools,
         )
@@ -7999,6 +8253,7 @@ mod tests {
         let resp = messages(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             user_body(),
         )
@@ -8034,6 +8289,7 @@ mod tests {
         let resp = messages(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             user_body(),
         )
@@ -8060,6 +8316,7 @@ mod tests {
         let resp = messages(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             user_body(),
         )
@@ -8100,10 +8357,12 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
         let resp = messages(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             user_body(),
         )
@@ -8557,6 +8816,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
         let body = Bytes::from_static(
             br#"{"model":"m","tools":[{"name":"get_weather"}],"messages":[{"role":"user","content":"hi"}]}"#,
@@ -8564,6 +8824,7 @@ mod tests {
         let _ = messages(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             body,
         )
@@ -8617,6 +8878,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
 
         // Plain text enforces: the mock serves 200.
@@ -8625,6 +8887,7 @@ mod tests {
         let resp = messages(
             State(state.clone()),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             plain,
         )
@@ -8643,6 +8906,7 @@ mod tests {
         let resp = messages(
             State(state.clone()),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             tools.clone(),
         )
@@ -8670,6 +8934,7 @@ mod tests {
         let resp = messages(
             State(state_off),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             tools,
         )
@@ -8687,6 +8952,7 @@ mod tests {
         let resp = messages(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             toolres,
         )
@@ -8851,6 +9117,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
         (state, db, trace_id)
     }
@@ -9281,6 +9548,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter,
             spill: None,
+            vk: None,
         }
     }
 
@@ -9713,6 +9981,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
         let body = Bytes::from_static(
             br#"{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
@@ -9720,6 +9989,7 @@ mod tests {
         let resp = messages(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             body,
         )
@@ -10108,6 +10378,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter,
             spill: None,
+            vk: None,
         }
     }
 
@@ -10121,6 +10392,7 @@ mod tests {
         let resp = chat_completions(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             body,
         )
@@ -10151,6 +10423,7 @@ mod tests {
         let resp = chat_completions(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             body,
         )
@@ -10232,6 +10505,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
         (state, rx)
     }
@@ -10241,6 +10515,7 @@ mod tests {
         let resp = messages(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             user_body(),
         )
@@ -10307,6 +10582,7 @@ mod tests {
         let resp = messages(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             user_body(),
         )
@@ -10345,6 +10621,7 @@ mod tests {
         let resp = messages(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             user_body(),
         )
@@ -10382,6 +10659,7 @@ mod tests {
         let resp_off = messages(
             State(state_off),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             user_body(),
         )
@@ -10394,6 +10672,7 @@ mod tests {
         let resp_on = messages(
             State(state_on),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             user_body(),
         )
@@ -10514,6 +10793,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
         (state, rx)
     }
@@ -10610,6 +10890,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
         (state, rx)
     }
@@ -10633,6 +10914,7 @@ mod tests {
             let resp = messages(
                 State(state),
                 Extension(TenantId("default".to_owned())),
+                None,
                 headers,
                 user_body(),
             )
@@ -10667,6 +10949,7 @@ mod tests {
             let resp = messages(
                 State(state),
                 Extension(TenantId("default".to_owned())),
+                None,
                 headers,
                 user_body(),
             )
@@ -10718,6 +11001,7 @@ mod tests {
             let _ = messages(
                 State(state),
                 Extension(TenantId("default".to_owned())),
+                None,
                 headers,
                 user_body(),
             )
@@ -10801,6 +11085,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
         (state, rx)
     }
@@ -10815,6 +11100,7 @@ mod tests {
         let resp = messages(
             State(state.clone()),
             Extension(TenantId("default".to_owned())),
+            None,
             headers,
             user_body(),
         )
@@ -12628,6 +12914,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
         for body in [
             &br#"{"model":"claude-haiku-4-5","messages":[{"role":"user","content":"hi"}]}"#[..],
@@ -12639,6 +12926,7 @@ mod tests {
                 Bytes::from_static(body),
                 None,
                 "default".to_owned(),
+                None,
             )
             .await;
             assert_eq!(resp.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
@@ -12721,6 +13009,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
 
         let body = Bytes::from_static(
@@ -12732,7 +13021,7 @@ mod tests {
             body,
             None,
             "default".to_owned(),
-            None,
+            crate::vk::Meter::None,
         )
         .await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
@@ -13092,6 +13381,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
         (state, rx)
     }
@@ -13123,7 +13413,7 @@ mod tests {
             true,
             "anthropic.messages",
             None,
-            None,
+            crate::vk::Meter::None,
         );
         cb(usage, SseEndReason::UpstreamError);
 
@@ -13164,7 +13454,7 @@ mod tests {
             true,
             "anthropic.messages",
             None,
-            None,
+            crate::vk::Meter::None,
         );
         cb(usage, SseEndReason::Dropped);
         tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
@@ -13248,7 +13538,7 @@ mod tests {
                 true,
                 "anthropic.messages",
                 None,
-                None,
+                crate::vk::Meter::None,
             );
             cb(
                 SseUsage {
@@ -13400,6 +13690,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
 
         for body in [
@@ -13415,6 +13706,7 @@ mod tests {
                 None,
                 "default".to_owned(),
                 crate::upstream::OPENAI_CHAT_PATH,
+                None,
             )
             .await;
             assert_eq!(
@@ -14106,6 +14398,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
 
         let body = Bytes::from_static(br#"{"model":"claude-3-haiku-20240307","messages":[]}"#);
@@ -14380,6 +14673,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
         (state, rx)
     }
@@ -14399,6 +14693,7 @@ mod tests {
             let resp = responses(
                 State(state),
                 Extension(TenantId("default".to_owned())),
+                None,
                 HeaderMap::new(),
                 Bytes::from(turn.to_string()),
             )
@@ -14495,6 +14790,7 @@ mod tests {
             let resp = responses(
                 State(state),
                 Extension(TenantId("default".to_owned())),
+                None,
                 HeaderMap::new(),
                 Bytes::from(codex_turn(stream).to_string()),
             )
@@ -14550,6 +14846,7 @@ mod tests {
             let resp = responses(
                 State(state),
                 Extension(TenantId("default".to_owned())),
+                None,
                 HeaderMap::new(),
                 Bytes::from(turn.to_string()),
             )
@@ -14595,6 +14892,7 @@ mod tests {
             let resp = responses(
                 State(state),
                 Extension(TenantId("default".to_owned())),
+                None,
                 HeaderMap::new(),
                 Bytes::from(turn.to_string()),
             )
@@ -14756,6 +15054,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
         (state, rx)
     }
@@ -14772,6 +15071,7 @@ mod tests {
             Bytes::from_static(BYOK_REQ),
             None,
             "default".to_owned(),
+            None,
         )
     }
 
@@ -14811,6 +15111,7 @@ mod tests {
             Bytes::from_static(BYOK_REQ),
             None,
             "default".to_owned(),
+            None,
         )
         .await;
         assert_eq!(anon.status(), StatusCode::OK);

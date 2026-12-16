@@ -1,8 +1,10 @@
-//! Virtual keys: storage, generation and verification (ADR 0017 D1/D6).
+//! Virtual keys: storage, generation, verification (ADR 0017 D1/D6) and serving (D2-D5).
 //!
-//! **Inert in this phase.** Nothing on the request path reads this module; it backs the
-//! `firstpass key` operator CLI only. Serving (middleware, credential rewrite, admission) comes
-//! in a later change.
+//! **EXPERIMENTAL / default-off** (`FIRSTPASS_VIRTUAL_KEYS=1`; ADR 0004 §D7 review pending). With
+//! the flag unset `AppState.vk` is `None` and nothing on the request path reads this module.
+//! Serving: [`route_class`] / [`presented_key`] / [`rewrite_credentials`] run in
+//! `tenant_auth::auth_middleware`; [`SpendMeter`] admits (reserving) and [`Grant`] debits on the
+//! receipt; [`validate_config`] and [`VkState::open`] are the startup checks and the boot re-seed.
 //!
 //! A key is `vk_<16 lowercase hex id>.<64 lowercase hex secret>`. The id is public. The secret is
 //! 256 bits from the OS RNG, shown once at creation, and stored only as `hex(SHA-256(secret))`
@@ -10,7 +12,11 @@
 //! constant-time `Output` equality from the already-vendored `password-hash` crate, reached
 //! through `argon2::password_hash` -- no new dependency.
 
+use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use argon2::password_hash::Output;
 use argon2::password_hash::rand_core::{OsRng, RngCore};
@@ -19,6 +25,14 @@ use rusqlite::{Connection, OptionalExtension as _};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use axum::extract::Request;
+use axum::http::{HeaderMap, HeaderValue, Uri, header};
+use firstpass_core::config::{AuthScheme, BUILTIN_OPENAI_COMPATIBLE, ProviderDef};
+use firstpass_core::{Dialect, Trace};
+
+use crate::byok::{Tally, billable};
+use crate::config::{ConfigError, OperatorKeys, ProxyConfig, ReceiptsMode};
+use crate::error::ProxyError;
 use crate::store::{self, StoreError};
 
 /// Prefix of every virtual key and key id.
@@ -55,6 +69,9 @@ pub enum VkError {
     /// The database failed.
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// A lock was poisoned by a panicking holder (callers must treat this as a denial).
+    #[error("virtual-key state lock poisoned")]
+    Poisoned,
 }
 
 impl From<rusqlite::Error> for VkError {
@@ -475,6 +492,628 @@ pub fn utc_day(ts: Timestamp) -> String {
     ts.strftime("%Y-%m-%d").to_string()
 }
 
+// ── Serving (ADR 0017 PR 2) ──────────────────────────────────────────────────────────────────
+
+/// Every header that can carry a caller credential. Stripped from every VK request (D2).
+pub const CREDENTIAL_HEADERS: [&str; 4] = [
+    "authorization",
+    "x-api-key",
+    "x-goog-api-key",
+    "x-firstpass-key",
+];
+
+/// What a path is, for VK purposes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteClass {
+    /// A model call: operator key injected, allow-list checked, budget admitted.
+    Model(Dialect),
+    /// A $0 model-route call (count tokens): operator key injected; not checked or budgeted (D3).
+    Free(Dialect),
+    /// A Gemini action other than generate / countTokens. It would be relayed with no receipt,
+    /// so its spend could not be metered: refused for VK requests (fail closed).
+    Unmetered,
+    /// Not a model route (`/v1/receipts`, `/v1/feedback`, ...): nothing injected.
+    Other,
+}
+
+/// Classify a request path (the raw path, as routed). OQ2's model-call routes.
+#[must_use]
+pub fn route_class(path: &str) -> RouteClass {
+    match path {
+        "/v1/messages" => RouteClass::Model(Dialect::Anthropic),
+        "/v1/messages/count_tokens" => RouteClass::Free(Dialect::Anthropic),
+        "/v1/chat/completions" | "/v1/responses" => RouteClass::Model(Dialect::Openai),
+        p => match p.strip_prefix("/v1beta/models/") {
+            // Percent-decoding the path can add colons but never remove one, so the raw last
+            // segment is the action the handler will see.
+            Some(rest) => match rest.rsplit_once(':').map(|(_, a)| a) {
+                Some("generateContent" | "streamGenerateContent") => {
+                    RouteClass::Model(Dialect::Gemini)
+                }
+                Some("countTokens") => RouteClass::Free(Dialect::Gemini),
+                _ => RouteClass::Unmetered,
+            },
+            None => RouteClass::Other,
+        },
+    }
+}
+
+/// The virtual key a request presents (D1).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Presented {
+    /// No `vk_` value anywhere.
+    None,
+    /// Exactly one distinct `vk_` value.
+    One(String),
+    /// Two different `vk_` values: refused (401).
+    Conflict,
+}
+
+/// Find the VK in `x-firstpass-key`, `Authorization: Bearer`, `x-api-key`, `x-goog-api-key`, then
+/// `?key=`: the first value starting with `vk_`. Every value is inspected, so two different VKs
+/// in one request are a [`Presented::Conflict`].
+#[must_use]
+pub fn presented_key(headers: &HeaderMap, query: Option<&str>) -> Presented {
+    let from_headers = [
+        "x-firstpass-key",
+        "authorization",
+        "x-api-key",
+        "x-goog-api-key",
+    ]
+    .into_iter()
+    .flat_map(|h| headers.get_all(h).iter())
+    .filter_map(|v| v.to_str().ok())
+    .map(|v| {
+        let v = v.trim();
+        match v.split_once(char::is_whitespace) {
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("bearer") => rest.trim(),
+            _ => v,
+        }
+    });
+    let from_query = query
+        .unwrap_or_default()
+        .split('&')
+        .filter_map(|pair| pair.strip_prefix("key="));
+    let mut found: Option<&str> = None;
+    for v in from_headers.chain(from_query) {
+        if !v.starts_with(KEY_PREFIX) {
+            continue;
+        }
+        match found {
+            None => found = Some(v),
+            Some(f) if f == v => {}
+            Some(_) => return Presented::Conflict,
+        }
+    }
+    found.map_or(Presented::None, |v| Presented::One(v.to_owned()))
+}
+
+/// The query a VK request may keep. On model routes only `alt` survives (Gemini streaming needs
+/// `alt=sse`; nothing else is forwarded), so no spelling of `key=` (or `access_token=`) can carry
+/// a caller credential upstream. Elsewhere only `key` is removed.
+fn scrub_query(q: &str, model_route: bool) -> String {
+    q.split('&')
+        .filter(|pair| {
+            let name = pair.split_once('=').map_or(*pair, |(n, _)| n);
+            if model_route {
+                name == "alt"
+            } else {
+                !pair.is_empty() && name != "key"
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// D2: strip every caller credential (all [`CREDENTIAL_HEADERS`] and the `key` query parameter),
+/// then inject the operator key for this inbound path only.
+///
+/// # Errors
+/// [`ProxyError::CredentialUnavailable`] when the path needs an operator key that is not set
+/// (the request must not be forwarded); [`ProxyError::BadRequest`] if the URI cannot be rebuilt.
+pub fn rewrite_credentials(req: &mut Request, keys: &OperatorKeys) -> Result<(), ProxyError> {
+    let class = route_class(req.uri().path());
+    for h in CREDENTIAL_HEADERS {
+        req.headers_mut().remove(h);
+    }
+    if let Some(q) = req.uri().query() {
+        let q = scrub_query(q, class != RouteClass::Other);
+        let path = req.uri().path();
+        let pq = if q.is_empty() {
+            path.to_owned()
+        } else {
+            format!("{path}?{q}")
+        };
+        let mut parts = req.uri().clone().into_parts();
+        parts.path_and_query = Some(
+            pq.parse()
+                .map_err(|_| ProxyError::BadRequest("malformed request uri".to_owned()))?,
+        );
+        *req.uri_mut() = Uri::from_parts(parts)
+            .map_err(|_| ProxyError::BadRequest("malformed request uri".to_owned()))?;
+    }
+    let dialect = match class {
+        RouteClass::Model(d) | RouteClass::Free(d) => d,
+        RouteClass::Unmetered | RouteClass::Other => return Ok(()),
+    };
+    let (name, value) = match dialect {
+        Dialect::Anthropic => (
+            header::HeaderName::from_static("x-api-key"),
+            keys.anthropic.clone(),
+        ),
+        Dialect::Openai => (
+            header::AUTHORIZATION,
+            keys.openai.as_ref().map(|k| format!("Bearer {k}")),
+        ),
+        Dialect::Gemini => (
+            header::HeaderName::from_static("x-goog-api-key"),
+            keys.gemini.clone(),
+        ),
+    };
+    let mut value = value
+        .and_then(|v| HeaderValue::from_str(&v).ok())
+        .ok_or(ProxyError::CredentialUnavailable)?;
+    value.set_sensitive(true);
+    req.headers_mut().insert(name, value);
+    Ok(())
+}
+
+/// D3: is `model` covered by `allowed`? Both sides drop `@effort`/`@batch`; a pattern ending in
+/// `*` is a prefix glob. An empty list allows everything.
+#[must_use]
+pub fn model_allowed(allowed: &[String], model: &str) -> bool {
+    let (m, _, _) = firstpass_core::cost::split_rung(model);
+    allowed.is_empty()
+        || allowed.iter().any(|p| {
+            let (p, _, _) = firstpass_core::cost::split_rung(p);
+            p.strip_suffix('*')
+                .map_or(m == p, |prefix| m.starts_with(prefix))
+        })
+}
+
+/// Where a rung's credential comes from in VK mode.
+enum Cred<'a> {
+    /// The operator key the middleware injects for this dialect's inbound path.
+    Injected(Dialect),
+    /// The provider's own env var.
+    Env(&'a str),
+    /// Not an API key at all (Bedrock SigV4, Vertex OAuth).
+    OwnChain,
+    /// Nothing: an `api_key` provider without `api_key_env`, or an unknown provider id.
+    Missing,
+}
+
+fn rung_cred<'a>(rung: &str, providers: &'a [ProviderDef]) -> Cred<'a> {
+    let pid = rung.split('/').next().unwrap_or_default();
+    if let Some(def) = providers.iter().find(|p| p.id == pid) {
+        return match (def.auth, def.api_key_env.as_deref()) {
+            (AuthScheme::ApiKey, Some(env)) => Cred::Env(env),
+            (AuthScheme::ApiKey, None) => Cred::Missing,
+            (AuthScheme::AwsSigv4 | AuthScheme::GcpOauth, _) => Cred::OwnChain,
+        };
+    }
+    match pid {
+        "anthropic" => Cred::Injected(Dialect::Anthropic),
+        "openai" => Cred::Injected(Dialect::Openai),
+        _ => BUILTIN_OPENAI_COMPATIBLE
+            .iter()
+            .find(|(id, _, _)| *id == pid)
+            .map_or(Cred::Missing, |(_, _, env)| Cred::Env(env)),
+    }
+}
+
+/// Request-time half of D2 (c) under correction 4: with ambient env fallbacks off, a built-in
+/// `anthropic`/`openai` rung has a credential only on its own inbound dialect. `false` means some
+/// rung of the route (or its challenger) would reach its upstream with no credential.
+#[must_use]
+pub fn route_credentials_ok(
+    route: &firstpass_core::config::Route,
+    inbound: Dialect,
+    providers: &[ProviderDef],
+) -> bool {
+    route
+        .ladder
+        .iter()
+        .chain(route.challenger.iter().flat_map(|c| c.ladder.iter()))
+        .all(|rung| match rung_cred(rung, providers) {
+            Cred::Injected(d) => d == inbound,
+            Cred::Env(_) | Cred::OwnChain => true,
+            Cred::Missing => false,
+        })
+}
+
+/// Startup rules for VK mode (D1, D2 (a)-(c), OQ3). Fail closed: any violation refuses to start.
+/// `env` reads the env vars named by `api_key_env` (a seam so tests never touch process env).
+///
+/// # Errors
+/// [`ConfigError::VirtualKeys`] naming the first violated rule.
+pub fn validate_config(
+    config: &ProxyConfig,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<(), ConfigError> {
+    let fail = |m: String| Err(ConfigError::VirtualKeys(m));
+    if !config.require_auth {
+        return fail("FIRSTPASS_VIRTUAL_KEYS requires FIRSTPASS_REQUIRE_AUTH=1".to_owned());
+    }
+    if config.receipts_mode != ReceiptsMode::Durable {
+        return fail(
+            "FIRSTPASS_VIRTUAL_KEYS requires FIRSTPASS_RECEIPTS=durable (a dropped receipt is \
+             spend a restart forgets)"
+                .to_owned(),
+        );
+    }
+    if let Some(t) = config
+        .tenant_keys
+        .tenant_ids()
+        .find(|t| t.starts_with(KEY_PREFIX))
+    {
+        return fail(format!(
+            "tenant id {t:?} in FIRSTPASS_TENANT_KEYS starts with {KEY_PREFIX:?}, which is reserved \
+             for virtual keys"
+        ));
+    }
+    let Some(routing) = config.routing.as_ref() else {
+        return Ok(());
+    };
+    if let Some(p) = routing
+        .providers
+        .iter()
+        .find(|p| p.auth == AuthScheme::ApiKey && p.api_key_env.is_none())
+    {
+        return fail(format!(
+            "[[provider]] {:?} has no api_key_env: with virtual keys it would be sent the \
+             operator's injected key. Set api_key_env",
+            p.id
+        ));
+    }
+    let present = |v: Option<String>| v.is_some_and(|v| !v.trim().is_empty());
+    for (i, route) in routing.routes.iter().enumerate() {
+        let rungs = route
+            .ladder
+            .iter()
+            .chain(route.challenger.iter().flat_map(|c| c.ladder.iter()));
+        for rung in rungs {
+            let ok = match rung_cred(rung, &routing.providers) {
+                Cred::Injected(Dialect::Anthropic) => config.operator_keys.anthropic.is_some(),
+                Cred::Injected(Dialect::Openai) => config.operator_keys.openai.is_some(),
+                Cred::Injected(Dialect::Gemini) => config.operator_keys.gemini.is_some(),
+                Cred::Env(e) => present(env(e)),
+                Cred::OwnChain => true,
+                Cred::Missing => false,
+            };
+            if !ok {
+                return fail(format!(
+                    "route[{i}] rung {rung:?} has no credential: set its provider's API key env \
+                     var"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Per-key and per-team spend for the current UTC day, plus per-key in-flight counts (D4).
+/// One lock covers both ledgers, so admission checks and reserves them atomically.
+#[derive(Debug, Default)]
+pub struct SpendMeter {
+    inner: Mutex<Ledger>,
+}
+
+#[derive(Debug, Default)]
+struct Ledger {
+    day: i64,
+    keys: HashMap<String, Tally>,
+    teams: HashMap<String, Tally>,
+    last_cost: f64,
+    // Not day-scoped: a request admitted before 00:00 UTC is still in flight after it.
+    inflight: HashMap<String, u32>,
+}
+
+impl Ledger {
+    /// Monotonic, as byok: a late trace from yesterday never rolls the ledger back.
+    fn roll(&mut self, today: i64) {
+        if today > self.day {
+            self.day = today;
+            self.keys.clear();
+            self.teams.clear();
+        }
+    }
+
+    fn settle(&mut self, key_id: &str, tenant: &str, reserved: f64, cost: f64) {
+        self.keys
+            .entry(key_id.to_owned())
+            .or_default()
+            .settle(reserved, cost);
+        self.teams
+            .entry(tenant.to_owned())
+            .or_default()
+            .settle(reserved, cost);
+    }
+}
+
+impl SpendMeter {
+    /// Admit one request on `key`, reserving an estimate on the key AND the team under one lock.
+    /// `None` (refuse) when either cap is reached or the estimate does not fit, the key is at
+    /// `max_inflight`, the team has no budget row (`team_cap` is `None`: fail closed), or the lock
+    /// is poisoned. The estimate is the key's last cost, else the team's, else the global one.
+    #[must_use]
+    pub fn admit(
+        self: &Arc<Self>,
+        key: &KeyRecord,
+        team_cap: Option<f64>,
+        now: Timestamp,
+    ) -> Option<Grant> {
+        let team_cap = team_cap?;
+        let mut g = self.inner.lock().ok()?;
+        g.roll(crate::shadow::day_of(now));
+        if g.inflight.get(&key.key_id).copied().unwrap_or(0) >= key.max_inflight {
+            return None;
+        }
+        let k = g.keys.get(&key.key_id).copied().unwrap_or_default();
+        let t = g.teams.get(&key.tenant).copied().unwrap_or_default();
+        let est = [k.last_cost, t.last_cost, g.last_cost]
+            .into_iter()
+            .find(|c| *c > 0.0)
+            .unwrap_or(0.0);
+        if k.refuses(key.daily_usd, est) || t.refuses(team_cap, est) {
+            return None;
+        }
+        g.keys.entry(key.key_id.clone()).or_default().reserved += est;
+        g.teams.entry(key.tenant.clone()).or_default().reserved += est;
+        *g.inflight.entry(key.key_id.clone()).or_insert(0) += 1;
+        Some(Grant {
+            key_id: key.key_id.clone(),
+            tenant: key.tenant.clone(),
+            allowed_models: key.allowed_models.clone(),
+            reserved: est,
+            settled: AtomicBool::new(false),
+            meter: Arc::clone(self),
+        })
+    }
+
+    /// Boot re-seed: add `usd` already spent today by `key_id` (and so by `tenant`). Spend only:
+    /// a day's total is not a per-request cost, so it never becomes an admission estimate.
+    pub fn seed(&self, key_id: &str, tenant: &str, usd: f64, now: Timestamp) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.roll(crate::shadow::day_of(now));
+            let usd = billable(usd);
+            g.keys.entry(key_id.to_owned()).or_default().spent += usd;
+            g.teams.entry(tenant.to_owned()).or_default().spent += usd;
+        }
+    }
+
+    /// `(spent, reserved, in_flight)` for a key today; for tests and diagnostics.
+    #[must_use]
+    pub fn key_usage(&self, key_id: &str) -> (f64, f64, u32) {
+        self.inner.lock().map_or((0.0, 0.0, 0), |g| {
+            let t = g.keys.get(key_id).copied().unwrap_or_default();
+            (
+                t.spent,
+                t.reserved,
+                g.inflight.get(key_id).copied().unwrap_or(0),
+            )
+        })
+    }
+
+    /// `(spent, reserved)` for a team today.
+    #[must_use]
+    pub fn team_usage(&self, tenant: &str) -> (f64, f64) {
+        self.inner.lock().map_or((0.0, 0.0), |g| {
+            let t = g.teams.get(tenant).copied().unwrap_or_default();
+            (t.spent, t.reserved)
+        })
+    }
+}
+
+/// An admitted VK request. Holds its reservation and one in-flight slot until the last `Arc` is
+/// dropped; [`Grant::debit`] converts the reservation into the receipt's actual cost.
+#[derive(Debug)]
+pub struct Grant {
+    key_id: String,
+    tenant: String,
+    allowed_models: Vec<String>,
+    reserved: f64,
+    settled: AtomicBool,
+    meter: Arc<SpendMeter>,
+}
+
+impl Grant {
+    /// The key this request spends for.
+    #[must_use]
+    pub fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    /// Does the key's allow-list cover every model in `models`? (`true` for an empty list.)
+    #[must_use]
+    pub fn allows<'a>(&self, mut models: impl Iterator<Item = &'a str>) -> bool {
+        self.allowed_models.is_empty() || models.all(|m| model_allowed(&self.allowed_models, m))
+    }
+
+    /// Whether the allow-list is empty (any model).
+    #[must_use]
+    pub fn any_model(&self) -> bool {
+        self.allowed_models.is_empty()
+    }
+
+    /// D4/D7: stamp `trace.key_id` and debit its cost to the key and the team, releasing the
+    /// reservation the first time. The day is the trace's UTC day (monotonic roll).
+    pub fn debit(&self, trace: &mut Trace) {
+        trace.key_id = Some(self.key_id.clone());
+        let cost = billable(trace.final_.total_cost_usd);
+        let reserved = if self.settled.swap(true, Ordering::AcqRel) {
+            0.0
+        } else {
+            self.reserved
+        };
+        if let Ok(mut g) = self.meter.inner.lock() {
+            g.roll(crate::shadow::day_of(trace.ts));
+            if cost > 0.0 {
+                g.last_cost = cost;
+            }
+            g.settle(&self.key_id, &self.tenant, reserved, cost);
+        }
+    }
+}
+
+impl Drop for Grant {
+    fn drop(&mut self) {
+        let Ok(mut g) = self.meter.inner.lock() else {
+            return;
+        };
+        if !*self.settled.get_mut() {
+            g.settle(&self.key_id, &self.tenant, self.reserved, 0.0);
+        }
+        if let Some(n) = g.inflight.get_mut(&self.key_id) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                g.inflight.remove(&self.key_id);
+            }
+        }
+    }
+}
+
+/// How a request's spend is metered when its trace is emitted (D4).
+#[derive(Debug, Clone)]
+pub enum Meter {
+    /// Not metered.
+    None,
+    /// Observe-mode BYOK key (#284).
+    Byok(crate::byok::Admit),
+    /// A virtual key.
+    Vk(Arc<Grant>),
+}
+
+impl Meter {
+    /// Debit `trace` to whatever this request is metered against (stamping `key_id` for a VK).
+    pub(crate) fn record(&self, byok: &crate::byok::ByokMeter, trace: &mut Trace) {
+        match self {
+            Meter::None => {}
+            Meter::Byok(admit) => crate::byok::meter(byok, admit, trace),
+            Meter::Vk(grant) => grant.debit(trace),
+        }
+    }
+}
+
+type Limiter = governor::DefaultDirectRateLimiter;
+
+/// The serving-time VK state hung off `AppState.vk`.
+pub struct VkState {
+    store: Mutex<VkStore>,
+    meter: Arc<SpendMeter>,
+    limiters: Mutex<HashMap<String, (u32, Arc<Limiter>)>>,
+}
+
+impl std::fmt::Debug for VkState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VkState").finish_non_exhaustive()
+    }
+}
+
+impl VkState {
+    /// Open the key store and re-seed today's spend (D4) from stored receipts plus any spilled,
+    /// not-yet-drained ones. Call before the trace writer starts draining the spill file, so a
+    /// spilled receipt is counted exactly once.
+    ///
+    /// # Errors
+    /// [`VkError::Store`] if the store or the spill file cannot be read.
+    pub fn open(db_path: &str, now: Timestamp) -> Result<Self, VkError> {
+        let store = VkStore::open(db_path)?;
+        let meter = Arc::new(SpendMeter::default());
+        for (key_id, tenant, usd) in store.spend_since(&utc_day(now))? {
+            meter.seed(&key_id, &tenant, usd, now);
+        }
+        let spill = store::spill_path(Path::new(db_path));
+        let lines = match std::fs::read_to_string(&spill) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(VkError::Store(e.into())),
+        };
+        let today = crate::shadow::day_of(now);
+        for t in lines
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Trace>(l).ok())
+            .filter(|t| crate::shadow::day_of(t.ts) == today)
+        {
+            if let Some(k) = &t.key_id {
+                meter.seed(k, &t.tenant_id, t.final_.total_cost_usd, now);
+            }
+        }
+        Ok(Self {
+            store: Mutex::new(store),
+            meter,
+            limiters: Mutex::default(),
+        })
+    }
+
+    /// The spend ledger.
+    #[must_use]
+    pub fn meter(&self) -> &Arc<SpendMeter> {
+        &self.meter
+    }
+
+    /// Verify a presented key and read its team's cap. Blocking (SQLite): call it from
+    /// `spawn_blocking`. Every store error is returned, and callers deny on it (correction 5).
+    ///
+    /// # Errors
+    /// [`VkError::Store`] / [`VkError::Poisoned`].
+    pub fn verify(
+        &self,
+        presented: &str,
+        now: Timestamp,
+    ) -> Result<Option<(KeyRecord, Option<f64>)>, VkError> {
+        let store = self.store.lock().map_err(|_| VkError::Poisoned)?;
+        match store.verify(presented, now)? {
+            Verification::Valid(rec) => {
+                let cap = store.team_budget(&rec.tenant)?;
+                Ok(Some((rec, cap)))
+            }
+            Verification::Invalid => Ok(None),
+        }
+    }
+
+    /// D5: the key's own requests/sec limit (`true` = allowed). The limiter is rebuilt when the
+    /// row's `rps` changes; a poisoned lock refuses.
+    #[must_use]
+    pub fn rate_ok(&self, key: &KeyRecord) -> bool {
+        let Some(rps) = key.rps.and_then(NonZeroU32::new) else {
+            return true;
+        };
+        let Ok(mut m) = self.limiters.lock() else {
+            return false;
+        };
+        let lim = match m.get(&key.key_id) {
+            Some((r, l)) if *r == rps.get() => Arc::clone(l),
+            _ => {
+                let l = Arc::new(governor::RateLimiter::direct(governor::Quota::per_second(
+                    rps,
+                )));
+                m.insert(key.key_id.clone(), (rps.get(), Arc::clone(&l)));
+                l
+            }
+        };
+        drop(m);
+        lim.check().is_ok()
+    }
+}
+
+/// Build `AppState.vk` exactly as `run::serve` does: `None` with the flag off; otherwise the
+/// startup validations, then the store and the re-seed. `env` reads `api_key_env` vars.
+///
+/// # Errors
+/// A [`ConfigError::VirtualKeys`] violation or a store error.
+pub fn build(
+    config: &ProxyConfig,
+    env: impl Fn(&str) -> Option<String>,
+    now: Timestamp,
+) -> Result<Option<Arc<VkState>>, Box<dyn std::error::Error + Send + Sync>> {
+    if !config.virtual_keys {
+        return Ok(None);
+    }
+    validate_config(config, env)?;
+    Ok(Some(Arc::new(VkState::open(&config.db_path, now)?)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -866,5 +1505,1431 @@ mod tests {
         assert!(s.lookup(&k.key_id).is_err());
         assert!(s.verify(&k.plaintext, ts(NOW)).is_err());
         assert!(s.list(None).is_err());
+    }
+}
+/// ADR 0017 serving tests (T1-T13, T16-T18), driven through `app(state)` against in-process mock
+/// upstreams. `AppState.vk` is built by [`build`], the function `run::serve` uses.
+#[cfg(test)]
+mod serving_tests {
+    use std::sync::atomic::AtomicU32;
+
+    use axum::body::{Body, Bytes};
+    use axum::http::StatusCode;
+    use axum::response::{IntoResponse, Response};
+    use serde_json::{Value, json};
+    use tokio::sync::mpsc;
+    use tower::ServiceExt as _;
+
+    use super::*;
+    use crate::proxy::{AppState, app};
+
+    /// An operator credential, built at runtime (no key-shaped literal in source).
+    fn op(provider: &str) -> String {
+        format!("operator-{provider}-{}", "fixture")
+    }
+
+    /// The value the custom `op` provider reads through `api_key_env = "PATH"`: an env var every
+    /// test environment has and that is not a credential, so no real key is ever read.
+    fn path_env() -> String {
+        std::env::var("PATH").unwrap_or_default()
+    }
+
+    const DECOY: &str = "caller-decoy";
+
+    #[derive(Debug, Clone)]
+    struct Hit {
+        path: String,
+        /// `(header, value)` for every credential header the upstream received.
+        creds: Vec<(String, String)>,
+        /// Request line + all headers, for "no decoy anywhere" assertions.
+        dump: String,
+    }
+
+    #[derive(Clone, Default)]
+    struct Mock {
+        hits: Arc<Mutex<Vec<Hit>>>,
+        delay_ms: u64,
+        now: Arc<AtomicU32>,
+        max: Arc<AtomicU32>,
+        /// When set, an Anthropic stream holds after `message_start` until notified.
+        hold: Option<Arc<tokio::sync::Notify>>,
+    }
+
+    impl Mock {
+        fn hits(&self) -> Vec<Hit> {
+            self.hits.lock().unwrap().clone()
+        }
+    }
+
+    /// A body stream fed by a channel (no extra dependency).
+    struct ChanBody(mpsc::Receiver<Bytes>);
+    impl futures_core::Stream for ChanBody {
+        type Item = Result<Bytes, std::convert::Infallible>;
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            self.0.poll_recv(cx).map(|o| o.map(Ok))
+        }
+    }
+
+    fn sse(event: &str, data: &Value) -> Bytes {
+        Bytes::from(format!("event: {event}\ndata: {data}\n\n"))
+    }
+
+    async fn mock_handler(
+        axum::extract::State(m): axum::extract::State<Mock>,
+        req: Request,
+    ) -> Response {
+        let (parts, body) = req.into_parts();
+        let body = axum::body::to_bytes(body, 1 << 20)
+            .await
+            .unwrap_or_default();
+        let creds = CREDENTIAL_HEADERS
+            .iter()
+            .flat_map(|h| parts.headers.get_all(*h).iter().map(move |v| (h, v)))
+            .map(|(h, v)| ((*h).to_owned(), v.to_str().unwrap_or("").to_owned()))
+            .collect();
+        let path = parts.uri.path().to_owned();
+        m.hits.lock().unwrap().push(Hit {
+            path: path.clone(),
+            creds,
+            dump: format!("{} {:?}", parts.uri, parts.headers),
+        });
+        let cur = m.now.fetch_add(1, Ordering::SeqCst) + 1;
+        m.max.fetch_max(cur, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(m.delay_ms)).await;
+        m.now.fetch_sub(1, Ordering::SeqCst);
+        let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let usage_a = json!({ "input_tokens": 1000, "output_tokens": 500 });
+        if path == "/v1/messages" && v["stream"] == true {
+            let (tx, rx) = mpsc::channel(4);
+            let hold = m.hold.clone();
+            tokio::spawn(async move {
+                let start = json!({ "type": "message_start", "message": {
+                    "id": "m1", "type": "message", "role": "assistant",
+                    "model": "claude-haiku-4-5", "content": [],
+                    "usage": { "input_tokens": 1000, "output_tokens": 1 } } });
+                let _ = tx.send(sse("message_start", &start)).await;
+                if let Some(h) = hold {
+                    h.notified().await;
+                }
+                let delta = json!({ "type": "message_delta",
+                    "delta": { "stop_reason": "end_turn" }, "usage": { "output_tokens": 500 } });
+                let _ = tx.send(sse("message_delta", &delta)).await;
+                let _ = tx
+                    .send(sse("message_stop", &json!({ "type": "message_stop" })))
+                    .await;
+            });
+            return (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(ChanBody(rx)),
+            )
+                .into_response();
+        }
+        let out = if path.starts_with("/v1/messages") {
+            json!({ "id": "m1", "type": "message", "role": "assistant",
+                    "model": "claude-haiku-4-5", "input_tokens": 3,
+                    "content": [{ "type": "text", "text": "hello there" }],
+                    "stop_reason": "end_turn", "usage": usage_a })
+        } else if path == "/v1/chat/completions" {
+            json!({ "id": "c1", "object": "chat.completion", "created": 1,
+                    "model": v["model"].as_str().unwrap_or("gpt-4o-mini"),
+                    "choices": [{ "index": 0, "finish_reason": "stop",
+                                  "message": { "role": "assistant", "content": "hello there" } }],
+                    "usage": { "prompt_tokens": 1000, "completion_tokens": 500,
+                               "total_tokens": 1500 } })
+        } else if path == "/v1/responses" {
+            json!({ "id": "r1", "object": "response", "created_at": 1, "status": "completed",
+                    "model": v["model"].as_str().unwrap_or("gpt-4o-mini"),
+                    "output": [{ "type": "message", "id": "o1", "status": "completed",
+                                 "role": "assistant",
+                                 "content": [{ "type": "output_text", "text": "hello there",
+                                               "annotations": [] }] }],
+                    "usage": { "input_tokens": 1000, "output_tokens": 500,
+                               "total_tokens": 1500 } })
+        } else {
+            json!({ "candidates": [{ "content": { "role": "model",
+                                                   "parts": [{ "text": "hello there" }] },
+                                     "finishReason": "STOP" }],
+                    "usageMetadata": { "promptTokenCount": 1000,
+                                       "candidatesTokenCount": 500, "totalTokens": 1500 } })
+        };
+        axum::Json(out).into_response()
+    }
+
+    async fn spawn_mock(m: Mock) -> String {
+        let app = axum::Router::new().fallback(mock_handler).with_state(m);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn temp_db() -> String {
+        std::env::temp_dir()
+            .join(format!("firstpass-vk-serve-{}.db", uuid::Uuid::now_v7()))
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Prices for the OpenAI-side test models (the Anthropic one is built in).
+    const PRICES: &str = "[[price]]\nmodel = \"anthropic/claude-opus-4-5\"\n\
+        input_per_mtok = 5.0\noutput_per_mtok = 25.0\n[[price]]\n\
+        model = \"anthropic/claude-sonnet-4-5\"\ninput_per_mtok = 3.0\noutput_per_mtok = 15.0\n\
+        [[price]]\nmodel = \"openai/gpt-4o-mini\"\ninput_per_mtok = 0.15\n\
+        output_per_mtok = 0.6\n[[price]]\nmodel = \"op/m1\"\ninput_per_mtok = 0.15\n\
+        output_per_mtok = 0.6\n[[price]]\nmodel = \"gemini/gemini-2.0-flash\"\n\
+        input_per_mtok = 0.1\noutput_per_mtok = 0.4\n";
+
+    /// One enforce route matching everything with `ladder`, plus extra TOML.
+    fn enforce_toml(ladder: &str, extra: &str) -> String {
+        format!(
+            "{PRICES}[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = {ladder}\n\
+             gates = [\"non-empty\"]\n{extra}"
+        )
+    }
+
+    /// Config for a VK-mode proxy. `ops` names which operator keys are set.
+    fn vk_config(
+        db: &str,
+        upstream: &str,
+        toml: Option<String>,
+        ops: &[&str],
+        extra: &[(&str, &str)],
+    ) -> ProxyConfig {
+        let ops: Vec<String> = ops.iter().map(|s| (*s).to_owned()).collect();
+        let extra: Vec<(String, String)> = extra
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        ProxyConfig::from_lookup(|k| {
+            if let Some((_, v)) = extra.iter().find(|(e, _)| e == k) {
+                return Some(v.clone());
+            }
+            match k {
+                "FIRSTPASS_VIRTUAL_KEYS" | "FIRSTPASS_REQUIRE_AUTH" => Some("1".to_owned()),
+                "FIRSTPASS_RECEIPTS" => Some("durable".to_owned()),
+                "FIRSTPASS_DB" => Some(db.to_owned()),
+                "FIRSTPASS_UPSTREAM_ANTHROPIC"
+                | "FIRSTPASS_UPSTREAM_OPENAI"
+                | "FIRSTPASS_UPSTREAM_GEMINI" => Some(upstream.to_owned()),
+                "FIRSTPASS_CONFIG_TOML" => toml.clone(),
+                "ANTHROPIC_API_KEY" if ops.iter().any(|o| o == "anthropic") => {
+                    Some(op("anthropic"))
+                }
+                "OPENAI_API_KEY" if ops.iter().any(|o| o == "openai") => Some(op("openai")),
+                "GEMINI_API_KEY" if ops.iter().any(|o| o == "gemini") => Some(op("gemini")),
+                _ => None,
+            }
+        })
+        .unwrap()
+    }
+
+    /// The `api_key_env` lookup seam: only `PATH` exists.
+    fn env_seam(k: &str) -> Option<String> {
+        (k == "PATH").then(path_env)
+    }
+
+    struct Harness {
+        state: AppState,
+        rx: mpsc::Receiver<Trace>,
+    }
+
+    impl Harness {
+        async fn send(&self, req: axum::http::Request<Body>) -> (StatusCode, String) {
+            let resp = app(self.state.clone()).unwrap().oneshot(req).await.unwrap();
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+
+        fn grants(&self) -> &Arc<SpendMeter> {
+            self.state.vk.as_ref().unwrap().meter()
+        }
+
+        async fn trace(&mut self) -> Trace {
+            tokio::time::timeout(std::time::Duration::from_secs(5), self.rx.recv())
+                .await
+                .expect("a trace")
+                .expect("channel open")
+        }
+    }
+
+    async fn harness(config: ProxyConfig) -> Harness {
+        let vk = build(&config, env_seam, Timestamp::now()).unwrap();
+        assert!(vk.is_some());
+        let defs = config
+            .routing
+            .as_ref()
+            .map(|r| r.providers.clone())
+            .unwrap_or_default();
+        let providers = crate::provider::ProviderRegistry::from_config(
+            &defs,
+            &config.upstream_anthropic,
+            &config.upstream_openai,
+        );
+        let verified_cache = crate::proxy::build_verified_cache(&config).await.unwrap();
+        let (traces, rx) = mpsc::channel(256);
+        let state = AppState {
+            config: Arc::new(config),
+            http: reqwest::Client::new(),
+            providers,
+            gate_health: Arc::new(crate::gate::GateHealthRegistry::new()),
+            shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
+            byok: Default::default(),
+            paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
+            experiments: Arc::default(),
+            guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
+            traces,
+            adaptive: None,
+            eprocess: None,
+            bandit: None,
+            promoter: None,
+            verified_cache,
+            predictor: None,
+            prior: None,
+            tenant_rate_limiter: None,
+            spill: None,
+            vk,
+        };
+        Harness { state, rx }
+    }
+
+    struct KeySpec<'a> {
+        tenant: &'a str,
+        daily: f64,
+        inflight: u32,
+        models: &'a [&'a str],
+        rps: Option<u32>,
+    }
+
+    impl Default for KeySpec<'_> {
+        fn default() -> Self {
+            Self {
+                tenant: "acme",
+                daily: 100.0,
+                inflight: 8,
+                models: &[],
+                rps: None,
+            }
+        }
+    }
+
+    fn mk_key(db: &str, team_usd: f64, spec: &KeySpec<'_>) -> CreatedKey {
+        let s = VkStore::open(db).unwrap();
+        s.set_team_budget(spec.tenant, team_usd).unwrap();
+        s.create(
+            &NewKey {
+                tenant: spec.tenant.to_owned(),
+                daily_usd: spec.daily,
+                rps: spec.rps,
+                max_inflight: spec.inflight,
+                models: spec.models.iter().map(|m| (*m).to_owned()).collect(),
+                label: None,
+                expires_at: None,
+            },
+            Timestamp::now(),
+        )
+        .unwrap()
+    }
+
+    const MSG: &str = r#"{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
+
+    fn post(uri: &str) -> axum::http::request::Builder {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+    }
+
+    fn msg_req(vk: &str) -> axum::http::Request<Body> {
+        post("/v1/messages")
+            .header("x-api-key", vk)
+            .body(Body::from(MSG))
+            .unwrap()
+    }
+
+    // ── T1: credentials ────────────────────────────────────────────────────────────────────
+
+    /// The request one T1 case sends: the VK in `x-firstpass-key`, a caller decoy in every other
+    /// credential header and in `?key=` (plus encoded / alternate spellings for Gemini).
+    fn decoyed(uri: &str, body: &str, vk: &str, observe: bool) -> axum::http::Request<Body> {
+        let sep = if uri.contains('?') { '&' } else { '?' };
+        let uri = format!("{uri}{sep}key={DECOY}-q&%6Bey={DECOY}-enc&access_token={DECOY}-tok");
+        let mut b = post(&uri)
+            .header("x-firstpass-key", vk)
+            .header("authorization", format!("Bearer {DECOY}-auth"))
+            .header("x-api-key", format!("{DECOY}-xapi"))
+            .header("x-goog-api-key", format!("{DECOY}-goog"));
+        if observe {
+            b = b.header("x-firstpass-mode", "observe");
+        }
+        b.body(Body::from(body.to_owned())).unwrap()
+    }
+
+    fn assert_clean(hits: &[Hit], case: &str) {
+        assert!(!hits.is_empty(), "{case}: nothing reached the upstream");
+        for h in hits {
+            assert!(
+                !h.dump.contains(DECOY),
+                "{case}: caller credential leaked: {}",
+                h.dump
+            );
+            assert!(
+                !h.dump.contains(KEY_PREFIX),
+                "{case}: the virtual key leaked: {}",
+                h.dump
+            );
+            let want: &[(&str, String)] = if h.path.starts_with("/v1/messages") {
+                &[("x-api-key", op("anthropic"))]
+            } else if h.path.starts_with("/v1beta/") {
+                &[("x-goog-api-key", op("gemini"))]
+            } else {
+                &[]
+            };
+            if want.is_empty() {
+                // OpenAI-wire: the injected OpenAI key, or the custom provider's own env key.
+                assert_eq!(h.creds.len(), 1, "{case}: {:?}", h.creds);
+                assert_eq!(h.creds[0].0, "authorization", "{case}");
+                assert!(
+                    h.creds[0].1 == format!("Bearer {}", op("openai"))
+                        || h.creds[0].1 == format!("Bearer {}", path_env()),
+                    "{case}: unexpected credential"
+                );
+            } else {
+                let got: Vec<(&str, &str)> = h
+                    .creds
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                let want: Vec<(&str, &str)> = want.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                assert_eq!(got, want, "{case}: credentials at the upstream");
+            }
+        }
+    }
+
+    /// T1 (correction 1, 4): on every model route, observe and enforce, the upstream sees only
+    /// the operator key for that path, never a caller credential from any header or `?key=`.
+    #[tokio::test]
+    async fn t1_upstream_sees_only_the_operator_key_on_every_route() {
+        let chat = r#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}"#;
+        let chat_s =
+            r#"{"model":"gpt-4o-mini","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+        let resp = r#"{"model":"gpt-4o-mini","input":"hi"}"#;
+        let resp_s = r#"{"model":"gpt-4o-mini","input":"hi","stream":true}"#;
+        let msg_s = r#"{"model":"claude-haiku-4-5","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+        let gem = r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
+        let g = "/v1beta/models/gemini-2.0-flash";
+        let gen_ = format!("{g}:generateContent");
+        let stream = format!("{g}:streamGenerateContent?alt=sse");
+        let count = format!("{g}:countTokens");
+        let provider = "[[provider]]\nid = \"op\"\ndialect = \"openai\"\nbase_url = \"{U}\"\n\
+                        api_key_env = \"PATH\"\n";
+        // (ladder for the enforce state, [(uri, body, observe?)]).
+        type Case<'a> = (&'a str, &'a str, bool);
+        let cases: Vec<(&str, Vec<Case<'_>>)> = vec![
+            (
+                r#"["anthropic/claude-haiku-4-5"]"#,
+                vec![
+                    ("/v1/messages", MSG, false),
+                    ("/v1/messages", msg_s, false),
+                    ("/v1/messages", MSG, true),
+                    ("/v1/messages", msg_s, true),
+                    ("/v1/messages/count_tokens", MSG, false),
+                ],
+            ),
+            (
+                r#"["openai/gpt-4o-mini"]"#,
+                vec![
+                    ("/v1/chat/completions", chat, false),
+                    ("/v1/chat/completions", chat_s, false),
+                    ("/v1/chat/completions", chat, true),
+                    ("/v1/chat/completions", chat_s, true),
+                    ("/v1/responses", resp, false),
+                    ("/v1/responses", resp_s, false),
+                    ("/v1/responses", resp, true),
+                    ("/v1/responses", resp_s, true),
+                ],
+            ),
+            (
+                r#"["op/m1"]"#,
+                vec![
+                    (gen_.as_str(), gem, false),
+                    (stream.as_str(), gem, false),
+                    (gen_.as_str(), gem, true),
+                    (stream.as_str(), gem, true),
+                    (count.as_str(), gem, false),
+                ],
+            ),
+        ];
+        for (ladder, reqs) in cases {
+            for (uri, body, observe) in reqs {
+                let mock = Mock::default();
+                let upstream = spawn_mock(mock.clone()).await;
+                let db = temp_db();
+                let extra = provider.replace("{U}", &upstream);
+                let toml = enforce_toml(ladder, &extra);
+                let mut h = harness(vk_config(
+                    &db,
+                    &upstream,
+                    Some(toml),
+                    &["anthropic", "openai", "gemini"],
+                    &[],
+                ))
+                .await;
+                let k = mk_key(&db, 100.0, &KeySpec::default());
+                let case = format!("{uri} observe={observe} ladder={ladder}");
+                let (status, out) = h.send(decoyed(uri, body, k.plaintext(), observe)).await;
+                assert_eq!(status, StatusCode::OK, "{case}: {out}");
+                assert_clean(&mock.hits(), &case);
+                // Count-tokens writes no receipt; every other case must have taken the path it
+                // claims (an enforce case silently served by observe would test nothing).
+                if !uri.contains("count") {
+                    let t = h.trace().await;
+                    let want = if observe {
+                        firstpass_core::Mode::Observe
+                    } else {
+                        firstpass_core::Mode::Enforce
+                    };
+                    assert_eq!(t.mode, want, "{case}");
+                    assert_eq!(t.key_id.as_deref(), Some(k.key_id.as_str()), "{case}");
+                }
+            }
+        }
+    }
+
+    /// T1, unit half: `rewrite_credentials` itself leaves no caller credential in any header or
+    /// the URI, on every route class. This catches a header dropped from the strip list even
+    /// where the injected header would mask it at the upstream.
+    #[test]
+    fn t1_rewrite_strips_every_credential_header_and_the_key_param() {
+        let keys = OperatorKeys {
+            anthropic: Some(op("anthropic")),
+            openai: Some(op("openai")),
+            gemini: Some(op("gemini")),
+        };
+        for path in [
+            "/v1/messages",
+            "/v1/messages/count_tokens",
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1beta/models/m:generateContent",
+            "/v1beta/models/m:streamGenerateContent",
+            "/v1beta/models/m:countTokens",
+            "/v1/receipts",
+            "/v1/feedback",
+        ] {
+            let mut req = axum::http::Request::builder()
+                .uri(format!("{path}?alt=sse&key={DECOY}&%6Bey={DECOY}&limit=5"))
+                .body(Body::empty())
+                .unwrap();
+            for h in CREDENTIAL_HEADERS {
+                req.headers_mut()
+                    .append(h, format!("Bearer {DECOY}-{h}").parse().unwrap());
+            }
+            rewrite_credentials(&mut req, &keys).unwrap();
+            let dump = format!("{:?}", req.headers());
+            assert!(!dump.contains(DECOY), "{path}: {dump}");
+            if route_class(path) == RouteClass::Other {
+                // Not forwarded anywhere; only the `key` parameter itself is removed.
+                assert_eq!(
+                    req.uri().query(),
+                    Some("alt=sse&%6Bey=caller-decoy&limit=5")
+                );
+                assert!(req.headers().is_empty(), "{path}: nothing injected");
+            } else {
+                assert_eq!(req.uri().query(), Some("alt=sse"), "{path}");
+                assert_eq!(req.headers().len(), 1, "{path}: exactly the injected key");
+            }
+        }
+    }
+
+    /// Correction 4: with ambient fallbacks off, an Anthropic request whose enforce ladder has a
+    /// built-in OpenAI rung (no injected OpenAI key on this path) is refused before any upstream
+    /// call, instead of the rung reading OPENAI_API_KEY from the server env.
+    #[tokio::test]
+    async fn t1_cross_dialect_rung_is_refused_not_served_from_ambient_env() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let toml = enforce_toml(r#"["openai/gpt-4o-mini"]"#, "");
+        let h = harness(vk_config(
+            &db,
+            &upstream,
+            Some(toml),
+            &["anthropic", "openai"],
+            &[],
+        ))
+        .await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let (status, body) = h.send(msg_req(k.plaintext())).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(body.contains("upstream_credential_unavailable"));
+        assert!(mock.hits().is_empty(), "no upstream call");
+    }
+
+    // ── T2 ─────────────────────────────────────────────────────────────────────────────────
+
+    /// T2: no operator key for the path -> 503, the upstream receives nothing.
+    #[tokio::test]
+    async fn t2_missing_operator_key_is_503_and_nothing_is_forwarded() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        for (uri, body) in [
+            (
+                "/v1/chat/completions",
+                r#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            (
+                "/v1beta/models/gemini-2.0-flash:generateContent",
+                r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+            ),
+        ] {
+            let req = post(uri)
+                .header("authorization", format!("Bearer {}", k.plaintext()))
+                .body(Body::from(body))
+                .unwrap();
+            let (status, out) = h.send(req).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}: {out}");
+            let v: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["error"]["type"], "upstream_credential_unavailable");
+        }
+        assert!(mock.hits().is_empty());
+        assert_eq!(
+            h.grants().key_usage(&k.key_id),
+            (0.0, 0.0, 0),
+            "no admission"
+        );
+    }
+
+    // ── T3 / T4: opaque 401, revocation ────────────────────────────────────────────────────
+
+    /// T3 (+ corrections 5, 7): unknown id, wrong secret, revoked, expired, malformed, two
+    /// different VKs, and a corrupt stored row all get the identical 401; nothing is forwarded.
+    /// Exactly one constant-time compare happens on each verify path.
+    #[tokio::test]
+    async fn t3_every_bad_key_is_the_same_401_with_one_compare() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let good = mk_key(&db, 100.0, &KeySpec::default());
+        let s = VkStore::open(&db).unwrap();
+        let revoked = mk_key(&db, 100.0, &KeySpec::default());
+        s.revoke(&revoked.key_id, Timestamp::now()).unwrap();
+        let mut exp = NewKey {
+            tenant: "acme".to_owned(),
+            daily_usd: 1.0,
+            rps: None,
+            max_inflight: 1,
+            models: vec![],
+            label: None,
+            expires_at: Some(Timestamp::now() - jiff::SignedDuration::from_secs(60)),
+        };
+        let expired = s.create(&exp, Timestamp::now()).unwrap();
+        exp.expires_at = None;
+        let corrupt = s.create(&exp, Timestamp::now()).unwrap();
+        s.conn
+            .execute(
+                "UPDATE virtual_keys SET allowed_models = 'not json' WHERE key_id = ?1",
+                [&corrupt.key_id],
+            )
+            .unwrap();
+        let (id, secret) = good.plaintext().split_once('.').unwrap();
+        let cases = [
+            ("wrong secret", format!("{id}.{}", "0".repeat(64))),
+            ("unknown id", format!("vk_{}.{secret}", "f".repeat(16))),
+            ("revoked", revoked.plaintext().to_owned()),
+            ("expired", expired.plaintext().to_owned()),
+            ("malformed", "vk_zz.nope".to_owned()),
+            ("corrupt row", corrupt.plaintext().to_owned()),
+        ];
+        let mut bodies = std::collections::HashSet::new();
+        for (name, key) in &cases {
+            let (status, body) = h.send(msg_req(key)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{name}");
+            bodies.insert(body);
+            // The same verify the middleware runs, on this thread so the compare counter is
+            // visible: exactly one compare (the corrupt row errors before comparing, and denies).
+            COMPARES.with(|c| c.set(0));
+            let got = h.state.vk.as_ref().unwrap().verify(key, Timestamp::now());
+            if *name == "corrupt row" {
+                assert!(
+                    got.is_err(),
+                    "a corrupt row is an error (denied), never Valid"
+                );
+            } else {
+                assert!(matches!(got, Ok(None)), "{name}");
+                assert_eq!(COMPARES.with(std::cell::Cell::get), 1, "{name}: compares");
+            }
+        }
+        // Two different VKs in one request.
+        let req = post("/v1/messages")
+            .header("x-api-key", good.plaintext())
+            .header("authorization", format!("Bearer {}", revoked.plaintext()))
+            .body(Body::from(MSG))
+            .unwrap();
+        let (status, body) = h.send(req).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        bodies.insert(body);
+        assert_eq!(
+            bodies.len(),
+            1,
+            "every failure has the same body: {bodies:?}"
+        );
+        assert!(mock.hits().is_empty(), "nothing forwarded");
+        let (status, _) = h.send(msg_req(good.plaintext())).await;
+        assert_eq!(status, StatusCode::OK, "the good key still works");
+    }
+
+    /// T4: revoking a key takes effect on the very next request.
+    #[tokio::test]
+    async fn t4_revocation_applies_to_the_next_request() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+        VkStore::open(&db)
+            .unwrap()
+            .revoke(&k.key_id, Timestamp::now())
+            .unwrap();
+        assert_eq!(
+            h.send(msg_req(k.plaintext())).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(mock.hits().len(), 1);
+    }
+
+    // ── T5-T9: budgets ─────────────────────────────────────────────────────────────────────
+
+    /// T5: a key at its cap gets 402 and nothing is forwarded; the body names no key, team or
+    /// figure.
+    #[tokio::test]
+    async fn t5_key_at_cap_is_402_and_not_forwarded() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let mut h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let k = mk_key(
+            &db,
+            100.0,
+            &KeySpec {
+                daily: 1e-9,
+                ..KeySpec::default()
+            },
+        );
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+        let t = h.trace().await;
+        assert!(t.final_.total_cost_usd > 1e-9);
+        let (status, body) = h.send(msg_req(k.plaintext())).await;
+        assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["error"]["type"], "budget_exceeded");
+        assert!(
+            !body.contains(&k.key_id) && !body.contains("acme"),
+            "{body}"
+        );
+        assert!(!body.contains("1e-9") && !body.contains("0.0"), "{body}");
+        assert_eq!(
+            mock.hits().len(),
+            1,
+            "the refused request was not forwarded"
+        );
+    }
+
+    /// T6: two keys of one team exhaust the team cap; a third key of the team gets 402 although
+    /// its own cap is untouched. Another team is unaffected.
+    #[tokio::test]
+    async fn t6_team_cap_binds_across_keys() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let mut h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let a = mk_key(&db, 100.0, &KeySpec::default());
+        let b = mk_key(&db, 100.0, &KeySpec::default());
+        let c = mk_key(&db, 100.0, &KeySpec::default());
+        let other = mk_key(
+            &db,
+            100.0,
+            &KeySpec {
+                tenant: "globex",
+                ..KeySpec::default()
+            },
+        );
+        assert_eq!(h.send(msg_req(a.plaintext())).await.0, StatusCode::OK);
+        let cost = h.trace().await.final_.total_cost_usd;
+        assert!(cost > 0.0);
+        // The team cap is read per request: lower it to 2.5 requests' worth.
+        VkStore::open(&db)
+            .unwrap()
+            .set_team_budget("acme", 2.5 * cost)
+            .unwrap();
+        assert_eq!(h.send(msg_req(b.plaintext())).await.0, StatusCode::OK);
+        h.trace().await;
+        let (status, body) = h.send(msg_req(c.plaintext())).await;
+        assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{body}");
+        assert!(!body.contains("acme"));
+        assert_eq!(h.send(msg_req(other.plaintext())).await.0, StatusCode::OK);
+        assert_eq!(mock.hits().len(), 3);
+        let (spent, _) = h.grants().team_usage("acme");
+        assert!((spent - 2.0 * cost).abs() < 1e-12);
+    }
+
+    /// T7: 32 concurrent requests on a key with `max_inflight = 4`: at most 4 are ever upstream
+    /// at once, and the rest are refused rather than queued.
+    #[tokio::test]
+    async fn t7_in_flight_bound_holds_under_concurrency() {
+        let mock = Mock {
+            delay_ms: 300,
+            ..Mock::default()
+        };
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let k = mk_key(
+            &db,
+            100.0,
+            &KeySpec {
+                inflight: 4,
+                ..KeySpec::default()
+            },
+        );
+        let tasks: Vec<_> = (0..32)
+            .map(|_| {
+                let router = app(h.state.clone()).unwrap();
+                let req = msg_req(k.plaintext());
+                tokio::spawn(async move { router.oneshot(req).await.unwrap().status() })
+            })
+            .collect();
+        let mut refused = 0;
+        for t in tasks {
+            match t.await.unwrap() {
+                StatusCode::OK => {}
+                s => {
+                    assert_eq!(s, StatusCode::PAYMENT_REQUIRED);
+                    refused += 1;
+                }
+            }
+        }
+        let max = mock.max.load(Ordering::SeqCst);
+        assert!(
+            (1..=4).contains(&max),
+            "max concurrent upstream calls {max}"
+        );
+        assert!(mock.hits().len() <= 32 - refused);
+        assert!(refused >= 28, "refused {refused}");
+        // Every grant was released.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(h.grants().key_usage(&k.key_id).2, 0);
+    }
+
+    /// T8: a restart re-seeds today's spend from stored receipts (and from the durable spill
+    /// file), so a key at its cap before the restart is still at its cap after it.
+    #[tokio::test]
+    async fn t8_restart_reseeds_spend_from_the_store_and_spill() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        for via_spill in [false, true] {
+            let db = temp_db();
+            let cfg = || vk_config(&db, &upstream, None, &["anthropic"], &[]);
+            let mut first = harness(cfg()).await;
+            let k = mk_key(
+                &db,
+                100.0,
+                &KeySpec {
+                    daily: 1e-9,
+                    ..KeySpec::default()
+                },
+            );
+            assert_eq!(first.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+            let t = first.trace().await;
+            assert_eq!(t.key_id.as_deref(), Some(k.key_id.as_str()));
+            if via_spill {
+                crate::store::append_to_spill(
+                    &Arc::new(Mutex::new(
+                        std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(store::spill_path(Path::new(&db)))
+                            .unwrap(),
+                    )),
+                    &t,
+                )
+                .unwrap();
+            } else {
+                let (tx, _, writer) =
+                    crate::store::open_with_receipts(&db, crate::config::ReceiptsMode::BestEffort)
+                        .unwrap();
+                tx.send(t).await.unwrap();
+                drop(tx);
+                writer.await.unwrap();
+            }
+            // "Restart": a fresh process state built the way run::serve builds it.
+            let second = harness(cfg()).await;
+            let (status, _) = second.send(msg_req(k.plaintext())).await;
+            assert_eq!(
+                status,
+                StatusCode::PAYMENT_REQUIRED,
+                "via_spill={via_spill}"
+            );
+        }
+    }
+
+    /// T9: an observe stream holds its reservation and in-flight slot until the stream ends,
+    /// then debits exactly the receipt's cost and stamps `key_id`.
+    #[tokio::test]
+    async fn t9_stream_holds_reservation_until_end_then_debits_trace_cost() {
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let mock = Mock {
+            hold: Some(Arc::clone(&hold)),
+            ..Mock::default()
+        };
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let mut h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        // Warm-up: gives the key a last cost, so the stream's reservation is non-zero.
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+        let warm = h.trace().await.final_.total_cost_usd;
+        let body = r#"{"model":"claude-haiku-4-5","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+        let req = post("/v1/messages")
+            .header("x-api-key", k.plaintext())
+            .body(Body::from(body))
+            .unwrap();
+        let resp = app(h.state.clone()).unwrap().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        // The handler has returned; the body is still streaming.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let (spent, reserved, inflight) = h.grants().key_usage(&k.key_id);
+        assert_eq!(inflight, 1, "the stream holds its in-flight slot");
+        assert!(
+            (reserved - warm).abs() < 1e-12,
+            "reservation held: {reserved}"
+        );
+        assert!((spent - warm).abs() < 1e-12);
+        hold.notify_one();
+        let _ = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let t = h.trace().await;
+        assert_eq!(t.key_id.as_deref(), Some(k.key_id.as_str()));
+        let (spent, reserved, inflight) = h.grants().key_usage(&k.key_id);
+        assert_eq!(inflight, 0);
+        assert!(reserved.abs() < 1e-12, "reservation released: {reserved}");
+        assert!(
+            (spent - warm - t.final_.total_cost_usd).abs() < 1e-12,
+            "debit equals the receipt's cost"
+        );
+        assert!(t.final_.total_cost_usd > 0.0);
+    }
+
+    // ── T10: cache hit ─────────────────────────────────────────────────────────────────────
+
+    /// T10: a verified-cache hit is admitted, debited its ($0) cost, and stamped with `key_id`.
+    #[tokio::test]
+    async fn t10_cache_hit_is_admitted_debited_zero_and_stamped() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let toml = enforce_toml(
+            r#"["anthropic/claude-haiku-4-5"]"#,
+            "[escalation.verified_cache]\nttl_secs = 300\n",
+        );
+        let mut h = harness(vk_config(&db, &upstream, Some(toml), &["anthropic"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+        let first = h.trace().await;
+        assert!(first.final_.cache_source.is_none());
+        let (spent_before, _, _) = h.grants().key_usage(&k.key_id);
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+        let hit = h.trace().await;
+        assert_eq!(hit.final_.served_from, firstpass_core::ServedFrom::Cache);
+        assert_eq!(hit.key_id.as_deref(), Some(k.key_id.as_str()));
+        let (spent, reserved, inflight) = h.grants().key_usage(&k.key_id);
+        assert!(
+            (spent - spent_before).abs() < 1e-12,
+            "a cache hit debits $0"
+        );
+        assert_eq!((reserved, inflight), (0.0, 0));
+        assert_eq!(mock.hits().len(), 1, "the hit never reached the upstream");
+    }
+
+    // ── T11: model allow-list ──────────────────────────────────────────────────────────────
+
+    /// T11: a restricted key is refused (403, nothing forwarded) for a disallowed inbound model,
+    /// for an allowed inbound whose ladder or challenger ladder has a disallowed rung, and for a
+    /// disallowed inbound forced to observe. Allowed everywhere: served.
+    #[tokio::test]
+    async fn t11_allow_list_covers_inbound_ladder_and_challenger() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let allowed: &[&str] = &["anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-4*"];
+        let opus = r#"{"model":"claude-opus-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
+        let challenger =
+            "[route.challenger]\nladder = [\"anthropic/claude-opus-4-5\"]\npercent = 10.0\n";
+        let cases: [(&str, Option<String>, &str, bool, StatusCode); 6] = [
+            (
+                "disallowed inbound, no routing",
+                None,
+                opus,
+                false,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "disallowed inbound, observe header",
+                Some(enforce_toml(r#"["anthropic/claude-haiku-4-5"]"#, "")),
+                opus,
+                true,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "allowed inbound, disallowed ladder rung",
+                Some(enforce_toml(
+                    r#"["anthropic/claude-haiku-4-5", "anthropic/claude-opus-4-5"]"#,
+                    "",
+                )),
+                MSG,
+                false,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "allowed inbound and ladder, disallowed challenger",
+                Some(enforce_toml(
+                    r#"["anthropic/claude-haiku-4-5"]"#,
+                    challenger,
+                )),
+                MSG,
+                false,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "allowed everywhere (glob + effort suffix)",
+                Some(enforce_toml(
+                    r#"["anthropic/claude-haiku-4-5@low", "anthropic/claude-sonnet-4-5"]"#,
+                    "",
+                )),
+                MSG,
+                false,
+                StatusCode::OK,
+            ),
+            (
+                "allowed inbound, no routing",
+                None,
+                MSG,
+                false,
+                StatusCode::OK,
+            ),
+        ];
+        for (name, toml, body, observe, want) in cases {
+            let db = temp_db();
+            let h = harness(vk_config(&db, &upstream, toml, &["anthropic"], &[])).await;
+            let k = mk_key(
+                &db,
+                100.0,
+                &KeySpec {
+                    models: allowed,
+                    ..KeySpec::default()
+                },
+            );
+            let before = mock.hits().len();
+            let mut b = post("/v1/messages").header("x-api-key", k.plaintext());
+            if observe {
+                b = b.header("x-firstpass-mode", "observe");
+            }
+            let (status, out) = h.send(b.body(Body::from(body.to_owned())).unwrap()).await;
+            assert_eq!(status, want, "{name}: {out}");
+            if want == StatusCode::FORBIDDEN {
+                assert!(out.contains("model_not_allowed"), "{name}");
+                assert!(
+                    !out.contains("haiku") && !out.contains("opus"),
+                    "{name}: {out}"
+                );
+                assert_eq!(mock.hits().len(), before, "{name}: forwarded");
+            }
+        }
+    }
+
+    // ── T12 / T13: isolation and the OQ2 route class ───────────────────────────────────────
+
+    /// T12: a team-A key cannot read team B's receipts or attach feedback to B's trace.
+    #[tokio::test]
+    async fn t12_team_isolation_for_receipts_and_feedback() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let mut h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let (tx, _, _writer) =
+            crate::store::open_with_receipts(&db, crate::config::ReceiptsMode::BestEffort).unwrap();
+        h.state.traces = tx;
+        let a = mk_key(&db, 100.0, &KeySpec::default());
+        let b = mk_key(
+            &db,
+            100.0,
+            &KeySpec {
+                tenant: "globex",
+                ..KeySpec::default()
+            },
+        );
+        assert_eq!(h.send(msg_req(b.plaintext())).await.0, StatusCode::OK);
+        let get = |vk: &str| {
+            axum::http::Request::builder()
+                .uri("/v1/receipts?limit=50")
+                .header("authorization", format!("Bearer {vk}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        // Wait for B's receipt to be written, seen through B's own key.
+        let mut b_trace = None;
+        for _ in 0..100 {
+            let (status, body) = h.send(get(b.plaintext())).await;
+            assert_eq!(status, StatusCode::OK);
+            let v: Value = serde_json::from_str(&body).unwrap();
+            if let Some(id) = v.pointer("/receipts/0/trace_id").and_then(Value::as_str) {
+                b_trace = Some(id.to_owned());
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let b_trace = b_trace.expect("B sees its own receipt");
+        let (status, body) = h.send(get(a.plaintext())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains(&b_trace), "A read B's receipt: {body}");
+        let fb = json!({ "trace_id": b_trace, "gate_id": "feedback:ci", "verdict": "fail",
+                     "reporter": "ci" })
+        .to_string();
+        let req = post("/v1/feedback")
+            .header("x-firstpass-key", a.plaintext())
+            .body(Body::from(fb.clone()))
+            .unwrap();
+        assert_eq!(
+            h.send(req).await.0,
+            StatusCode::NOT_FOUND,
+            "A attached feedback to B"
+        );
+        let req = post("/v1/feedback")
+            .header("x-firstpass-key", b.plaintext())
+            .body(Body::from(fb))
+            .unwrap();
+        assert_eq!(h.send(req).await.0, StatusCode::ACCEPTED, "B owns it");
+    }
+
+    /// T13 (OQ2): with VK mode on, a legacy tenant key is refused on model routes and still
+    /// works on the non-model routes.
+    #[tokio::test]
+    async fn t13_legacy_tenant_key_only_on_non_model_routes() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let secret = format!("legacy-{}", "secret");
+        let hash = crate::tenant_auth::TenantKeys::hash_key(&secret).unwrap();
+        let json = format!("{{\"acme\": {hash:?}}}");
+        let h = harness(vk_config(
+            &db,
+            &upstream,
+            None,
+            &["anthropic"],
+            &[("FIRSTPASS_TENANT_KEYS_JSON", json.as_str())],
+        ))
+        .await;
+        let legacy = format!("acme.{secret}");
+        let req = post("/v1/messages")
+            .header("x-firstpass-key", &legacy)
+            .body(Body::from(MSG))
+            .unwrap();
+        assert_eq!(h.send(req).await.0, StatusCode::UNAUTHORIZED);
+        let req = axum::http::Request::builder()
+            .uri("/v1/receipts")
+            .header("x-firstpass-key", &legacy)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(h.send(req).await.0, StatusCode::OK);
+        assert!(mock.hits().is_empty());
+    }
+
+    // ── T16-T18 ────────────────────────────────────────────────────────────────────────────
+
+    /// T16: each startup rule refuses on its own.
+    #[test]
+    fn t16_startup_rules_each_refuse() {
+        let db = temp_db();
+        let up = "http://127.0.0.1:1";
+        let ok = vk_config(
+            &db,
+            up,
+            Some(enforce_toml(r#"["anthropic/claude-haiku-4-5"]"#, "")),
+            &["anthropic"],
+            &[],
+        );
+        assert!(validate_config(&ok, env_seam).is_ok());
+        let hash = crate::tenant_auth::TenantKeys::hash_key("x").unwrap();
+        let vk_tenant = format!("{{\"vk_team\": {hash:?}}}");
+        let custom = |env: &str| {
+            format!("[[provider]]\nid = \"op\"\ndialect = \"openai\"\nbase_url = \"{up}\"\n{env}")
+        };
+        let cases: Vec<(&str, ProxyConfig)> = vec![
+            (
+                "REQUIRE_AUTH",
+                vk_config(&db, up, None, &[], &[("FIRSTPASS_REQUIRE_AUTH", "0")]),
+            ),
+            (
+                "RECEIPTS=durable",
+                vk_config(&db, up, None, &[], &[("FIRSTPASS_RECEIPTS", "best_effort")]),
+            ),
+            (
+                "reserved",
+                vk_config(
+                    &db,
+                    up,
+                    None,
+                    &[],
+                    &[("FIRSTPASS_TENANT_KEYS_JSON", vk_tenant.as_str())],
+                ),
+            ),
+            (
+                "has no api_key_env",
+                vk_config(
+                    &db,
+                    up,
+                    Some(enforce_toml(r#"["op/m1"]"#, &custom(""))),
+                    &[],
+                    &[],
+                ),
+            ),
+            (
+                "has no credential",
+                vk_config(
+                    &db,
+                    up,
+                    Some(enforce_toml(r#"["anthropic/claude-haiku-4-5"]"#, "")),
+                    &["openai"],
+                    &[],
+                ),
+            ),
+            (
+                "has no credential",
+                vk_config(
+                    &db,
+                    up,
+                    Some(enforce_toml(
+                        r#"["op/m1"]"#,
+                        &custom("api_key_env = \"NOPE\"\n"),
+                    )),
+                    &[],
+                    &[],
+                ),
+            ),
+            (
+                "has no credential",
+                vk_config(
+                    &db,
+                    up,
+                    Some(enforce_toml(
+                        r#"["anthropic/claude-haiku-4-5"]"#,
+                        "[route.challenger]\nladder = [\"openai/gpt-4o-mini\"]\npercent = 10.0\n",
+                    )),
+                    &["anthropic"],
+                    &[],
+                ),
+            ),
+        ];
+        for (want, cfg) in cases {
+            let err = validate_config(&cfg, env_seam).unwrap_err().to_string();
+            assert!(err.contains(want), "want {want:?}, got {err}");
+        }
+    }
+
+    /// T17: VK traffic is metered by the VK ledger, not `byok_gate`: a tiny `[budget]
+    /// per_day_usd` (which would 402 the shared injected operator key) does not refuse it.
+    #[tokio::test]
+    async fn t17_byok_gate_does_not_meter_virtual_keys() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let toml = "[budget]\nper_day_usd = 0.000000001\n".to_owned();
+        let mut h = harness(vk_config(&db, &upstream, Some(toml), &["anthropic"], &[])).await;
+        let a = mk_key(&db, 100.0, &KeySpec::default());
+        let b = mk_key(&db, 100.0, &KeySpec::default());
+        for k in [&a, &a, &b] {
+            assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+            h.trace().await;
+        }
+        assert!(
+            h.grants().key_usage(&a.key_id).0 > 0.0,
+            "metered by the VK ledger"
+        );
+    }
+
+    /// T18: a key's own `rps` limit returns 429.
+    #[tokio::test]
+    async fn t18_per_key_rps_limit() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let k = mk_key(
+            &db,
+            100.0,
+            &KeySpec {
+                rps: Some(1),
+                ..KeySpec::default()
+            },
+        );
+        let other = mk_key(&db, 100.0, &KeySpec::default());
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+        assert_eq!(
+            h.send(msg_req(k.plaintext())).await.0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            h.send(msg_req(other.plaintext())).await.0,
+            StatusCode::OK,
+            "per key"
+        );
+    }
+
+    /// With `FIRSTPASS_VIRTUAL_KEYS` unset nothing changes: the caller's own credentials reach
+    /// the upstream untouched (BYOK), a `vk_`-looking value is just a caller key, and the
+    /// receipt carries no `key_id`.
+    #[tokio::test]
+    async fn vk_unset_leaves_credentials_and_receipts_unchanged() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let mut cfg = vk_config(
+            &db,
+            &upstream,
+            None,
+            &["anthropic"],
+            &[("FIRSTPASS_REQUIRE_AUTH", "0")],
+        );
+        cfg.virtual_keys = false;
+        assert!(build(&cfg, env_seam, Timestamp::now()).unwrap().is_none());
+        let mut h = harness_without_vk(cfg);
+        let req = post("/v1/messages")
+            .header("x-api-key", "vk_caller.own")
+            .body(Body::from(MSG))
+            .unwrap();
+        assert_eq!(h.send(req).await.0, StatusCode::OK);
+        let hits = mock.hits();
+        assert_eq!(
+            hits[0].creds,
+            vec![("x-api-key".to_owned(), "vk_caller.own".to_owned())]
+        );
+        assert!(h.trace().await.key_id.is_none());
+    }
+
+    fn harness_without_vk(config: ProxyConfig) -> Harness {
+        let (traces, rx) = mpsc::channel(16);
+        let state = AppState {
+            providers: crate::provider::ProviderRegistry::from_config(
+                &[],
+                &config.upstream_anthropic,
+                &config.upstream_openai,
+            ),
+            config: Arc::new(config),
+            http: reqwest::Client::new(),
+            gate_health: Arc::new(crate::gate::GateHealthRegistry::new()),
+            shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
+            byok: Default::default(),
+            paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
+            experiments: Arc::default(),
+            guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
+            traces,
+            adaptive: None,
+            eprocess: None,
+            bandit: None,
+            promoter: None,
+            verified_cache: None,
+            predictor: None,
+            prior: None,
+            tenant_rate_limiter: None,
+            spill: None,
+            vk: None,
+        };
+        Harness { state, rx }
+    }
+
+    /// Unit: the admission arithmetic, including the in-flight bound, refusal without a team
+    /// row, and release on drop.
+    #[test]
+    fn spend_meter_admit_reserve_settle_release() {
+        let m = Arc::new(SpendMeter::default());
+        let now = Timestamp::now();
+        let rec = KeyRecord {
+            key_id: "vk_0000000000000001".to_owned(),
+            tenant: "acme".to_owned(),
+            daily_usd: 1.0,
+            rps: None,
+            max_inflight: 2,
+            allowed_models: vec![],
+            label: None,
+            created_at: String::new(),
+            expires_at: None,
+            revoked_at: None,
+        };
+        assert!(
+            m.admit(&rec, None, now).is_none(),
+            "no team row: fail closed"
+        );
+        let g1 = m.admit(&rec, Some(10.0), now).unwrap();
+        let g2 = m.admit(&rec, Some(10.0), now).unwrap();
+        assert!(m.admit(&rec, Some(10.0), now).is_none(), "in-flight bound");
+        drop(g2);
+        assert_eq!(m.key_usage(&rec.key_id).2, 1);
+        drop(g1);
+        assert_eq!(m.key_usage(&rec.key_id), (0.0, 0.0, 0));
+        m.seed(&rec.key_id, "acme", 0.6, now);
+        let g = m.admit(&rec, Some(10.0), now).unwrap();
+        // last_cost is 0 after a seed, so the estimate is 0 and the request fits.
+        drop(g);
+        m.seed(&rec.key_id, "acme", 0.4, now);
+        assert!(m.admit(&rec, Some(10.0), now).is_none(), "key at cap");
+        assert!(model_allowed(
+            &["openai/gpt-5*".to_owned()],
+            "openai/gpt-5-mini@high"
+        ));
+        assert!(!model_allowed(
+            &["openai/gpt-5*".to_owned()],
+            "openai/gpt-4o"
+        ));
+        assert!(model_allowed(&[], "anything/x"));
+    }
+
+    #[test]
+    fn presented_key_order_and_conflict() {
+        let mut h = HeaderMap::new();
+        h.insert("x-api-key", "vk_a.1".parse().unwrap());
+        h.insert("authorization", "bearer vk_a.1".parse().unwrap());
+        assert_eq!(
+            presented_key(&h, Some("key=vk_a.1")),
+            Presented::One("vk_a.1".to_owned())
+        );
+        h.insert("x-goog-api-key", "vk_b.2".parse().unwrap());
+        assert_eq!(presented_key(&h, None), Presented::Conflict);
+        assert_eq!(
+            presented_key(&HeaderMap::new(), Some("key=vk_q.3")),
+            Presented::One("vk_q.3".to_owned())
+        );
+        let mut h = HeaderMap::new();
+        h.insert("x-api-key", "caller-own".parse().unwrap());
+        assert_eq!(presented_key(&h, None), Presented::None);
+        assert_eq!(
+            route_class("/v1beta/models/m:embedContent"),
+            RouteClass::Unmetered
+        );
+        assert_eq!(
+            route_class("/v1beta/models/m%3AgenerateContent"),
+            RouteClass::Unmetered
+        );
     }
 }
