@@ -83,6 +83,19 @@ pub struct ModelRequest {
     /// including synthesized judge/consistency requests, so nothing changes unless asked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cache_prefix: bool,
+    /// The caller's reasoning request, read off the inbound body at parse time. Needed because the
+    /// translated path clears `raw`, and the wire builders that reconstruct from normalized fields
+    /// would otherwise drop it. Use [`ModelRequest::effort`] to read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<Effort>,
+}
+
+impl ModelRequest {
+    /// The caller's reasoning request: the parsed field, else whatever `raw` carries.
+    #[must_use]
+    pub fn effort(&self) -> Option<Effort> {
+        self.reasoning_effort.or_else(|| effort_of(&self.raw))
+    }
 }
 
 /// A provider-agnostic model response.
@@ -582,6 +595,7 @@ pub fn anthropic_wire_body(req: &ModelRequest) -> Value {
     if !req.tools.is_null() {
         body["tools"] = req.tools.clone();
     }
+    apply_effort(&mut body, req, Wire::Anthropic);
     if let Some(map) = body.as_object_mut() {
         pin_effort(map, &req.model, Wire::Anthropic);
     }
@@ -933,10 +947,23 @@ pub fn openai_wire_body(req: &ModelRequest) -> Value {
     if !req.tools.is_null() {
         body["tools"] = req.tools.clone();
     }
+    apply_effort(&mut body, req, Wire::OpenAi);
     if let Some(map) = body.as_object_mut() {
         pin_effort(map, &req.model, Wire::OpenAi);
     }
     body
+}
+
+/// Re-spell the request's reasoning effort for `wire` on a body rebuilt from normalized fields
+/// (no `raw` to normalize in place).
+fn apply_effort(body: &mut Value, req: &ModelRequest, wire: Wire) {
+    if let (Some(effort), Some(map)) = (req.effort(), body.as_object_mut()) {
+        map.insert(
+            "reasoning_effort".to_owned(),
+            Value::String(effort.as_str().to_owned()),
+        );
+        normalize_reasoning(map, wire);
+    }
 }
 
 /// How hard the caller asked the model to think, independent of how any one provider spells it.
@@ -946,7 +973,8 @@ pub fn openai_wire_body(req: &ModelRequest) -> Value {
 /// that sets `reasoning_effort` gets a **400** the moment the router escalates it onto an
 /// Anthropic rung, because raw bodies pass through verbatim and Anthropic rejects the unknown
 /// field. The caller did nothing wrong; the ladder moved under it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Effort {
     Low,
     Medium,
@@ -1021,6 +1049,32 @@ fn read_effort(body: &serde_json::Map<String, Value>) -> Option<Effort> {
         return Some(Effort::from_budget(b));
     }
     None
+}
+
+/// Map a Gemini `generationConfig.thinkingConfig` to Chat's `reasoning_effort` word.
+///
+/// - `thinkingLevel` (Gemini 3, case-insensitive): `minimal`/`low` -> `low`, `medium` -> `medium`,
+///   `high` -> `high`; anything else is ignored.
+/// - `thinkingBudget` (Gemini 2.5): `0` (thinking off) and `-1` (dynamic) carry no explicit
+///   intent, so map to `None`; a positive budget uses the same thresholds as [`Effort::from_budget`]
+///   (< 2048 low, < 8192 medium, else high).
+///
+/// The level wins when both are present, as Google rejects sending both anyway.
+#[must_use]
+pub fn gemini_thinking_effort(cfg: &Value) -> Option<&'static str> {
+    let cfg = cfg.as_object()?;
+    if let Some(l) = cfg.get("thinkingLevel").and_then(Value::as_str) {
+        return match l.to_ascii_lowercase().as_str() {
+            "minimal" | "low" => Some(Effort::Low.as_str()),
+            "medium" => Some(Effort::Medium.as_str()),
+            "high" => Some(Effort::High.as_str()),
+            _ => None,
+        };
+    }
+    match cfg.get("thinkingBudget").and_then(Value::as_u64) {
+        Some(b) if b > 0 => Some(Effort::from_budget(b).as_str()),
+        _ => None,
+    }
 }
 
 /// Which wire dialect a body is being prepared for.
@@ -1424,7 +1478,7 @@ fn gemini_request_body(req: &ModelRequest) -> Value {
     }
     // This builder reconstructs from normalized fields, so the caller's reasoning request is only
     // in `raw` — carry it across rather than dropping it on the Gemini rung.
-    let effort = rung_effort(&req.model).or_else(|| effort_of(&req.raw));
+    let effort = rung_effort(&req.model).or_else(|| req.effort());
     if let (Some(effort), Some(map)) = (effort, body.as_object_mut()) {
         let mut carry = serde_json::Map::new();
         carry.insert(
@@ -2468,6 +2522,7 @@ mod tests {
             tools: Value::Null,
             raw: raw.clone(),
             cache_prefix: false,
+            reasoning_effort: None,
         };
 
         let body = anthropic_wire_body(&req);
@@ -2475,6 +2530,7 @@ mod tests {
 
         let opted = ModelRequest {
             cache_prefix: true,
+            reasoning_effort: None,
             ..req
         };
         let body = anthropic_wire_body(&opted);
@@ -2495,6 +2551,7 @@ mod tests {
             tools: serde_json::json!([{ "name": "a" }]),
             raw: Value::Null, // no raw body → normalized build path
             cache_prefix: true,
+            reasoning_effort: None,
         };
 
         let body = anthropic_wire_body(&req);
@@ -2578,6 +2635,7 @@ mod tests {
             tools: Value::Null,
             raw: Value::Null,
             cache_prefix: false,
+            reasoning_effort: None,
         };
         let body = gemini_request_body(&req);
         // System prompt goes in systemInstruction (canonical REST field name), not contents.
@@ -2712,6 +2770,7 @@ mod tests {
             tools: Value::Null,
             raw: Value::Null,
             cache_prefix: false,
+            reasoning_effort: None,
         };
         let body = gemini_request_body(&req);
         let parts = body["contents"][1]["parts"].as_array().unwrap();
@@ -2888,6 +2947,7 @@ mod tests {
             tools: Value::Null,
             raw: Value::Null,
             cache_prefix: false,
+            reasoning_effort: None,
         };
         let body = anthropic_messages_body(&req, "bedrock-2023-05-31");
         // Model goes in the URL for Bedrock/Vertex, never the body.
@@ -2934,6 +2994,7 @@ mod tests {
             tools: Value::Null,
             raw: Value::Null,
             cache_prefix: false,
+            reasoning_effort: None,
         };
         let err = provider.complete(&req, &Auth::default()).await.unwrap_err();
         assert!(matches!(err, ProviderError::Transport(_)));
@@ -2991,6 +3052,7 @@ mod tests {
             tools: Value::Null,
             raw: Value::Null,
             cache_prefix: false,
+            reasoning_effort: None,
         };
         let err = provider.complete(&req, &Auth::default()).await.unwrap_err();
         assert!(matches!(err, ProviderError::Transport(_)));
@@ -3074,6 +3136,7 @@ mod tests {
             tools: Value::Null,
             raw: Value::Null,
             cache_prefix: false,
+            reasoning_effort: None,
         });
         assert_eq!(wire["messages"][0]["content"], serde_json::json!("hi"));
         assert_eq!(
@@ -3156,6 +3219,7 @@ mod tests {
             tools: Value::Null,
             raw: Value::Null,
             cache_prefix: false,
+            reasoning_effort: None,
         };
         let out = provider.complete(&req, &Auth::default()).await.unwrap();
         assert_eq!(out.text, "hello");
@@ -3184,6 +3248,7 @@ mod tests {
             tools: raw["tools"].clone(),
             raw: raw.clone(),
             cache_prefix: false,
+            reasoning_effort: None,
         };
         let wire = anthropic_wire_body(&req);
         assert_eq!(wire["model"], "claude-haiku-4-5", "rung model swapped in");
@@ -3220,6 +3285,7 @@ mod tests {
             tools: raw["tools"].clone(),
             raw: raw.clone(),
             cache_prefix: false,
+            reasoning_effort: None,
         };
         let body = anthropic_messages_body(&req, "bedrock-2023-05-31");
         assert!(body.get("model").is_none(), "model lives in the URL");
@@ -3278,6 +3344,7 @@ mod tests {
             tools: Value::Null,
             raw: raw.clone(),
             cache_prefix: false,
+            reasoning_effort: None,
         };
         let wire = openai_wire_body(&req);
         assert_eq!(wire["model"], "gpt-4.1-mini", "rung model swapped in");
@@ -3311,6 +3378,7 @@ mod tests {
             tools: Value::Null,
             raw: Value::Null,
             cache_prefix: false,
+            reasoning_effort: None,
         };
         let wire = openai_wire_body(&req);
         assert_eq!(wire["model"], "gpt-4.1-mini");
@@ -3451,6 +3519,7 @@ mod tests {
             tools: Value::Null,
             raw: serde_json::json!({"messages": [{"role":"user","content":"hi"}], "max_tokens": 16}),
             cache_prefix: false,
+            reasoning_effort: None,
         };
         let auth = Auth {
             anthropic_key: None, // no API key — use Bearer fallback
@@ -3517,6 +3586,7 @@ mod tests {
             raw: serde_json::json!({"messages": [], "max_tokens": 32_000,
                 "thinking": {"type": "enabled", "budget_tokens": 1024}}),
             cache_prefix: false,
+            reasoning_effort: None,
         };
         let a = anthropic_wire_body(&req);
         assert_eq!(a["model"], "claude-sonnet-5");
@@ -3610,6 +3680,7 @@ mod tests {
             tools: Value::Null,
             raw: Value::Null,
             cache_prefix: false,
+            reasoning_effort: None,
         };
         let auth = Auth {
             anthropic_key: Some("k".to_owned()),
@@ -3707,6 +3778,7 @@ mod tests {
             tools: Value::Null,
             raw: Value::Null,
             cache_prefix: false,
+            reasoning_effort: None,
         };
         let auth = Auth {
             anthropic_key: Some("k".to_owned()),
@@ -3859,6 +3931,7 @@ mod tests {
             tools: Value::Null,
             raw: serde_json::json!({"messages": [{"role":"user","content":"hi"}], "max_tokens": 16}),
             cache_prefix: false,
+            reasoning_effort: None,
         };
 
         // Auth with an openai_key set (e.g., from OPENAI_API_KEY env) but no anthropic creds.
@@ -3925,6 +3998,7 @@ mod tests {
             tools: Value::Null,
             raw: serde_json::json!({"messages":[{"role":"user","content":"hi"}],"max_tokens":16}),
             cache_prefix: false,
+            reasoning_effort: None,
         };
         // Client sends Bearer only — no x-api-key.  Bearer must win over the server env key.
         let auth = Auth {
@@ -4055,6 +4129,7 @@ mod tests {
             tools: Value::Null,
             raw: serde_json::json!({"messages":[{"role":"user","content":"hi"}],"max_tokens":16}),
             cache_prefix: false,
+            reasoning_effort: None,
         };
         // Both x-api-key and Bearer present: x-api-key must win.
         let auth = Auth {
@@ -4120,5 +4195,63 @@ mod tests {
             beta.contains(", "),
             "values must be comma-separated: {beta}"
         );
+    }
+
+    /// Translated (Responses/Gemini) requests go through `parse_openai_request`; the caller's effort
+    /// must survive to the rung in that rung's own dialect.
+    fn rung_bodies(chat: &Value) -> (Value, Value) {
+        let req = crate::proxy::parse_openai_request(chat.to_string().as_bytes(), true)
+            .expect("translated body parses");
+        (anthropic_wire_body(&req), openai_wire_body(&req))
+    }
+
+    #[test]
+    fn responses_effort_reaches_anthropic_and_openai_rungs() {
+        let chat = crate::responses::request_to_chat(&serde_json::json!({
+            "model": "gpt-5.5",
+            "input": "hi",
+            "max_output_tokens": 32000,
+            "reasoning": { "effort": "high" }
+        }));
+        let (anthropic, openai) = rung_bodies(&chat);
+        assert_eq!(anthropic["thinking"]["budget_tokens"], 16384, "{anthropic}");
+        assert!(anthropic.get("reasoning_effort").is_none(), "{anthropic}");
+        assert_eq!(openai["reasoning_effort"], "high", "{openai}");
+    }
+
+    #[test]
+    fn gemini_thinking_config_maps_to_effort_and_reaches_rungs() {
+        let cases = [
+            (serde_json::json!({ "thinkingLevel": "HIGH" }), Some("high")),
+            (
+                serde_json::json!({ "thinkingLevel": "minimal" }),
+                Some("low"),
+            ),
+            (serde_json::json!({ "thinkingBudget": 1024 }), Some("low")),
+            (
+                serde_json::json!({ "thinkingBudget": 4096 }),
+                Some("medium"),
+            ),
+            (serde_json::json!({ "thinkingBudget": 24576 }), Some("high")),
+            (serde_json::json!({ "thinkingBudget": 0 }), None),
+            (serde_json::json!({ "thinkingBudget": -1 }), None),
+            (serde_json::json!({ "thinkingLevel": "bogus" }), None),
+        ];
+        for (cfg, want) in cases {
+            let chat = crate::gemini::request_to_chat(
+                &serde_json::json!({
+                    "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+                    "generationConfig": { "maxOutputTokens": 32000, "thinkingConfig": cfg }
+                }),
+                "gemini-2.5-pro",
+            );
+            let (anthropic, openai) = rung_bodies(&chat);
+            assert_eq!(
+                openai.get("reasoning_effort").and_then(Value::as_str),
+                want,
+                "{cfg}"
+            );
+            assert_eq!(anthropic.get("thinking").is_some(), want.is_some(), "{cfg}");
+        }
     }
 }
