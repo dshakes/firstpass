@@ -2038,6 +2038,7 @@ mod tests {
                 fingerprint: fp(),
             }),
             upstream_provider: String::new(),
+            key_id: None,
         }
     }
 

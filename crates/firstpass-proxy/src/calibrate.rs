@@ -447,6 +447,7 @@ mod tests {
             risk: None,
             experiment: None,
             upstream_provider: String::new(),
+            key_id: None,
         };
         trace.recompute_savings();
         trace

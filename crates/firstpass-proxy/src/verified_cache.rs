@@ -859,6 +859,7 @@ mod tests {
             route_ix: None,
             experiment: None,
             upstream_provider: String::new(),
+            key_id: None,
         }
     }
 
