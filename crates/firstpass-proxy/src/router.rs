@@ -521,6 +521,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                     };
                 last_elastic = elastic_decision;
                 attempts.push(Attempt {
+                    reported_model: resp.reported_model(),
                     rung: idx,
                     model: model_str.clone(),
                     provider: provider.id().to_owned(),
@@ -734,6 +735,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                 let blocked = is_blocked(ctx, &gate_results);
                 let serve = !blocked && should_serve(ctx.serve_threshold, &gate_results, verdict);
                 attempts.push(Attempt {
+                    reported_model: resp.reported_model(),
                     rung: idx as u32,
                     model: model_str.clone(),
                     provider: provider.id().to_owned(),
@@ -863,6 +865,7 @@ fn elapsed_ms(start: Instant) -> u64 {
 /// An attempt that produced no gradable output (provider error / missing provider).
 fn abstain_attempt(rung: u32, model: &str, provider: &str, reason: &str, ms: u64) -> Attempt {
     Attempt {
+        reported_model: None,
         rung,
         model: model.to_owned(),
         provider: provider.to_owned(),
@@ -1116,6 +1119,44 @@ mod tests {
             trace.final_.savings_usd > 0.0,
             "top-rung baseline should exceed haiku cost"
         );
+    }
+
+    /// The provider-reported model lands on the attempt, through `route_enforce` (the entry the
+    /// proxy uses), on both the serial and the speculative engine; a body without one stays `None`.
+    #[tokio::test]
+    async fn reported_model_is_recorded_on_attempts_serial_and_speculative() {
+        let ladder = vec![HAIKU.to_owned(), SONNET.to_owned()];
+        let gates: Vec<Box<dyn Gate>> = vec![Box::new(NonEmptyGate)];
+        let req = base_request();
+        let (auth, prices) = (Auth::default(), PriceTable::defaults());
+        let health = GateHealthRegistry::new();
+        for speculation in [0, 1] {
+            let mut served = resp(HAIKU, "ok");
+            served.raw = serde_json::json!({"model": "claude-sonnet-5-20260101"});
+            let providers = registry(vec![
+                ("anthropic", HAIKU, Ok(served)),
+                ("anthropic", SONNET, Ok(resp(SONNET, "ok"))),
+            ]);
+            let mut c = ctx(
+                &ladder, &gates, &req, &providers, &auth, &prices, None, &health,
+            );
+            c.speculation = speculation;
+            let (_, trace) = route_enforce(c).await;
+            let a = &trace.attempts[0];
+            assert_eq!(a.model, HAIKU, "speculation={speculation}");
+            assert_eq!(
+                a.reported_model.as_deref(),
+                Some("claude-sonnet-5-20260101"),
+                "speculation={speculation}"
+            );
+            assert!(a.model_mismatch(), "speculation={speculation}");
+        }
+        let providers = registry(vec![("anthropic", HAIKU, Ok(resp(HAIKU, "ok")))]);
+        let (_, trace) = route_enforce(ctx(
+            &ladder, &gates, &req, &providers, &auth, &prices, None, &health,
+        ))
+        .await;
+        assert_eq!(trace.attempts[0].reported_model, None);
     }
 
     #[tokio::test]

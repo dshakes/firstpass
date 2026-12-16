@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>API &amp; MCP — Firstpass docs</title>
-<meta name="description" content="HTTP endpoints — both inbound dialects, deferred feedback, capabilities, health, and Prometheus metrics — plus the MCP stdio server tools for agent-native inspection.">
+<meta name="description" content="HTTP endpoints — the four inbound endpoints, deferred feedback, capabilities, health, and Prometheus metrics — plus the MCP stdio server tools for agent-native inspection.">
 <meta name="theme-color" content="#ffffff">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7.5' fill='%2319E3B1'/><path d='M6.5 25.2H14.4V17.2H22.2V9.2H26.4' fill='none' stroke='%23041410' stroke-width='2.5' stroke-opacity='.38' stroke-linecap='round' stroke-linejoin='round'/><path d='M6.5 25.2H14.4' stroke='%23041410' stroke-width='4.6' stroke-linecap='round'/></svg>">
@@ -58,26 +58,30 @@
 <button class="btn sidebar-toggle" aria-label="Open docs menu" aria-expanded="false" type="button" style="margin-bottom:18px">☰ Menu</button>
 <p class="crumb"><a href="index.html">Docs</a> / API &amp; MCP</p>
 <h1>API &amp; MCP</h1>
-<p class="page-sub">Firstpass exposes a small HTTP surface — both inbound dialects, deferred feedback, capabilities, health, and Prometheus metrics — plus an MCP stdio server so agents can inspect the router as native tools.</p>
+<p class="page-sub">Firstpass exposes a small HTTP surface — the four inbound endpoints, deferred feedback, capabilities, health, and Prometheus metrics — plus an MCP stdio server so agents can inspect the router as native tools.</p>
 
 <div class="tldr">The core HTTP endpoints: <b>two inbound dialects</b> (<code>POST /v1/messages</code> and <code>POST /v1/chat/completions</code>) that are <b>drop-in replacements</b> for direct provider calls, plus feedback, capabilities, health, and Prometheus metrics. Separately, <code>firstpass mcp</code> is a <b>stdio MCP server for self-audit</b> — it reads the router's own trace store so agents can inspect routing decisions, verify receipts, and rehearse policy changes. It is <b>not</b> an MCP proxy on the routed data plane.</div>
 
 <div class="note"><span class="nt">How to read this page</span> The first four sections cover the HTTP surface you point your client at. The <a href="#mcp">MCP server</a> section covers the audit-and-inspection tool — a distinct surface that is easy to confuse with the inbound proxy. Each section has a TL;DR up top and a one-line recap at the bottom.</div>
 
 <div class="chips" style="margin-top:26px">
-  <div class="chip good"><div class="cn">2</div><div class="cl">inbound dialects — Anthropic + OpenAI, drop-in</div></div>
+  <div class="chip good"><div class="cn">4</div><div class="cl">inbound endpoints — Anthropic, OpenAI Chat + Responses, Gemini</div></div>
   <div class="chip"><div class="cn">POST</div><div class="cl">/v1/feedback closes the calibration loop</div></div>
   <div class="chip"><div class="cn">stdio</div><div class="cl">firstpass mcp — self-audit, not a data-plane proxy</div></div>
   <div class="chip good"><div class="cn">9</div><div class="cl">MCP tools for inspection, rehearsal, and audit</div></div>
 </div>
 
 <h2 id="endpoints">HTTP endpoints<a class="anchor" href="#endpoints" aria-label="Link to this section">#</a></h2>
-<div class="tldr">The endpoints at a glance. The two inbound endpoints are <b>protocol-preserving drop-ins</b> — change the base URL, keep the rest of your request body exactly as it is. Feedback, capabilities, health, and metrics are separate paths.</div>
+<div class="tldr">The endpoints at a glance. The inbound endpoints (Anthropic Messages, OpenAI Chat Completions and Responses, Gemini <code>generateContent</code>) are <b>protocol-preserving drop-ins</b> — change the base URL, keep the rest of your request body exactly as it is. Feedback, capabilities, health, and metrics are separate paths.</div>
 <div class="tblwrap"><table>
   <thead><tr><th>Method &amp; path</th><th>Purpose</th></tr></thead>
   <tbody>
     <tr><td><code>POST /v1/messages</code></td><td>Anthropic-dialect inbound. Runs the cascade, returns a normal response.</td></tr>
     <tr><td><code>POST /v1/chat/completions</code></td><td>OpenAI-dialect inbound. Same cascade, OpenAI wire format.</td></tr>
+    <tr><td><code>POST /v1/responses</code></td><td>OpenAI Responses inbound (Codex). Served by translating to and from the Chat path, so the same gate, ladder, budget and receipt apply. When every rung of the route is a provider that serves <code>/v1/responses</code> itself and the request sets <code>store: false</code> (with no <code>previous_response_id</code>, <code>conversation</code> or <code>background: true</code>), the request is instead forwarded to each rung as a Responses request with only <code>model</code> changed (a rung's <code>@effort</code> is applied), so hosted tools such as <code>web_search</code> are gated too. If a rung answers 400, 404 or 422 to that shape the ladder moves to the next rung; if every rung does, the request is relayed ungated and gets one passthrough receipt. A streaming request on an enforce route is buffered to the gate, then re-emitted as Responses SSE. Content that cannot be translated faithfully, or no matching enforce route, is relayed ungated to the upstream Responses path.</td></tr>
+    <tr><td><code>POST /v1/messages/count_tokens</code></td><td>Anthropic token counting. Forwarded unchanged in both modes: no routing decision, no gate, no receipt.</td></tr>
+    <tr><td><code>POST /v1beta/models/{model_action}</code></td><td>Gemini inbound (<code>:generateContent</code>, <code>:streamGenerateContent</code>, <code>:countTokens</code>), for Gemini CLI. Enforce translates, gates and re-streams what translates exactly; anything else is relayed ungated, and <code>:countTokens</code> always is. A lone positive integer <code>thinkingBudget</code> is carried as effort; other <code>thinkingConfig</code> shapes are relayed ungated.</td></tr>
+    <tr><td><code>GET /v1/models</code></td><td>OpenAI-shaped model discovery: the distinct ladder rungs across configured routes, each with its per-1M-token price. Behind auth.</td></tr>
     <tr><td><code>POST /v1/feedback</code></td><td>Report a deferred outcome for a past request — drives adaptive calibration.</td></tr>
     <tr><td><code>GET /v1/capabilities</code></td><td>What this instance supports — providers, gates, modes.</td></tr>
     <tr><td><code>GET /v1/receipts?limit=N</code></td><td>The tenant's newest receipts (1 to 200) plus all-time <code>summary</code> totals, including <code>truncated</code>: attempts whose answer stopped at the output-token limit (unknown, so not counted, for observe-mode streamed responses, which are relayed unbuffered). Feeds the panel; behind auth.</td></tr>
@@ -87,12 +91,12 @@
     <tr><td><code>GET /metrics</code></td><td>Prometheus exposition.</td></tr>
   </tbody>
 </table></div>
-<div class="recap">The surface: <b>two inbound proxies</b>, one feedback intake, one capability query, and the standard health + metrics pair.</div>
+<div class="recap">The surface: <b>four inbound proxies</b>, one feedback intake, one capability query, and the standard health + metrics pair.</div>
 
 <h2 id="messages">Chat &amp; messages<a class="anchor" href="#messages" aria-label="Link to this section">#</a></h2>
-<div class="tldr">Both inbound endpoints are <b>drop-in replacements</b> for direct provider calls. Send the exact same request body you were already sending; Firstpass rewrites only the <code>model</code> field to whichever rung is selected and forwards everything else verbatim — tools, <code>cache_control</code>, streaming, all of it.</div>
-<p class="subh">Drop-in for both dialects</p>
-<p>Both inbound endpoints are drop-in: keep your existing request body, point it at Firstpass, and it routes, gates, and serves. Override the mode per request with a header (<a href="routing.html#precedence">precedence</a>).</p>
+<div class="tldr">The inbound endpoints are <b>drop-in replacements</b> for direct provider calls. Send the exact same request body you were already sending; Firstpass rewrites only the <code>model</code> field to whichever rung is selected and forwards everything else verbatim — tools, <code>cache_control</code>, streaming, all of it.</div>
+<p class="subh">Drop-in for each dialect</p>
+<p>The inbound endpoints are drop-in: keep your existing request body, point it at Firstpass, and it routes, gates, and serves. Override the mode per request with a header (<a href="routing.html#precedence">precedence</a>).</p>
 <div class="codeblock"><div class="cb-head"><span>bash</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>curl http://localhost:8080/v1/messages \
   -H &quot;content-type: application/json&quot; \
   -H &quot;x-firstpass-mode: quality&quot; \
@@ -102,7 +106,7 @@
   }&#x27;</code></pre></div>
 <div class="note"><span class="nt">Key idea</span> The forwarding is <strong>verbatim except for <code>model</code></strong>. Firstpass reads <code>model</code>, <code>tools</code> count, and image blocks to decide the rung; it then rewrites <code>model</code> to the selected rung's model string and forwards the entire request body unchanged. Tool schemas, <code>cache_control</code> blocks, and all other fields pass through byte-for-byte. If you set <code>cache_control</code>, provider-side prompt caching still works — Firstpass doesn't interfere with it.</div>
 <div class="note info"><span class="nt">Under the hood</span> SSE streaming is <strong>buffered to the gate</strong> before the response is served, then <strong>re-emitted as SSE</strong>. From the client's perspective the response format is identical to what the provider would send — you see the same streaming chunks. The buffering is what lets the gate run on the complete output before it is committed as the served answer.</div>
-<div class="recap">Both inbound endpoints are <b>drop-in</b>: change only the base URL; the request body is forwarded verbatim with only the <code>model</code> field rewritten to the selected rung.</div>
+<div class="recap">The inbound endpoints are <b>drop-in</b>: change only the base URL; the request body is forwarded verbatim with only the <code>model</code> field rewritten to the selected rung.</div>
 
 <h2 id="feedback">Feedback<a class="anchor" href="#feedback" aria-label="Link to this section">#</a></h2>
 <div class="tldr">When a request's true outcome becomes known after the fact — CI green, reviewer approved, user rejected — <b>report it via <code>POST /v1/feedback</code></b>. This is what drives adaptive calibration: without outcome signals the serve threshold is static; with them it self-tunes to your real workload.</div>
@@ -129,15 +133,24 @@ curl http://localhost:8080/healthz           # 200 when ready</code></pre></div>
   <div class="row"><div class="k">firstpass_serve_threshold</div><div class="v">Current serve threshold; moves with adaptive conformal.</div></div>
   <div class="row"><div class="k">firstpass_realized_served_failure</div><div class="v">Measured served-failure rate from reported outcomes — alert on this.</div></div>
 </div>
+<p>One counter covers per-key budgets (<a href="configuration.html#byok">details</a>):</p>
+<div class="defs">
+  <div class="row"><div class="k">firstpass_byok_over_budget_total</div><div class="v">Passthrough requests refused with HTTP 402 because the caller's key was over its daily budget, or because too many distinct keys were already metered that day.</div></div>
+</div>
 <div class="note warn"><span class="nt">Common mistake</span> Watching only <code>firstpass_serve_threshold</code> and assuming it means the guarantee is holding. The threshold is the <em>target</em>; <code>firstpass_realized_served_failure</code> is the <em>measured outcome</em>. They diverge when the gate is mis-calibrated or feedback volume is low. Alert on the realized rate, not the threshold.</div>
 <div class="recap"><code>GET /metrics</code> is Prometheus; alert on <b>firstpass_realized_served_failure</b> — that is the actual served-failure rate from outcomes you reported, not just the target threshold.</div>
 
 <h2 id="headers">Request headers<a class="anchor" href="#headers" aria-label="Link to this section">#</a></h2>
-<div class="tldr">One header controls routing on a per-request basis: <code>x-firstpass-mode</code> overrides the mode for this request only and takes <b>highest precedence</b> over policy and config defaults.</div>
+<div class="tldr"><code>x-firstpass-mode</code> overrides the mode for this request only and takes <b>highest precedence</b> over policy and config defaults. The other <code>x-firstpass-*</code> headers identify the session, agent and tenant, or declare latency tolerance for <code>@batch</code> rungs.</div>
 <div class="tblwrap"><table>
   <thead><tr><th>Header</th><th>Effect</th></tr></thead>
   <tbody>
     <tr><td><code>x-firstpass-mode</code></td><td>Override the routing mode for this request (highest precedence).</td></tr>
+    <tr><td><code>x-firstpass-session</code></td><td>Group requests into one session for the audit trail and session promotion. Taken verbatim, trimmed and capped at 256 bytes; a blank value is ignored. Without it, agent session headers and body fields are used, else each request is its own session (<a href="agents.html#sessions">sessions</a>).</td></tr>
+    <tr><td><code>x-firstpass-agent</code></td><td>The calling agent, matched by <code>match = { agent = "..." }</code> on a <code>[[route]]</code>. When absent or blank it is inferred from the User-Agent of Claude Code (<code>claude-cli/</code>), Codex (<code>codex_cli_rs/</code>) and Gemini CLI (<code>GeminiCLI</code>); other clients, such as aider, still need the header.</td></tr>
+    <tr><td><code>x-firstpass-subagent</code></td><td>The calling subagent, matched by <code>match = { subagent = ... }</code> on a <code>[[route]]</code>.</td></tr>
+    <tr><td><code>x-firstpass-key</code></td><td>Tenant API key, used only when <code>FIRSTPASS_REQUIRE_AUTH</code> is on (<code>&lt;tenant_id&gt;.&lt;secret&gt;</code>, checked against an Argon2id hash; a missing or invalid key is <code>401</code>). It wins over <code>Authorization: Bearer</code>, which then reaches the provider unchanged. If the Bearer token was the tenant key it is removed before forwarding. The header itself is never forwarded: observe passthrough sends only an allow-list of provider headers, and enforce reads only the provider credentials. The tenant-auth module is marked experimental and has not had its external security review.</td></tr>
+    <tr><td><code>x-firstpass-latency</code></td><td>How long the caller will wait, as <code>&lt;int&gt;s|m|h|d</code> (e.g. <code>24h</code>); values over 24h are clamped. Without it, <code>@batch</code> rungs are skipped. An absent, zero or unparsable value counts as absent. Only the Anthropic provider has a batch path (<a href="configuration.html#rungs">rung syntax</a>).</td></tr>
   </tbody>
 </table></div>
 <div class="note"><span class="nt">Key idea</span> The mode header is useful for <strong>testing and pinning</strong>: set <code>x-firstpass-mode: observe</code> on a request to run it as a byte-passthrough without touching routing logic, or <code>quality</code> to force the strong rung for a specific call. See <a href="routing.html#precedence">routing precedence</a> for the full override order. Mode headers are not forwarded to the upstream provider — they are consumed by Firstpass and stripped before the call goes out.</div>
