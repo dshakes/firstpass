@@ -3,6 +3,12 @@
 ## [Unreleased]
 
 ### Added
+- Native Responses enforce path: on a route whose rungs all serve `/v1/responses`, a
+  `store: false` request is forwarded to each rung as Responses with only `model` changed, so
+  default Codex turns (hosted `web_search`) are gated instead of taking passthrough. A rung that
+  rejects the request shape (400/404/422) is skipped; if every rung does, the request is relayed
+  ungated with a single passthrough receipt. `previous_response_id`, `conversation`,
+  `background: true` and any other `store` still take passthrough (#281).
 - Agent routes match Claude Code, Codex and Gemini CLI with no client header: the agent is
   inferred from the User-Agent when `x-firstpass-agent` is absent or blank (#271).
 - Gemini tool turns are gated. `thoughtSignature` on function calls is carried through enforce
@@ -17,12 +23,33 @@
 - `firstpass-bench --paired-replay`: $0 replay of ADR 0014 certified selection over recorded
   agent sessions. Verdict on all three recorded datasets: STOP (#274,
   `docs/benchmarks/agent-paired-replay.txt`).
+- Ladder rungs can pin an effort level and a service tier: `provider/model[@low|@medium|@high][@batch]`.
+  A rung prices as its base model, `@batch` at 0.5x. An `@batch` rung is skipped unless the request
+  sends `x-firstpass-latency` (`<int>s|m|h|d`, clamped to 24h); only the Anthropic provider has a
+  batch path, so on any other provider the rung abstains with nothing billed (#286).
+- BYOK metering on observe passthrough (Anthropic, OpenAI-compatible, Gemini): spend is attributed
+  per caller key (SHA-256; the key is never stored) and each response emits a receipt hash-chained
+  per key per UTC day. `[budget] per_day_usd` caps each key; a key over its cap gets HTTP 402
+  (`budget_exceeded`) and increments `firstpass_byok_over_budget_total`. When a cap is set, a new key
+  beyond 10,000 distinct keys in a UTC day is refused (fail closed). State is in memory and resets on
+  restart (#285).
+- `tool-args-valid` checks Codex `apply_patch` against the full patch grammar, ported from Codex's own
+  parser including its lenient `<<EOF` heredoc form. A patch with zero hunks fails (#278).
+- Inbound Gemini `generationConfig.thinkingConfig` with a lone positive integer `thinkingBudget` is
+  carried as reasoning effort and gated; `thinkingLevel`, both keys together, `0`, `-1`, a
+  non-integer budget or any other key take observe passthrough (#279).
+- `[[price]]` accepts `cache_read_multiplier` (default 0.1; `google/gemini-2.5-pro` is 0.25) (#279).
 
 ### Fixed
 - OpenAI→Anthropic translation kept only the last `system` message and dropped `developer`
   ones, so gated Codex turns lost their base prompt; `max_tokens` default 1024 → 4096 and
   `max_completion_tokens` honoured (#275).
 - Gemini rung receipts split cached prompt tokens out as cache reads (#272).
+- A subprocess gate whose stderr was cut inside a multibyte character no longer panics (#287).
+
+### Security
+- Dependency updates for RustSec advisories: `serde_json` 1.0.157, `url` 2.5.9, `quinn-udp` 0.5.16,
+  and `rusqlite` 0.44 (`libsqlite3-sys` 0.41) (#287).
 
 ## [0.10.0] - 2026-11-03
 

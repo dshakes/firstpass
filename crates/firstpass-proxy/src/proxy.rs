@@ -574,6 +574,21 @@ fn record_trace_metrics(trace: &Trace) {
             "rung" => a.rung.to_string()
         )
         .increment(1);
+        // Provider self-report disagrees with the requested model (alias drift, gateway override).
+        // Observability only: it never fails or escalates the request.
+        if a.model_mismatch() {
+            tracing::warn!(
+                requested = %a.model,
+                reported = a.reported_model.as_deref().unwrap_or_default(),
+                provider = %a.provider,
+                "provider reported a different model than requested"
+            );
+            metrics::counter!(
+                "firstpass_reported_model_mismatch_total",
+                "provider" => a.provider.clone()
+            )
+            .increment(1);
+        }
         metrics::gauge!(
             "firstpass_attempt_cost_usd_total",
             "provider" => a.provider.clone(),
@@ -798,6 +813,10 @@ async fn receipts(
                 "served_model": f.served_rung
                     .and_then(|r| t.attempts.iter().find(|a| a.rung == r))
                     .map(|a| a.model.clone()),
+                // Provider self-report for that same attempt; null when none was recorded.
+                "reported_model": f.served_rung
+                    .and_then(|r| t.attempts.iter().find(|a| a.rung == r))
+                    .and_then(|a| a.reported_model.clone()),
                 "attempts": t.attempts.iter().map(|a| serde_json::json!({
                     "rung": a.rung,
                     "model": a.model,
@@ -4783,6 +4802,7 @@ fn build_trace(
         .unwrap_or(0.0);
 
     let attempt = Attempt {
+        reported_model: None,
         rung: 0,
         model,
         provider: provider.to_owned(),
@@ -4932,6 +4952,7 @@ fn build_stream_trace_from_usage(
     };
 
     let attempt = Attempt {
+        reported_model: None,
         rung: 0,
         model,
         provider: provider.to_owned(),
@@ -8746,6 +8767,7 @@ mod tests {
             "anthropic.messages",
         );
         trace.attempts.push(Attempt {
+            reported_model: None,
             rung: 0,
             model: "anthropic/claude-haiku-4-5".into(),
             provider: "anthropic".into(),

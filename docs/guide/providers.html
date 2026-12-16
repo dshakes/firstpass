@@ -117,6 +117,7 @@
   <figcaption>A rung is <code>provider/model</code>. The proxy resolves each rung to its provider and calls it with your own key — Anthropic and OpenAI built in, any OpenAI-compatible host, Gemini, Bedrock (SigV4), Vertex (OAuth), and local runtimes. Adding one is naming a rung; no classifier to retrain.</figcaption>
 </div>
 <div class="note"><span class="nt">Key idea</span> The <code>provider</code> prefix is a routing namespace resolved at call time — not at startup, not by a model classifier. Firstpass looks up the provider's <code>base_url</code>, <code>dialect</code>, and <code>auth</code> in config and calls the endpoint directly. That's what makes zero-retrain onboarding possible: a new model is a new string in a ladder, not a training run.</div>
+<p>A rung can also carry an effort level and a service tier, <code>provider/model[@low|@medium|@high][@batch]</code>. Effort is pinned per rung on the Anthropic, OpenAI-style and Gemini wires. <code>@batch</code> uses the provider's Batch API and exists only for the Anthropic provider; on any other provider an <code>@batch</code> rung abstains with nothing billed. See <a href="configuration.html#rungs">effort and tier suffixes</a>.</p>
 <div class="recap">A rung is <code>provider/model</code>; adding a provider is naming a config block, <b>not retraining anything</b>.</div>
 
 <h2 id="builtin">Built-in providers<a class="anchor" href="#builtin" aria-label="Link to this section">#</a></h2>

@@ -364,6 +364,15 @@ pub struct Attempt {
     /// written before this field existed still re-derives the same hash.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// The model id the provider's response body *said* it served (Anthropic/OpenAI `model`,
+    /// Gemini `modelVersion`), as opposed to [`Attempt::model`], the id Firstpass asked for.
+    ///
+    /// **Provider self-report, not verification.** It pins the snapshot an alias resolved to and
+    /// exposes substitution the provider (or a gateway/base-URL override) declares; a provider
+    /// that misreports its model is not detected. Skipped when absent, so a receipt written before
+    /// this field existed still deserializes and re-derives the same hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_model: Option<String>,
 }
 
 /// `skip_serializing_if` helper: keeps zero-valued cache fields out of the canonical JSON, so a
@@ -400,6 +409,42 @@ impl Trace {
 }
 
 impl Attempt {
+    /// Whether the provider-reported model disagrees with the requested one.
+    ///
+    /// Compares the requested model (`self.model` without its `provider/` prefix, rung suffix and
+    /// a trailing `-latest`) with `reported_model` (without a leading `models/`). Not a mismatch:
+    /// an absent report, equal ids, or the requested id plus a separator (`-` or `@`) and a
+    /// version/date suffix made only of ASCII digits, `-` and `.` with at least one digit
+    /// (`-20251001`, `-2026-01-01`, `@20250101`, `-001`). A model variant such as `gpt-5-mini` or
+    /// `gemini-3.5-flash-lite` is a mismatch.
+    ///
+    /// The rule errs toward flagging: a provider that names snapshots some other way will show up
+    /// as a mismatch, which is a metric and a log line, never a routing change. Provider
+    /// self-report only: a provider that misreports its model is not caught.
+    #[must_use]
+    pub fn model_mismatch(&self) -> bool {
+        let Some(reported) = self.reported_model.as_deref() else {
+            return false;
+        };
+        let (base, _, _) = crate::cost::split_rung(&self.model);
+        let requested = base.split_once('/').map_or(base, |(_, m)| m);
+        let reported = reported.strip_prefix("models/").unwrap_or(reported);
+        if reported == requested {
+            return false;
+        }
+        let requested = requested.strip_suffix("-latest").unwrap_or(requested);
+        let Some(rest) = reported.strip_prefix(requested) else {
+            return true;
+        };
+        let Some(suffix) = rest.strip_prefix(['-', '@']) else {
+            return !rest.is_empty();
+        };
+        !(suffix.bytes().any(|b| b.is_ascii_digit())
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'-' || b == b'.'))
+    }
+
     /// Total prompt tokens this call actually consumed, cached or not.
     ///
     /// `in_tokens` alone is **not** the prompt size when the caller uses prompt caching: providers
@@ -554,6 +599,7 @@ mod tests {
             },
             attempts: vec![
                 Attempt {
+                    reported_model: None,
                     rung: 0,
                     model: "anthropic/claude-haiku-4-5".into(),
                     provider: "anthropic".into(),
@@ -568,6 +614,7 @@ mod tests {
                     truncated: false,
                 },
                 Attempt {
+                    reported_model: None,
                     rung: 1,
                     model: "anthropic/claude-sonnet-5".into(),
                     provider: "anthropic".into(),
@@ -694,6 +741,90 @@ mod tests {
         assert!(jc.contains("\"truncated\":true"), "{jc}");
         let rt: Trace = serde_json::from_str(&jc).unwrap();
         assert_eq!(rt.hash().unwrap(), cut.hash().unwrap());
+    }
+
+    /// Provider-reported model vs the requested rung, table-driven.
+    #[test]
+    fn model_mismatch_table() {
+        let cases: [(&str, Option<&str>, bool); 22] = [
+            ("anthropic/claude-haiku-4-5", None, false),
+            (
+                "anthropic/claude-haiku-4-5",
+                Some("claude-haiku-4-5"),
+                false,
+            ),
+            (
+                "anthropic/claude-haiku-4-5",
+                Some("claude-haiku-4-5-20251001"),
+                false,
+            ),
+            ("openai/gpt-x", Some("gpt-x-2026-01-01"), false),
+            ("anthropic/claude-x", Some("claude-x@20250514"), false),
+            (
+                "google/gemini-2.5-pro",
+                Some("models/gemini-2.5-pro"),
+                false,
+            ),
+            ("openai/gpt-5@high", Some("gpt-5"), false),
+            ("openai/gpt-5@batch", Some("gpt-5-2026-01-01"), false),
+            ("anthropic/claude-haiku-4-5", Some("claude-sonnet-5"), true),
+            ("openai/gpt-5", Some("gpt-50"), true),
+            ("openai/gpt-5", Some("gpt-"), true),
+            ("openai/gpt-5", Some("gpt-5-mini"), true),
+            ("openai/gpt-5", Some("gpt-5-preview"), true),
+            ("openai/gpt-5", Some("gpt-5-"), true),
+            ("openai/gpt-5", Some("gpt-5-2026-01-01"), false),
+            ("openai/gpt-5", Some("gpt-5-001"), false),
+            ("openai/gpt-5", Some("gpt-5-v2"), true),
+            ("anthropic/claude-x", Some("claude-x@20250101"), false),
+            (
+                "google/gemini-3.5-flash",
+                Some("models/gemini-3.5-flash-lite"),
+                true,
+            ),
+            (
+                "anthropic/claude-3-5-sonnet-latest",
+                Some("claude-3-5-sonnet-20241022"),
+                false,
+            ),
+            (
+                "anthropic/claude-3-5-sonnet-latest",
+                Some("claude-3-5-sonnet-latest"),
+                false,
+            ),
+            (
+                "anthropic/claude-3-5-sonnet-latest",
+                Some("claude-3-5-haiku-20241022"),
+                true,
+            ),
+        ];
+        for (model, reported, want) in cases {
+            let mut a = sample_trace(GENESIS_HASH, 1).attempts.remove(0);
+            a.model = model.into();
+            a.reported_model = reported.map(str::to_owned);
+            assert_eq!(a.model_mismatch(), want, "{model} vs {reported:?}");
+        }
+    }
+
+    /// `reported_model: None` is absent from the wire and hash-neutral; `Some` is inside the chain
+    /// and survives serialize -> deserialize -> verify_chain.
+    #[test]
+    fn reported_model_none_is_absent_and_some_round_trips_through_chain() {
+        let t = sample_trace(GENESIS_HASH, 1);
+        let j = serde_json::to_string(&t).unwrap();
+        assert!(!j.contains("reported_model"), "None must be omitted: {j}");
+        let back: Trace = serde_json::from_str(&j).unwrap();
+        assert_eq!(back.hash().unwrap(), t.hash().unwrap());
+
+        let mut with = t.clone();
+        with.attempts[0].reported_model = Some("claude-haiku-4-5-20251001".into());
+        assert_ne!(with.hash().unwrap(), t.hash().unwrap());
+        let jw = serde_json::to_string(&with).unwrap();
+        assert!(jw.contains("\"reported_model\":\"claude-haiku-4-5-20251001\""));
+        let rt: Trace = serde_json::from_str(&jw).unwrap();
+        assert_eq!(rt, with);
+        let next = sample_trace(&rt.hash().unwrap(), 2);
+        assert!(verify_chain(&[rt, next], GENESIS_HASH).is_ok());
     }
 
     // ── experiment backward-compat ───────────────────────────────────────────

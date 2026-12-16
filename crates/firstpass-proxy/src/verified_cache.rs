@@ -820,6 +820,7 @@ mod tests {
                 cache_key: None,
             },
             attempts: vec![Attempt {
+                reported_model: None,
                 rung: 0,
                 model: "anthropic/claude-haiku-4-5".to_owned(),
                 provider: "anthropic".to_owned(),

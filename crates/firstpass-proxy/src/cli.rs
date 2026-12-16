@@ -1135,6 +1135,7 @@ mod tests {
                 cache_key: None,
             },
             attempts: vec![Attempt {
+                reported_model: None,
                 rung: 0,
                 model: "anthropic/claude-haiku-4-5".to_owned(),
                 provider: "anthropic".to_owned(),
@@ -1249,6 +1250,7 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(i, (model_ms, gate_ms))| Attempt {
+                    reported_model: None,
                     rung: i as u32,
                     model: "anthropic/claude-haiku-4-5".to_owned(),
                     provider: "anthropic".to_owned(),
@@ -1379,6 +1381,7 @@ mod tests {
                 cache_key: None,
             },
             attempts: vec![Attempt {
+                reported_model: None,
                 rung: 1,
                 model: "anthropic/claude-sonnet-5".to_owned(),
                 provider: "anthropic".to_owned(),
@@ -1464,6 +1467,7 @@ mod tests {
             },
             attempts: vec![
                 Attempt {
+                    reported_model: None,
                     rung: 0,
                     model: "anthropic/claude-haiku-4-5".to_owned(),
                     provider: "anthropic".to_owned(),
@@ -1478,6 +1482,7 @@ mod tests {
                     truncated: false,
                 },
                 Attempt {
+                    reported_model: None,
                     rung: 1,
                     model: "anthropic/claude-sonnet-5".to_owned(),
                     provider: "anthropic".to_owned(),
