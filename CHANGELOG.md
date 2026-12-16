@@ -3,6 +3,12 @@
 ## [Unreleased]
 
 ### Added
+- Native Responses enforce path: on a route whose rungs all serve `/v1/responses`, a
+  `store: false` request is forwarded to each rung as Responses with only `model` changed, so
+  default Codex turns (hosted `web_search`) are gated instead of taking passthrough. A rung that
+  rejects the request shape (400/404/422) is skipped; if every rung does, the request is relayed
+  ungated with a single passthrough receipt. `previous_response_id`, `conversation`,
+  `background: true` and any other `store` still take passthrough (#281).
 - Agent routes match Claude Code, Codex and Gemini CLI with no client header: the agent is
   inferred from the User-Agent when `x-firstpass-agent` is absent or blank (#271).
 - Gemini tool turns are gated. `thoughtSignature` on function calls is carried through enforce
