@@ -166,6 +166,60 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
         }
     }
 
+    // MCP gateway (ADR 0018 D7). Silent unless the gateway switch is on or a `[[mcp_server]]` is
+    // configured, so a setup that never uses it sees the same report as before.
+    let gateway_on = env("FIRSTPASS_MCP_GATEWAY").as_deref() == Some("1");
+    let mcp_servers = config.routing.as_ref().map_or(&[][..], |c| &c.mcp_servers);
+    if gateway_on && mcp_servers.is_empty() {
+        checks.push(Check::new(
+            "mcp-gateway",
+            CheckStatus::Warn,
+            "FIRSTPASS_MCP_GATEWAY=1 but no [[mcp_server]] is configured — /mcp stays 404",
+        ));
+    }
+    if gateway_on && !config.require_auth && !bind_is_loopback(&config.bind) {
+        checks.push(Check::new(
+            "mcp-gateway",
+            CheckStatus::Fail,
+            format!(
+                "gateway on, FIRSTPASS_REQUIRE_AUTH off and bind {} is not loopback — it would be an open relay for your MCP tokens; turn auth on or bind to loopback",
+                config.bind
+            ),
+        ));
+    }
+    for s in mcp_servers {
+        let name = format!("mcp:{}", s.id);
+        if let Some(var) = s.auth_env.as_deref() {
+            if env(var).is_some_and(|v| !v.is_empty()) {
+                checks.push(Check::new(
+                    format!("{name}:auth"),
+                    CheckStatus::Ok,
+                    format!("{var} is set"),
+                ));
+            } else {
+                checks.push(Check::new(
+                    format!("{name}:auth"),
+                    CheckStatus::Fail,
+                    format!("{var} is not set or empty — upstream calls would go out unauthenticated or fail"),
+                ));
+            }
+        }
+        if config.require_auth && s.tenants.iter().any(|t| t == "*") {
+            checks.push(Check::new(
+                format!("{name}:tenants"),
+                CheckStatus::Warn,
+                "tenants = [\"*\"] — every tenant shares this server's one upstream identity",
+            ));
+        }
+        if s.on_unsupported_schema == firstpass_core::config::McpOnUnsupportedSchema::Allow {
+            checks.push(Check::new(
+                format!("{name}:schema"),
+                CheckStatus::Ok,
+                "on_unsupported_schema = \"allow\" — argument validation can be partial (receipts record schema_check)",
+            ));
+        }
+    }
+
     // The trace store must be writable, or we'd trade the audit trail (or availability) for it.
     if can_write_db(&config.db_path) {
         checks.push(Check::new(
@@ -182,6 +236,16 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
     }
 
     DoctorReport { checks }
+}
+
+/// Whether a `host:port` bind address is loopback-only. An unparseable host other than
+/// `localhost` counts as NOT loopback (fail closed).
+fn bind_is_loopback(bind: &str) -> bool {
+    if let Ok(addr) = bind.parse::<std::net::SocketAddr>() {
+        return addr.ip().is_loopback();
+    }
+    bind.rsplit_once(':')
+        .is_some_and(|(h, _)| h.eq_ignore_ascii_case("localhost"))
 }
 
 /// Whether `program` is runnable: an explicit path (contains a separator) that exists, or a bare
@@ -609,6 +673,73 @@ pub fn verify_receipts(traces: &[Trace]) -> VerifyReport {
             broken_at: None,
             detail: Some(e.to_string()),
         },
+    }
+}
+
+/// Outcome of verifying the MCP tool-receipt chain (ADR 0018 D6), reported separately from the
+/// trace chain. Serialised as `tool_receipts` in `verify --json`.
+#[derive(Debug, serde::Serialize)]
+pub struct ToolReceiptsReport {
+    /// Tool receipts checked.
+    pub count: usize,
+    /// `true` iff every stored hash re-derives and the chain links from genesis.
+    pub valid: bool,
+    /// On failure, the 0-based index of the first bad row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub broken_at: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Verify the tool-receipt chain from `(receipt, stored hash column)` rows in `seq` order.
+///
+/// Two checks, earliest failure wins: each row's body must re-hash to its stored `hash` (pins an
+/// edit to the edited row, including the last one, which no later `prev_hash` covers), and the
+/// `prev_hash` links must run unbroken from genesis (catches a rewritten hash column, reordering
+/// and deleted rows).
+#[must_use]
+pub fn verify_tool_receipts(
+    rows: &[(firstpass_core::tool_receipt::ToolCallReceipt, String)],
+) -> ToolReceiptsReport {
+    let count = rows.len();
+    let fail = |broken_at: Option<usize>, detail: String| ToolReceiptsReport {
+        count,
+        valid: false,
+        broken_at,
+        detail: Some(detail),
+    };
+    let mut hash_break = None;
+    for (i, (r, stored)) in rows.iter().enumerate() {
+        match r.hash() {
+            Ok(h) if h == *stored => {}
+            Ok(h) => {
+                hash_break = Some((
+                    i,
+                    format!("stored hash {stored} does not match body hash {h}"),
+                ));
+                break;
+            }
+            Err(e) => return fail(Some(i), e.to_string()),
+        }
+    }
+    let receipts: Vec<_> = rows.iter().map(|(r, _)| r.clone()).collect();
+    let link_break = match firstpass_core::tool_receipt::verify_tool_receipts(&receipts) {
+        Ok(()) => None,
+        Err(firstpass_core::Error::ChainBroken { index, detail }) => Some((index, detail)),
+        Err(e) => return fail(None, e.to_string()),
+    };
+    match (hash_break, link_break) {
+        (None, None) => ToolReceiptsReport {
+            count,
+            valid: true,
+            broken_at: None,
+            detail: None,
+        },
+        (Some(a), Some(b)) => {
+            let (i, d) = if a.0 <= b.0 { a } else { b };
+            fail(Some(i), d)
+        }
+        (Some((i, d)), None) | (None, Some((i, d))) => fail(Some(i), d),
     }
 }
 
@@ -1086,6 +1217,190 @@ mod tests {
             (k == "ANTHROPIC_API_KEY").then(|| "sk-test".to_owned())
         });
         assert!(report.healthy(), "{}", report.render());
+    }
+
+    // ---- doctor: [[mcp_server]] (ADR 0018 D7) ----------------------------------------------
+
+    const MCP_TOML: &str = "[[mcp_server]]\nid = \"gh\"\nurl = \"https://mcp.example.com/mcp\"\ntenants = [\"acme\"]\nauth_env = \"GH_MCP_TOK\"\n";
+
+    fn mcp_doctor(toml: &str, proc_env: &[(&str, &str)], cfg_env: &[(&str, &str)]) -> DoctorReport {
+        let db = std::env::temp_dir().join("firstpass-doctor-mcp.db");
+        let cfg_env: Vec<(String, String)> = cfg_env
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let config = ProxyConfig::from_lookup(|k| match k {
+            "FIRSTPASS_CONFIG_TOML" => Some(toml.to_owned()),
+            "FIRSTPASS_DB" => Some(db.to_str().unwrap().to_owned()),
+            _ => cfg_env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()),
+        })
+        .unwrap();
+        let proc_env: Vec<(String, String)> = proc_env
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        doctor(&config, |k| {
+            proc_env
+                .iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.clone())
+        })
+    }
+
+    /// A valid tenant-keys roster (Argon2 PHC hash), so `FIRSTPASS_REQUIRE_AUTH=1` configs load.
+    fn keys_json() -> String {
+        let hash = crate::tenant_auth::TenantKeys::hash_key("doctor-test-secret").unwrap();
+        serde_json::json!({ "acme": hash }).to_string()
+    }
+
+    fn named<'a>(r: &'a DoctorReport, name: &str) -> Option<&'a Check> {
+        r.checks.iter().find(|c| c.name == name)
+    }
+
+    #[test]
+    fn doctor_without_mcp_config_adds_no_mcp_lines() {
+        let r = mcp_doctor("", &[], &[]);
+        assert!(
+            !r.checks.iter().any(|c| c.name.starts_with("mcp")),
+            "{}",
+            r.render()
+        );
+    }
+
+    #[test]
+    fn doctor_checks_the_upstream_token_env_var() {
+        let r = mcp_doctor(MCP_TOML, &[], &[]);
+        let c = named(&r, "mcp:gh:auth").unwrap();
+        assert_eq!(c.status, CheckStatus::Fail);
+        assert!(
+            c.detail.contains("GH_MCP_TOK"),
+            "names the variable, never a value"
+        );
+        assert!(!r.healthy());
+        // Set but empty is also a failure.
+        let r = mcp_doctor(MCP_TOML, &[("GH_MCP_TOK", "")], &[]);
+        assert_eq!(named(&r, "mcp:gh:auth").unwrap().status, CheckStatus::Fail);
+        // Set: ok; and no auth_env at all: no auth line.
+        let r = mcp_doctor(MCP_TOML, &[("GH_MCP_TOK", "x")], &[]);
+        assert_eq!(named(&r, "mcp:gh:auth").unwrap().status, CheckStatus::Ok);
+        let no_auth = MCP_TOML.replace("auth_env = \"GH_MCP_TOK\"\n", "");
+        assert!(named(&mcp_doctor(&no_auth, &[], &[]), "mcp:gh:auth").is_none());
+    }
+
+    #[test]
+    fn doctor_warns_on_gateway_without_servers_and_on_wildcard_tenants() {
+        let r = mcp_doctor("", &[("FIRSTPASS_MCP_GATEWAY", "1")], &[]);
+        assert_eq!(named(&r, "mcp-gateway").unwrap().status, CheckStatus::Warn);
+        // Gateway off: no such warning.
+        assert!(named(&mcp_doctor("", &[], &[]), "mcp-gateway").is_none());
+
+        let star = MCP_TOML.replace("[\"acme\"]", "[\"*\"]");
+        let keys = &keys_json();
+        let auth_on = [
+            ("FIRSTPASS_REQUIRE_AUTH", "1"),
+            ("FIRSTPASS_TENANT_KEYS_JSON", keys),
+        ];
+        let r = mcp_doctor(&star, &[("GH_MCP_TOK", "x")], &auth_on);
+        assert_eq!(
+            named(&r, "mcp:gh:tenants").unwrap().status,
+            CheckStatus::Warn
+        );
+        // require_auth off: the wildcard warning does not apply.
+        let r = mcp_doctor(&star, &[("GH_MCP_TOK", "x")], &[]);
+        assert!(named(&r, "mcp:gh:tenants").is_none());
+        // Explicit tenant list under auth: no warning.
+        let r = mcp_doctor(MCP_TOML, &[("GH_MCP_TOK", "x")], &auth_on);
+        assert!(named(&r, "mcp:gh:tenants").is_none());
+    }
+
+    #[test]
+    fn doctor_fails_gateway_on_with_auth_off_on_a_non_loopback_bind() {
+        let gw = [("FIRSTPASS_MCP_GATEWAY", "1"), ("GH_MCP_TOK", "x")];
+        let open = mcp_doctor(MCP_TOML, &gw, &[("FIRSTPASS_BIND", "0.0.0.0:8080")]);
+        let c = named(&open, "mcp-gateway").unwrap();
+        assert_eq!(c.status, CheckStatus::Fail);
+        assert!(!open.healthy());
+        for bind in ["127.0.0.1:8080", "[::1]:8080", "localhost:8080"] {
+            let r = mcp_doctor(MCP_TOML, &gw, &[("FIRSTPASS_BIND", bind)]);
+            assert!(named(&r, "mcp-gateway").is_none(), "{bind}");
+        }
+        // Auth on makes a public bind acceptable.
+        let keys = &keys_json();
+        let r = mcp_doctor(
+            MCP_TOML,
+            &gw,
+            &[
+                ("FIRSTPASS_BIND", "0.0.0.0:8080"),
+                ("FIRSTPASS_REQUIRE_AUTH", "1"),
+                ("FIRSTPASS_TENANT_KEYS_JSON", keys),
+            ],
+        );
+        assert!(named(&r, "mcp-gateway").is_none());
+        // Gateway off: a public bind is not this feature's business.
+        let r = mcp_doctor(
+            MCP_TOML,
+            &[("GH_MCP_TOK", "x")],
+            &[("FIRSTPASS_BIND", "0.0.0.0:8080")],
+        );
+        assert!(named(&r, "mcp-gateway").is_none());
+    }
+
+    #[test]
+    fn doctor_notes_that_allow_schema_validation_can_be_partial() {
+        let r = mcp_doctor(MCP_TOML, &[("GH_MCP_TOK", "x")], &[]);
+        let c = named(&r, "mcp:gh:schema").unwrap();
+        assert_eq!(c.status, CheckStatus::Ok);
+        assert!(c.detail.contains("partial"));
+        let deny = format!("{MCP_TOML}on_unsupported_schema = \"deny\"\n");
+        assert!(
+            named(
+                &mcp_doctor(&deny, &[("GH_MCP_TOK", "x")], &[]),
+                "mcp:gh:schema"
+            )
+            .is_none()
+        );
+    }
+
+    // ---- verify_tool_receipts (pure) -------------------------------------------------------
+
+    #[test]
+    fn verify_tool_receipts_reports_empty_as_valid_and_pins_edits_to_their_row() {
+        use firstpass_core::tool_receipt::{Decision, Outcome, SchemaCheck, ToolCallReceipt};
+        assert!(verify_tool_receipts(&[]).valid);
+        let mk = |prev: &str, tool: &str| ToolCallReceipt {
+            receipt_id: uuid::Uuid::now_v7(),
+            prev_hash: prev.to_owned(),
+            tenant_id: "a".into(),
+            key_id: None,
+            session_id: None,
+            ts: jiff::Timestamp::UNIX_EPOCH,
+            server_id: "s".into(),
+            protocol_version: None,
+            tool: tool.into(),
+            args_hash: "00".into(),
+            args_bytes: 0,
+            tool_def_hash: None,
+            schema_check: SchemaCheck::Full,
+            decision: Decision::Forwarded,
+            deny_reason: None,
+            deny_rule: None,
+            upstream_status: None,
+            outcome: Outcome::Complete,
+            is_error: None,
+            latency_ms: 0,
+        };
+        let r0 = mk(firstpass_core::GENESIS_HASH, "a");
+        let h0 = r0.hash().unwrap();
+        let r1 = mk(&h0, "b");
+        let h1 = r1.hash().unwrap();
+        let rows = vec![(r0, h0), (r1, h1)];
+        assert!(verify_tool_receipts(&rows).valid);
+        // Edit the LAST row's body: only the stored-hash check can see it.
+        let mut bad = rows.clone();
+        bad[1].0.tool = "evil".into();
+        let rep = verify_tool_receipts(&bad);
+        assert!(!rep.valid);
+        assert_eq!(rep.broken_at, Some(1));
     }
 
     #[test]

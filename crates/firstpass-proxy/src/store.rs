@@ -17,6 +17,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use firstpass_core::tool_receipt::ToolCallReceipt;
 use firstpass_core::{DeferredVerdict, GENESIS_HASH, Score, Trace, Verdict};
 use rusqlite::{Connection, OptionalExtension as _};
 use tokio::sync::mpsc;
@@ -201,7 +202,21 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
             -- Production code always writes this field explicitly.
             in_log INTEGER NOT NULL DEFAULT 2
         );
-        CREATE INDEX IF NOT EXISTS exp_pairs_tenant_idx ON experiment_pairs(tenant, route_ix, fingerprint);",
+        CREATE INDEX IF NOT EXISTS exp_pairs_tenant_idx ON experiment_pairs(tenant, route_ix, fingerprint);
+        -- MCP tool-call receipts (ADR 0018 D6): their OWN global hash chain, separate from
+        -- `traces` so the trace chain and `firstpass verify` stay byte-identical. Append-only;
+        -- `body` is the canonical record an auditor re-hashes, `hash` is a convenience.
+        CREATE TABLE IF NOT EXISTS tool_call_receipts (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            receipt_id TEXT NOT NULL,
+            ts TEXT NOT NULL,
+            prev_hash TEXT NOT NULL,
+            hash TEXT NOT NULL,
+            tenant TEXT NOT NULL,
+            server_id TEXT NOT NULL,
+            body TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS tool_call_receipts_tenant_seq_idx ON tool_call_receipts(tenant, seq);",
     )?;
     // Idempotent migrations: each column is checked and added independently.
     // PRAGMA table_info returns one row per column; column name is at index 1.
@@ -1043,6 +1058,140 @@ pub fn ensure_migrated(db_path: impl AsRef<Path>) -> Result<(), StoreError> {
     migrate(&conn)
 }
 
+/// Sole appender to the `tool_call_receipts` chain (ADR 0018 D6).
+///
+/// Mirrors the trace writer: it owns the connection and the in-memory chain head, assigns each
+/// receipt's `prev_hash` from that head, hashes, inserts, and only then advances the head. Chain
+/// order is consistent only if there is exactly ONE `ToolReceiptWriter` per database, which is
+/// how the trace chain stays consistent too. It is synchronous; the gateway (a later PR) wraps it
+/// in a `spawn_blocking` task behind a bounded channel, as `writer_loop` does for traces.
+#[derive(Debug)]
+pub struct ToolReceiptWriter {
+    conn: Connection,
+    head: String,
+}
+
+impl ToolReceiptWriter {
+    /// Open (creating and migrating if needed) the database and read the current chain head.
+    ///
+    /// # Errors
+    /// [`StoreError::Sqlite`] if the database cannot be opened, migrated or read.
+    pub fn open(db_path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let conn = connect(db_path)?;
+        migrate(&conn)?;
+        let head = conn
+            .query_row(
+                "SELECT hash FROM tool_call_receipts ORDER BY seq DESC LIMIT 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| GENESIS_HASH.to_owned());
+        Ok(Self { conn, head })
+    }
+
+    /// Assign `prev_hash` from the chain head, hash, insert, and advance the head. The head moves
+    /// only if the insert succeeded, so a failed append leaves the chain unchanged. Returns the
+    /// receipt's hash.
+    ///
+    /// # Errors
+    /// [`StoreError::Trace`] / [`StoreError::Json`] if the receipt cannot be hashed or
+    /// serialized, [`StoreError::Sqlite`] if the insert fails.
+    pub fn append(&mut self, mut receipt: ToolCallReceipt) -> Result<String, StoreError> {
+        receipt.prev_hash.clone_from(&self.head);
+        let hash = receipt.hash()?;
+        let body = serde_json::to_string(&receipt)?;
+        self.conn.execute(
+            "INSERT INTO tool_call_receipts (receipt_id, ts, prev_hash, hash, tenant, server_id, body)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                receipt.receipt_id.to_string(),
+                receipt.ts.to_string(),
+                receipt.prev_hash,
+                hash,
+                receipt.tenant_id,
+                receipt.server_id,
+                body,
+            ],
+        )?;
+        self.head.clone_from(&hash);
+        Ok(hash)
+    }
+}
+
+/// Whether the `tool_call_receipts` table exists. A store from before the gateway, or one never
+/// opened by a writer, has none: that is "no receipts", not an error.
+fn has_tool_receipts_table(conn: &Connection) -> Result<bool, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tool_call_receipts'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+fn read_tool_receipts(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<(ToolCallReceipt, String)>, StoreError> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params, |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (body, hash) = row?;
+        out.push((serde_json::from_str(&body)?, hash));
+    }
+    Ok(out)
+}
+
+/// **Operator-wide** read of the tool-receipt chain: every receipt across ALL tenants in `seq`
+/// order, each with its stored `hash` column. Like [`load_all_traces`] this crosses tenant
+/// boundaries on purpose, because the chain is global (verification needs every row). An absent
+/// table yields an empty list. For tenant-facing reads use [`load_tenant_tool_receipts`].
+///
+/// # Errors
+/// [`StoreError::Sqlite`] on a database error, [`StoreError::Json`] if a stored body is not a
+/// valid receipt.
+pub fn load_all_tool_receipts(
+    db_path: impl AsRef<Path>,
+) -> Result<Vec<(ToolCallReceipt, String)>, StoreError> {
+    let conn = connect(db_path.as_ref())?;
+    if !has_tool_receipts_table(&conn)? {
+        return Ok(Vec::new());
+    }
+    read_tool_receipts(
+        &conn,
+        "SELECT body, hash FROM tool_call_receipts ORDER BY seq ASC",
+        [],
+    )
+}
+
+/// **Tenant-scoped** read: only `tenant`'s tool receipts, in `seq` order (ADR 0018 D6, as ADR 0004
+/// §D3 does for traces). A tenant's slice does not link from genesis on its own; only the global
+/// read verifies.
+///
+/// # Errors
+/// As [`load_all_tool_receipts`].
+pub fn load_tenant_tool_receipts(
+    db_path: impl AsRef<Path>,
+    tenant: &str,
+) -> Result<Vec<(ToolCallReceipt, String)>, StoreError> {
+    let conn = connect(db_path.as_ref())?;
+    if !has_tool_receipts_table(&conn)? {
+        return Ok(Vec::new());
+    }
+    read_tool_receipts(
+        &conn,
+        "SELECT body, hash FROM tool_call_receipts WHERE tenant = ?1 ORDER BY seq ASC",
+        [tenant],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use firstpass_core::{
@@ -1621,5 +1770,227 @@ mod tests {
             "pre-in_log row defaults to Unknown after migration"
         );
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    // ---- tool-call receipt chain (ADR 0018 D6, test M17 store half) ----------------------------
+
+    use firstpass_core::tool_receipt::{Decision, Outcome, SchemaCheck, ToolCallReceipt};
+
+    fn tool_rec(tenant: &str, tool: &str) -> ToolCallReceipt {
+        ToolCallReceipt {
+            receipt_id: uuid::Uuid::now_v7(),
+            prev_hash: "caller-value-must-be-overwritten".to_owned(),
+            tenant_id: tenant.to_owned(),
+            key_id: None,
+            session_id: None,
+            ts: jiff::Timestamp::UNIX_EPOCH,
+            server_id: "github".to_owned(),
+            protocol_version: Some("2026-07-28".to_owned()),
+            tool: tool.to_owned(),
+            args_hash: firstpass_core::hashchain::sha256_hex(tool.as_bytes()),
+            args_bytes: 2,
+            tool_def_hash: None,
+            schema_check: SchemaCheck::Full,
+            decision: Decision::Forwarded,
+            deny_reason: None,
+            deny_rule: None,
+            upstream_status: Some(200),
+            outcome: Outcome::Complete,
+            is_error: Some(false),
+            latency_ms: 3,
+        }
+    }
+
+    fn tool_db(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "firstpass-toolrec-{tag}-{}.db",
+            uuid::Uuid::now_v7()
+        ))
+    }
+
+    fn seed_tool_chain(db: &Path, rows: &[(&str, &str)]) {
+        let mut w = ToolReceiptWriter::open(db).unwrap();
+        for (tenant, tool) in rows {
+            w.append(tool_rec(tenant, tool)).unwrap();
+        }
+    }
+
+    #[test]
+    fn tool_writer_assigns_prev_hash_forms_a_chain_and_resumes_across_reopen() {
+        let db = tool_db("chain");
+        seed_tool_chain(&db, &[("a", "t0"), ("b", "t1")]);
+        // A second writer instance (a restart) must continue from the stored head.
+        seed_tool_chain(&db, &[("a", "t2")]);
+
+        let rows = load_all_tool_receipts(&db).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows[0].0.prev_hash, GENESIS_HASH,
+            "caller-set prev_hash is overwritten"
+        );
+        assert_eq!(rows[1].0.prev_hash, rows[0].0.hash().unwrap());
+        assert_eq!(rows[2].0.prev_hash, rows[1].0.hash().unwrap());
+        for (r, stored) in &rows {
+            assert_eq!(&r.hash().unwrap(), stored, "hash column is the record hash");
+        }
+        let report = crate::cli::verify_tool_receipts(&rows);
+        assert!(report.valid && report.count == 3, "{report:?}");
+        // The trace chain is untouched: nothing was written to `traces`.
+        assert!(load_all_traces(&db).unwrap().is_empty());
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn tool_receipt_reads_are_tenant_scoped() {
+        let db = tool_db("tenant");
+        seed_tool_chain(&db, &[("a", "t0"), ("b", "t1"), ("a", "t2")]);
+        let a = load_tenant_tool_receipts(&db, "a").unwrap();
+        let b = load_tenant_tool_receipts(&db, "b").unwrap();
+        assert_eq!(
+            a.iter().map(|(r, _)| r.tool.as_str()).collect::<Vec<_>>(),
+            ["t0", "t2"]
+        );
+        assert_eq!(
+            b.iter().map(|(r, _)| r.tool.as_str()).collect::<Vec<_>>(),
+            ["t1"]
+        );
+        assert!(a.iter().all(|(r, _)| r.tenant_id == "a"));
+        assert!(load_tenant_tool_receipts(&db, "nobody").unwrap().is_empty());
+        // The operator-wide read still sees all three, in chain order.
+        assert_eq!(load_all_tool_receipts(&db).unwrap().len(), 3);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn absent_tool_receipts_table_is_empty_not_an_error() {
+        let db = tool_db("absent");
+        // A store from before the gateway: a database with no tool_call_receipts table.
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("CREATE TABLE unrelated (x INTEGER);")
+            .unwrap();
+        assert!(load_all_tool_receipts(&db).unwrap().is_empty());
+        assert!(load_tenant_tool_receipts(&db, "a").unwrap().is_empty());
+        // And a migrated-but-unused store (what the proxy creates at startup) is empty too.
+        let db2 = tool_db("empty");
+        ensure_migrated(&db2).unwrap();
+        assert!(load_all_tool_receipts(&db2).unwrap().is_empty());
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(&db2);
+    }
+
+    /// An auditor with only the stored rows (no firstpass types) re-derives every hash from `body`.
+    #[test]
+    fn external_reader_rederives_every_hash_from_stored_rows_alone() {
+        let db = tool_db("audit");
+        seed_tool_chain(&db, &[("a", "t0"), ("b", "t1"), ("a", "t2"), ("c", "t3")]);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT prev_hash, hash, body FROM tool_call_receipts ORDER BY seq")
+            .unwrap();
+        let rows: Vec<(String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows.len(), 4);
+        let mut expected_prev = GENESIS_HASH.to_owned();
+        for (i, (prev_col, hash_col, body)) in rows.iter().enumerate() {
+            // Untyped JSON in, canonical JSON out, SHA-256: no ToolCallReceipt involved.
+            let v: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(
+                v["prev_hash"],
+                expected_prev.as_str(),
+                "row {i} links from the previous hash"
+            );
+            assert_eq!(
+                prev_col, &expected_prev,
+                "row {i} prev_hash column agrees with body"
+            );
+            let canon = firstpass_core::canonical_json(&v).unwrap();
+            let derived = firstpass_core::hashchain::sha256_hex(canon.as_bytes());
+            assert_eq!(&derived, hash_col, "row {i} hash re-derives from body");
+            expected_prev = derived;
+        }
+        let _ = std::fs::remove_file(&db);
+    }
+
+    /// Editing one stored field is reported at THAT row, for a middle row and for the last row
+    /// (which no later `prev_hash` covers), and re-forging the hash column is caught at the next link.
+    #[test]
+    fn tampering_with_a_stored_receipt_is_reported_at_that_row() {
+        for (tag, victim) in [("mid", 1_usize), ("last", 3), ("first", 0)] {
+            let db = tool_db(tag);
+            seed_tool_chain(&db, &[("a", "t0"), ("a", "t1"), ("a", "t2"), ("a", "t3")]);
+            let before = load_all_tool_receipts(&db).unwrap();
+            assert!(crate::cli::verify_tool_receipts(&before).valid);
+
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let n = conn
+                .execute(
+                    "UPDATE tool_call_receipts SET body = replace(body, '\"decision\":\"forwarded\"', '\"decision\":\"denied\"') WHERE seq = ?1",
+                    [i64::try_from(victim).unwrap() + 1],
+                )
+                .unwrap();
+            assert_eq!(n, 1);
+            drop(conn);
+
+            let report = crate::cli::verify_tool_receipts(&load_all_tool_receipts(&db).unwrap());
+            assert!(!report.valid, "{tag}: tamper must be detected");
+            assert_eq!(report.broken_at, Some(victim), "{tag}: {report:?}");
+            let _ = std::fs::remove_file(&db);
+        }
+
+        // Attacker also rewrites the victim's hash column to match the edited body: the next
+        // row's prev_hash no longer links, so the break is reported at victim + 1.
+        let db = tool_db("reforge");
+        seed_tool_chain(&db, &[("a", "t0"), ("a", "t1"), ("a", "t2")]);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let body: String = conn
+            .query_row(
+                "SELECT body FROM tool_call_receipts WHERE seq = 2",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut forged: ToolCallReceipt = serde_json::from_str(&body).unwrap();
+        forged.tool = "evil".to_owned();
+        conn.execute(
+            "UPDATE tool_call_receipts SET body = ?1, hash = ?2 WHERE seq = 2",
+            rusqlite::params![
+                serde_json::to_string(&forged).unwrap(),
+                forged.hash().unwrap()
+            ],
+        )
+        .unwrap();
+        drop(conn);
+        let report = crate::cli::verify_tool_receipts(&load_all_tool_receipts(&db).unwrap());
+        assert!(!report.valid);
+        assert_eq!(report.broken_at, Some(2), "{report:?}");
+        let _ = std::fs::remove_file(&db);
+    }
+
+    /// M17: the receipt stores `args_hash`, never the arguments themselves. The raw argument text
+    /// must appear nowhere in the database file (nor its WAL).
+    #[test]
+    fn raw_argument_text_never_reaches_the_database_file() {
+        let db = tool_db("noargs");
+        let secret_args = r#"{"query":"zq-unique-marker-81723"}"#;
+        let mut r = tool_rec("a", "search");
+        r.args_hash = firstpass_core::hashchain::sha256_hex(secret_args.as_bytes());
+        r.args_bytes = secret_args.len() as u64;
+        {
+            let mut w = ToolReceiptWriter::open(&db).unwrap();
+            w.append(r.clone()).unwrap();
+        }
+        let mut wal = db.as_os_str().to_owned();
+        wal.push("-wal");
+        let mut all = std::fs::read(&db).unwrap();
+        all.extend(std::fs::read(&wal).unwrap_or_default());
+        let has = |needle: &str| all.windows(needle.len()).any(|w| w == needle.as_bytes());
+        assert!(has(&r.args_hash), "the hash is stored");
+        assert!(!has("zq-unique-marker-81723"), "the raw arguments are not");
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(&wal);
     }
 }
