@@ -391,6 +391,19 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                     ));
                     continue;
                 }
+                // A native Responses request this rung cannot serve (unsupported parameter or
+                // hosted tool): climb; if no rung can, the caller falls back to passthrough.
+                if is_unsupported_shape(&err, ctx.base_request) {
+                    attempts.push(abstain_attempt(
+                        idx,
+                        model_str,
+                        provider.id(),
+                        reason::PROVIDER_ERROR,
+                        ms,
+                    ));
+                    hard_error = Some(RESPONSES_SHAPE_UNSUPPORTED.to_owned());
+                    continue;
+                }
                 // Hard error (4xx / decode): do not escalate — the request itself is the problem.
                 let (r, msg) = hard_reason(&err);
                 attempts.push(abstain_attempt(idx, model_str, provider.id(), r, ms));
@@ -627,6 +640,17 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                         ms,
                     ));
                     pos += 1;
+                } else if is_unsupported_shape(&err, ctx.base_request) {
+                    // As the serial path: this rung cannot serve a native Responses shape.
+                    attempts.push(abstain_attempt(
+                        idx as u32,
+                        model_str,
+                        provider.id(),
+                        reason::PROVIDER_ERROR,
+                        ms,
+                    ));
+                    hard_error = Some(RESPONSES_SHAPE_UNSUPPORTED.to_owned());
+                    pos += 1;
                 } else {
                     // Hard error (4xx / decode): do not escalate — the request is the problem.
                     let (r, msg) = hard_reason(&err);
@@ -854,6 +878,25 @@ fn is_context_overflow(err: &ProviderError) -> bool {
         || b.contains("context window")
         || (b.contains("token count") && b.contains("exceed"))
         || (b.contains("too many tokens"))
+}
+
+/// The `EngineOutcome::Failed` message when every rung rejected a native Responses request's shape
+/// (see [`is_unsupported_shape`]). The proxy matches it to fall back to passthrough; it is never
+/// shown to a client.
+pub const RESPONSES_SHAPE_UNSUPPORTED: &str = "responses request shape unsupported by every rung";
+
+/// Whether a rung's 400/404/422 on a native Responses request means "this rung cannot serve this
+/// request shape" (an unsupported `reasoning`/`text.format`/hosted tool, or a base URL with no
+/// `/v1/responses`) rather than a fatal error. Only native requests: a Chat-shaped 4xx stays hard,
+/// and auth (401/403) and rate limits (429) never match.
+fn is_unsupported_shape(err: &ProviderError, base: &ModelRequest) -> bool {
+    matches!(
+        err,
+        ProviderError::Http {
+            status: 400 | 404 | 422,
+            ..
+        }
+    ) && crate::responses::is_responses_body(&base.raw)
 }
 
 fn hard_reason(err: &ProviderError) -> (&'static str, String) {
@@ -1474,6 +1517,81 @@ mod tests {
             "{:?}",
             trace.attempts[0].gates
         );
+    }
+
+    /// A native Responses request a cheap rung rejects (400/404/422) climbs instead of aborting;
+    /// if every rung rejects it the outcome is the fall-back-to-passthrough marker. Auth, rate
+    /// limit and Chat-shaped 4xx stay hard errors, so the second rung is never tried for them.
+    #[tokio::test]
+    async fn native_responses_shape_rejection_climbs_but_other_4xx_stay_hard() {
+        let ladder = vec![HAIKU.to_owned(), SONNET.to_owned()];
+        let gates: Vec<Box<dyn Gate>> = vec![Box::new(NonEmptyGate)];
+        let (auth, prices) = (Auth::default(), PriceTable::defaults());
+        let health = GateHealthRegistry::new();
+        let mut native = base_request();
+        native.raw = serde_json::json!({"input": "hi", "store": false});
+        let reject = |s| {
+            http(
+                s,
+                r#"{"error":{"message":"Unsupported parameter: 'reasoning'"}}"#,
+            )
+        };
+
+        for spec in [0, 1] {
+            for s in [400, 404, 422] {
+                let (providers, log) = counted_registry(vec![
+                    (HAIKU, Err(reject(s))),
+                    (SONNET, Ok(resp(SONNET, "served"))),
+                ]);
+                let mut c = ctx(
+                    &ladder, &gates, &native, &providers, &auth, &prices, None, &health,
+                );
+                c.speculation = spec;
+                let (out, trace) = route_enforce(c).await;
+                assert!(
+                    matches!(out, EngineOutcome::Served(_)),
+                    "{s}/{spec}: {out:?}"
+                );
+                assert_eq!(trace.final_.served_rung, Some(1), "{s}/{spec}");
+                assert_eq!(log.lock().unwrap().len(), 2);
+            }
+            let (providers, _) =
+                counted_registry(vec![(HAIKU, Err(reject(400))), (SONNET, Err(reject(422)))]);
+            let mut c = ctx(
+                &ladder, &gates, &native, &providers, &auth, &prices, None, &health,
+            );
+            c.speculation = spec;
+            let (out, _) = route_enforce(c).await;
+            assert!(
+                matches!(&out, EngineOutcome::Failed(m) if m == RESPONSES_SHAPE_UNSUPPORTED),
+                "spec={spec}: {out:?}"
+            );
+
+            // 401/403/429 stay hard on a native request; a Chat-shaped 400 stays hard too.
+            for (req, s) in [
+                (&native, 401),
+                (&native, 403),
+                (&native, 429),
+                (&base_request(), 400),
+            ] {
+                let (providers, log) = counted_registry(vec![
+                    (HAIKU, Err(reject(s))),
+                    (SONNET, Ok(resp(SONNET, "served"))),
+                ]);
+                let mut c = ctx(
+                    &ladder, &gates, req, &providers, &auth, &prices, None, &health,
+                );
+                c.speculation = spec;
+                let (out, _) = route_enforce(c).await;
+                assert!(
+                    matches!(&out, EngineOutcome::Failed(m) if m != RESPONSES_SHAPE_UNSUPPORTED),
+                    "{s}/spec={spec}: {out:?}"
+                );
+                if spec == 0 {
+                    assert_eq!(log.lock().unwrap().len(), 1, "{s}: ladder must stop");
+                }
+            }
+        }
     }
 
     /// A provider that overflows on a long conversation and answers a short one — which is what a
