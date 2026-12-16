@@ -6154,6 +6154,8 @@ async fn enforce_pipeline_responses_native(
         tools: Value::Null,
         raw: Value::Null,
         cache_prefix: false,
+        // Native rungs forward the caller's raw body, which carries its own `reasoning`.
+        reasoning_effort: None,
     });
     base_request.tools = crate::responses::native_gate_tools(&parsed);
     base_request.raw = parsed;
