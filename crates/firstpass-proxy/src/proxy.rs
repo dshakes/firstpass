@@ -159,6 +159,7 @@ fn cache_hit_trace(
     ctx: &crate::router::EnforceCtx<'_>,
     entry: &crate::verified_cache::Entry,
     ts: jiff::Timestamp,
+    cache_key: Option<String>,
 ) -> Trace {
     Trace {
         trace_id: uuid::Uuid::now_v7(),
@@ -177,6 +178,7 @@ fn cache_hit_trace(
             api: ctx.api.clone(),
             prompt_hash: ctx.prompt_hash.clone(),
             features: ctx.features.clone(),
+            cache_key,
         },
         attempts: Vec::new(),
         final_: FinalOutcome {
@@ -3040,12 +3042,28 @@ async fn enforce_pipeline_inner(
     // Checked here, after the ctx is built, so the key uses the same salted hash the receipt will
     // carry — a cache keyed on anything else could hit for a request the trace describes
     // differently, and the provenance link would point at the wrong decision.
+    // `key = "canonical"` hashes a projection of the body instead of its raw bytes; the receipt
+    // then carries that key (`request.cache_key`) on the filling decision and on every hit.
+    let (cache_hash, cache_key) = match state.verified_cache.as_ref() {
+        Some(_) => crate::verified_cache::resolve_key(
+            state
+                .config
+                .routing
+                .as_ref()
+                .and_then(|r| r.escalation.verified_cache.as_ref())
+                .map_or_else(Default::default, |c| c.key),
+            &state.config.prompt_salt,
+            body,
+            &ctx.prompt_hash,
+        ),
+        None => (String::new(), None),
+    };
     if let Some(cache) = state.verified_cache.as_ref()
         && let Some(entry) = cache
             .get(
                 &crate::verified_cache::VerifiedCache::compose_key(
                     &ctx.tenant_id,
-                    &ctx.prompt_hash,
+                    &cache_hash,
                     // The ladder that served: a challenger-arm request must neither replay an
                     // incumbent answer nor leave one behind (the key is the ladder's identity).
                     ladder,
@@ -3055,7 +3073,7 @@ async fn enforce_pipeline_inner(
             .await
     {
         metrics::counter!("firstpass_cache_hits_total").increment(1);
-        let mut trace = cache_hit_trace(&ctx, &entry, mode_now());
+        let mut trace = cache_hit_trace(&ctx, &entry, mode_now(), cache_key.clone());
         if let Some((_, rec)) = &experiment {
             // A replay is still a request of that arm (it cost ~nothing, which is the honest
             // per-request cost). `route_ix` is stamped here too — only for experiment routes, so
@@ -3076,6 +3094,7 @@ async fn enforce_pipeline_inner(
     }
 
     let (outcome, mut trace) = route_enforce(ctx).await;
+    trace.request.cache_key = cache_key;
 
     // Stamp which route produced this decision, so a downstream outcome arriving minutes later
     // can be attributed back to it (ADR 0009 D3). Without it the guardrail pools every outcome
@@ -3299,7 +3318,7 @@ async fn enforce_pipeline_inner(
             .put(
                 &crate::verified_cache::VerifiedCache::compose_key(
                     &trace.tenant_id,
-                    &trace.request.prompt_hash,
+                    &cache_hash,
                     ladder,
                 ),
                 trace.trace_id,
@@ -4959,6 +4978,7 @@ fn base_trace(
             api: api.to_owned(),
             prompt_hash: prompt_hash(&config.prompt_salt, req_body),
             features,
+            cache_key: None,
         },
         attempts: Vec::new(),
         deferred: Vec::new(),

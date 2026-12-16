@@ -1084,6 +1084,7 @@ mod tests {
                 api: "anthropic.messages".to_owned(),
                 prompt_hash: "deadbeef".to_owned(),
                 features: Features::new(TaskKind::Other),
+                cache_key: None,
             },
             attempts: vec![attempt],
             deferred: Vec::new(),

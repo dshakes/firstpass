@@ -231,6 +231,7 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
             api: ctx.api,
             prompt_hash: ctx.prompt_hash,
             features: ctx.features,
+            cache_key: None,
         },
         attempts,
         deferred: vec![],

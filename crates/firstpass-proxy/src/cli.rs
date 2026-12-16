@@ -1132,6 +1132,7 @@ mod tests {
                 api: "anthropic.messages".to_owned(),
                 prompt_hash: "deadbeef".to_owned(),
                 features: Features::new(TaskKind::Other),
+                cache_key: None,
             },
             attempts: vec![Attempt {
                 rung: 0,
@@ -1241,6 +1242,7 @@ mod tests {
                 api: "anthropic.messages".to_owned(),
                 prompt_hash: "x".to_owned(),
                 features: Features::new(TaskKind::CodeEdit),
+                cache_key: None,
             },
             attempts: attempts
                 .iter()
@@ -1372,6 +1374,7 @@ mod tests {
                 api: "anthropic.messages".to_owned(),
                 prompt_hash: "x".to_owned(),
                 features: Features::new(TaskKind::CodeEdit),
+                cache_key: None,
             },
             attempts: vec![Attempt {
                 rung: 1,
@@ -1454,6 +1457,7 @@ mod tests {
                 api: "anthropic.messages".to_owned(),
                 prompt_hash: "x".to_owned(),
                 features: Features::new(TaskKind::Other),
+                cache_key: None,
             },
             attempts: vec![
                 Attempt {

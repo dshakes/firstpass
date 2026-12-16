@@ -110,6 +110,62 @@ impl Entry {
     }
 }
 
+/// Top-level request fields that are transport-only: they change how a reply is delivered or who
+/// is billed, never what the answer means. Removed from the body before a `key = "canonical"`
+/// hash. **Explicit and closed**: anything not listed here stays in the key, including fields this
+/// code has never heard of, because dropping an unknown field could merge two requests that mean
+/// different things.
+///
+/// - `stream` / `stream_options`: a hit is delivered by the caller's own dialect shaping from the
+///   cached normalized response, and enforce buffers the response to gate it, so a streaming and a
+///   non-streaming caller are served by the same pipeline (see `handle_enforce`).
+/// - `metadata` / `user`: caller identifiers for abuse tracking and attribution.
+///
+/// Deliberately NOT here: `cache_control` (it lives inside content blocks, not at top level, and
+/// Anthropic documents it as a prompt-caching hint, but removing it would mean editing content), and
+/// `prompt_cache_key` (routing hint to the provider, but not proven irrelevant to the response).
+pub const TRANSPORT_ONLY_FIELDS: [&str; 4] = ["stream", "stream_options", "metadata", "user"];
+
+/// The request body as JSON with [`TRANSPORT_ONLY_FIELDS`] removed. `None` when the body is not a
+/// JSON object, in which case callers fall back to the raw key.
+fn projection(body: &[u8]) -> Option<serde_json::Value> {
+    let mut v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let obj = v.as_object_mut()?;
+    for f in TRANSPORT_ONLY_FIELDS {
+        obj.remove(f);
+    }
+    Some(v)
+}
+
+/// Salted SHA-256 over the canonical JSON ([`firstpass_core::canonical_json`], the same function
+/// the hash chain uses) of the body minus [`TRANSPORT_ONLY_FIELDS`]. Message content is never
+/// touched. `None` when the body is not a JSON object.
+#[must_use]
+pub fn canonical_key(salt: &str, body: &[u8]) -> Option<String> {
+    let canon = firstpass_core::canonical_json(&projection(body)?).ok()?;
+    Some(firstpass_core::hashchain::sha256_hex(
+        [salt.as_bytes(), canon.as_bytes()].concat().as_slice(),
+    ))
+}
+
+/// Resolve the cache key for a request: `(hash the store is keyed on, receipt cache_key)`. The
+/// receipt field is `Some` only when the canonical key was actually used, so `key = "raw"` (and a
+/// non-JSON body under `"canonical"`) leaves receipts byte-identical to before.
+#[must_use]
+pub fn resolve_key(
+    mode: firstpass_core::config::CacheKeyMode,
+    salt: &str,
+    body: &[u8],
+    raw_hash: &str,
+) -> (String, Option<String>) {
+    if mode == firstpass_core::config::CacheKeyMode::Canonical
+        && let Some(k) = canonical_key(salt, body)
+    {
+        return (k.clone(), Some(k));
+    }
+    (raw_hash.to_owned(), None)
+}
+
 /// Key: tenant, then the salted prompt hash, then the ladder that answered it.
 ///
 /// **The tenant is not optional.** The prompt salt is per-deployment, not per-tenant, so two
@@ -555,6 +611,7 @@ mod tests {
                 api: "anthropic.messages".to_owned(),
                 prompt_hash: "hash-abc".to_owned(),
                 features: Features::new(TaskKind::CodeEdit),
+                cache_key: None,
             },
             attempts: vec![Attempt {
                 rung: 0,
@@ -951,5 +1008,90 @@ mod tests {
             c.offer(&t, &resp("a"), &ladder(), now);
         }
         assert!(c.len() <= 10, "expected <= 10 entries, got {}", c.len());
+    }
+
+    fn ck(body: &str) -> Option<String> {
+        canonical_key("salt", body.as_bytes())
+    }
+
+    const BASE: &str = r#"{"model":"m","max_tokens":10,"temperature":0.2,"stream":false,
+        "messages":[{"role":"user","content":"hi there"}],"tools":[{"name":"a"}]}"#;
+
+    #[test]
+    fn canonical_key_ignores_key_order_and_each_transport_field() {
+        let base = ck(BASE).expect("json");
+        // Same content, different key order at both depths.
+        let reordered = r#"{"tools":[{"name":"a"}],"messages":[{"content":"hi there","role":"user"}],
+            "temperature":0.2,"max_tokens":10,"model":"m"}"#;
+        assert_eq!(ck(reordered), Some(base.clone()));
+        // Each removed field, added or flipped on its own, leaves the key alone.
+        for field in [
+            r#""stream":true"#,
+            r#""stream_options":{"include_usage":true}"#,
+            r#""metadata":{"user_id":"u1"}"#,
+            r#""user":"someone""#,
+        ] {
+            let with = format!(
+                r#"{{{field},"model":"m","max_tokens":10,"temperature":0.2,
+                "messages":[{{"role":"user","content":"hi there"}}],"tools":[{{"name":"a"}}]}}"#
+            );
+            assert_eq!(
+                ck(&with),
+                Some(base.clone()),
+                "{field} must not split the key"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_key_splits_on_anything_that_can_change_the_answer() {
+        let base = ck(BASE).expect("json");
+        for (what, body) in [
+            ("temperature", BASE.replace("0.2", "0.3")),
+            ("tools", BASE.replace(r#"{"name":"a"}"#, r#"{"name":"b"}"#)),
+            ("model", BASE.replace(r#""model":"m""#, r#""model":"n""#)),
+            (
+                "one space in a message",
+                BASE.replace("hi there", "hi  there"),
+            ),
+            ("case in a message", BASE.replace("hi there", "Hi there")),
+            (
+                "unknown extra field",
+                BASE.replace(r#""model":"m""#, r#""model":"m","x_future":1"#),
+            ),
+            (
+                "max_tokens",
+                BASE.replace(r#""max_tokens":10"#, r#""max_tokens":11"#),
+            ),
+        ] {
+            let k = ck(&body).expect("json");
+            assert_ne!(k, base, "{what} must change the key");
+        }
+        // Salt is part of the key.
+        assert_ne!(canonical_key("other", BASE.as_bytes()), Some(base));
+    }
+
+    #[test]
+    fn a_non_json_or_non_object_body_has_no_canonical_key() {
+        assert_eq!(ck("not json"), None);
+        assert_eq!(ck("[1,2]"), None);
+        let (h, field) = resolve_key(
+            firstpass_core::config::CacheKeyMode::Canonical,
+            "s",
+            b"not json",
+            "raw-hash",
+        );
+        assert_eq!((h.as_str(), field), ("raw-hash", None));
+    }
+
+    #[test]
+    fn raw_mode_never_sets_the_receipt_key() {
+        let (h, field) = resolve_key(
+            firstpass_core::config::CacheKeyMode::Raw,
+            "s",
+            BASE.as_bytes(),
+            "raw-hash",
+        );
+        assert_eq!((h.as_str(), field), ("raw-hash", None));
     }
 }

@@ -314,6 +314,13 @@ pub struct RequestInfo {
     pub prompt_hash: String,
     /// The versioned feature vector routing keyed on.
     pub features: Features,
+    /// The verified-cache key this decision was filed under (or looked up by), when it is not
+    /// `prompt_hash`: set only for `[escalation.verified_cache] key = "canonical"`, where the key
+    /// hashes a canonical projection of the body rather than its raw bytes. Recorded on both the
+    /// decision that fills the cache and the hit, so an auditor can match the two. Absent
+    /// otherwise, so pre-existing receipts serialize byte-identically and re-derive the same hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_key: Option<String>,
 }
 
 /// One attempt at a rung: the model call plus the gates run against its output.
@@ -536,6 +543,7 @@ mod tests {
                 api: "anthropic.messages".into(),
                 prompt_hash: "deadbeef".into(),
                 features: Features::new(TaskKind::CodeEdit),
+                cache_key: None,
             },
             attempts: vec![
                 Attempt {
@@ -1000,5 +1008,26 @@ mod tests {
             verify_chain(&chain, GENESIS_HASH).is_err(),
             "an edited certificate must break the chain"
         );
+    }
+
+    #[test]
+    fn cache_key_is_additive_and_hash_covered() {
+        let mut t = sample_trace(GENESIS_HASH, 1);
+        let json = crate::hashchain::canonical_json(&t).unwrap();
+        assert!(
+            !json.contains("cache_key"),
+            "absent field must not serialize: {json}"
+        );
+        // An old receipt (no field) still deserializes, and re-derives the same hash.
+        let back: Trace = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.request.cache_key, None);
+        assert_eq!(
+            crate::hashchain::record_hash(&back).unwrap(),
+            crate::hashchain::record_hash(&t).unwrap()
+        );
+        // Once set it is part of the hashed record, so it cannot be edited after the fact.
+        let before = crate::hashchain::record_hash(&t).unwrap();
+        t.request.cache_key = Some("k".into());
+        assert_ne!(crate::hashchain::record_hash(&t).unwrap(), before);
     }
 }

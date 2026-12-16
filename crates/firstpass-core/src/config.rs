@@ -998,6 +998,23 @@ pub struct VerifiedCacheConfig {
     /// identical to one that is working.
     #[serde(default)]
     pub redis_url: Option<String>,
+    /// What the cache key hashes. `"raw"` (default) = the raw request bytes, exactly as before.
+    /// `"canonical"` = the canonical JSON of the parsed body minus transport-only fields (see
+    /// `firstpass_proxy::verified_cache::TRANSPORT_ONLY_FIELDS`), so key order and `stream` do
+    /// not split otherwise identical requests. A body that is not JSON falls back to raw.
+    #[serde(default)]
+    pub key: CacheKeyMode,
+}
+
+/// How [`VerifiedCacheConfig::key`] derives the cache key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheKeyMode {
+    /// Salted hash of the raw body bytes (the receipt's `prompt_hash`).
+    #[default]
+    Raw,
+    /// Salted hash of the canonical JSON of the body without transport-only fields.
+    Canonical,
 }
 
 const fn default_cache_ttl_secs() -> u64 {
@@ -2005,6 +2022,24 @@ project = "my-gcp-project"
         ] {
             assert!(Config::parse(&ok).is_ok(), "{ok}");
         }
+    }
+
+    #[test]
+    fn verified_cache_key_mode_parses_and_defaults_to_raw() {
+        let base = "[[route]]\nmatch = {}\nmode = \"enforce\"\nladder = [\"anthropic/claude-haiku-4-5\"]\ngates = [\"non-empty\"]\n";
+        let key = |extra: &str| {
+            Config::parse(&format!("{base}[escalation.verified_cache]\n{extra}"))
+                .map(|c| c.escalation.verified_cache.map(|v| v.key))
+        };
+        assert_eq!(key("").ok().flatten(), Some(CacheKeyMode::Raw));
+        assert_eq!(
+            key("key = \"canonical\"\n").ok().flatten(),
+            Some(CacheKeyMode::Canonical)
+        );
+        assert!(
+            key("key = \"fuzzy\"\n").is_err(),
+            "unknown mode must not parse"
+        );
     }
 
     #[test]

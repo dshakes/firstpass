@@ -215,6 +215,25 @@ async fn spawn_proxy_with(
     providers_toml: &str,
     extra_toml: &str,
 ) -> (String, std::path::PathBuf) {
+    spawn_proxy_gated(
+        upstream,
+        ladder,
+        providers_toml,
+        extra_toml,
+        "\"non-empty\"",
+    )
+    .await
+}
+
+/// As [`spawn_proxy_with`], with the route's inline `gates = [..]` list given as TOML (e.g.
+/// `"\"non-empty\", \"req-gate\""`; define custom ones with `[[gate]]` in `extra_toml`).
+async fn spawn_proxy_gated(
+    upstream: &str,
+    ladder: &[&str],
+    providers_toml: &str,
+    extra_toml: &str,
+    gates_toml: &str,
+) -> (String, std::path::PathBuf) {
     let db_path = std::env::temp_dir().join(format!("firstpass-e2e-{}.db", uuid::Uuid::now_v7()));
     let ladder_toml = ladder
         .iter()
@@ -235,7 +254,7 @@ async fn spawn_proxy_with(
         })
         .collect();
     let routing = format!(
-        "{providers_toml}\n{price_toml}\n{extra_toml}\n[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [{ladder_toml}]\ngates = [\"non-empty\"]\n"
+        "{providers_toml}\n{price_toml}\n{extra_toml}\n[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [{ladder_toml}]\ngates = [{gates_toml}]\n"
     );
     let upstream = upstream.to_owned();
     let db_str = db_path.to_string_lossy().into_owned();
@@ -2094,5 +2113,115 @@ async fn translated_inbound_effort_reaches_the_gemini_rung() {
         bodies[0]["generationConfig"]["thinkingConfig"]["thinkingBudget"], 4096,
         "{}",
         bodies[0]
+    );
+}
+
+/// An Anthropic-only upstream that counts how many times a model was actually called, so a test
+/// can assert "the second request never reached the provider".
+async fn spawn_counting_upstream() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = calls.clone();
+    let router = Router::new().route(
+        "/v1/messages",
+        post(move |body: Bytes| {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anthropic_messages(body).await
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (format!("http://{addr}"), calls)
+}
+
+async fn post_raw(proxy: &str, body: &str) -> reqwest::Response {
+    reqwest::Client::new()
+        .post(format!("{proxy}/v1/messages"))
+        .header("x-api-key", "byok-test")
+        .header("content-type", "application/json")
+        .body(body.to_owned())
+        .send()
+        .await
+        .unwrap()
+}
+
+const CANON_A: &str = r#"{"model":"claude-sonnet-5","max_tokens":256,"messages":[{"role":"user","content":"write a hello world"}]}"#;
+// Same request: keys reordered, plus transport-only fields.
+const CANON_B: &str = r#"{"metadata":{"user_id":"u9"},"messages":[{"content":"write a hello world","role":"user"}],"max_tokens":256,"model":"claude-sonnet-5"}"#;
+// Same request again, now asking for a stream.
+const CANON_STREAM: &str = r#"{"stream":true,"messages":[{"role":"user","content":"write a hello world"}],"max_tokens":256,"model":"claude-sonnet-5"}"#;
+
+#[tokio::test]
+async fn canonical_key_serves_a_reordered_and_a_streaming_request_from_one_proof() {
+    let (upstream, calls) = spawn_counting_upstream().await;
+    let (proxy, db) = spawn_proxy_with(
+        &upstream,
+        &["anthropic/claude-sonnet-5"],
+        "",
+        "[escalation.verified_cache]\nkey = \"canonical\"\n",
+    )
+    .await;
+    let n = || calls.load(std::sync::atomic::Ordering::SeqCst);
+
+    assert_eq!(post_raw(&proxy, CANON_A).await.status(), 200);
+    assert_eq!(n(), 1);
+    let second = post_raw(&proxy, CANON_B).await;
+    assert_eq!(second.status(), 200);
+    let body: Value = second.json().await.unwrap();
+    assert_eq!(body["content"][0]["text"], "fn main() {} // compiles");
+    assert_eq!(n(), 1, "the reordered request must not reach the upstream");
+
+    // A streaming caller is served the cached answer as a proper SSE stream.
+    let third = post_raw(&proxy, CANON_STREAM).await;
+    assert_eq!(third.status(), 200);
+    let ct = third.headers()["content-type"].to_str().unwrap().to_owned();
+    assert!(ct.starts_with("text/event-stream"), "{ct}");
+    let sse = third.text().await.unwrap();
+    assert!(sse.contains("event: message_start"), "{sse}");
+    assert!(sse.contains("fn main() {} // compiles"), "{sse}");
+    assert!(sse.contains("event: message_stop"), "{sse}");
+    assert_eq!(n(), 1, "the streaming request must not reach the upstream");
+
+    let all = wait_for_traces(&db, 3).await;
+    let first = all
+        .iter()
+        .find(|t| t.final_.served_from == ServedFrom::Attempt)
+        .expect("filling decision");
+    let hits: Vec<_> = all
+        .iter()
+        .filter(|t| t.final_.served_from == ServedFrom::Cache)
+        .collect();
+    assert_eq!(hits.len(), 2);
+    let key = first.request.cache_key.clone().expect("filler records key");
+    for h in hits {
+        assert_eq!(h.final_.cache_source, Some(first.trace_id));
+        assert_eq!(h.request.cache_key.as_deref(), Some(key.as_str()));
+    }
+    assert!(verify_chain(&all, GENESIS_HASH).is_ok());
+}
+
+#[tokio::test]
+async fn raw_key_still_treats_a_reordered_request_as_new() {
+    let (upstream, calls) = spawn_counting_upstream().await;
+    let (proxy, db) = spawn_proxy_with(
+        &upstream,
+        &["anthropic/claude-sonnet-5"],
+        "",
+        "[escalation.verified_cache]\nttl_secs = 300\n",
+    )
+    .await;
+    assert_eq!(post_raw(&proxy, CANON_A).await.status(), 200);
+    assert_eq!(post_raw(&proxy, CANON_B).await.status(), 200);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let all = wait_for_traces(&db, 2).await;
+    assert!(all.iter().all(|t| t.request.cache_key.is_none()));
+    assert!(
+        all.iter()
+            .all(|t| t.final_.served_from == ServedFrom::Attempt)
     );
 }

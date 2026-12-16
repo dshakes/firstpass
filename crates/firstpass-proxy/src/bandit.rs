@@ -739,6 +739,7 @@ mod tests {
                 api: "anthropic.messages".to_owned(),
                 prompt_hash: "deadbeef".to_owned(),
                 features,
+                cache_key: None,
             },
             attempts,
             deferred: vec![],
