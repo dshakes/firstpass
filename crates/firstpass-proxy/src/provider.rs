@@ -132,10 +132,11 @@ impl ModelResponse {
     pub fn reported_model(&self) -> Option<String> {
         let id = ["model", "modelVersion"]
             .iter()
-            .find_map(|k| self.raw.get(k).and_then(Value::as_str))?
-            .trim();
+            .filter_map(|k| self.raw.get(k).and_then(Value::as_str))
+            .map(str::trim)
+            .find(|v| !v.is_empty())?;
         let id = &id[..id.floor_char_boundary(REPORTED_MODEL_MAX)];
-        (!id.is_empty()).then(|| id.to_owned())
+        Some(id.to_owned())
     }
 
     /// Whether the model stopped at the request's output-token limit. See [`hit_output_limit`].
@@ -3241,6 +3242,7 @@ mod tests {
             // Gemini: `modelVersion`; `model` wins when both are present.
             serde_json::json!({"modelVersion": "claude-haiku-4-5-20251001"}),
             serde_json::json!({"model": " claude-haiku-4-5-20251001 ", "modelVersion": "other"}),
+            serde_json::json!({"model": "", "modelVersion": "claude-haiku-4-5-20251001"}),
         ] {
             assert_eq!(
                 with(raw.clone()).reported_model().as_deref(),
@@ -3252,7 +3254,7 @@ mod tests {
             Value::Null,
             serde_json::json!({}),
             serde_json::json!({"model": ""}),
-            serde_json::json!({"model": "   "}),
+            serde_json::json!({"model": "   ", "modelVersion": ""}),
             serde_json::json!({"model": 7}),
         ] {
             assert_eq!(with(raw.clone()).reported_model(), None, "{raw}");
