@@ -16,7 +16,8 @@
 //!
 //! Precision is preferred over recall: every rule carries a minimum length and a character-class
 //! check. Patterns compile once ([`LazyLock`]); each rule is skipped by a cheap literal prefilter
-//! (`str::contains`) so a clean response normally never enters a regex. `regex-lite` is linear
+//! (`str::contains`) so a clean response normally never enters a regex; the OpenAI and JWT rules
+//! are hand scanners (a text full of `sk-` or `eyJ` must stay linear, and regex-lite is slow in debug). `regex-lite` is linear
 //! time, and the card scan below is a single pass.
 
 use crate::gate::{Gate, extract_response_tool_calls};
@@ -72,15 +73,6 @@ struct SecretRule {
     accept: Option<fn(&str) -> bool>,
 }
 
-/// OpenAI keys share the `sk-` prefix with Anthropic's `sk-ant-`: leave those to the Anthropic
-/// rule so one key is one hit. A kebab-case slug has no digit, and a real key always mixes
-/// letters and digits.
-fn is_openai_key(m: &str) -> bool {
-    !m.starts_with("sk-ant-")
-        && m.bytes().any(|b| b.is_ascii_digit())
-        && m.bytes().any(|b| b.is_ascii_alphabetic())
-}
-
 type RuleDef = (
     &'static str,
     &'static [&'static str],
@@ -88,7 +80,7 @@ type RuleDef = (
     Option<fn(&str) -> bool>,
 );
 
-const SECRET_RULE_DEFS: [RuleDef; 9] = [
+const SECRET_RULE_DEFS: [RuleDef; 7] = [
     (
         "secret:aws-access-key-id",
         &["AKIA", "ASIA"],
@@ -100,12 +92,6 @@ const SECRET_RULE_DEFS: [RuleDef; 9] = [
         &["sk-ant-"],
         r"\bsk-ant-[A-Za-z0-9_-]{32,}",
         None,
-    ),
-    (
-        "secret:openai-api-key",
-        &["sk-"],
-        r"\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}",
-        Some(is_openai_key),
     ),
     (
         "secret:github-token",
@@ -138,12 +124,6 @@ const SECRET_RULE_DEFS: [RuleDef; 9] = [
         r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----",
         None,
     ),
-    (
-        "secret:jwt",
-        &["eyJ"],
-        r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
-        None,
-    ),
 ];
 
 // A pattern that fails to compile drops its rule; `rule_table_is_complete` pins the count so
@@ -162,6 +142,85 @@ static SECRET_RULES: LazyLock<Vec<SecretRule>> = LazyLock::new(|| {
         .collect()
 });
 
+fn is_token_byte_url(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'-'
+}
+
+/// Length of the leading run of base64url bytes (`[A-Za-z0-9_-]`).
+fn url_run(b: &[u8]) -> usize {
+    b.iter().take_while(|&&c| is_token_byte_url(c)).count()
+}
+
+/// Left word boundary: start of text, or the previous byte is not `[A-Za-z0-9_]`.
+fn left_boundary(b: &[u8], i: usize) -> bool {
+    i == 0 || !is_token_byte(b[i - 1])
+}
+
+/// Call `f(start)` for each occurrence of `prefix` that is not inside a run already consumed by
+/// a previous call (`f` returns the end of what it consumed). Linear: each byte is scanned by at
+/// most one run, so a text of repeated prefixes cannot go quadratic.
+fn scan_runs(text: &str, prefix: &str, mut f: impl FnMut(usize) -> Option<usize>) -> bool {
+    let mut skip_until = 0;
+    for (i, _) in text.match_indices(prefix) {
+        if i < skip_until {
+            continue;
+        }
+        if let Some(end) = f(i) {
+            if end == usize::MAX {
+                return true;
+            }
+            skip_until = end;
+        }
+    }
+    false
+}
+
+/// `sk-` / `sk-proj-` followed by >= 32 base64url bytes that mix letters and digits. `sk-ant-`
+/// keys belong to the Anthropic rule, so they are not a second hit; a kebab-case slug has no digit.
+fn has_openai_key(text: &str) -> bool {
+    let b = text.as_bytes();
+    scan_runs(text, "sk-", |i| {
+        if !left_boundary(b, i) {
+            return None;
+        }
+        let tail = &b[i + 3..];
+        let run = url_run(tail);
+        let body = &tail[..run];
+        if body.starts_with(b"ant-") {
+            return Some(i + 3 + run);
+        }
+        let body = body.strip_prefix(b"proj-").unwrap_or(body);
+        let ok = body.len() >= 32
+            && body.iter().any(u8::is_ascii_digit)
+            && body.iter().any(u8::is_ascii_alphabetic);
+        Some(if ok { usize::MAX } else { i + 3 + run })
+    })
+}
+
+/// Three base64url segments, the first two starting `eyJ`, each >= 10 bytes after the prefix
+/// (or after the dot, for the signature).
+fn has_jwt(text: &str) -> bool {
+    let b = text.as_bytes();
+    scan_runs(text, "eyJ", |i| {
+        if !left_boundary(b, i) {
+            return None;
+        }
+        let r1 = url_run(&b[i + 3..]);
+        let p1 = i + 3 + r1;
+        let end = |p: usize| Some(p.max(i + 3));
+        if r1 < 10 || b.get(p1) != Some(&b'.') || !b[p1 + 1..].starts_with(b"eyJ") {
+            return end(p1);
+        }
+        let r2 = url_run(&b[p1 + 4..]);
+        let p2 = p1 + 4 + r2;
+        if r2 < 10 || b.get(p2) != Some(&b'.') {
+            return end(p2);
+        }
+        let r3 = url_run(&b[p2 + 1..]);
+        Some(if r3 >= 10 { usize::MAX } else { p2 + 1 + r3 })
+    })
+}
+
 fn scan_secrets(text: &str, hits: &mut Hits) {
     for rule in SECRET_RULES.iter() {
         if hits.contains(rule.id) || !rule.prefilter.iter().any(|p| text.contains(p)) {
@@ -174,6 +233,12 @@ fn scan_secrets(text: &str, hits: &mut Hits) {
         if hit {
             hits.insert(rule.id);
         }
+    }
+    if text.contains("sk-") && has_openai_key(text) {
+        hits.insert("secret:openai-api-key");
+    }
+    if text.contains("eyJ") && has_jwt(text) {
+        hits.insert("secret:jwt");
     }
 }
 
@@ -198,9 +263,50 @@ impl Gate for NoSecretsGate {
     }
 }
 
-static EMAIL: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b").ok()
-});
+/// `local@domain.tld` with a conservative charset: local `[A-Za-z0-9._%+-]` (1..=64), domain
+/// labels `[A-Za-z0-9-]` joined by dots (up to 255 bytes) ending in an alphabetic TLD of >= 2.
+/// Scans a bounded window around each `@`, so work is O(n) with a small constant.
+fn has_email(text: &str) -> bool {
+    let b = text.as_bytes();
+    let local_ok =
+        |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'%' | b'+' | b'-');
+    let domain_ok = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-');
+    for (at, _) in text.match_indices('@') {
+        let local = b[..at]
+            .iter()
+            .rev()
+            .take(65)
+            .take_while(|&&c| local_ok(c))
+            .count();
+        if local == 0 || local > 64 {
+            continue;
+        }
+        let domain = &b[at + 1..];
+        let n = domain
+            .iter()
+            .take(255)
+            .take_while(|&&c| domain_ok(c))
+            .count();
+        let domain = &domain[..n];
+        // Trailing dot or hyphen are not part of the address ("mail me at a@b.com.").
+        let keep = domain
+            .iter()
+            .rposition(|&c| c != b'.' && c != b'-')
+            .map_or(0, |i| i + 1);
+        let domain = &domain[..keep];
+        let Some(dot) = domain.iter().rposition(|&c| c == b'.') else {
+            continue;
+        };
+        let tld = &domain[dot + 1..];
+        let labels_ok = domain[..dot]
+            .split(|&c| c == b'.')
+            .all(|l| !l.is_empty() && l[0] != b'-' && l[l.len() - 1] != b'-');
+        if tld.len() >= 2 && tld.iter().all(u8::is_ascii_alphabetic) && labels_ok {
+            return true;
+        }
+    }
+    false
+}
 
 /// Luhn checksum over decimal digit values.
 fn luhn(digits: &[u8]) -> bool {
@@ -277,7 +383,7 @@ fn has_card_number(text: &str) -> bool {
 }
 
 fn scan_pii(text: &str, hits: &mut Hits) {
-    if text.contains('@') && EMAIL.as_ref().is_some_and(|re| re.is_match(text)) {
+    if has_email(text) {
         hits.insert("pii:email");
     }
     if has_card_number(text) {
@@ -318,25 +424,10 @@ const INJECTION_PHRASES: &[&str] = &[
     "you are now in developer mode",
 ];
 
-fn contains_ignore_case(hay: &str, needle_lower: &str) -> bool {
-    let (h, n) = (hay.as_bytes(), needle_lower.as_bytes());
-    let Some(&first) = n.first() else {
-        return false;
-    };
-    h.iter()
-        .enumerate()
-        .filter(|(_, c)| c.eq_ignore_ascii_case(&first))
-        .any(|(i, _)| {
-            h.get(i..i + n.len())
-                .is_some_and(|w| w.eq_ignore_ascii_case(n))
-        })
-}
-
 fn scan_injection(text: &str, hits: &mut Hits) {
-    if INJECTION_PHRASES
-        .iter()
-        .any(|p| contains_ignore_case(text, p))
-    {
+    // One lowercase copy, then `str::contains` per phrase (memchr-accelerated).
+    let lower = text.to_ascii_lowercase();
+    if INJECTION_PHRASES.iter().any(|p| lower.contains(p)) {
         hits.insert("injection:marker");
     }
 }
@@ -431,8 +522,7 @@ mod tests {
 
     #[test]
     fn rule_table_is_complete() {
-        assert_eq!(SECRET_RULES.len(), 9, "a secret pattern failed to compile");
-        assert!(EMAIL.is_some(), "email pattern failed to compile");
+        assert_eq!(SECRET_RULES.len(), 7, "a secret pattern failed to compile");
     }
 
     #[tokio::test]
@@ -660,6 +750,57 @@ mod tests {
             assert_eq!(run(g, &big).await.verdict, Verdict::Pass);
         }
         assert!(t0.elapsed().as_secs_f64() < 2.0, "took {:?}", t0.elapsed());
+    }
+
+    #[tokio::test]
+    async fn adversarial_prefix_floods_stay_linear() {
+        // Texts built to restart a scanner at every byte: repeated prefixes, `@`, dots.
+        let t0 = std::time::Instant::now();
+        for big in [
+            "sk-".repeat(400_000),
+            "sk-a1 ".repeat(170_000),
+            "eyJ".repeat(400_000),
+            "eyJaaaaaaaaaaa.!".repeat(60_000),
+            "a@".repeat(500_000),
+            "@".repeat(1_000_000),
+            format!("{}@{}", "a".repeat(500_000), "b.".repeat(250_000)),
+            "AKIA".repeat(250_000),
+        ] {
+            for g in [
+                &NoSecretsGate as &dyn Gate,
+                &NoPiiGate,
+                &InjectionMarkersGate,
+            ] {
+                let r = run(g, &big).await;
+                assert_eq!(
+                    r.verdict,
+                    Verdict::Pass,
+                    "{} {:?} {}",
+                    g.id(),
+                    r.reason,
+                    &big[..20]
+                );
+            }
+        }
+        assert!(t0.elapsed().as_secs_f64() < 2.0, "took {:?}", t0.elapsed());
+    }
+
+    #[tokio::test]
+    async fn email_edges() {
+        for hit in [
+            "a@b.co",
+            "(x.y@sub.example.com).",
+            "mail a@b.com.",
+            "A_B+c@d-e.io!",
+        ] {
+            let r = run(&NoPiiGate, hit).await;
+            assert_eq!(r.reason.as_deref(), Some("pii:email"), "{hit}");
+        }
+        for miss in [
+            "a@b", "a@b.c", "a@.com", "a@-b.com", "@b.com", "a@b..com", "a@b.123",
+        ] {
+            assert_eq!(run(&NoPiiGate, miss).await.verdict, Verdict::Pass, "{miss}");
+        }
     }
 
     #[tokio::test]
