@@ -236,7 +236,78 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
             "ALTER TABLE experiment_pairs ADD COLUMN in_log INTEGER NOT NULL DEFAULT 2;",
         )?;
     }
+    migrate_virtual_keys(conn)
+}
+
+/// Virtual-key tables and the indexed `traces.key_id` copy (ADR 0017 D1). Inert until the feature
+/// flag lands in serving: nothing reads these tables on the request path yet.
+fn migrate_virtual_keys(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS virtual_keys (
+            key_id         TEXT PRIMARY KEY,
+            tenant         TEXT NOT NULL,
+            secret_hash    TEXT NOT NULL,
+            daily_usd      REAL NOT NULL CHECK (daily_usd > 0),
+            rps            INTEGER,
+            max_inflight   INTEGER NOT NULL DEFAULT 8 CHECK (max_inflight > 0),
+            allowed_models TEXT NOT NULL DEFAULT '[]',
+            label          TEXT,
+            created_at     TEXT NOT NULL,
+            expires_at     TEXT,
+            revoked_at     TEXT
+        );
+        CREATE TABLE IF NOT EXISTS virtual_key_teams (
+            tenant    TEXT PRIMARY KEY,
+            daily_usd REAL NOT NULL CHECK (daily_usd > 0)
+        );",
+    )?;
+    // Guarded ALTER (SQLite has no ADD COLUMN IF NOT EXISTS), then the partial index that needs it.
+    let mut has_key_id = false;
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(traces)")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            if row.get::<_, String>(1)? == "key_id" {
+                has_key_id = true;
+            }
+        }
+    }
+    if !has_key_id {
+        conn.execute_batch("ALTER TABLE traces ADD COLUMN key_id TEXT;")?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS traces_key_ts_idx ON traces(key_id, ts) WHERE key_id IS NOT NULL;",
+    )?;
     Ok(())
+}
+
+/// Per-`(key_id, tenant)` spend on or after UTC day `day` (`YYYY-MM-DD`) -- the boot re-seed and
+/// `key list` query (ADR 0017 D4). `ts` is stored RFC 3339, so a date prefix compares correctly.
+///
+/// # Errors
+/// [`StoreError::Sqlite`] on a database error.
+pub fn key_spend_since(
+    conn: &Connection,
+    day: &str,
+) -> Result<Vec<(String, String, f64)>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT key_id, tenant, total(json_extract(body,'$.final.total_cost_usd'))
+         FROM traces WHERE key_id IS NOT NULL AND ts >= ?1
+         GROUP BY key_id, tenant",
+    )?;
+    let rows = stmt.query_map([day], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Open (creating and migrating if needed) the database for operator tooling that needs no
+/// background writer, such as `firstpass key`.
+///
+/// # Errors
+/// [`StoreError::Sqlite`] if the database cannot be opened or migrated.
+pub fn open_migrated(db_path: impl AsRef<Path>) -> Result<Connection, StoreError> {
+    let conn = connect(db_path)?;
+    migrate(&conn)?;
+    Ok(conn)
 }
 
 /// Assign `prev_hash`, compute `hash`, and insert one trace. Updates `head` on success.
@@ -377,8 +448,8 @@ fn current_head(conn: &Connection) -> Result<String, StoreError> {
 fn insert(conn: &Connection, trace: &Trace, hash: &str) -> Result<(), StoreError> {
     let body = serde_json::to_string(trace)?;
     conn.execute(
-        "INSERT INTO traces (trace_id, ts, prev_hash, hash, tenant, session, body)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO traces (trace_id, ts, prev_hash, hash, tenant, session, body, key_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         rusqlite::params![
             trace.trace_id.to_string(),
             trace.ts.to_string(),
@@ -387,6 +458,7 @@ fn insert(conn: &Connection, trace: &Trace, hash: &str) -> Result<(), StoreError
             trace.tenant_id,
             trace.session_id,
             body,
+            trace.key_id,
         ],
     )?;
     Ok(())
@@ -1620,5 +1692,49 @@ mod tests {
             "pre-in_log row defaults to Unknown after migration"
         );
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    /// `traces.key_id` is written from `Trace.key_id` by the real insert path, and the re-seed
+    /// query sums only keyed traces on/after the day, per key. The chain over keyed and unkeyed
+    /// traces still verifies.
+    #[tokio::test]
+    async fn trace_key_id_is_stored_and_seed_query_sums_per_key() {
+        let p = std::env::temp_dir().join(format!("firstpass-vk-seed-{}.db", uuid::Uuid::now_v7()));
+        let (tx, handle) = open(&p).unwrap();
+        let mk = |key: Option<&str>, cost: f64, day: &str| -> Trace {
+            let mut t = sample_trace("acme", "s");
+            t.final_.total_cost_usd = cost;
+            t.ts = format!("{day}T10:00:00Z").parse().unwrap();
+            t.key_id = key.map(str::to_owned);
+            t
+        };
+        for t in [
+            mk(Some("vk_aaaaaaaaaaaaaaaa"), 0.5, "2026-12-16"),
+            mk(Some("vk_aaaaaaaaaaaaaaaa"), 0.25, "2026-12-16"),
+            mk(Some("vk_aaaaaaaaaaaaaaaa"), 9.0, "2026-12-15"),
+            mk(Some("vk_bbbbbbbbbbbbbbbb"), 1.0, "2026-12-16"),
+            mk(None, 7.0, "2026-12-16"),
+        ] {
+            tx.send(t).await.unwrap();
+        }
+        drop(tx);
+        handle.await.unwrap();
+        let conn = connect(&p).unwrap();
+        let mut got = key_spend_since(&conn, "2026-12-16").unwrap();
+        got.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0].0, "vk_aaaaaaaaaaaaaaaa");
+        assert_eq!(got[0].1, "acme");
+        assert!((got[0].2 - 0.75).abs() < 1e-9, "{got:?}");
+        assert!((got[1].2 - 1.0).abs() < 1e-9, "{got:?}");
+        let keyed: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM traces WHERE key_id IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(keyed, 4);
+        verify_chain(&load_all_traces(&p).unwrap(), GENESIS_HASH).unwrap();
     }
 }
