@@ -184,7 +184,7 @@ timeout_ms = 5000
 [[gate]]
 id    = &quot;judge&quot;
 judge = { model = &quot;anthropic/claude-opus-4-8&quot;, threshold = 0.7, rubric = &quot;correct and complete&quot; }</code></pre></div>
-<div class="note info"><span class="nt">Under the hood</span> Gates run after the rung responds but before that response is forwarded to the caller. A gate failure escalates to the next rung silently — the caller never sees the failing output or the gate verdict, only the final served answer. <code>on_abstain = "fail_open"</code> (the default) treats an inconclusive gate as a pass; <code>"fail_closed"</code> treats it as a failure and triggers escalation.</div>
+<div class="note info"><span class="nt">Under the hood</span> Gates run after the rung responds but before that response is forwarded to the caller. A gate failure escalates to the next rung silently — the caller never sees the failing output or the gate verdict, only the final served answer. The one exception is a gate listed in <code>[guard] block_on_fail</code>: if every rung fails it, nothing is served and the request ends as a 502 (<a href="#guard">guard</a>). <code>on_abstain = "fail_open"</code> (the default) treats an inconclusive gate as a pass; <code>"fail_closed"</code> treats it as a failure and triggers escalation.</div>
 
 <p class="subh">decision — TypeSafe Jev (experimental)</p>
 <p>The <code>decision</code> gate calls TypeSafe's Jev, a cheap external decision model, and asks a single yes/no "does this response satisfy the request?" question — pass iff <code>P(yes) &gt;= threshold</code>. It is orders of magnitude cheaper than a frontier LLM judge, and unlike the judge gate it is <b>not</b> a native LLM call through your own provider credentials.</p>
