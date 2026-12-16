@@ -2797,8 +2797,10 @@ mod tests {
         let toml = server("gh", "http://127.0.0.1:9/mcp", "");
         let (st, _trx) = state(config(&[], &toml), None);
         let app = crate::proxy::app(st).unwrap();
-        let (status, _, _) = post(&app, "/mcp/gh", &[], &rpc("ping", 1, json!({}))).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "no gateway ⇒ no route");
+        let r = send(&app, "/mcp/gh", &[], rpc("ping", 1, json!({})).to_string()).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "no gateway ⇒ no route");
+        let body = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+        assert!(body.is_empty(), "router 404, not a gateway handler: {body:?}");
         // `from_env` never builds without the switch (the test env does not set it).
         assert!(from_env(&config(&[], &toml)).unwrap().is_none());
 
