@@ -31,7 +31,7 @@ use uuid::Uuid;
 
 use crate::config::ProxyConfig;
 use crate::error::ProxyError;
-use crate::gate::{GateHealthRegistry, aggregate_with_policy, resolve_gates};
+use crate::gate::{GateHealthRegistry, aggregate_with_policy, mark_blocking, resolve_gates};
 use crate::provider::{Auth, ChatMessage, ModelRequest, ModelResponse, ProviderRegistry};
 use crate::router::{EnforceCtx, EngineOutcome, route_enforce};
 use crate::store;
@@ -1499,13 +1499,16 @@ async fn evaluate_shadow(
         .routing
         .as_ref()
         .map_or(&[][..], |cfg| &cfg.gate_defs);
-    let gates = resolve_gates(
-        &route.gates,
-        gate_defs,
-        &state.providers,
-        &auth,
-        &state.config.prices,
-        &state.http,
+    let gates = mark_blocking(
+        resolve_gates(
+            &route.gates,
+            gate_defs,
+            &state.providers,
+            &auth,
+            &state.config.prices,
+            &state.http,
+        ),
+        block_on_fail(state),
     );
     let (budget, max_rungs) = state
         .config
@@ -1573,6 +1576,15 @@ async fn evaluate_shadow(
         actual_cost_usd,
         skipped: None,
     }
+}
+
+/// Gate ids the operator made blocking (`[guard] block_on_fail`, ADR 0015); empty without config.
+fn block_on_fail(state: &AppState) -> &[String] {
+    state
+        .config
+        .routing
+        .as_ref()
+        .map_or(&[][..], |cfg| cfg.guard.block_on_fail.as_slice())
 }
 
 /// The incumbent's outcome in a pair: 1.0 when a rung passed its gates, 0.0 when only a best
@@ -1690,13 +1702,16 @@ fn spawn_paired_challenger(
             .routing
             .as_ref()
             .map_or(&[][..], |cfg| &cfg.gate_defs);
-        let gates = resolve_gates(
-            &route.gates,
-            gate_defs,
-            &state.providers,
-            &auth,
-            &state.config.prices,
-            &state.http,
+        let gates = mark_blocking(
+            resolve_gates(
+                &route.gates,
+                gate_defs,
+                &state.providers,
+                &auth,
+                &state.config.prices,
+                &state.http,
+            ),
+            block_on_fail(&state),
         );
         let (budget, max_rungs) = state
             .config
@@ -2701,13 +2716,16 @@ async fn enforce_pipeline_inner(
         .routing
         .as_ref()
         .map_or(&[][..], |cfg| &cfg.gate_defs);
-    let gates = resolve_gates(
-        &route.gates,
-        gate_defs,
-        &state.providers,
-        &auth,
-        &state.config.prices,
-        &state.http,
+    let gates = mark_blocking(
+        resolve_gates(
+            &route.gates,
+            gate_defs,
+            &state.providers,
+            &auth,
+            &state.config.prices,
+            &state.http,
+        ),
+        block_on_fail(state),
     );
     let session_id = session_header.unwrap_or_else(|| Uuid::now_v7().to_string());
 
@@ -3095,6 +3113,21 @@ async fn enforce_pipeline_inner(
     }
 
     let (outcome, mut trace) = route_enforce(ctx).await;
+
+    // One count per withheld attempt per gate: an attempt that failed a blocking gate was never
+    // served. A later clean rung may still serve the request, so this is not a count of 502s.
+    // (Shadow and paired-challenger runs serve nobody, so they are not counted.)
+    for g in block_on_fail(state) {
+        let n = trace
+            .attempts
+            .iter()
+            .flat_map(|a| a.gates.iter())
+            .filter(|r| r.verdict == Verdict::Fail && r.gate_id == *g)
+            .count() as u64;
+        if n > 0 {
+            metrics::counter!("firstpass_guard_blocked_total", "gate" => g.clone()).increment(n);
+        }
+    }
 
     // Stamp which route produced this decision, so a downstream outcome arriving minutes later
     // can be attributed back to it (ADR 0009 D3). Without it the guardrail pools every outcome
@@ -8972,6 +9005,60 @@ mod tests {
         assert!(
             body.contains("firstpass_served_total"),
             "metrics body missing served counter: {body}"
+        );
+    }
+
+    /// ADR 0015: a withheld response is counted per blocking gate, and the HTTP status is the
+    /// existing engine-failure one.
+    #[tokio::test]
+    async fn blocked_response_increments_the_guard_counter() {
+        use tower::ServiceExt;
+
+        let leak = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+        let (mut state, mut rx) = enforce_state(
+            &["anthropic/claude-haiku-4-5"],
+            &["non-empty", "no-secrets"],
+            vec![(
+                "anthropic/claude-haiku-4-5",
+                Ok(model_resp("anthropic/claude-haiku-4-5", &leak)),
+            )],
+        );
+        Arc::get_mut(&mut state.config)
+            .and_then(|c| c.routing.as_mut())
+            .expect("sole owner of a routed config")
+            .guard
+            .block_on_fail = vec!["no-secrets".to_owned()];
+        let router = app(state).expect("prometheus recorder installs");
+
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header("content-type", "application/json")
+            .body(Body::from(user_body()))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_GATEWAY);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains("IOSFODNN7"));
+        rx.try_recv().expect("a trace was enqueued");
+
+        let metrics_req = axum::http::Request::builder()
+            .method("GET")
+            .uri("/metrics")
+            .body(Body::empty())
+            .unwrap();
+        let bytes = axum::body::to_bytes(
+            router.oneshot(metrics_req).await.unwrap().into_body(),
+            1 << 20,
+        )
+        .await
+        .unwrap();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(
+            body.contains(r#"firstpass_guard_blocked_total{gate="no-secrets"} 1"#),
+            "guard counter missing: {body}"
         );
     }
 

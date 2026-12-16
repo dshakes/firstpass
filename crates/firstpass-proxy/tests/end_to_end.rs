@@ -105,6 +105,18 @@ async fn anthropic_messages(body: Bytes) -> Response {
     if model.contains("fail5xx") {
         return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "upstream down").into_response();
     }
+    // A rung that leaks a credential (assembled at runtime: no realistic secret in the source).
+    if model.contains("leak") {
+        return Json(json!({
+            "id": "msg_e2e_leak",
+            "type": "message",
+            "role": "assistant",
+            "model": model,
+            "content": [{ "type": "text", "text": format!("use {}{}", "AKIA", "IOSFODNN7EXAMPLE") }],
+            "usage": { "input_tokens": 1000, "output_tokens": 200 },
+        }))
+        .into_response();
+    }
     // A tool-using answer: preamble text plus one `tool_use` block.
     if model.contains("tools") {
         return Json(json!({
@@ -215,6 +227,24 @@ async fn spawn_proxy_with(
     providers_toml: &str,
     extra_toml: &str,
 ) -> (String, std::path::PathBuf) {
+    spawn_proxy_gated(
+        upstream,
+        ladder,
+        providers_toml,
+        extra_toml,
+        "\"non-empty\"",
+    )
+    .await
+}
+
+/// As [`spawn_proxy_with`], with an explicit route `gates = [...]` body.
+async fn spawn_proxy_gated(
+    upstream: &str,
+    ladder: &[&str],
+    providers_toml: &str,
+    extra_toml: &str,
+    gates_toml: &str,
+) -> (String, std::path::PathBuf) {
     let db_path = std::env::temp_dir().join(format!("firstpass-e2e-{}.db", uuid::Uuid::now_v7()));
     let ladder_toml = ladder
         .iter()
@@ -235,7 +265,7 @@ async fn spawn_proxy_with(
         })
         .collect();
     let routing = format!(
-        "{providers_toml}\n{price_toml}\n{extra_toml}\n[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [{ladder_toml}]\ngates = [\"non-empty\"]\n"
+        "{providers_toml}\n{price_toml}\n{extra_toml}\n[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [{ladder_toml}]\ngates = [{gates_toml}]\n"
     );
     let upstream = upstream.to_owned();
     let db_str = db_path.to_string_lossy().into_owned();
@@ -2095,4 +2125,104 @@ async fn translated_inbound_effort_reaches_the_gemini_rung() {
         "{}",
         bodies[0]
     );
+}
+
+/// ADR 0015 over real HTTP: a leaking ladder with `[guard] block_on_fail` is withheld (502, no
+/// secret in the body or the stored receipt, rule id on the receipt); record-only still serves.
+#[tokio::test]
+async fn blocking_guard_gate_withholds_a_leaking_response_over_real_http() {
+    let secret = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+    let upstream = spawn_upstream().await;
+    let ladder = ["anthropic/claude-leak1", "anthropic/claude-leak2"];
+    let gates = "\"non-empty\", \"no-secrets\"";
+    let body = json!({
+        "model": "claude-leak1",
+        "max_tokens": 128,
+        "messages": [{ "role": "user", "content": "hi" }],
+    });
+
+    // Blocking.
+    let (proxy, db) = spawn_proxy_gated(
+        &upstream,
+        &ladder,
+        "",
+        "[guard]\nblock_on_fail = [\"no-secrets\"]\n",
+        gates,
+    )
+    .await;
+    let resp = reqwest::Client::new()
+        .post(format!("{proxy}/v1/messages"))
+        .header("x-api-key", "byok-test")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        502,
+        "same status as any other engine failure"
+    );
+    let text = resp.text().await.unwrap();
+    assert!(
+        !text.contains(&secret) && !text.contains("IOSFODNN7"),
+        "{text}"
+    );
+
+    let traces = wait_for_traces(&db, 1).await;
+    assert_eq!(traces.len(), 1);
+    assert_eq!(traces[0].final_.served_from, ServedFrom::Error);
+    assert_eq!(
+        traces[0].attempts.len(),
+        2,
+        "both rungs were tried and withheld"
+    );
+    let wire = serde_json::to_string(&traces[0]).unwrap();
+    assert!(
+        wire.contains("secret:aws-access-key-id"),
+        "rule id on the receipt"
+    );
+    assert!(
+        !wire.contains(&secret) && !wire.contains("IOSFODNN7"),
+        "secret in receipt"
+    );
+    verify_chain(&traces, GENESIS_HASH).unwrap();
+    let _ = std::fs::remove_file(&db);
+
+    // Record-only (no [guard]): today's best-attempt serve, verdict still recorded.
+    let (proxy, db) = spawn_proxy_gated(&upstream, &ladder, "", "", gates).await;
+    let resp = reqwest::Client::new()
+        .post(format!("{proxy}/v1/messages"))
+        .header("x-api-key", "byok-test")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let traces = wait_for_traces(&db, 1).await;
+    assert_eq!(traces[0].final_.served_from, ServedFrom::BestAttempt);
+    let wire = serde_json::to_string(&traces[0]).unwrap();
+    assert!(wire.contains("secret:aws-access-key-id"));
+    assert!(!wire.contains("IOSFODNN7"));
+    let _ = std::fs::remove_file(&db);
+
+    // Rung 0 leaks, rung 1 clean: the clean rung is served.
+    let (proxy, db) = spawn_proxy_gated(
+        &upstream,
+        &["anthropic/claude-leak1", "anthropic/claude-sonnet-5"],
+        "",
+        "[guard]\nblock_on_fail = [\"no-secrets\"]\n",
+        gates,
+    )
+    .await;
+    let resp = reqwest::Client::new()
+        .post(format!("{proxy}/v1/messages"))
+        .header("x-api-key", "byok-test")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let served: Value = resp.json().await.unwrap();
+    assert_eq!(served["content"][0]["text"], "fn main() {} // compiles");
+    let _ = std::fs::remove_file(&db);
 }

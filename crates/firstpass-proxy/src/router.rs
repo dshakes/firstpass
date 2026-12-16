@@ -199,7 +199,14 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
             )
         }
         (_, None) => {
-            let msg = hard_error.unwrap_or_else(|| "all rungs failed".to_owned());
+            // A withheld response outranks a shape-fallback hint: falling back to passthrough
+            // would hand the client an ungated answer in place of the one the guard blocked.
+            let withheld = attempts.iter().any(|a| is_blocked(&ctx, &a.gates));
+            let msg = if withheld {
+                WITHHELD_BY_GUARD.to_owned()
+            } else {
+                hard_error.unwrap_or_else(|| "all rungs failed".to_owned())
+            };
             (EngineOutcome::Failed(msg), ServedFrom::Error, (0, 0))
         }
     };
@@ -294,6 +301,26 @@ fn should_serve(
         Some(t) => gate_score(gate_results, verdict) >= t,
     }
 }
+
+/// True when an attempt FAILED a gate marked blocking (`[guard] block_on_fail`, ADR 0015).
+///
+/// Such an attempt is never served and never becomes the best attempt, so it cannot reach the
+/// client, the verified cache (only served passes are offered), or the best-attempt fallback.
+/// Only a `Fail` blocks: an Abstain from a blocking gate follows its `on_abstain` policy. Applied
+/// after the serve rule so it overrides `serve_threshold` and elastic `ServeSkip` alike.
+fn is_blocked(ctx: &EnforceCtx<'_>, gate_results: &[GateResult]) -> bool {
+    gate_results.iter().any(|r| {
+        r.verdict == Verdict::Fail
+            && ctx
+                .gates
+                .iter()
+                .any(|g| g.blocks_on_fail() && g.id() == r.gate_id)
+    })
+}
+
+/// Why nothing was served when a blocking gate withheld output. Generic on purpose: it reaches
+/// logs, and the client only ever sees the engine-error body.
+pub const WITHHELD_BY_GUARD: &str = "response withheld by a blocking guard gate";
 
 /// Evaluate the gates for which `include(id)` holds, in ladder order, skipping any the error budget
 /// has auto-disabled and feeding each outcome back to the budget. Factored out so the elastic
@@ -482,14 +509,16 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                 // ServeSkip already cleared λ over the visible gates → serve without the expensive
                 // ones. Every other case (incl. elastic off) uses the normal rule over whatever
                 // gates ran: EscalateNow's visible Fail won't serve, Verified saw the full set.
-                let serve = if matches!(
-                    elastic_decision.as_ref().map(|d| d.action),
-                    Some(ElasticAction::ServeSkip)
-                ) {
-                    true
-                } else {
-                    should_serve(ctx.serve_threshold, &gate_results, verdict)
-                };
+                let blocked = is_blocked(ctx, &gate_results);
+                let serve = !blocked
+                    && if matches!(
+                        elastic_decision.as_ref().map(|d| d.action),
+                        Some(ElasticAction::ServeSkip)
+                    ) {
+                        true
+                    } else {
+                        should_serve(ctx.serve_threshold, &gate_results, verdict)
+                    };
                 last_elastic = elastic_decision;
                 attempts.push(Attempt {
                     reported_model: resp.reported_model(),
@@ -506,7 +535,10 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                     verdict,
                     truncated: resp.truncated(),
                 });
-                best = Some((idx, resp));
+                // A blocked attempt must not become the best-attempt fallback.
+                if !blocked {
+                    best = Some((idx, resp));
+                }
 
                 if serve {
                     served_rung = Some(idx);
@@ -700,7 +732,8 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                     .map(|g| g.id())
                     .collect();
                 let verdict = aggregate_with_policy(&gate_results, &fail_closed);
-                let serve = should_serve(ctx.serve_threshold, &gate_results, verdict);
+                let blocked = is_blocked(ctx, &gate_results);
+                let serve = !blocked && should_serve(ctx.serve_threshold, &gate_results, verdict);
                 attempts.push(Attempt {
                     reported_model: resp.reported_model(),
                     rung: idx as u32,
@@ -716,7 +749,10 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                     verdict,
                     truncated: resp.truncated(),
                 });
-                best = Some((idx as u32, resp));
+                // A blocked attempt must not become the best-attempt fallback.
+                if !blocked {
+                    best = Some((idx as u32, resp));
+                }
 
                 if serve {
                     served_rung = Some(idx as u32);
@@ -2541,5 +2577,179 @@ mod tests {
         let d = trace.elastic.unwrap();
         assert_eq!(d.action, ElasticAction::Verified);
         assert!((d.signal - 0.3).abs() < 1e-9);
+    }
+
+    // ── ADR 0015: blocking guard gates ───────────────────────────────────────────────────────
+    // The credential is assembled at runtime so no realistic secret sits in the source.
+    fn leak() -> String {
+        format!("here {}{}", "AKIA", "IOSFODNN7EXAMPLE")
+    }
+
+    async fn guard_run(
+        speculation: u32,
+        block: bool,
+        threshold: Option<f64>,
+        rung_texts: [&str; 2],
+        extra: Vec<Box<dyn Gate>>,
+    ) -> (EngineOutcome, Trace) {
+        let ladder = vec![HAIKU.to_owned(), SONNET.to_owned()];
+        let mut gates: Vec<Box<dyn Gate>> = vec![Box::new(crate::output_guard::NoSecretsGate)];
+        gates.extend(extra);
+        let blocking = if block {
+            vec!["no-secrets".to_owned()]
+        } else {
+            vec![]
+        };
+        let gates = crate::gate::mark_blocking(gates, &blocking);
+        let req = base_request();
+        let providers = registry(vec![
+            ("anthropic", HAIKU, Ok(resp(HAIKU, rung_texts[0]))),
+            ("anthropic", SONNET, Ok(resp(SONNET, rung_texts[1]))),
+        ]);
+        let (auth, prices) = (Auth::default(), PriceTable::defaults());
+        let health = GateHealthRegistry::new();
+        let mut c = ctx(
+            &ladder, &gates, &req, &providers, &auth, &prices, None, &health,
+        );
+        c.speculation = speculation;
+        c.serve_threshold = threshold;
+        route_enforce(c).await
+    }
+
+    #[tokio::test]
+    async fn blocking_gate_withholds_when_every_rung_leaks() {
+        let l = leak();
+        for spec in [0, 1] {
+            for threshold in [None, Some(0.0)] {
+                let (out, trace) = guard_run(spec, true, threshold, [&l, &l], vec![]).await;
+                assert!(
+                    matches!(&out, EngineOutcome::Failed(m) if m == WITHHELD_BY_GUARD),
+                    "spec {spec} threshold {threshold:?}: {out:?}"
+                );
+                assert_eq!(trace.final_.served_from, ServedFrom::Error);
+                assert_eq!(trace.final_.served_rung, None);
+                // The verdict and rule id are on the receipt, the secret is not.
+                assert_eq!(trace.attempts.len(), 2);
+                assert_eq!(trace.attempts[0].gates[0].verdict, Verdict::Fail);
+                assert_eq!(
+                    trace.attempts[0].gates[0].reason.as_deref(),
+                    Some("secret:aws-access-key-id")
+                );
+                let json = serde_json::to_string(&trace).unwrap();
+                assert!(!json.contains("IOSFODNN7EXAMPLE"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn without_block_on_fail_the_best_attempt_is_still_served() {
+        let l = leak();
+        for spec in [0, 1] {
+            let (out, trace) = guard_run(spec, false, None, [&l, &l], vec![]).await;
+            assert!(
+                matches!(&out, EngineOutcome::Served(r) if r.model == SONNET),
+                "spec {spec}: record-only keeps today's best-attempt serve"
+            );
+            assert_eq!(trace.final_.served_from, ServedFrom::BestAttempt);
+            // ... and the verdict is still recorded.
+            assert_eq!(trace.attempts[1].gates[0].verdict, Verdict::Fail);
+        }
+    }
+
+    #[tokio::test]
+    async fn blocking_gate_escalates_past_a_leaking_rung_to_a_clean_one() {
+        let l = leak();
+        for spec in [0, 1] {
+            let (out, trace) = guard_run(spec, true, None, [&l, "all clear"], vec![]).await;
+            assert!(
+                matches!(&out, EngineOutcome::Served(r) if r.model == SONNET && r.text == "all clear")
+            );
+            assert_eq!(trace.final_.served_from, ServedFrom::Attempt);
+            assert_eq!(trace.final_.served_rung, Some(1));
+        }
+    }
+
+    #[tokio::test]
+    async fn blocked_rung_never_becomes_the_best_attempt() {
+        // Rung 0 is clean but fails json-valid; rung 1 leaks. Nothing passes, so the best attempt
+        // is served -- and it must be rung 0, not the leaking rung 1 that is "higher".
+        let l = leak();
+        for spec in [0, 1] {
+            let extra: Vec<Box<dyn Gate>> = vec![Box::new(JsonValidGate)];
+            let (out, trace) = guard_run(spec, true, None, ["not json", &l], extra).await;
+            assert!(
+                matches!(&out, EngineOutcome::Served(r) if r.model == HAIKU),
+                "spec {spec}: {out:?}"
+            );
+            assert_eq!(trace.final_.served_from, ServedFrom::BestAttempt);
+            assert_eq!(trace.final_.served_rung, Some(0));
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_threshold_cannot_serve_a_blocked_attempt() {
+        // threshold 0.0 serves any attempt on score alone (verdict ignored); a record-only guard
+        // therefore serves the leak, a blocking one must not.
+        let l = leak();
+        let (out, _) = guard_run(0, false, Some(0.0), [&l, &l], vec![]).await;
+        assert!(matches!(out, EngineOutcome::Served(_)));
+        let (out, _) = guard_run(0, true, Some(0.0), [&l, &l], vec![]).await;
+        assert!(matches!(out, EngineOutcome::Failed(_)));
+    }
+
+    #[tokio::test]
+    async fn elastic_serve_skip_cannot_serve_a_blocked_attempt() {
+        // lambda 0.0: every visible score clears it, so ServeSkip fires even for a failing rung.
+        let ladder = vec![HAIKU.to_owned(), SONNET.to_owned()];
+        let gates = crate::gate::mark_blocking(
+            vec![Box::new(crate::output_guard::NoSecretsGate) as Box<dyn Gate>],
+            &["no-secrets".to_owned()],
+        );
+        let req = base_request();
+        let l = leak();
+        let providers = registry(vec![
+            ("anthropic", HAIKU, Ok(resp(HAIKU, &l))),
+            ("anthropic", SONNET, Ok(resp(SONNET, &l))),
+        ]);
+        let (auth, prices) = (Auth::default(), PriceTable::defaults());
+        let health = GateHealthRegistry::new();
+        let el = elastic_cfg(&["json-valid"], 0.0);
+        let mut c = ctx(
+            &ladder, &gates, &req, &providers, &auth, &prices, None, &health,
+        );
+        c.elastic = Some(&el);
+        let (out, _) = route_enforce(c).await;
+        assert!(matches!(out, EngineOutcome::Failed(_)), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn abstain_from_a_blocking_gate_is_not_a_block() {
+        // The blocking marker applies to Fail only; an abstain follows on_abstain (fail-open here).
+        #[derive(Debug)]
+        struct Flaky;
+        #[async_trait::async_trait]
+        impl Gate for Flaky {
+            fn id(&self) -> &str {
+                "classifier"
+            }
+            async fn evaluate(&self, _: &ModelRequest, _: &ModelResponse) -> GateResult {
+                GateResult::abstain(self.id(), "timeout", 0)
+            }
+        }
+        let ladder = vec![HAIKU.to_owned()];
+        let gates = crate::gate::mark_blocking(
+            vec![Box::new(Flaky) as Box<dyn Gate>],
+            &["classifier".to_owned()],
+        );
+        let req = base_request();
+        let providers = registry(vec![("anthropic", HAIKU, Ok(resp(HAIKU, "fine")))]);
+        let (auth, prices) = (Auth::default(), PriceTable::defaults());
+        let health = GateHealthRegistry::new();
+        let (out, trace) = route_enforce(ctx(
+            &ladder, &gates, &req, &providers, &auth, &prices, None, &health,
+        ))
+        .await;
+        assert!(matches!(out, EngineOutcome::Served(_)));
+        assert_eq!(trace.attempts[0].gates[0].verdict, Verdict::Abstain);
     }
 }
