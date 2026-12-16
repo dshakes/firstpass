@@ -2800,7 +2800,10 @@ mod tests {
         let r = send(&app, "/mcp/gh", &[], rpc("ping", 1, json!({})).to_string()).await;
         assert_eq!(r.status(), StatusCode::NOT_FOUND, "no gateway ⇒ no route");
         let body = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
-        assert!(body.is_empty(), "router 404, not a gateway handler: {body:?}");
+        assert!(
+            body.is_empty(),
+            "router 404, not a gateway handler: {body:?}"
+        );
         // `from_env` never builds without the switch (the test env does not set it).
         assert!(from_env(&config(&[], &toml)).unwrap().is_none());
 
