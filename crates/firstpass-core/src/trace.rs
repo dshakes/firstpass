@@ -246,6 +246,11 @@ pub struct Trace {
     /// intact: an absent field serializes as absent, not as `""`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub upstream_provider: String,
+    /// The virtual key that made this request (ADR 0017). Absent for every request that did not
+    /// authenticate with a virtual key — byte-identical to earlier traces and hash-chain
+    /// compatible. An identifier, not a secret: it names the spender and does not authenticate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
 }
 
 /// Which controller supplied the serve threshold. Precedence is e-process > ACI > fixed
@@ -636,6 +641,7 @@ mod tests {
             risk: None,
             experiment: None,
             upstream_provider: String::new(),
+            key_id: None,
         };
         t.recompute_savings();
         t
@@ -842,6 +848,34 @@ mod tests {
         }
         let rt: Trace = serde_json::from_str(&jw).unwrap();
         assert_eq!(rt, with);
+    }
+
+    // ── key_id backward-compat ───────────────────────────────────────────────
+
+    /// `key_id: None` must be absent from the wire form and hash to the value `sample_trace`
+    /// hashed to BEFORE the field existed (pinned from the pre-change code, so adding the field
+    /// without `skip_serializing_if` -- which would emit `"key_id":null` -- fails here). A set
+    /// `key_id` is inside the chain: it changes the hash.
+    #[test]
+    fn key_id_none_is_absent_and_hash_neutral() {
+        const PRE_CHANGE_HASH: &str =
+            "f852fae7fb684dd1ae81b5e700cac7460d8a764977f64cb1e9f960380025607d";
+        let t = sample_trace(GENESIS_HASH, 1);
+        assert!(t.key_id.is_none());
+        let j = serde_json::to_string(&t).unwrap();
+        assert!(!j.contains("key_id"), "None must be omitted: {j}");
+        assert_eq!(t.hash().unwrap(), PRE_CHANGE_HASH);
+
+        let mut with = t.clone();
+        with.key_id = Some("vk_0123456789abcdef".to_owned());
+        assert_ne!(with.hash().unwrap(), PRE_CHANGE_HASH);
+        let jw = serde_json::to_string(&with).unwrap();
+        assert!(jw.contains("\"key_id\":\"vk_0123456789abcdef\""), "{jw}");
+        let rt: Trace = serde_json::from_str(&jw).unwrap();
+        assert_eq!(rt, with);
+        // An old record (no key) still parses.
+        let old: Trace = serde_json::from_str(&j).unwrap();
+        assert_eq!(old, t);
     }
 
     // ── propensity backward-compat ────────────────────────────────────────────
