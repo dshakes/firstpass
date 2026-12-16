@@ -118,7 +118,27 @@ pub struct ModelResponse {
     pub raw: Value,
 }
 
+/// Upper bound (bytes) on a recorded provider-reported model id.
+const REPORTED_MODEL_MAX: usize = 200;
+
 impl ModelResponse {
+    /// The model id the provider's response body says it served: `model` (Anthropic, OpenAI Chat
+    /// and Responses), else `modelVersion` (Gemini). Trimmed, `None` when absent or empty, and
+    /// capped at 200 bytes (cut on a char boundary) because it is
+    /// upstream-controlled and lands in a stored receipt.
+    ///
+    /// Provider self-report: it records what the provider declares, it does not verify it.
+    #[must_use]
+    pub fn reported_model(&self) -> Option<String> {
+        let id = ["model", "modelVersion"]
+            .iter()
+            .filter_map(|k| self.raw.get(k).and_then(Value::as_str))
+            .map(str::trim)
+            .find(|v| !v.is_empty())?;
+        let id = &id[..id.floor_char_boundary(REPORTED_MODEL_MAX)];
+        Some(id.to_owned())
+    }
+
     /// Whether the model stopped at the request's output-token limit. See [`hit_output_limit`].
     #[must_use]
     pub fn truncated(&self) -> bool {
@@ -3201,6 +3221,64 @@ mod tests {
         };
         let debug = format!("{auth:?}");
         assert!(!debug.contains("super-secret"));
+    }
+
+    #[test]
+    fn reported_model_reads_each_wire_shape() {
+        let with = |raw: Value| ModelResponse {
+            model: "x".into(),
+            text: String::new(),
+            in_tokens: 0,
+            cache_write_tokens: 0,
+            cache_read_tokens: 0,
+            out_tokens: 0,
+            raw,
+        };
+        // Anthropic Messages, OpenAI Chat and OpenAI Responses all carry top-level `model`.
+        for raw in [
+            serde_json::json!({"type": "message", "model": "claude-haiku-4-5-20251001"}),
+            serde_json::json!({"object": "chat.completion", "model": "claude-haiku-4-5-20251001"}),
+            serde_json::json!({"object": "response", "model": "claude-haiku-4-5-20251001"}),
+            // Gemini: `modelVersion`; `model` wins when both are present.
+            serde_json::json!({"modelVersion": "claude-haiku-4-5-20251001"}),
+            serde_json::json!({"model": " claude-haiku-4-5-20251001 ", "modelVersion": "other"}),
+            serde_json::json!({"model": "", "modelVersion": "claude-haiku-4-5-20251001"}),
+        ] {
+            assert_eq!(
+                with(raw.clone()).reported_model().as_deref(),
+                Some("claude-haiku-4-5-20251001"),
+                "{raw}"
+            );
+        }
+        for raw in [
+            Value::Null,
+            serde_json::json!({}),
+            serde_json::json!({"model": ""}),
+            serde_json::json!({"model": "   ", "modelVersion": ""}),
+            serde_json::json!({"model": 7}),
+        ] {
+            assert_eq!(with(raw.clone()).reported_model(), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn reported_model_is_capped_on_a_char_boundary() {
+        let with = |m: &str| ModelResponse {
+            model: "x".into(),
+            text: String::new(),
+            in_tokens: 0,
+            cache_write_tokens: 0,
+            cache_read_tokens: 0,
+            out_tokens: 0,
+            raw: serde_json::json!({ "model": m }),
+        };
+        // 199 ASCII bytes then a 3-byte char straddling byte 200: must cut before it, not panic.
+        let straddle = format!("{}\u{20ac}tail", "a".repeat(199));
+        let got = with(&straddle).reported_model().unwrap();
+        assert_eq!(got, "a".repeat(199));
+        // Exactly at the cap is kept whole; one over is cut.
+        assert_eq!(with(&"b".repeat(200)).reported_model().unwrap().len(), 200);
+        assert_eq!(with(&"b".repeat(5000)).reported_model().unwrap().len(), 200);
     }
 
     #[tokio::test]

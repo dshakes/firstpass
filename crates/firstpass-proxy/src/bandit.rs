@@ -652,6 +652,7 @@ mod tests {
     /// Build a minimal attempt with a given rung and verdict (for warm-start tests).
     fn stub_attempt(rung: u32, verdict: Verdict) -> Attempt {
         Attempt {
+            reported_model: None,
             rung,
             model: HAIKU.to_owned(),
             provider: "anthropic".to_owned(),

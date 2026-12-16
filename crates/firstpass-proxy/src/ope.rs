@@ -751,6 +751,7 @@ mod tests {
             Verdict::Fail
         };
         let attempt = firstpass_core::Attempt {
+            reported_model: None,
             rung,
             model: model.to_owned(),
             provider: "anthropic".to_owned(),
@@ -821,6 +822,7 @@ mod tests {
     /// Two-attempt trace: haiku (rung 0) fails, sonnet (rung 1) passes.
     fn make_escalated_trace(tenant: &str, haiku_cost: f64, sonnet_cost: f64) -> Trace {
         let haiku = firstpass_core::Attempt {
+            reported_model: None,
             rung: 0,
             model: "haiku".to_owned(),
             provider: "anthropic".to_owned(),
@@ -843,6 +845,7 @@ mod tests {
             truncated: false,
         };
         let sonnet = firstpass_core::Attempt {
+            reported_model: None,
             rung: 1,
             model: "sonnet".to_owned(),
             provider: "anthropic".to_owned(),
@@ -1274,6 +1277,7 @@ serve_threshold = 0.75
         propensity: Option<f64>,
     ) -> Trace {
         let attempt = firstpass_core::Attempt {
+            reported_model: None,
             rung,
             model: "m".to_owned(),
             provider: "anthropic".to_owned(),
