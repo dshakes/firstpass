@@ -199,7 +199,14 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
             )
         }
         (_, None) => {
-            let msg = hard_error.unwrap_or_else(|| "all rungs failed".to_owned());
+            // A withheld response outranks a shape-fallback hint: falling back to passthrough
+            // would hand the client an ungated answer in place of the one the guard blocked.
+            let withheld = attempts.iter().any(|a| is_blocked(&ctx, &a.gates));
+            let msg = if withheld {
+                WITHHELD_BY_GUARD.to_owned()
+            } else {
+                hard_error.unwrap_or_else(|| "all rungs failed".to_owned())
+            };
             (EngineOutcome::Failed(msg), ServedFrom::Error, (0, 0))
         }
     };
@@ -231,6 +238,7 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
             api: ctx.api,
             prompt_hash: ctx.prompt_hash,
             features: ctx.features,
+            cache_key: None,
         },
         attempts,
         deferred: vec![],
@@ -244,6 +252,7 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
             counterfactual_baseline_usd: baseline,
             savings_usd: 0.0,
             cache_source: None,
+            cache_similarity: None,
         },
         probe: None,
         rollout: None,
@@ -296,6 +305,26 @@ fn should_serve(
     }
 }
 
+/// True when an attempt FAILED a gate marked blocking (`[guard] block_on_fail`, ADR 0015).
+///
+/// Such an attempt is never served and never becomes the best attempt, so it cannot reach the
+/// client, the verified cache (only served passes are offered), or the best-attempt fallback.
+/// Only a `Fail` blocks: an Abstain from a blocking gate follows its `on_abstain` policy. Applied
+/// after the serve rule so it overrides `serve_threshold` and elastic `ServeSkip` alike.
+fn is_blocked(ctx: &EnforceCtx<'_>, gate_results: &[GateResult]) -> bool {
+    gate_results.iter().any(|r| {
+        r.verdict == Verdict::Fail
+            && ctx
+                .gates
+                .iter()
+                .any(|g| g.blocks_on_fail() && g.id() == r.gate_id)
+    })
+}
+
+/// Why nothing was served when a blocking gate withheld output. Generic on purpose: it reaches
+/// logs, and the client only ever sees the engine-error body.
+pub const WITHHELD_BY_GUARD: &str = "response withheld by a blocking guard gate";
+
 /// Evaluate the gates for which `include(id)` holds, in ladder order, skipping any the error budget
 /// has auto-disabled and feeding each outcome back to the budget. Factored out so the elastic
 /// two-phase split (visible gates, then expensive gates only if the middle is ambiguous) and the
@@ -322,6 +351,78 @@ async fn eval_gates(
         out.push(r);
     }
     out
+}
+
+/// Outcome of re-running the route's gates against a cached answer for a new request.
+#[derive(Debug)]
+pub struct Regate {
+    /// What was checked, as a receipt attempt: the cached model, zero model cost, the real gate
+    /// results.
+    pub attempt: Attempt,
+    /// Gate spend (judge/consistency calls), already inside `attempt.gates`.
+    pub gate_cost_usd: f64,
+    /// Whether the answer clears the same serve rule a fresh attempt would face.
+    pub serve: bool,
+}
+
+/// Re-gate a cached `resp` against the NEW request (`ctx.base_request`) for a similarity hit.
+///
+/// Uses [`eval_gates`] (all gates, no elastic skipping: a skipped gate would weaken the check) and
+/// [`should_serve`], the same rule `run_serial` applies, so the two cannot disagree.
+pub async fn regate_cached(ctx: &EnforceCtx<'_>, resp: &ModelResponse) -> Regate {
+    let start = Instant::now();
+    let mut req = ctx.base_request.clone();
+    req.model = resp.model.clone();
+    let gate_results = eval_gates(ctx, &req, resp, |_| true).await;
+    let fail_closed: std::collections::HashSet<&str> = ctx
+        .gates
+        .iter()
+        .filter(|g| g.abstain_fails_closed())
+        .map(|g| g.id())
+        .collect();
+    let verdict = aggregate_with_policy(&gate_results, &fail_closed);
+    // A similar hit is only as good as a check that read THIS request. `eval_gates` skips an
+    // auto-disabled gate and a fail-open Abstain still aggregates to Pass, so require that at
+    // least one request-reading gate actually ran and passed.
+    let request_checked = ctx.gates.iter().any(|g| {
+        g.reads_request_text()
+            && gate_results
+                .iter()
+                .any(|r| r.gate_id == g.id() && r.verdict == Verdict::Pass)
+    });
+    // A blocking gate's Fail withholds a cached answer exactly as it withholds a fresh one
+    // (ADR 0015), which matters under `serve_threshold`, where a Fail verdict can still serve.
+    let serve = request_checked
+        && !is_blocked(ctx, &gate_results)
+        && should_serve(ctx.serve_threshold, &gate_results, verdict);
+    let gate_cost_usd: f64 = gate_results.iter().map(|g| g.cost_usd).sum();
+    let rung = ctx
+        .ladder
+        .iter()
+        .position(|m| *m == resp.model)
+        .unwrap_or(0) as u32;
+    let provider = ModelRef::parse(&resp.model)
+        .map(|m| m.provider)
+        .unwrap_or_else(|_| "unknown".to_owned());
+    Regate {
+        attempt: Attempt {
+            rung,
+            model: resp.model.clone(),
+            provider,
+            in_tokens: 0,
+            cache_write_tokens: 0,
+            cache_read_tokens: 0,
+            out_tokens: 0,
+            cost_usd: 0.0,
+            latency_ms: elapsed_ms(start),
+            gates: gate_results,
+            verdict,
+            truncated: false,
+            reported_model: resp.reported_model(),
+        },
+        gate_cost_usd,
+        serve,
+    }
 }
 
 /// Serial engine: one rung at a time — call, gate, serve the first pass, escalate on fail. This is
@@ -483,14 +584,16 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                 // ServeSkip already cleared λ over the visible gates → serve without the expensive
                 // ones. Every other case (incl. elastic off) uses the normal rule over whatever
                 // gates ran: EscalateNow's visible Fail won't serve, Verified saw the full set.
-                let serve = if matches!(
-                    elastic_decision.as_ref().map(|d| d.action),
-                    Some(ElasticAction::ServeSkip)
-                ) {
-                    true
-                } else {
-                    should_serve(ctx.serve_threshold, &gate_results, verdict)
-                };
+                let blocked = is_blocked(ctx, &gate_results);
+                let serve = !blocked
+                    && if matches!(
+                        elastic_decision.as_ref().map(|d| d.action),
+                        Some(ElasticAction::ServeSkip)
+                    ) {
+                        true
+                    } else {
+                        should_serve(ctx.serve_threshold, &gate_results, verdict)
+                    };
                 last_elastic = elastic_decision;
                 attempts.push(Attempt {
                     reported_model: resp.reported_model(),
@@ -507,7 +610,10 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                     verdict,
                     truncated: resp.truncated(),
                 });
-                best = Some((idx, resp));
+                // A blocked attempt must not become the best-attempt fallback.
+                if !blocked {
+                    best = Some((idx, resp));
+                }
 
                 if serve {
                     served_rung = Some(idx);
@@ -701,7 +807,8 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                     .map(|g| g.id())
                     .collect();
                 let verdict = aggregate_with_policy(&gate_results, &fail_closed);
-                let serve = should_serve(ctx.serve_threshold, &gate_results, verdict);
+                let blocked = is_blocked(ctx, &gate_results);
+                let serve = !blocked && should_serve(ctx.serve_threshold, &gate_results, verdict);
                 attempts.push(Attempt {
                     reported_model: resp.reported_model(),
                     rung: idx as u32,
@@ -717,7 +824,10 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                     verdict,
                     truncated: resp.truncated(),
                 });
-                best = Some((idx as u32, resp));
+                // A blocked attempt must not become the best-attempt fallback.
+                if !blocked {
+                    best = Some((idx as u32, resp));
+                }
 
                 if serve {
                     served_rung = Some(idx as u32);
@@ -2542,5 +2652,271 @@ mod tests {
         let d = trace.elastic.unwrap();
         assert_eq!(d.action, ElasticAction::Verified);
         assert!((d.signal - 0.3).abs() < 1e-9);
+    }
+
+    /// Reads the request; verdict is the candidate text (`pass` / `abstain` / anything else fails).
+    #[derive(Debug)]
+    struct ReqGate;
+
+    #[async_trait::async_trait]
+    impl Gate for ReqGate {
+        fn id(&self) -> &str {
+            "req"
+        }
+        fn reads_request_text(&self) -> bool {
+            true
+        }
+        async fn evaluate(&self, _req: &ModelRequest, resp: &ModelResponse) -> GateResult {
+            let verdict = match resp.text.as_str() {
+                "pass" => Verdict::Pass,
+                "abstain" => Verdict::Abstain,
+                _ => Verdict::Fail,
+            };
+            GateResult::deterministic(self.id(), verdict, 0)
+        }
+    }
+
+    /// Reads the request and always passes.
+    #[derive(Debug)]
+    struct PassReqGate;
+
+    #[async_trait::async_trait]
+    impl Gate for PassReqGate {
+        fn id(&self) -> &str {
+            "pass-req"
+        }
+        fn reads_request_text(&self) -> bool {
+            true
+        }
+        async fn evaluate(&self, _req: &ModelRequest, _resp: &ModelResponse) -> GateResult {
+            GateResult::deterministic(self.id(), Verdict::Pass, 0)
+        }
+    }
+
+    /// ADR 0016: a similar hit is served only when a request-reading gate ran and passed. A
+    /// skipped (auto-disabled) or abstaining one leaves only response-only gates, which is not a
+    /// check of the new request.
+    #[tokio::test]
+    async fn regate_needs_a_request_reading_gate_to_run_and_pass() {
+        let ladder = vec![HAIKU.to_owned()];
+        let gates: Vec<Box<dyn Gate>> = vec![Box::new(NonEmptyGate), Box::new(ReqGate)];
+        let req = base_request();
+        let providers = registry(vec![]);
+        let (auth, prices) = (Auth::default(), PriceTable::defaults());
+
+        let health = GateHealthRegistry::new();
+        let c = ctx(
+            &ladder, &gates, &req, &providers, &auth, &prices, None, &health,
+        );
+        assert!(regate_cached(&c, &resp(HAIKU, "pass")).await.serve);
+        assert!(!regate_cached(&c, &resp(HAIKU, "fail")).await.serve);
+        // Fail-open abstain aggregates to Pass, but nothing checked the request.
+        assert!(!regate_cached(&c, &resp(HAIKU, "abstain")).await.serve);
+
+        // Auto-disable `req` for this tenant: one abstain over a window of 1.
+        let health = GateHealthRegistry::new().with_budget("req", 1, 0.5);
+        health.record("acme", "req", true);
+        assert!(!health.enabled("acme", "req"));
+        let c = ctx(
+            &ladder, &gates, &req, &providers, &auth, &prices, None, &health,
+        );
+        let rg = regate_cached(&c, &resp(HAIKU, "pass")).await;
+        assert_eq!(rg.attempt.verdict, Verdict::Pass, "non-empty alone passes");
+        assert!(!rg.serve, "served with the request-reading gate skipped");
+
+        // A blocking gate's Fail withholds the cached answer even when the score rule would serve.
+        let leak = format!("pass {}{}", "AKIA", "IOSFODNN7EXAMPLE");
+        let health = GateHealthRegistry::new();
+        for (block, served) in [(false, true), (true, false)] {
+            let gates: Vec<Box<dyn Gate>> = vec![
+                Box::new(crate::output_guard::NoSecretsGate),
+                Box::new(PassReqGate),
+            ];
+            let ids = if block {
+                vec!["no-secrets".to_owned()]
+            } else {
+                vec![]
+            };
+            let gates = crate::gate::mark_blocking(gates, &ids);
+            let mut c = ctx(
+                &ladder, &gates, &req, &providers, &auth, &prices, None, &health,
+            );
+            c.serve_threshold = Some(0.0);
+            assert_eq!(regate_cached(&c, &resp(HAIKU, &leak)).await.serve, served);
+        }
+    }
+
+    // ── ADR 0015: blocking guard gates ───────────────────────────────────────────────────────
+    // The credential is assembled at runtime so no realistic secret sits in the source.
+    fn leak() -> String {
+        format!("here {}{}", "AKIA", "IOSFODNN7EXAMPLE")
+    }
+
+    async fn guard_run(
+        speculation: u32,
+        block: bool,
+        threshold: Option<f64>,
+        rung_texts: [&str; 2],
+        extra: Vec<Box<dyn Gate>>,
+    ) -> (EngineOutcome, Trace) {
+        let ladder = vec![HAIKU.to_owned(), SONNET.to_owned()];
+        let mut gates: Vec<Box<dyn Gate>> = vec![Box::new(crate::output_guard::NoSecretsGate)];
+        gates.extend(extra);
+        let blocking = if block {
+            vec!["no-secrets".to_owned()]
+        } else {
+            vec![]
+        };
+        let gates = crate::gate::mark_blocking(gates, &blocking);
+        let req = base_request();
+        let providers = registry(vec![
+            ("anthropic", HAIKU, Ok(resp(HAIKU, rung_texts[0]))),
+            ("anthropic", SONNET, Ok(resp(SONNET, rung_texts[1]))),
+        ]);
+        let (auth, prices) = (Auth::default(), PriceTable::defaults());
+        let health = GateHealthRegistry::new();
+        let mut c = ctx(
+            &ladder, &gates, &req, &providers, &auth, &prices, None, &health,
+        );
+        c.speculation = speculation;
+        c.serve_threshold = threshold;
+        route_enforce(c).await
+    }
+
+    #[tokio::test]
+    async fn blocking_gate_withholds_when_every_rung_leaks() {
+        let l = leak();
+        for spec in [0, 1] {
+            for threshold in [None, Some(0.0)] {
+                let (out, trace) = guard_run(spec, true, threshold, [&l, &l], vec![]).await;
+                assert!(
+                    matches!(&out, EngineOutcome::Failed(m) if m == WITHHELD_BY_GUARD),
+                    "spec {spec} threshold {threshold:?}: {out:?}"
+                );
+                assert_eq!(trace.final_.served_from, ServedFrom::Error);
+                assert_eq!(trace.final_.served_rung, None);
+                // The verdict and rule id are on the receipt, the secret is not.
+                assert_eq!(trace.attempts.len(), 2);
+                assert_eq!(trace.attempts[0].gates[0].verdict, Verdict::Fail);
+                assert_eq!(
+                    trace.attempts[0].gates[0].reason.as_deref(),
+                    Some("secret:aws-access-key-id")
+                );
+                let json = serde_json::to_string(&trace).unwrap();
+                assert!(!json.contains("IOSFODNN7EXAMPLE"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn without_block_on_fail_the_best_attempt_is_still_served() {
+        let l = leak();
+        for spec in [0, 1] {
+            let (out, trace) = guard_run(spec, false, None, [&l, &l], vec![]).await;
+            assert!(
+                matches!(&out, EngineOutcome::Served(r) if r.model == SONNET),
+                "spec {spec}: record-only keeps today's best-attempt serve"
+            );
+            assert_eq!(trace.final_.served_from, ServedFrom::BestAttempt);
+            // ... and the verdict is still recorded.
+            assert_eq!(trace.attempts[1].gates[0].verdict, Verdict::Fail);
+        }
+    }
+
+    #[tokio::test]
+    async fn blocking_gate_escalates_past_a_leaking_rung_to_a_clean_one() {
+        let l = leak();
+        for spec in [0, 1] {
+            let (out, trace) = guard_run(spec, true, None, [&l, "all clear"], vec![]).await;
+            assert!(
+                matches!(&out, EngineOutcome::Served(r) if r.model == SONNET && r.text == "all clear")
+            );
+            assert_eq!(trace.final_.served_from, ServedFrom::Attempt);
+            assert_eq!(trace.final_.served_rung, Some(1));
+        }
+    }
+
+    #[tokio::test]
+    async fn blocked_rung_never_becomes_the_best_attempt() {
+        // Rung 0 is clean but fails json-valid; rung 1 leaks. Nothing passes, so the best attempt
+        // is served -- and it must be rung 0, not the leaking rung 1 that is "higher".
+        let l = leak();
+        for spec in [0, 1] {
+            let extra: Vec<Box<dyn Gate>> = vec![Box::new(JsonValidGate)];
+            let (out, trace) = guard_run(spec, true, None, ["not json", &l], extra).await;
+            assert!(
+                matches!(&out, EngineOutcome::Served(r) if r.model == HAIKU),
+                "spec {spec}: {out:?}"
+            );
+            assert_eq!(trace.final_.served_from, ServedFrom::BestAttempt);
+            assert_eq!(trace.final_.served_rung, Some(0));
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_threshold_cannot_serve_a_blocked_attempt() {
+        // threshold 0.0 serves any attempt on score alone (verdict ignored); a record-only guard
+        // therefore serves the leak, a blocking one must not.
+        let l = leak();
+        let (out, _) = guard_run(0, false, Some(0.0), [&l, &l], vec![]).await;
+        assert!(matches!(out, EngineOutcome::Served(_)));
+        let (out, _) = guard_run(0, true, Some(0.0), [&l, &l], vec![]).await;
+        assert!(matches!(out, EngineOutcome::Failed(_)));
+    }
+
+    #[tokio::test]
+    async fn elastic_serve_skip_cannot_serve_a_blocked_attempt() {
+        // lambda 0.0: every visible score clears it, so ServeSkip fires even for a failing rung.
+        let ladder = vec![HAIKU.to_owned(), SONNET.to_owned()];
+        let gates = crate::gate::mark_blocking(
+            vec![Box::new(crate::output_guard::NoSecretsGate) as Box<dyn Gate>],
+            &["no-secrets".to_owned()],
+        );
+        let req = base_request();
+        let l = leak();
+        let providers = registry(vec![
+            ("anthropic", HAIKU, Ok(resp(HAIKU, &l))),
+            ("anthropic", SONNET, Ok(resp(SONNET, &l))),
+        ]);
+        let (auth, prices) = (Auth::default(), PriceTable::defaults());
+        let health = GateHealthRegistry::new();
+        let el = elastic_cfg(&["json-valid"], 0.0);
+        let mut c = ctx(
+            &ladder, &gates, &req, &providers, &auth, &prices, None, &health,
+        );
+        c.elastic = Some(&el);
+        let (out, _) = route_enforce(c).await;
+        assert!(matches!(out, EngineOutcome::Failed(_)), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn abstain_from_a_blocking_gate_is_not_a_block() {
+        // The blocking marker applies to Fail only; an abstain follows on_abstain (fail-open here).
+        #[derive(Debug)]
+        struct Flaky;
+        #[async_trait::async_trait]
+        impl Gate for Flaky {
+            fn id(&self) -> &str {
+                "classifier"
+            }
+            async fn evaluate(&self, _: &ModelRequest, _: &ModelResponse) -> GateResult {
+                GateResult::abstain(self.id(), "timeout", 0)
+            }
+        }
+        let ladder = vec![HAIKU.to_owned()];
+        let gates = crate::gate::mark_blocking(
+            vec![Box::new(Flaky) as Box<dyn Gate>],
+            &["classifier".to_owned()],
+        );
+        let req = base_request();
+        let providers = registry(vec![("anthropic", HAIKU, Ok(resp(HAIKU, "fine")))]);
+        let (auth, prices) = (Auth::default(), PriceTable::defaults());
+        let health = GateHealthRegistry::new();
+        let (out, trace) = route_enforce(ctx(
+            &ladder, &gates, &req, &providers, &auth, &prices, None, &health,
+        ))
+        .await;
+        assert!(matches!(out, EngineOutcome::Served(_)));
+        assert_eq!(trace.attempts[0].gates[0].verdict, Verdict::Abstain);
     }
 }

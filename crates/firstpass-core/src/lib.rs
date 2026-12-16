@@ -13,6 +13,7 @@
 //! - [`features`] — the versioned, privacy-preserving request [`Features`] vector.
 //! - [`trace`] — the [`Trace`] audit record (SPEC §9.1).
 //! - [`hashchain`] — tamper-evident, auditor-re-derivable hashing.
+//! - [`tool_receipt`] — the MCP tool-call receipt and its separate hash chain (ADR 0018 D6).
 //! - [`config`] — declarative routing [`Config`] (SPEC §8.4).
 //! - [`cost`] — model pricing and the counterfactual baseline.
 //! - [`conformal`] — split-conformal risk control on the gate threshold (SPEC §10.1).
@@ -39,14 +40,15 @@ pub mod predictor;
 pub mod prior;
 pub mod rollout;
 pub mod select;
+pub mod tool_receipt;
 pub mod trace;
 pub mod verdict;
 
 pub use config::{
     AbstainPolicy, AuthScheme, BanditAlgorithm, BanditConfig, Budget, Config, ConsistencyDef,
-    DecisionDef, Dialect, Escalation, GateDef, JudgeDef, Mode, ModePreset, ModelRef, OnExhausted,
-    PredictorConfig, PriceDef, PriorConfig, ProbeConfig, ProviderDef, Route, RoutingMode,
-    SessionPromotion,
+    DecisionDef, Dialect, Escalation, GateDef, JudgeDef, McpServerDef, Mode, ModePreset, ModelRef,
+    OnExhausted, PredictorConfig, PriceDef, PriorConfig, ProbeConfig, ProviderDef, Route,
+    RoutingMode, SessionPromotion,
 };
 pub use conformal::{ConformalResult, calibrate, served_failure_rate};
 pub use cost::{ModelPrice, PriceTable};

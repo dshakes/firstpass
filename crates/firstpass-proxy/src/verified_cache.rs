@@ -23,10 +23,15 @@
 //! product guessing that they don't is the one shortcut it cannot take. Semantic matching would
 //! need its own gate over the similarity decision, which is a bigger design than a cache.
 //!
+//! Two opt-in extensions (ADR 0016) keep this guarantee: `key = "canonical"` hashes a projection of
+//! the body without transport-only fields, and `[..verified_cache.similar]` nominates a lexically
+//! near entry but never serves it without re-running the route's request-reading gates for the new
+//! request (see the similarity section below).
+//!
 //! The ladder is part of the key because the same prompt under a different ladder is a different
 //! question — an answer proven against one gate configuration says nothing about another.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -110,6 +115,185 @@ impl Entry {
     }
 }
 
+/// Top-level request fields that are transport-only: they change how a reply is delivered or who
+/// is billed, never what the answer means. Removed from the body before a `key = "canonical"`
+/// hash. **Explicit and closed**: anything not listed here stays in the key, including fields this
+/// code has never heard of, because dropping an unknown field could merge two requests that mean
+/// different things.
+///
+/// - `stream` / `stream_options`: a hit is delivered by the caller's own dialect shaping from the
+///   cached normalized response, and enforce buffers the response to gate it, so a streaming and a
+///   non-streaming caller are served by the same pipeline (see `handle_enforce`).
+/// - `metadata` / `user`: caller identifiers for abuse tracking and attribution.
+///
+/// Deliberately NOT here: `cache_control` (it lives inside content blocks, not at top level, and
+/// Anthropic documents it as a prompt-caching hint, but removing it would mean editing content), and
+/// `prompt_cache_key` (routing hint to the provider, but not proven irrelevant to the response).
+pub const TRANSPORT_ONLY_FIELDS: [&str; 4] = ["stream", "stream_options", "metadata", "user"];
+
+/// The request body as JSON with [`TRANSPORT_ONLY_FIELDS`] removed. `None` when the body is not a
+/// JSON object, in which case callers fall back to the raw key.
+fn projection(body: &[u8]) -> Option<serde_json::Value> {
+    let mut v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let obj = v.as_object_mut()?;
+    for f in TRANSPORT_ONLY_FIELDS {
+        obj.remove(f);
+    }
+    Some(v)
+}
+
+/// Salted SHA-256 over the canonical JSON ([`firstpass_core::canonical_json`], the same function
+/// the hash chain uses) of the body minus [`TRANSPORT_ONLY_FIELDS`]. Message content is never
+/// touched. `None` when the body is not a JSON object.
+#[must_use]
+pub fn canonical_key(salt: &str, body: &[u8]) -> Option<String> {
+    let canon = firstpass_core::canonical_json(&projection(body)?).ok()?;
+    Some(firstpass_core::hashchain::sha256_hex(
+        [salt.as_bytes(), canon.as_bytes()].concat().as_slice(),
+    ))
+}
+
+/// Resolve the cache key for a request: `(hash the store is keyed on, receipt cache_key)`. The
+/// receipt field is `Some` only when the canonical key was actually used, so `key = "raw"` (and a
+/// non-JSON body under `"canonical"`) leaves receipts byte-identical to before.
+#[must_use]
+pub fn resolve_key(
+    mode: firstpass_core::config::CacheKeyMode,
+    salt: &str,
+    body: &[u8],
+    raw_hash: &str,
+) -> (String, Option<String>) {
+    if mode == firstpass_core::config::CacheKeyMode::Canonical
+        && let Some(k) = canonical_key(salt, body)
+    {
+        return (k.clone(), Some(k));
+    }
+    (raw_hash.to_owned(), None)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Similarity (ADR 0016): lexical near-match on the final user message, always re-gated.
+//
+// SCOPE: in-memory store only. `RedisStore` keeps the trait defaults (no similarity), and
+// `build_verified_cache` warns at startup when `redis_url` and `similar` are both set.
+//
+// NOT SEMANTIC. Jaccard over word 3-shingles is a spelling-level measure: a reworded prompt will
+// not match, and two prompts that differ in ONE decisive word ("sort ascending" / "sort
+// descending") can score above any sensible threshold. That is exactly why a similar hit is never
+// served directly: the route's request-reading gates are re-run against the cached answer for the
+// NEW request (see `router::regate_cached`) and a failing re-gate is a plain miss.
+// ---------------------------------------------------------------------------------------------
+
+/// Placeholder that stands in for the final user message's text when building a frame key.
+const FRAME_PLACEHOLDER: &str = "\u{0}firstpass-final-user-text\u{0}";
+
+/// Word 3-shingles of `text` (lowercased, split on Unicode whitespace), each hashed to a `u64`.
+/// Fewer than 3 words: the set of words. Computed once per stored entry at insertion.
+///
+/// `DefaultHasher::new()` uses fixed keys, so this is deterministic within and across runs of one
+/// build; the sets are never persisted.
+#[must_use]
+pub fn shingles(text: &str) -> HashSet<u64> {
+    use std::hash::{Hash, Hasher};
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    let h = |parts: &[&str]| {
+        let mut st = std::collections::hash_map::DefaultHasher::new();
+        parts.hash(&mut st);
+        st.finish()
+    };
+    if words.len() < 3 {
+        words.iter().map(|w| h(&[w])).collect()
+    } else {
+        words.windows(3).map(h).collect()
+    }
+}
+
+/// Jaccard similarity `|A ∩ B| / |A ∪ B|`. Two empty sets are **0.0**, not 1.0: a blank prompt
+/// matching every other blank prompt is not evidence of anything.
+#[must_use]
+pub fn jaccard(a: &HashSet<u64>, b: &HashSet<u64>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let inter = small.iter().filter(|x| large.contains(x)).count();
+    inter as f64 / (a.len() + b.len() - inter) as f64
+}
+
+/// Replace the text of the final user message in `v` with [`FRAME_PLACEHOLDER`], returning the
+/// original text. Handles `messages` (Anthropic / OpenAI chat) and `input` (Responses: a string,
+/// or an item array). `None` when the last message is not a user message with text, in which case
+/// there is nothing to compare and no similarity lookup happens.
+fn swap_final_user_text(v: &mut serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    let obj = v.as_object_mut()?;
+    if let Some(Value::String(t)) = obj.get_mut("input") {
+        return Some(std::mem::replace(t, FRAME_PLACEHOLDER.to_owned()));
+    }
+    let items = match obj.get_mut("messages") {
+        Some(Value::Array(a)) => a,
+        _ => match obj.get_mut("input") {
+            Some(Value::Array(a)) => a,
+            _ => return None,
+        },
+    };
+    let last = items.last_mut()?.as_object_mut()?;
+    if last.get("role").and_then(Value::as_str) != Some("user") {
+        return None;
+    }
+    match last.get_mut("content")? {
+        Value::String(t) => Some(std::mem::replace(t, FRAME_PLACEHOLDER.to_owned())),
+        Value::Array(blocks) => {
+            let mut texts = Vec::new();
+            for b in blocks.iter_mut() {
+                let is_text = matches!(
+                    b.get("type").and_then(Value::as_str),
+                    Some("text" | "input_text")
+                );
+                if is_text && let Some(Value::String(t)) = b.get_mut("text") {
+                    texts.push(std::mem::replace(t, FRAME_PLACEHOLDER.to_owned()));
+                }
+            }
+            (!texts.is_empty()).then(|| texts.join("\n"))
+        }
+        _ => None,
+    }
+}
+
+/// The "frame key" and the final-user-text shingles of a request.
+///
+/// Two requests share a frame only if they are identical in everything except that text: same
+/// tenant, same ladder, and the same canonical projection (transport fields removed, as for
+/// `key = "canonical"`) once the final user message's text is replaced by a fixed placeholder.
+/// Different system prompt, tools, sampling parameters, earlier turns, model, or unknown fields
+/// all land in different frames. `None` when the body is not JSON or has no final user text.
+#[must_use]
+pub fn frame_of(
+    salt: &str,
+    tenant: &str,
+    ladder: &[String],
+    body: &[u8],
+) -> Option<(String, HashSet<u64>)> {
+    let mut v = projection(body)?;
+    let text = swap_final_user_text(&mut v)?;
+    let canon = firstpass_core::canonical_json(&v).ok()?;
+    let digest = firstpass_core::hashchain::sha256_hex(
+        [salt.as_bytes(), canon.as_bytes()].concat().as_slice(),
+    );
+    Some((
+        format!("{tenant}|{}|{digest}", ladder.join(">")),
+        shingles(&text),
+    ))
+}
+
+/// One stored candidate in a frame bucket.
+#[derive(Debug)]
+struct SimEntry {
+    shingles: HashSet<u64>,
+    entry: Entry,
+}
+
 /// Key: tenant, then the salted prompt hash, then the ladder that answered it.
 ///
 /// **The tenant is not optional.** The prompt salt is per-deployment, not per-tenant, so two
@@ -144,12 +328,35 @@ pub trait CacheStore: Send + Sync + std::fmt::Debug {
     async fn retract(&self, source: uuid::Uuid) -> usize;
     /// Entries currently held, for tests and `/metrics`.
     async fn entry_count(&self) -> usize;
+
+    /// Whether this store can bucket entries by frame for similarity lookup. Default `false`
+    /// (Redis): `similar` is then inert and the proxy warns at startup.
+    fn supports_similar(&self) -> bool {
+        false
+    }
+    /// File `entry` under its frame bucket, keeping at most `cap` (most recent first).
+    async fn put_similar(&self, _frame: &str, _shingles: HashSet<u64>, _entry: Entry, _cap: usize) {
+    }
+    /// Best live candidate in `frame` with Jaccard `>= threshold`, comparing at most
+    /// `max_candidates` entries, most recent first. O(max_candidates * shingles).
+    async fn find_similar(
+        &self,
+        _frame: &str,
+        _shingles: &HashSet<u64>,
+        _threshold: f64,
+        _max_candidates: usize,
+        _now: Instant,
+    ) -> Option<(Entry, f64)> {
+        None
+    }
 }
 
 /// A bounded, in-process store of verified answers.
 #[derive(Debug)]
 pub struct VerifiedCache {
     entries: Mutex<HashMap<String, Entry>>,
+    /// Frame bucket -> candidates, newest first. Only filled when `similar` is configured.
+    similar: Mutex<HashMap<String, VecDeque<SimEntry>>>,
     ttl: Duration,
     max_entries: usize,
 }
@@ -160,6 +367,7 @@ impl VerifiedCache {
     pub fn new(ttl: Duration, max_entries: usize) -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
+            similar: Mutex::new(HashMap::new()),
             ttl,
             max_entries,
         }
@@ -262,12 +470,23 @@ impl VerifiedCache {
     /// same prompt is seen under more than one ladder, so this scans by source rather than
     /// assuming one.
     pub fn retract(&self, source: uuid::Uuid) -> usize {
+        // The similarity index holds the same proof; a retracted source must not be reachable
+        // through it either.
+        let mut dropped = 0;
+        if let Ok(mut sim) = self.similar.lock() {
+            for bucket in sim.values_mut() {
+                let before = bucket.len();
+                bucket.retain(|c| c.entry.source != source);
+                dropped += before - bucket.len();
+            }
+            sim.retain(|_, b| !b.is_empty());
+        }
         let Ok(mut map) = self.entries.lock() else {
-            return 0;
+            return dropped;
         };
         let before = map.len();
         map.retain(|_, e| e.source != source);
-        before - map.len()
+        dropped + before - map.len()
     }
 
     /// Entries currently held (tests and `/metrics`).
@@ -302,6 +521,51 @@ impl CacheStore for VerifiedCache {
 
     async fn entry_count(&self) -> usize {
         Self::len(self)
+    }
+
+    fn supports_similar(&self) -> bool {
+        true
+    }
+
+    async fn put_similar(&self, frame: &str, shingles: HashSet<u64>, entry: Entry, cap: usize) {
+        let Ok(mut sim) = self.similar.lock() else {
+            return;
+        };
+        let bucket = sim.entry(frame.to_owned()).or_default();
+        bucket.push_front(SimEntry { shingles, entry });
+        bucket.truncate(cap.clamp(1, self.max_entries.max(1)));
+        // `max_entries` bounds the whole index, not each bucket.
+        // ponytail: O(buckets) count per put and arbitrary-bucket eviction; a running total and
+        // an LRU over buckets if similarity traffic ever has more frames than `max_entries`.
+        let mut total: usize = sim.values().map(VecDeque::len).sum();
+        while total > self.max_entries {
+            let Some(k) = sim.keys().find(|k| k.as_str() != frame).cloned() else {
+                break;
+            };
+            total -= sim.remove(&k).map_or(0, |b| b.len());
+        }
+    }
+
+    async fn find_similar(
+        &self,
+        frame: &str,
+        shingles: &HashSet<u64>,
+        threshold: f64,
+        max_candidates: usize,
+        now: Instant,
+    ) -> Option<(Entry, f64)> {
+        let sim = self.similar.lock().ok()?;
+        let mut best: Option<(&SimEntry, f64)> = None;
+        for c in sim.get(frame)?.iter().take(max_candidates) {
+            if now.duration_since(c.entry.stored) >= self.ttl {
+                continue;
+            }
+            let j = jaccard(shingles, &c.shingles);
+            if j >= threshold && best.is_none_or(|(_, bj)| j > bj) {
+                best = Some((c, j));
+            }
+        }
+        best.map(|(c, j)| (c.entry.clone(), j))
     }
 }
 
@@ -555,6 +819,7 @@ mod tests {
                 api: "anthropic.messages".to_owned(),
                 prompt_hash: "hash-abc".to_owned(),
                 features: Features::new(TaskKind::CodeEdit),
+                cache_key: None,
             },
             attempts: vec![Attempt {
                 reported_model: None,
@@ -581,6 +846,7 @@ mod tests {
                 counterfactual_baseline_usd: 0.05,
                 savings_usd: 0.04,
                 cache_source: None,
+                cache_similarity: None,
             },
             deferred: vec![],
             predicted_pass: None,
@@ -953,5 +1219,329 @@ mod tests {
             c.offer(&t, &resp("a"), &ladder(), now);
         }
         assert!(c.len() <= 10, "expected <= 10 entries, got {}", c.len());
+    }
+
+    fn ck(body: &str) -> Option<String> {
+        canonical_key("salt", body.as_bytes())
+    }
+
+    const BASE: &str = r#"{"model":"m","max_tokens":10,"temperature":0.2,"stream":false,
+        "messages":[{"role":"user","content":"hi there"}],"tools":[{"name":"a"}]}"#;
+
+    #[test]
+    fn canonical_key_ignores_key_order_and_each_transport_field() {
+        let base = ck(BASE).expect("json");
+        // Same content, different key order at both depths.
+        let reordered = r#"{"tools":[{"name":"a"}],"messages":[{"content":"hi there","role":"user"}],
+            "temperature":0.2,"max_tokens":10,"model":"m"}"#;
+        assert_eq!(ck(reordered), Some(base.clone()));
+        // Each removed field, added or flipped on its own, leaves the key alone.
+        for field in [
+            r#""stream":true"#,
+            r#""stream_options":{"include_usage":true}"#,
+            r#""metadata":{"user_id":"u1"}"#,
+            r#""user":"someone""#,
+        ] {
+            let with = format!(
+                r#"{{{field},"model":"m","max_tokens":10,"temperature":0.2,
+                "messages":[{{"role":"user","content":"hi there"}}],"tools":[{{"name":"a"}}]}}"#
+            );
+            assert_eq!(
+                ck(&with),
+                Some(base.clone()),
+                "{field} must not split the key"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_key_splits_on_anything_that_can_change_the_answer() {
+        let base = ck(BASE).expect("json");
+        for (what, body) in [
+            ("temperature", BASE.replace("0.2", "0.3")),
+            ("tools", BASE.replace(r#"{"name":"a"}"#, r#"{"name":"b"}"#)),
+            ("model", BASE.replace(r#""model":"m""#, r#""model":"n""#)),
+            (
+                "one space in a message",
+                BASE.replace("hi there", "hi  there"),
+            ),
+            ("case in a message", BASE.replace("hi there", "Hi there")),
+            (
+                "unknown extra field",
+                BASE.replace(r#""model":"m""#, r#""model":"m","x_future":1"#),
+            ),
+            (
+                "max_tokens",
+                BASE.replace(r#""max_tokens":10"#, r#""max_tokens":11"#),
+            ),
+        ] {
+            let k = ck(&body).expect("json");
+            assert_ne!(k, base, "{what} must change the key");
+        }
+        // Salt is part of the key.
+        assert_ne!(canonical_key("other", BASE.as_bytes()), Some(base));
+    }
+
+    #[test]
+    fn a_non_json_or_non_object_body_has_no_canonical_key() {
+        assert_eq!(ck("not json"), None);
+        assert_eq!(ck("[1,2]"), None);
+        let (h, field) = resolve_key(
+            firstpass_core::config::CacheKeyMode::Canonical,
+            "s",
+            b"not json",
+            "raw-hash",
+        );
+        assert_eq!((h.as_str(), field), ("raw-hash", None));
+    }
+
+    #[test]
+    fn raw_mode_never_sets_the_receipt_key() {
+        let (h, field) = resolve_key(
+            firstpass_core::config::CacheKeyMode::Raw,
+            "s",
+            BASE.as_bytes(),
+            "raw-hash",
+        );
+        assert_eq!((h.as_str(), field), ("raw-hash", None));
+    }
+
+    fn sh(t: &str) -> HashSet<u64> {
+        shingles(t)
+    }
+
+    #[test]
+    fn jaccard_cases() {
+        // Identical, disjoint, partial, empty, and short (< 3 words uses words).
+        assert!((jaccard(&sh("a b c d"), &sh("A  B c D")) - 1.0).abs() < 1e-12);
+        assert_eq!(jaccard(&sh("a b c d"), &sh("w x y z")), 0.0);
+        // 7 vs 7 shingles sharing 6 -> 6/8.
+        let a = sh("please write a hello world program in rust now");
+        let b = sh("please write a hello world program in rust today");
+        assert!((jaccard(&a, &b) - 0.75).abs() < 1e-12);
+        assert_eq!(jaccard(&sh(""), &sh("")), 0.0, "two blanks are not a match");
+        assert_eq!(sh("one two").len(), 2);
+        assert!((jaccard(&sh("one two"), &sh("one two")) - 1.0).abs() < 1e-12);
+        assert!((jaccard(&sh("one"), &sh("one two")) - 0.5).abs() < 1e-12);
+    }
+
+    fn body(sys: &str, tools: &str, text: &str, extra: &str) -> Vec<u8> {
+        format!(
+            r#"{{"model":"m","max_tokens":9,"system":"{sys}","tools":{tools}{extra},
+            "messages":[{{"role":"user","content":"earlier"}},{{"role":"assistant","content":"ok"}},
+            {{"role":"user","content":"{text}"}}]}}"#
+        )
+        .into_bytes()
+    }
+
+    fn frame(tenant: &str, ladder: &[String], b: &[u8]) -> Option<String> {
+        frame_of("salt", tenant, ladder, b).map(|(f, _)| f)
+    }
+
+    #[test]
+    fn frame_key_isolates_everything_but_the_final_user_text() {
+        let l = ladder();
+        let base = frame("t", &l, &body("s", "[]", "alpha beta gamma delta", "")).expect("frame");
+        // Only the final text differs (and a transport field): same frame.
+        assert_eq!(
+            frame(
+                "t",
+                &l,
+                &body("s", "[]", "other words entirely here", r#","stream":true"#)
+            ),
+            Some(base.clone())
+        );
+        // Anything else differs: different frame.
+        for (what, other) in [
+            (
+                "system",
+                frame("t", &l, &body("S2", "[]", "alpha beta gamma delta", "")),
+            ),
+            (
+                "tools",
+                frame(
+                    "t",
+                    &l,
+                    &body("s", r#"[{"name":"x"}]"#, "alpha beta gamma delta", ""),
+                ),
+            ),
+            (
+                "tenant",
+                frame("u", &l, &body("s", "[]", "alpha beta gamma delta", "")),
+            ),
+            (
+                "ladder",
+                frame(
+                    "t",
+                    &["x/y".to_owned()],
+                    &body("s", "[]", "alpha beta gamma delta", ""),
+                ),
+            ),
+            (
+                "sampling",
+                frame(
+                    "t",
+                    &l,
+                    &body("s", "[]", "alpha beta gamma delta", r#","temperature":0.5"#),
+                ),
+            ),
+            (
+                "unknown field",
+                frame(
+                    "t",
+                    &l,
+                    &body("s", "[]", "alpha beta gamma delta", r#","x_new":1"#),
+                ),
+            ),
+        ] {
+            assert_ne!(other, Some(base.clone()), "{what} must change the frame");
+        }
+        // No final user text -> no similarity lookup at all.
+        assert_eq!(frame("t", &l, b"not json"), None);
+        assert_eq!(
+            frame(
+                "t",
+                &l,
+                br#"{"messages":[{"role":"assistant","content":"x"}]}"#
+            ),
+            None
+        );
+        // Block-array content and Responses-style string `input` are understood.
+        assert!(
+            frame(
+                "t",
+                &l,
+                br#"{"messages":[{"role":"user","content":[{"type":"text","text":"hi there you"}]}]}"#
+            )
+            .is_some()
+        );
+        assert!(frame("t", &l, br#"{"model":"m","input":"hi there you"}"#).is_some());
+    }
+
+    async fn filled(c: &VerifiedCache, text_body: &[u8], now: Instant) -> Trace {
+        let t = trace(ServedFrom::Attempt, Verdict::Pass);
+        let (f, shs) = frame_of("salt", "t", &ladder(), text_body).expect("frame");
+        c.put_similar(&f, shs, Entry::new(resp("cached"), &t, now), 256)
+            .await;
+        t
+    }
+
+    async fn probe(c: &VerifiedCache, b: &[u8], thr: f64, max: usize, now: Instant) -> Option<f64> {
+        let (f, shs) = frame_of("salt", "t", &ladder(), b)?;
+        c.find_similar(&f, &shs, thr, max, now)
+            .await
+            .map(|(_, j)| j)
+    }
+
+    #[tokio::test]
+    async fn similarity_lookup_thresholds_isolation_cap_ttl_and_retraction() {
+        let c = VerifiedCache::new(Duration::from_secs(60), 100);
+        let now = Instant::now();
+        let a = body(
+            "s",
+            "[]",
+            "please write a hello world program in rust now",
+            "",
+        );
+        let near = body(
+            "s",
+            "[]",
+            "please write a hello world program in rust today",
+            "",
+        );
+        let t = filled(&c, &a, now).await;
+
+        // At threshold (0.75) hits; just above it misses.
+        let j = probe(&c, &near, 0.75, 256, now)
+            .await
+            .expect("at threshold");
+        assert!((j - 0.75).abs() < 1e-12);
+        assert_eq!(
+            probe(&c, &near, 0.76, 256, now).await,
+            None,
+            "below threshold is a miss"
+        );
+        // Same final text under a different system prompt or tools: different bucket, no match.
+        assert_eq!(
+            probe(
+                &c,
+                &body(
+                    "S2",
+                    "[]",
+                    "please write a hello world program in rust now",
+                    ""
+                ),
+                0.5,
+                256,
+                now
+            )
+            .await,
+            None
+        );
+        assert_eq!(
+            probe(
+                &c,
+                &body(
+                    "s",
+                    r#"[{"name":"x"}]"#,
+                    "please write a hello world program in rust now",
+                    ""
+                ),
+                0.5,
+                256,
+                now
+            )
+            .await,
+            None
+        );
+        // Another tenant never sees it.
+        let (f, shs) = frame_of("salt", "other", &ladder(), &near).unwrap();
+        assert!(c.find_similar(&f, &shs, 0.1, 256, now).await.is_none());
+        // Past the TTL it is gone.
+        assert_eq!(
+            probe(&c, &near, 0.5, 256, now + Duration::from_secs(61)).await,
+            None
+        );
+        // max_candidates bounds the scan: the match is the OLDEST of 3, so a cap of 1 misses it.
+        let c2 = VerifiedCache::new(Duration::from_secs(60), 100);
+        filled(&c2, &a, now).await;
+        for other in ["zz yy xx ww vv", "qq pp oo nn mm"] {
+            filled(&c2, &body("s", "[]", other, ""), now).await;
+        }
+        assert_eq!(probe(&c2, &near, 0.5, 1, now).await, None);
+        assert!(probe(&c2, &near, 0.5, 3, now).await.is_some());
+
+        // Retraction: the proof is withdrawn, and the similarity path must not serve it again.
+        assert_eq!(c.retract(t.trace_id), 1);
+        assert_eq!(probe(&c, &near, 0.5, 256, now).await, None);
+        assert_eq!(probe(&c, &a, 0.5, 256, now).await, None);
+    }
+
+    #[tokio::test]
+    async fn similarity_index_is_bounded_by_max_entries_in_total() {
+        let c = VerifiedCache::new(Duration::from_secs(60), 4);
+        let (t, now) = (trace(ServedFrom::Attempt, Verdict::Pass), Instant::now());
+        let total = |c: &VerifiedCache| -> usize {
+            c.similar
+                .lock()
+                .expect("lock")
+                .values()
+                .map(VecDeque::len)
+                .sum()
+        };
+        // One bucket cannot outgrow the cache, whatever `cap` says.
+        for _ in 0..10 {
+            c.put_similar("f0", HashSet::new(), Entry::new(resp("x"), &t, now), 256)
+                .await;
+        }
+        assert_eq!(total(&c), 4);
+        // Nor can many buckets together; the bucket just written survives.
+        for i in 1..10 {
+            let f = format!("f{i}");
+            c.put_similar(&f, HashSet::new(), Entry::new(resp("x"), &t, now), 256)
+                .await;
+            assert!(total(&c) <= 4, "index holds {}", total(&c));
+            assert!(c.similar.lock().expect("lock").contains_key(&f));
+        }
     }
 }

@@ -138,6 +138,20 @@ judge = { model = "anthropic/claude-opus-4-8", threshold = 0.7, rubric = "The re
 # decision = { provider = "typesafe", model = "jev-latest", threshold = 0.6 }
 # # api_key_env defaults to TYPESAFE_API_KEY; base_url defaults to https://api.typesafe.ai
 
+# Output guard gates (ADR 0015). Built-in, deterministic, no `[[gate]]` block needed: add them to a
+# route's `gates` list.
+#   "no-secrets"        — well-known credential formats in the text or tool-call arguments
+#   "no-pii"            — email addresses and Luhn-valid payment card numbers
+#   "injection-markers" — literal prompt-injection phrases (low recall; use a classifier gate for more)
+# By default a hit is record-only: the verdict and rule id (never the matched text) land on the
+# receipt and the response may still be served. List a gate id here to make it BLOCKING: a response
+# that fails it is never served (the request ends as a 502 if no rung is clean). Nothing is ever
+# redacted or rewritten. Any gate id works, including a subprocess `[[gate]]` classifier. A blocking
+# gate must also be on the route's `gates`, and cannot be in `escalation.elastic.expensive_gates`.
+#
+# [guard]
+# block_on_fail = ["no-secrets"]
+
 [budget]
 per_request_usd = 0.50
 per_session_usd = 10.00
@@ -308,3 +322,21 @@ speculation = 0
 # min_n    = 200
 # action   = "demote"        # demote | alarm
 # guardrail_cooldown_secs = 3600
+#
+# 4. MCP gateway upstreams (ADR 0018, experimental, OFF by default). Parsed and validated
+#    today; nothing reads these until the gateway ships behind FIRSTPASS_MCP_GATEWAY=1. The
+#    upstream URL comes from here only, never from a request. `auth_env` names an env var
+#    (never the token itself); the gateway sends it to this one server, and never forwards the
+#    caller's own credential. `tenants` is required; ["*"] admits every tenant and they would
+#    all share this server's one upstream identity.
+#
+# [[mcp_server]]
+# id                    = "github"                       # ^[a-z0-9_-]{1,64}$, unique
+# url                   = "https://mcp.example.com/mcp"  # https unless loopback; link-local is always rejected
+# tenants               = ["acme"]                       # required; ["*"] = every tenant
+# auth_env              = "GITHUB_MCP_TOKEN"
+# allow_tools           = ["search_*", "get_issue"]      # exact names or a trailing-* prefix
+# deny_tools            = ["delete_*"]                   # deny wins over allow
+# on_tool_change        = "warn"                         # warn | deny
+# on_unsupported_schema = "allow"                        # allow | deny
+# allow_private_network = false                          # true to reach a loopback/private host

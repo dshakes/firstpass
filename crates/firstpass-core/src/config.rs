@@ -174,6 +174,9 @@ pub struct Config {
     /// served-failure rate and behaviour is byte-identical to before.
     #[serde(default)]
     pub guardrail: Option<crate::guardrail::Guardrail>,
+    /// Output guard gates (ADR 0015). Empty (the default) means guard hits are record-only.
+    #[serde(default)]
+    pub guard: GuardConfig,
     /// Seconds a demoted route stays demoted before the guardrail will consider it again.
     /// Deliberately long: re-promoting on one good window makes routing flap, and every flap is
     /// a visible behaviour change for real users.
@@ -194,6 +197,22 @@ pub struct Config {
     /// `[[provider]]` sections; a ladder rung is then `<id>/<model>`.
     #[serde(rename = "provider", default)]
     pub providers: Vec<ProviderDef>,
+    /// Upstream MCP servers for the (default-off) MCP gateway, ADR 0018 D7. Declared as
+    /// `[[mcp_server]]` sections. Parsed and validated here; nothing reads them at request time
+    /// until the gateway lands, so an absent table changes no behaviour.
+    #[serde(rename = "mcp_server", default)]
+    pub mcp_servers: Vec<McpServerDef>,
+}
+
+/// `[guard]` (ADR 0015): which gates are **blocking**. A response that fails a gate listed in
+/// `block_on_fail` is never served, whatever the rest of the ladder does. Gates not listed stay
+/// record-only (verdict on the receipt, serving unchanged).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuardConfig {
+    /// Gate ids (built-in or `[[gate]]`) whose failure withholds the response.
+    #[serde(default)]
+    pub block_on_fail: Vec<String>,
 }
 
 /// The wire API a provider speaks. `anthropic` = Messages API; `openai` = Chat Completions API
@@ -296,6 +315,299 @@ pub struct ProviderDef {
     pub project: Option<String>,
 }
 
+/// What to do when an upstream MCP tool's definition changes after first being seen (ADR 0018 D3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpOnToolChange {
+    /// Update the cache, log and count it (default).
+    #[default]
+    Warn,
+    /// Filter the tool from lists and deny calls until restart.
+    Deny,
+}
+
+/// What to do with a tool whose input schema uses keywords the validator ignores (ADR 0018 D3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpOnUnsupportedSchema {
+    /// Forward; the receipt records `schema_check: "partial"` (default).
+    #[default]
+    Allow,
+    /// Deny the call.
+    Deny,
+}
+
+/// A server-to-client request kind an upstream may ask the caller for (ADR 0018 D3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpInputRequest {
+    /// `elicitation/create`.
+    Elicitation,
+    /// `sampling/createMessage`.
+    Sampling,
+    /// `roots/list`.
+    Roots,
+}
+
+/// One upstream MCP server the gateway may forward to (ADR 0018 D7). Declared as
+/// `[[mcp_server]]`. The upstream URL comes from here and ONLY from here — never from a request.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpServerDef {
+    /// `^[a-z0-9_-]{1,64}$`, unique. The `{server_id}` in `POST /mcp/{server_id}`.
+    pub id: String,
+    /// Absolute upstream URL. `https` unless the host is loopback; link-local literals are always
+    /// rejected; private/loopback hosts need `allow_private_network`.
+    pub url: String,
+    /// Tenants admitted to this server. Required and non-empty; `["*"]` = every tenant.
+    pub tenants: Vec<String>,
+    /// Env var NAME (never the value) holding the upstream credential. Absent = no upstream auth.
+    #[serde(default)]
+    pub auth_env: Option<String>,
+    /// Header carrying the credential. `authorization` is `Bearer `-prefixed; others are raw.
+    #[serde(default = "default_mcp_auth_header")]
+    pub auth_header: String,
+    /// Exact names or trailing-`*` prefixes. Absent = all tools.
+    #[serde(default)]
+    pub allow_tools: Option<Vec<String>>,
+    /// Same pattern syntax; deny wins over allow.
+    #[serde(default)]
+    pub deny_tools: Vec<String>,
+    /// Behaviour when a tool definition changes.
+    #[serde(default)]
+    pub on_tool_change: McpOnToolChange,
+    /// Behaviour for schemas the validator can only partly check.
+    #[serde(default)]
+    pub on_unsupported_schema: McpOnUnsupportedSchema,
+    /// Server-to-client request kinds passed through. Default none (block all).
+    #[serde(default)]
+    pub input_requests: Vec<McpInputRequest>,
+    /// Allow a loopback/private upstream host.
+    #[serde(default)]
+    pub allow_private_network: bool,
+    /// Largest accepted request body, bytes. `1..=16 MiB`.
+    #[serde(default = "default_mcp_max_request_bytes")]
+    pub max_request_bytes: u64,
+    /// Largest accepted upstream JSON body or SSE event, bytes. `>= 1`.
+    #[serde(default = "default_mcp_max_response_bytes")]
+    pub max_response_bytes: u64,
+    /// Seconds to wait for upstream response headers. `1..=600`.
+    #[serde(default = "default_mcp_response_timeout_secs")]
+    pub response_timeout_secs: u64,
+    /// Longest tolerated gap between SSE bytes, seconds. `1..=86400`.
+    #[serde(default = "default_mcp_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+    /// Concurrent long-lived streams per tenant. `>= 1`.
+    #[serde(default = "default_mcp_max_streams_per_tenant")]
+    pub max_streams_per_tenant: u32,
+}
+
+fn default_mcp_auth_header() -> String {
+    "authorization".to_owned()
+}
+const fn default_mcp_max_request_bytes() -> u64 {
+    1024 * 1024
+}
+const fn default_mcp_max_response_bytes() -> u64 {
+    8 * 1024 * 1024
+}
+const fn default_mcp_response_timeout_secs() -> u64 {
+    60
+}
+const fn default_mcp_idle_timeout_secs() -> u64 {
+    300
+}
+const fn default_mcp_max_streams_per_tenant() -> u32 {
+    4
+}
+
+/// Upper bound for `max_request_bytes`; mirrors the proxy's body limit (`MAX_BODY_BYTES`).
+const MCP_MAX_REQUEST_BYTES_CEILING: u64 = 16 * 1024 * 1024;
+
+impl McpServerDef {
+    /// Check every D7 rule for this entry (uniqueness across entries is checked by
+    /// [`Config::parse`]).
+    ///
+    /// # Errors
+    /// Returns a message naming the offending key.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        let id_ok = (1..=64).contains(&self.id.len())
+            && self
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+        if !id_ok {
+            return Err(format!("id {:?} must match ^[a-z0-9_-]{{1,64}}$", self.id));
+        }
+        validate_mcp_url(&self.url, self.allow_private_network)
+            .map_err(|e| format!("url {:?}: {e}", self.url))?;
+        if self.tenants.is_empty() || self.tenants.iter().any(|t| t.trim().is_empty()) {
+            return Err(
+                "tenants must be a non-empty list of non-blank tenant ids (use [\"*\"] for every tenant)"
+                    .to_owned(),
+            );
+        }
+        let lists = [
+            ("allow_tools", self.allow_tools.as_deref().unwrap_or(&[])),
+            ("deny_tools", &self.deny_tools[..]),
+        ];
+        for (key, pats) in lists {
+            for p in pats {
+                // `*` is allowed only as the final character: exact names or `prefix*`.
+                if p.is_empty() || p.strip_suffix('*').unwrap_or(p).contains('*') {
+                    return Err(format!(
+                        "{key} pattern {p:?} must be non-empty with `*` only at the end"
+                    ));
+                }
+            }
+        }
+        let range = |key: &str, v: u64, lo: u64, hi: u64| {
+            if (lo..=hi).contains(&v) {
+                Ok(())
+            } else {
+                Err(format!("{key} = {v} must be in {lo}..={hi}"))
+            }
+        };
+        range(
+            "max_request_bytes",
+            self.max_request_bytes,
+            1,
+            MCP_MAX_REQUEST_BYTES_CEILING,
+        )?;
+        range("max_response_bytes", self.max_response_bytes, 1, u64::MAX)?;
+        range("response_timeout_secs", self.response_timeout_secs, 1, 600)?;
+        range("idle_timeout_secs", self.idle_timeout_secs, 1, 86_400)?;
+        range(
+            "max_streams_per_tenant",
+            u64::from(self.max_streams_per_tenant),
+            1,
+            u64::from(u32::MAX),
+        )?;
+        Ok(())
+    }
+}
+
+/// SSRF validation of an `[[mcp_server]]` URL (ADR 0018 D5). Hand-rolled because `firstpass-core`
+/// has no URL crate; it is deliberately STRICTER than a URL parser so nothing can parse here as a
+/// public name and then resolve elsewhere: userinfo, `%`-escapes, backslashes, whitespace and
+/// non-ASCII are rejected, and a host whose last label is numeric is rejected unless it is a plain
+/// dotted-quad (a URL parser would normalise `2852039166` or `0xa9fea9fe` to 169.254.169.254).
+///
+/// **Not the SSRF boundary by itself.** This checks the configured text only: a DNS name that
+/// resolves (or is later re-bound) to a loopback, private or link-local address passes here. The
+/// gateway must apply the same address policy to the resolved peer at connect time (ADR 0018 D5).
+fn validate_mcp_url(url: &str, allow_private: bool) -> std::result::Result<(), String> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    if !url.bytes().all(|b| b.is_ascii_graphic()) || url.contains('\\') {
+        return Err("must be ASCII with no whitespace or backslashes".to_owned());
+    }
+    let (scheme, rest) = url.split_once("://").ok_or("must be an absolute URL")?;
+    let https = scheme.eq_ignore_ascii_case("https");
+    if !https && !scheme.eq_ignore_ascii_case("http") {
+        return Err("scheme must be http or https".to_owned());
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return Err("userinfo (user:pass@) is not allowed".to_owned());
+    }
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        let (h, after) = inner.split_once(']').ok_or("unterminated [ipv6] host")?;
+        (
+            h,
+            after.strip_prefix(':').or(after.is_empty().then_some("")),
+        )
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, Some("")),
+        }
+    };
+    match port {
+        None => return Err("garbage after [ipv6] host".to_owned()),
+        Some("") => {}
+        Some(p) => {
+            if p.parse::<u16>().ok().filter(|n| *n != 0).is_none() {
+                return Err(format!("invalid port {p:?}"));
+            }
+        }
+    }
+    if host.is_empty() || host.contains('%') {
+        return Err("host must be non-empty with no %-escapes or zone id".to_owned());
+    }
+    let host = host.to_ascii_lowercase();
+    let bracketed = authority.starts_with('[');
+    let host = if bracketed {
+        host.as_str()
+    } else {
+        host.strip_suffix('.').unwrap_or(&host)
+    };
+
+    let ip = if bracketed {
+        Some(IpAddr::V6(
+            host.parse::<Ipv6Addr>()
+                .map_err(|_| "invalid IPv6 literal".to_owned())?,
+        ))
+    } else {
+        let labels_ok = host.split('.').all(|l| {
+            !l.is_empty()
+                && l.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        });
+        if !labels_ok {
+            return Err("invalid host".to_owned());
+        }
+        let v4 = host.parse::<Ipv4Addr>().ok();
+        let last = host.rsplit('.').next().unwrap_or_default();
+        let numeric_last = last.bytes().all(|b| b.is_ascii_digit())
+            || last
+                .strip_prefix("0x")
+                .is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
+        if v4.is_none() && numeric_last {
+            return Err("ambiguous numeric host; write a plain dotted-quad IPv4".to_owned());
+        }
+        v4.map(IpAddr::V4)
+    };
+
+    let (mut loopback, mut private, mut link_local) = (false, false, false);
+    match ip {
+        Some(IpAddr::V4(a)) => classify_v4(a, &mut loopback, &mut private, &mut link_local),
+        Some(IpAddr::V6(a)) => {
+            if let Some(m) = a.to_ipv4_mapped() {
+                classify_v4(m, &mut loopback, &mut private, &mut link_local);
+            } else {
+                loopback = a.is_loopback();
+                private = a.is_unspecified() || (a.segments()[0] & 0xfe00) == 0xfc00;
+                link_local = (a.segments()[0] & 0xffc0) == 0xfe80;
+            }
+        }
+        None => loopback = host == "localhost" || host.ends_with(".localhost"),
+    }
+    if link_local {
+        return Err("link-local / cloud-metadata addresses are never allowed".to_owned());
+    }
+    if !https && !loopback {
+        return Err("must be https unless the host is loopback".to_owned());
+    }
+    if (loopback || private) && !allow_private {
+        return Err("loopback/private host requires allow_private_network = true".to_owned());
+    }
+    Ok(())
+}
+
+fn classify_v4(
+    a: std::net::Ipv4Addr,
+    loopback: &mut bool,
+    private: &mut bool,
+    link_local: &mut bool,
+) {
+    let o = a.octets();
+    *loopback = a.is_loopback();
+    *link_local = o[0] == 169 && o[1] == 254;
+    // RFC 1918, 0.0.0.0/8 (incl. unspecified) and CGNAT 100.64/10 (some clouds put metadata there).
+    *private = a.is_private() || o[0] == 0 || (o[0] == 100 && (o[1] & 0xc0) == 64);
+}
+
 /// A per-deployment price override for one model (`provider/model`), USD per 1M tokens.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -314,7 +626,14 @@ pub struct PriceDef {
 /// Gate ids the proxy provides without a `[[gate]]` block. Any other id in a route's `gates` or in
 /// `escalation.elastic.expensive_gates` must be defined by a `[[gate]]` block, or
 /// [`Config::parse`] rejects it. `deferred_gates` are exempt: they name feedback sources.
-pub const BUILTIN_GATES: &[&str] = &["non-empty", "json-valid", "tool-args-valid"];
+pub const BUILTIN_GATES: &[&str] = &[
+    "non-empty",
+    "json-valid",
+    "tool-args-valid",
+    "no-secrets",
+    "no-pii",
+    "injection-markers",
+];
 
 /// A user-defined gate (SPEC §8.1). Exactly one kind per definition:
 /// - **subprocess** (`cmd`): any executable that reads the candidate as JSON on **stdin** (never
@@ -362,6 +681,21 @@ pub struct GateDef {
     /// availability, for gates whose silence must never be mistaken for approval.
     #[serde(default)]
     pub on_abstain: AbstainPolicy,
+}
+
+impl GateDef {
+    /// Whether this gate's verdict depends on the **text of the request** (not just the response).
+    ///
+    /// Used to decide where a similarity cache hit may be re-gated meaningfully: a gate that never
+    /// reads the prompt text returns the same verdict for the cached answer whatever the new prompt
+    /// says. `cmd` gates get the messages on stdin, `consistency` re-samples the new request, and
+    /// `decision` sends the query text to the decision model. `judge` grades the candidate against
+    /// a fixed rubric and never sees the request; `schema` only validates the response shape.
+    /// Kept in step with `Gate::reads_request_text` in the proxy (a test cross-checks them).
+    #[must_use]
+    pub fn reads_request_text(&self) -> bool {
+        !self.cmd.is_empty() || self.consistency.is_some() || self.decision.is_some()
+    }
 }
 
 /// Per-gate abstain policy (§7.2): what happens to serving when the gate can't produce a verdict.
@@ -998,6 +1332,66 @@ pub struct VerifiedCacheConfig {
     /// identical to one that is working.
     #[serde(default)]
     pub redis_url: Option<String>,
+    /// What the cache key hashes. `"raw"` (default) = the raw request bytes, exactly as before.
+    /// `"canonical"` = the canonical JSON of the parsed body minus transport-only fields (see
+    /// `firstpass_proxy::verified_cache::TRANSPORT_ONLY_FIELDS`), so key order and `stream` do
+    /// not split otherwise identical requests. A body that is not JSON falls back to raw.
+    #[serde(default)]
+    pub key: CacheKeyMode,
+    /// Similarity lookup with re-gating (ADR 0016). Absent (default) = off. See
+    /// [`SimilarCacheConfig`].
+    #[serde(default)]
+    pub similar: Option<SimilarCacheConfig>,
+}
+
+/// `[escalation.verified_cache.similar]` — serve a cached answer for a *near-identical* prompt, but
+/// only after the route's gates are re-run against that answer for the new request.
+///
+/// Lexical, not semantic: Jaccard similarity over word 3-shingles of the final user message. Two
+/// requests are comparable only when everything except that message's text is identical.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SimilarCacheConfig {
+    /// Minimum Jaccard similarity, in `(0, 1]`. Required: there is no safe default for "how alike
+    /// is alike enough".
+    pub threshold: f64,
+    /// Cap on cached entries compared per lookup (most recent first). Bounds lookup cost.
+    #[serde(default = "default_similar_max_candidates")]
+    pub max_candidates: usize,
+}
+
+const fn default_similar_max_candidates() -> usize {
+    256
+}
+
+impl SimilarCacheConfig {
+    /// # Errors
+    /// A message naming the bad field when `threshold` is not in `(0, 1]` or `max_candidates` is 0.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if !(self.threshold > 0.0 && self.threshold <= 1.0) {
+            return Err(format!(
+                "[escalation.verified_cache.similar] threshold must be in (0, 1], got {}",
+                self.threshold
+            ));
+        }
+        if self.max_candidates == 0 {
+            return Err(
+                "[escalation.verified_cache.similar] max_candidates must be >= 1".to_owned(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// How [`VerifiedCacheConfig::key`] derives the cache key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheKeyMode {
+    /// Salted hash of the raw body bytes (the receipt's `prompt_hash`).
+    #[default]
+    Raw,
+    /// Salted hash of the canonical JSON of the body without transport-only fields.
+    Canonical,
 }
 
 const fn default_cache_ttl_secs() -> u64 {
@@ -1265,8 +1659,40 @@ impl Config {
                 }
             }
         }
+        for g in &config.guard.block_on_fail {
+            if !BUILTIN_GATES.contains(&g.as_str()) && !config.gate_defs.iter().any(|d| d.id == *g)
+            {
+                return Err(Error::InvalidConfig(format!(
+                    "guard.block_on_fail: gate {g:?} is neither a built-in ({}) nor defined in a \
+                     [[gate]] block",
+                    BUILTIN_GATES.join(", ")
+                )));
+            }
+            if config
+                .escalation
+                .elastic
+                .as_ref()
+                .is_some_and(|e| e.expensive_gates.contains(g))
+            {
+                return Err(Error::InvalidConfig(format!(
+                    "guard.block_on_fail gate {g:?} is also in escalation.elastic.expensive_gates — \
+                     elastic verification could skip a blocking gate"
+                )));
+            }
+        }
         if let Some(g) = &config.guardrail {
             g.validate().map_err(Error::InvalidConfig)?;
+        }
+        let mut mcp_ids = std::collections::HashSet::new();
+        for (i, s) in config.mcp_servers.iter().enumerate() {
+            s.validate()
+                .map_err(|e| Error::InvalidConfig(format!("mcp_server[{i}]: {e}")))?;
+            if !mcp_ids.insert(s.id.as_str()) {
+                return Err(Error::InvalidConfig(format!(
+                    "mcp_server[{i}]: duplicate id {:?}",
+                    s.id
+                )));
+            }
         }
         if let Some(p) = &config.escalation.session_promotion {
             // `window` is also the idle TTL, so an unparseable one would silently disable expiry.
@@ -1285,6 +1711,37 @@ impl Config {
             if p.max_sessions == 0 {
                 return Err(Error::InvalidConfig(
                     "[escalation.session_promotion] max_sessions must be >= 1".to_owned(),
+                ));
+            }
+        }
+        if let Some(sim) = config
+            .escalation
+            .verified_cache
+            .as_ref()
+            .and_then(|c| c.similar.as_ref())
+        {
+            sim.validate().map_err(Error::InvalidConfig)?;
+            // A similar hit is only as safe as the re-gate. Response-only gates (`non-empty`,
+            // `json-valid`, `schema`, `judge`, ...) cannot tell whether an answer fits a different
+            // prompt, so similarity on a route made only of them would serve unchecked answers.
+            let any = config.routes.iter().any(|r| {
+                r.mode == Mode::Enforce
+                    && r.gates.iter().any(|g| {
+                        config
+                            .gate_defs
+                            .iter()
+                            .any(|d| d.id == *g && d.reads_request_text())
+                    })
+            });
+            if !any {
+                return Err(Error::InvalidConfig(
+                    "[escalation.verified_cache.similar] requires at least one enforce route with \
+                     a gate that reads the request text (a `cmd`, `consistency`, or `decision` \
+                     [[gate]]). Response-only gates (non-empty, json-valid, tool-args-valid, \
+                     schema, judge) give the same verdict for a cached answer whatever the new \
+                     prompt says, so a similar hit would be served without a check that applies \
+                     to it."
+                        .to_owned(),
                 ));
             }
         }
@@ -2005,6 +2462,136 @@ project = "my-gcp-project"
         ] {
             assert!(Config::parse(&ok).is_ok(), "{ok}");
         }
+    }
+
+    #[test]
+    fn verified_cache_key_mode_parses_and_defaults_to_raw() {
+        let base = "[[route]]\nmatch = {}\nmode = \"enforce\"\nladder = [\"anthropic/claude-haiku-4-5\"]\ngates = [\"non-empty\"]\n";
+        let key = |extra: &str| {
+            Config::parse(&format!("{base}[escalation.verified_cache]\n{extra}"))
+                .map(|c| c.escalation.verified_cache.map(|v| v.key))
+        };
+        assert_eq!(key("").ok().flatten(), Some(CacheKeyMode::Raw));
+        assert_eq!(
+            key("key = \"canonical\"\n").ok().flatten(),
+            Some(CacheKeyMode::Canonical)
+        );
+        assert!(
+            key("key = \"fuzzy\"\n").is_err(),
+            "unknown mode must not parse"
+        );
+    }
+
+    #[test]
+    fn similar_cache_requires_a_request_reading_gate_and_a_sane_threshold() {
+        let route = |gates: &str| {
+            format!(
+                "[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"anthropic/claude-haiku-4-5\"]\ngates = [{gates}]\n"
+            )
+        };
+        let sim = |t: &str| format!("[escalation.verified_cache.similar]\nthreshold = {t}\n");
+        let cmd = "[[gate]]\nid = \"tests\"\ncmd = [\"true\"]\n";
+        let judge = "[[gate]]\nid = \"j\"\njudge = { model = \"openai/gpt-5-mini\" }\n";
+        let err = |s: String| {
+            Config::parse(&s)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
+        };
+
+        // Response-only routes (built-ins, a judge, a schema) are rejected, with the reason.
+        for gates in [
+            format!(
+                "{}{}",
+                route("\"non-empty\", \"json-valid\", \"tool-args-valid\""),
+                sim("0.9")
+            ),
+            format!("{}{judge}{}", route("\"non-empty\", \"j\""), sim("0.9")),
+        ] {
+            let e = err(gates);
+            assert!(e.contains("reads the request text"), "{e}");
+        }
+        // A subprocess gate reads the messages: accepted.
+        assert!(
+            Config::parse(&format!(
+                "{}{cmd}{}",
+                route("\"non-empty\", \"tests\""),
+                sim("0.9")
+            ))
+            .is_ok()
+        );
+        // Bounds: (0, 1].
+        for bad in ["0.0", "1.5", "-0.1"] {
+            let e = err(format!("{}{cmd}{}", route("\"tests\""), sim(bad)));
+            assert!(e.contains("threshold must be in (0, 1]"), "{bad}: {e}");
+        }
+        assert!(Config::parse(&format!("{}{cmd}{}", route("\"tests\""), sim("1.0"))).is_ok());
+        // `threshold` is required.
+        let e = err(format!(
+            "{}{cmd}[escalation.verified_cache.similar]\n",
+            route("\"tests\"")
+        ));
+        assert!(e.contains("threshold"), "{e}");
+        // Absent table = off, no constraint on gates.
+        assert!(Config::parse(&route("\"non-empty\"")).is_ok());
+    }
+
+    #[test]
+    fn guard_block_on_fail_is_validated_at_parse() {
+        let base = "[[route]]\nmatch = {}\nmode = \"enforce\"\nladder = [\"anthropic/claude-haiku-4-5\"]\ngates = [\"no-secrets\"]\n";
+        let err = |t: &str| {
+            Config::parse(t)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
+        };
+        // Absent or empty `[guard]` is the default: record-only.
+        assert!(Config::parse(base).unwrap().guard.block_on_fail.is_empty());
+        let empty = format!("[guard]\n{base}");
+        assert!(
+            Config::parse(&empty)
+                .unwrap()
+                .guard
+                .block_on_fail
+                .is_empty()
+        );
+        // Built-in and `[[gate]]`-defined ids are accepted.
+        let ok = format!(
+            "[guard]\nblock_on_fail = [\"no-secrets\", \"clf\"]\n[[gate]]\nid = \"clf\"\ncmd = [\"true\"]\n{base}"
+        );
+        assert_eq!(
+            Config::parse(&ok).unwrap().guard.block_on_fail,
+            ["no-secrets", "clf"]
+        );
+        // A typo would silently leave a response unblocked.
+        let e = err(&format!("[guard]\nblock_on_fail = [\"no-secrts\"]\n{base}"));
+        assert!(
+            e.contains("no-secrts") && e.contains("block_on_fail"),
+            "{e}"
+        );
+        // Elastic must not be able to skip a blocking gate.
+        let overlap = format!(
+            "[guard]\nblock_on_fail = [\"no-secrets\"]\n[escalation.elastic]\nexpensive_gates = [\"no-secrets\"]\nlambda = 0.5\n{base}"
+        );
+        let e = err(&overlap);
+        assert!(
+            e.contains("no-secrets") && e.contains("expensive_gates"),
+            "{e}"
+        );
+        // A different elastic gate is fine.
+        let disjoint = format!(
+            "[guard]\nblock_on_fail = [\"no-secrets\"]\n[escalation.elastic]\nexpensive_gates = [\"json-valid\"]\nlambda = 0.5\n{base}"
+        );
+        assert!(Config::parse(&disjoint).is_ok());
+        // Unknown keys under [guard] are a hard failure like everywhere else.
+        assert!(Config::parse(&format!("[guard]\nblok = []\n{base}")).is_err());
+    }
+
+    #[test]
+    fn guard_gates_are_builtin_route_gates() {
+        let base = "[[route]]\nmatch = {}\nmode = \"enforce\"\nladder = [\"anthropic/claude-haiku-4-5\"]\n";
+        let t = format!("{base}gates = [\"no-secrets\", \"no-pii\", \"injection-markers\"]\n");
+        assert!(Config::parse(&t).is_ok(), "{t}");
     }
 
     #[test]
@@ -2896,5 +3483,286 @@ discount = 0.98
             Config::parse(&paired_no_ceiling).is_err(),
             "paired without max_usd_per_day"
         );
+    }
+
+    // ---- [[mcp_server]] (ADR 0018 D7) -------------------------------------------------------
+
+    fn mcp(extra: &str) -> String {
+        format!(
+            "[[mcp_server]]\nid = \"gh\"\nurl = \"https://mcp.example.com/mcp\"\ntenants = [\"acme\"]\n{extra}"
+        )
+    }
+
+    fn mcp_err(toml: &str) -> String {
+        Config::parse(toml)
+            .expect_err("must be rejected")
+            .to_string()
+    }
+
+    #[test]
+    fn no_mcp_server_table_parses_to_an_empty_list_and_changes_nothing_else() {
+        let base = "[[route]]\nmatch = {}\nmode = \"enforce\"\nladder = [\"anthropic/claude-haiku-4-5\"]\n";
+        let c = Config::parse(base).unwrap();
+        assert!(c.mcp_servers.is_empty());
+        assert_eq!(c.routes.len(), 1);
+        assert_eq!(c.routes[0].ladder, ["anthropic/claude-haiku-4-5"]);
+        assert!(Config::parse("").unwrap().mcp_servers.is_empty());
+        assert!(Config::default().mcp_servers.is_empty());
+        // Adding a server leaves everything else untouched.
+        let with = Config::parse(&format!("{base}{}", mcp(""))).unwrap();
+        assert_eq!(with.routes.len(), 1);
+        assert_eq!(with.mcp_servers.len(), 1);
+    }
+
+    #[test]
+    fn mcp_defaults_match_d7() {
+        let c = Config::parse(&mcp("")).unwrap();
+        let s = &c.mcp_servers[0];
+        assert_eq!(s.auth_header, "authorization");
+        assert_eq!(s.auth_env, None);
+        assert_eq!(s.allow_tools, None);
+        assert!(s.deny_tools.is_empty() && s.input_requests.is_empty());
+        assert_eq!(s.on_tool_change, McpOnToolChange::Warn);
+        assert_eq!(s.on_unsupported_schema, McpOnUnsupportedSchema::Allow);
+        assert!(!s.allow_private_network);
+        assert_eq!(
+            (
+                s.max_request_bytes,
+                s.max_response_bytes,
+                s.response_timeout_secs,
+                s.idle_timeout_secs,
+                s.max_streams_per_tenant
+            ),
+            (1_048_576, 8_388_608, 60, 300, 4)
+        );
+    }
+
+    #[test]
+    fn mcp_unknown_key_and_missing_required_keys_are_hard_errors() {
+        assert!(Config::parse(&mcp("bogus = 1\n")).is_err());
+        // tenants has no default (OQ4); id and url are required too.
+        assert!(
+            Config::parse("[[mcp_server]]\nid = \"a\"\nurl = \"https://x.example\"\n").is_err()
+        );
+        assert!(
+            Config::parse("[[mcp_server]]\nurl = \"https://x.example\"\ntenants = [\"a\"]\n")
+                .is_err()
+        );
+        assert!(Config::parse("[[mcp_server]]\nid = \"a\"\ntenants = [\"a\"]\n").is_err());
+    }
+
+    #[test]
+    fn mcp_id_charset_length_and_uniqueness() {
+        let id = |i: &str| {
+            format!(
+                "[[mcp_server]]\nid = \"{i}\"\nurl = \"https://x.example\"\ntenants = [\"a\"]\n"
+            )
+        };
+        assert!(Config::parse(&id("a-b_9")).is_ok());
+        assert!(Config::parse(&id(&"a".repeat(64))).is_ok());
+        for bad in ["", "Upper", "has space", "a/b", "dot.s"] {
+            assert!(mcp_err(&id(bad)).contains("id"), "{bad}");
+        }
+        assert!(mcp_err(&id(&"a".repeat(65))).contains("id"));
+        let dup = format!("{}{}", id("same"), id("same"));
+        assert!(mcp_err(&dup).contains("duplicate id"));
+        assert!(Config::parse(&format!("{}{}", id("one"), id("two"))).is_ok());
+    }
+
+    #[test]
+    fn mcp_tenants_must_be_non_empty() {
+        let t = |v: &str| {
+            format!("[[mcp_server]]\nid = \"a\"\nurl = \"https://x.example\"\ntenants = {v}\n")
+        };
+        assert!(Config::parse(&t("[\"*\"]")).is_ok());
+        assert!(mcp_err(&t("[]")).contains("tenants"));
+        assert!(mcp_err(&t("[\"\"]")).contains("tenants"));
+    }
+
+    #[test]
+    fn mcp_tool_patterns_non_empty_star_only_at_end() {
+        for ok in [
+            "allow_tools = [\"search_*\", \"get_issue\", \"*\"]",
+            "deny_tools = [\"delete_*\"]",
+        ] {
+            assert!(Config::parse(&mcp(&format!("{ok}\n"))).is_ok(), "{ok}");
+        }
+        for bad in [
+            "allow_tools = [\"\"]",
+            "allow_tools = [\"a*b\"]",
+            "allow_tools = [\"*a\"]",
+            "deny_tools = [\"\"]",
+            "deny_tools = [\"a**\"]",
+            "deny_tools = [\"é*x\"]",
+        ] {
+            assert!(
+                mcp_err(&mcp(&format!("{bad}\n"))).contains("pattern"),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_enums_accept_listed_values_only() {
+        assert!(Config::parse(&mcp("on_tool_change = \"deny\"\non_unsupported_schema = \"deny\"\ninput_requests = [\"elicitation\", \"sampling\", \"roots\"]\n")).is_ok());
+        assert!(Config::parse(&mcp("on_tool_change = \"block\"\n")).is_err());
+        assert!(Config::parse(&mcp("on_unsupported_schema = \"warn\"\n")).is_err());
+        assert!(Config::parse(&mcp("input_requests = [\"filesystem\"]\n")).is_err());
+    }
+
+    #[test]
+    fn mcp_numeric_ranges() {
+        let ok = |k: &str, v: u64| Config::parse(&mcp(&format!("{k} = {v}\n"))).is_ok();
+        for (k, lo, hi) in [
+            ("max_request_bytes", 1, 16 * 1024 * 1024),
+            ("response_timeout_secs", 1, 600),
+            ("idle_timeout_secs", 1, 86_400),
+        ] {
+            assert!(ok(k, lo) && ok(k, hi), "{k} bounds accepted");
+            assert!(
+                !ok(k, lo - 1) && !ok(k, hi + 1),
+                "{k} outside bounds rejected"
+            );
+        }
+        assert!(ok("max_response_bytes", 1) && !ok("max_response_bytes", 0));
+        assert!(ok("max_streams_per_tenant", 1) && !ok("max_streams_per_tenant", 0));
+    }
+
+    fn url_err(url: &str, extra: &str) -> Option<String> {
+        Config::parse(&format!(
+            "[[mcp_server]]\nid = \"a\"\nurl = \"{url}\"\ntenants = [\"a\"]\n{extra}"
+        ))
+        .err()
+        .map(|e| e.to_string())
+    }
+
+    #[test]
+    fn mcp_url_accepts_public_https_and_gated_loopback_private() {
+        for u in [
+            "https://mcp.example.com/mcp",
+            "HTTPS://Mcp.Example.com:8443/a?b=c#d",
+            "https://93.184.216.34/mcp",
+            "https://[2606:2800:220:1::1]/mcp",
+        ] {
+            assert_eq!(url_err(u, ""), None, "{u}");
+        }
+        let priv_ok = "allow_private_network = true\n";
+        for u in [
+            "http://localhost:3000/mcp",
+            "http://127.0.0.1:3000/mcp",
+            "http://[::1]:3000/mcp",
+            "https://10.1.2.3/mcp",
+            "https://192.168.1.5/mcp",
+            "https://172.16.0.9/mcp",
+            "https://100.100.100.200/mcp",
+            "http://app.localhost/mcp",
+            "https://[fd00::1]/mcp",
+        ] {
+            assert_eq!(url_err(u, priv_ok), None, "{u}");
+        }
+    }
+
+    #[test]
+    fn mcp_url_rejections() {
+        // Loopback/private without the opt-in.
+        for u in [
+            "http://localhost/mcp",
+            "http://127.0.0.1/mcp",
+            "https://10.0.0.1/",
+            "https://[::1]/",
+            "https://[fc00::1]/",
+            "https://0.0.0.0/",
+        ] {
+            assert!(
+                url_err(u, "").unwrap().contains("allow_private_network"),
+                "{u}"
+            );
+        }
+        // http to a non-loopback host.
+        assert!(
+            url_err("http://mcp.example.com/mcp", "")
+                .unwrap()
+                .contains("https")
+        );
+        assert!(
+            url_err("http://10.0.0.1/", "allow_private_network = true\n")
+                .unwrap()
+                .contains("https")
+        );
+        // Link-local / metadata: rejected even WITH the opt-in, in every spelling.
+        let opt = "allow_private_network = true\n";
+        for u in [
+            "http://169.254.169.254/latest",
+            "https://169.254.0.1/",
+            "https://[fe80::1]/",
+            "https://[febf::1]/",
+            "https://[::ffff:169.254.169.254]/",
+            "https://[::FFFF:A9FE:A9FE]/",
+        ] {
+            assert!(url_err(u, opt).unwrap().contains("link-local"), "{u}");
+        }
+        // Spellings a URL parser would normalise to 169.254.169.254 are rejected outright.
+        for u in [
+            "https://2852039166/",
+            "https://0xa9fea9fe/",
+            "https://0251.0376.0251.0376/",
+            "https://169.254.43518/",
+            "https://0xa9.0xfe.0xa9.0xfe/",
+        ] {
+            assert!(url_err(u, opt).is_some(), "{u}");
+        }
+        assert!(
+            url_err("https://user:pw@mcp.example.com/", "")
+                .unwrap()
+                .contains("userinfo")
+        );
+        assert!(url_err("ftp://localhost/", opt).unwrap().contains("scheme"));
+        assert!(
+            url_err("https://100.100.100.200/", "")
+                .unwrap()
+                .contains("allow_private_network")
+        );
+        // Malformed / smuggling shapes.
+        for u in [
+            "mcp.example.com/mcp",
+            "ftp://mcp.example.com/",
+            "https://",
+            "https:///mcp",
+            "https://user:pw@mcp.example.com/",
+            "https://a@169.254.169.254/",
+            "https://mcp.example.com:0/",
+            "https://mcp.example.com:99999/",
+            "https://mcp.example.com:80x/",
+            "https://mcp.example.com%2f.evil/",
+            "https://mcp.example.com\\@evil/",
+            "https://mcp .example.com/",
+            "https://[::1/",
+            "https://[::1]x/",
+            "https://exa..mple.com/",
+            "https://ex*ample.com/",
+            "https://mcp.exämple.com/",
+        ] {
+            assert!(url_err(u, opt).is_some(), "{u}");
+        }
+    }
+
+    #[test]
+    fn example_config_mcp_server_block_parses_when_uncommented() {
+        let ex = include_str!("../../../firstpass.example.toml");
+        let block = &ex[ex
+            .find("# [[mcp_server]]")
+            .expect("example documents [[mcp_server]]")..];
+        let toml: String = block
+            .lines()
+            .map(|l| {
+                l.strip_prefix("# ")
+                    .or_else(|| l.strip_prefix('#'))
+                    .unwrap_or(l)
+            })
+            .map(|l| l.split(" #").next().unwrap_or(l).to_owned() + "\n")
+            .collect();
+        let c = Config::parse(&toml).unwrap();
+        assert_eq!(c.mcp_servers.len(), 1);
+        assert_eq!(c.mcp_servers[0].id, "github");
     }
 }

@@ -31,7 +31,7 @@ use uuid::Uuid;
 
 use crate::config::ProxyConfig;
 use crate::error::ProxyError;
-use crate::gate::{GateHealthRegistry, aggregate_with_policy, resolve_gates};
+use crate::gate::{GateHealthRegistry, aggregate_with_policy, mark_blocking, resolve_gates};
 use crate::provider::{Auth, ChatMessage, ModelRequest, ModelResponse, ProviderRegistry};
 use crate::router::{EnforceCtx, EngineOutcome, route_enforce};
 use crate::store;
@@ -159,6 +159,7 @@ fn cache_hit_trace(
     ctx: &crate::router::EnforceCtx<'_>,
     entry: &crate::verified_cache::Entry,
     ts: jiff::Timestamp,
+    cache_key: Option<String>,
 ) -> Trace {
     Trace {
         trace_id: uuid::Uuid::now_v7(),
@@ -177,6 +178,7 @@ fn cache_hit_trace(
             api: ctx.api.clone(),
             prompt_hash: ctx.prompt_hash.clone(),
             features: ctx.features.clone(),
+            cache_key,
         },
         attempts: Vec::new(),
         final_: FinalOutcome {
@@ -192,6 +194,7 @@ fn cache_hit_trace(
             counterfactual_baseline_usd: entry.original_cost_usd,
             savings_usd: entry.original_cost_usd,
             cache_source: Some(entry.source),
+            cache_similarity: None,
         },
         deferred: Vec::new(),
         predicted_pass: None,
@@ -218,6 +221,12 @@ pub async fn build_verified_cache(
     else {
         return Ok(None);
     };
+    if c.redis_url.is_some() && c.similar.is_some() {
+        tracing::warn!(
+            "[escalation.verified_cache.similar] is disabled: similarity lookup is in-memory only \
+             in this release and redis_url is set. Exact/canonical caching still works."
+        );
+    }
     if let Some(url) = c.redis_url.as_deref() {
         #[cfg(feature = "redis-cache")]
         {
@@ -1500,13 +1509,16 @@ async fn evaluate_shadow(
         .routing
         .as_ref()
         .map_or(&[][..], |cfg| &cfg.gate_defs);
-    let gates = resolve_gates(
-        &route.gates,
-        gate_defs,
-        &state.providers,
-        &auth,
-        &state.config.prices,
-        &state.http,
+    let gates = mark_blocking(
+        resolve_gates(
+            &route.gates,
+            gate_defs,
+            &state.providers,
+            &auth,
+            &state.config.prices,
+            &state.http,
+        ),
+        block_on_fail(state),
     );
     let (budget, max_rungs) = state
         .config
@@ -1574,6 +1586,15 @@ async fn evaluate_shadow(
         actual_cost_usd,
         skipped: None,
     }
+}
+
+/// Gate ids the operator made blocking (`[guard] block_on_fail`, ADR 0015); empty without config.
+fn block_on_fail(state: &AppState) -> &[String] {
+    state
+        .config
+        .routing
+        .as_ref()
+        .map_or(&[][..], |cfg| cfg.guard.block_on_fail.as_slice())
 }
 
 /// The incumbent's outcome in a pair: 1.0 when a rung passed its gates, 0.0 when only a best
@@ -1691,13 +1712,16 @@ fn spawn_paired_challenger(
             .routing
             .as_ref()
             .map_or(&[][..], |cfg| &cfg.gate_defs);
-        let gates = resolve_gates(
-            &route.gates,
-            gate_defs,
-            &state.providers,
-            &auth,
-            &state.config.prices,
-            &state.http,
+        let gates = mark_blocking(
+            resolve_gates(
+                &route.gates,
+                gate_defs,
+                &state.providers,
+                &auth,
+                &state.config.prices,
+                &state.http,
+            ),
+            block_on_fail(&state),
         );
         let (budget, max_rungs) = state
             .config
@@ -2702,13 +2726,16 @@ async fn enforce_pipeline_inner(
         .routing
         .as_ref()
         .map_or(&[][..], |cfg| &cfg.gate_defs);
-    let gates = resolve_gates(
-        &route.gates,
-        gate_defs,
-        &state.providers,
-        &auth,
-        &state.config.prices,
-        &state.http,
+    let gates = mark_blocking(
+        resolve_gates(
+            &route.gates,
+            gate_defs,
+            &state.providers,
+            &auth,
+            &state.config.prices,
+            &state.http,
+        ),
+        block_on_fail(state),
     );
     let session_id = session_header.unwrap_or_else(|| Uuid::now_v7().to_string());
 
@@ -3060,12 +3087,53 @@ async fn enforce_pipeline_inner(
     // Checked here, after the ctx is built, so the key uses the same salted hash the receipt will
     // carry — a cache keyed on anything else could hit for a request the trace describes
     // differently, and the provenance link would point at the wrong decision.
-    if let Some(cache) = state.verified_cache.as_ref()
-        && let Some(entry) = cache
+    // `key = "canonical"` hashes a projection of the body instead of its raw bytes; the receipt
+    // then carries that key (`request.cache_key`) on the filling decision and on every hit.
+    let (cache_hash, cache_key) = match state.verified_cache.as_ref() {
+        Some(_) => crate::verified_cache::resolve_key(
+            state
+                .config
+                .routing
+                .as_ref()
+                .and_then(|r| r.escalation.verified_cache.as_ref())
+                .map_or_else(Default::default, |c| c.key),
+            &state.config.prompt_salt,
+            body,
+            &ctx.prompt_hash,
+        ),
+        None => (String::new(), None),
+    };
+    // Similarity (ADR 0016) is attempted only after the exact/canonical lookup misses, only on an
+    // in-memory store, and only on a route with a gate that reads the request text: a response-only
+    // gate cannot say whether a cached answer fits a different prompt.
+    let sim_cfg = state
+        .config
+        .routing
+        .as_ref()
+        .and_then(|r| r.escalation.verified_cache.as_ref())
+        .and_then(|c| c.similar.as_ref());
+    let sim_frame = match (state.verified_cache.as_ref(), sim_cfg) {
+        (Some(c), Some(cfg))
+            if c.supports_similar() && gates.iter().any(|g| g.reads_request_text()) =>
+        {
+            crate::verified_cache::frame_of(&state.config.prompt_salt, &ctx.tenant_id, ladder, body)
+                .map(|(frame, sh)| (frame, sh, cfg))
+        }
+        _ => None,
+    };
+    // (entry, Some((similarity, re-gate)) for a similar hit, metric kind)
+    type CacheHit = (
+        crate::verified_cache::Entry,
+        Option<(f64, crate::router::Regate)>,
+        &'static str,
+    );
+    let mut hit: Option<CacheHit> = None;
+    if let Some(cache) = state.verified_cache.as_ref() {
+        if let Some(entry) = cache
             .get(
                 &crate::verified_cache::VerifiedCache::compose_key(
                     &ctx.tenant_id,
-                    &ctx.prompt_hash,
+                    &cache_hash,
                     // The ladder that served: a challenger-arm request must neither replay an
                     // incumbent answer nor leave one behind (the key is the ladder's identity).
                     ladder,
@@ -3073,9 +3141,47 @@ async fn enforce_pipeline_inner(
                 std::time::Instant::now(),
             )
             .await
-    {
-        metrics::counter!("firstpass_cache_hits_total").increment(1);
-        let mut trace = cache_hit_trace(&ctx, &entry, mode_now());
+        {
+            let kind = if cache_key.is_some() {
+                "canonical"
+            } else {
+                "exact"
+            };
+            hit = Some((entry, None, kind));
+        } else if let Some((frame, sh, cfg)) = &sim_frame
+            && let Some((entry, j)) = cache
+                .find_similar(
+                    frame,
+                    sh,
+                    cfg.threshold,
+                    cfg.max_candidates,
+                    std::time::Instant::now(),
+                )
+                .await
+        {
+            // NOT served directly: the gates run again, against the cached answer, for THIS request.
+            let rg = crate::router::regate_cached(&ctx, &entry.response).await;
+            if rg.serve {
+                hit = Some((entry, Some((j, rg)), "similar"));
+            } else {
+                metrics::counter!("firstpass_cache_regate_rejections_total").increment(1);
+            }
+        }
+    }
+    if let Some((entry, similar, kind)) = hit {
+        metrics::counter!("firstpass_cache_hits_total", "kind" => kind).increment(1);
+        let mut trace = cache_hit_trace(&ctx, &entry, mode_now(), cache_key.clone());
+        if let Some((j, rg)) = similar {
+            // The receipt shows what was checked: one attempt (cached model, $0 model cost) with
+            // the real gate results; the only spend is the gates', and `cache_source` still names
+            // the decision that originally passed.
+            trace.final_.cache_similarity = Some(j);
+            trace.final_.total_cost_usd = rg.gate_cost_usd;
+            trace.final_.gate_cost_usd = rg.gate_cost_usd;
+            trace.final_.total_latency_ms = rg.attempt.latency_ms;
+            trace.attempts.push(rg.attempt);
+            trace.recompute_savings();
+        }
         if let Some((_, rec)) = &experiment {
             // A replay is still a request of that arm (it cost ~nothing, which is the honest
             // per-request cost). `route_ix` is stamped here too — only for experiment routes, so
@@ -3096,6 +3202,22 @@ async fn enforce_pipeline_inner(
     }
 
     let (outcome, mut trace) = route_enforce(ctx).await;
+    trace.request.cache_key = cache_key;
+
+    // One count per withheld attempt per gate: an attempt that failed a blocking gate was never
+    // served. A later clean rung may still serve the request, so this is not a count of 502s.
+    // (Shadow and paired-challenger runs serve nobody, so they are not counted.)
+    for g in block_on_fail(state) {
+        let n = trace
+            .attempts
+            .iter()
+            .flat_map(|a| a.gates.iter())
+            .filter(|r| r.verdict == Verdict::Fail && r.gate_id == *g)
+            .count() as u64;
+        if n > 0 {
+            metrics::counter!("firstpass_guard_blocked_total", "gate" => g.clone()).increment(n);
+        }
+    }
 
     // Stamp which route produced this decision, so a downstream outcome arriving minutes later
     // can be attributed back to it (ADR 0009 D3). Without it the guardrail pools every outcome
@@ -3319,7 +3441,7 @@ async fn enforce_pipeline_inner(
             .put(
                 &crate::verified_cache::VerifiedCache::compose_key(
                     &trace.tenant_id,
-                    &trace.request.prompt_hash,
+                    &cache_hash,
                     ladder,
                 ),
                 trace.trace_id,
@@ -3327,6 +3449,17 @@ async fn enforce_pipeline_inner(
                 now,
             )
             .await;
+        if let Some((frame, sh, cfg)) = &sim_frame {
+            // Shingles are computed once here (in `frame_of`), never per lookup.
+            cache
+                .put_similar(
+                    frame,
+                    sh.clone(),
+                    crate::verified_cache::Entry::new(resp.clone(), &trace, now),
+                    cfg.max_candidates,
+                )
+                .await;
+        }
         metrics::counter!("firstpass_cache_stores_total").increment(1);
     }
 
@@ -4734,6 +4867,7 @@ fn build_trace(
         counterfactual_baseline_usd: cost_usd,
         savings_usd: 0.0,
         cache_source: None,
+        cache_similarity: None,
     };
     trace.recompute_savings();
     trace
@@ -4882,6 +5016,7 @@ fn build_stream_trace_from_usage(
         counterfactual_baseline_usd: cost_usd,
         savings_usd: 0.0,
         cache_source: None,
+        cache_similarity: None,
     };
     trace.recompute_savings();
     trace
@@ -4946,6 +5081,7 @@ fn build_error_trace(
         counterfactual_baseline_usd: 0.0,
         savings_usd: 0.0,
         cache_source: None,
+        cache_similarity: None,
     };
     trace.recompute_savings();
     trace
@@ -4981,6 +5117,7 @@ fn base_trace(
             api: api.to_owned(),
             prompt_hash: prompt_hash(&config.prompt_salt, req_body),
             features,
+            cache_key: None,
         },
         attempts: Vec::new(),
         deferred: Vec::new(),
@@ -4994,6 +5131,7 @@ fn base_trace(
             counterfactual_baseline_usd: 0.0,
             savings_usd: 0.0,
             cache_source: None,
+            cache_similarity: None,
         },
         probe: None,
         rollout: None,
@@ -8974,6 +9112,60 @@ mod tests {
         assert!(
             body.contains("firstpass_served_total"),
             "metrics body missing served counter: {body}"
+        );
+    }
+
+    /// ADR 0015: a withheld response is counted per blocking gate, and the HTTP status is the
+    /// existing engine-failure one.
+    #[tokio::test]
+    async fn blocked_response_increments_the_guard_counter() {
+        use tower::ServiceExt;
+
+        let leak = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+        let (mut state, mut rx) = enforce_state(
+            &["anthropic/claude-haiku-4-5"],
+            &["non-empty", "no-secrets"],
+            vec![(
+                "anthropic/claude-haiku-4-5",
+                Ok(model_resp("anthropic/claude-haiku-4-5", &leak)),
+            )],
+        );
+        Arc::get_mut(&mut state.config)
+            .and_then(|c| c.routing.as_mut())
+            .expect("sole owner of a routed config")
+            .guard
+            .block_on_fail = vec!["no-secrets".to_owned()];
+        let router = app(state).expect("prometheus recorder installs");
+
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header("content-type", "application/json")
+            .body(Body::from(user_body()))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_GATEWAY);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains("IOSFODNN7"));
+        rx.try_recv().expect("a trace was enqueued");
+
+        let metrics_req = axum::http::Request::builder()
+            .method("GET")
+            .uri("/metrics")
+            .body(Body::empty())
+            .unwrap();
+        let bytes = axum::body::to_bytes(
+            router.oneshot(metrics_req).await.unwrap().into_body(),
+            1 << 20,
+        )
+        .await
+        .unwrap();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(
+            body.contains(r#"firstpass_guard_blocked_total{gate="no-secrets"} 1"#),
+            "guard counter missing: {body}"
         );
     }
 

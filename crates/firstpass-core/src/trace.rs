@@ -319,6 +319,13 @@ pub struct RequestInfo {
     pub prompt_hash: String,
     /// The versioned feature vector routing keyed on.
     pub features: Features,
+    /// The verified-cache key this decision was filed under (or looked up by), when it is not
+    /// `prompt_hash`: set only for `[escalation.verified_cache] key = "canonical"`, where the key
+    /// hashes a canonical projection of the body rather than its raw bytes. Recorded on both the
+    /// decision that fills the cache and the hit, so an auditor can match the two. Absent
+    /// otherwise, so pre-existing receipts serialize byte-identically and re-derive the same hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_key: Option<String>,
 }
 
 /// One attempt at a rung: the model call plus the gates run against its output.
@@ -518,6 +525,13 @@ pub struct FinalOutcome {
     /// byte-identically and re-derive the same hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_source: Option<Uuid>,
+    /// Jaccard similarity between this request and the one `cache_source` answered, when the hit
+    /// came from `[escalation.verified_cache.similar]` rather than an exact/canonical key match.
+    /// Absent for exact hits and non-cache decisions, so existing receipts re-derive the same hash.
+    /// A similar hit carries one re-gate `Attempt` (the cached model, zero model cost) showing the
+    /// gates that were re-run for *this* request before the answer was served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_similarity: Option<f64>,
     /// `counterfactual_baseline_usd - total_cost_usd` — the savings this decision proves.
     pub savings_usd: f64,
 }
@@ -586,6 +600,7 @@ mod tests {
                 api: "anthropic.messages".into(),
                 prompt_hash: "deadbeef".into(),
                 features: Features::new(TaskKind::CodeEdit),
+                cache_key: None,
             },
             attempts: vec![
                 Attempt {
@@ -630,6 +645,7 @@ mod tests {
                 counterfactual_baseline_usd: 0.0630,
                 savings_usd: 0.0,
                 cache_source: None,
+                cache_similarity: None,
             },
             probe: None,
             rollout: None,
@@ -1165,5 +1181,26 @@ mod tests {
             verify_chain(&chain, GENESIS_HASH).is_err(),
             "an edited certificate must break the chain"
         );
+    }
+
+    #[test]
+    fn cache_key_is_additive_and_hash_covered() {
+        let mut t = sample_trace(GENESIS_HASH, 1);
+        let json = crate::hashchain::canonical_json(&t).unwrap();
+        assert!(
+            !json.contains("cache_key"),
+            "absent field must not serialize: {json}"
+        );
+        // An old receipt (no field) still deserializes, and re-derives the same hash.
+        let back: Trace = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.request.cache_key, None);
+        assert_eq!(
+            crate::hashchain::record_hash(&back).unwrap(),
+            crate::hashchain::record_hash(&t).unwrap()
+        );
+        // Once set it is part of the hashed record, so it cannot be edited after the fact.
+        let before = crate::hashchain::record_hash(&t).unwrap();
+        t.request.cache_key = Some("k".into());
+        assert_ne!(crate::hashchain::record_hash(&t).unwrap(), before);
     }
 }
