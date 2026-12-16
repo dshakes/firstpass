@@ -154,7 +154,7 @@
 <div class="recap"><b>non-empty</b>, <b>json-valid</b> and <b>tool-args-valid</b> are zero-cost, always-on floors — add them to every rung before layering pricier checks.</div>
 
 <h2 id="guards">Output guards<a class="anchor" href="#guards" aria-label="Link to this section">#</a></h2>
-<div class="tldr">Three more built-in gates, <code>no-secrets</code>, <code>no-pii</code> and <code>injection-markers</code>, check what the model wrote for things it should not contain. They are <b>record-only by default</b>: a hit lands on the receipt and the response may still be served. Blocking is opt-in per gate with <code>[guard] block_on_fail</code>. Nothing is ever redacted.</div>
+<div class="tldr">Three more built-in gates, <code>no-secrets</code>, <code>no-pii</code> and <code>injection-markers</code>, check what the model wrote for things it should not contain. A hit fails the attempt like any other gate failure, so the ladder escalates, and the rule id lands on the receipt. By default a hit is <b>not withheld</b>: if every rung fails, the best attempt is still served. Blocking is opt-in per gate with <code>[guard] block_on_fail</code>. Nothing is ever redacted.</div>
 <div class="defs">
   <div class="row"><div class="k">no-secrets</div><div class="v">Well-known credential formats in the response text or in any string inside a tool call's arguments.</div></div>
   <div class="row"><div class="k">no-pii</div><div class="v">Email addresses and Luhn-valid payment card numbers. Names, addresses and phone numbers are not checked.</div></div>

@@ -5,9 +5,9 @@
 ### Added
 - Output guard gates: built-in `no-secrets`, `no-pii` and `injection-markers` scan the response text
   and every string in tool-call arguments with deterministic, precision-first patterns (credential
-  formats, email addresses and Luhn-valid card numbers, a short literal phrase list). Record-only by
-  default: the verdict and rule ids (never the matched text) land on the receipt and serving is
-  unchanged. `[guard] block_on_fail = [...]` makes the listed gates blocking: a failing attempt is
+  formats, email addresses and Luhn-valid card numbers, a short literal phrase list). Not withheld by
+  default: a hit fails the attempt like any gate failure (so it escalates) and the verdict and rule
+  ids (never the matched text) land on the receipt, but the best attempt can still be served. `[guard] block_on_fail = [...]` makes the listed gates blocking: a failing attempt is
   never served, and if no rung is clean the request ends as a 502 `engine_error`. Nothing is
   redacted or rewritten. Observe passthrough is not scanned, there is no input-side check, and
   `injection-markers` is a low-recall heuristic, not a classifier. Withheld attempts increment

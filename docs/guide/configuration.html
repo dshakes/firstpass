@@ -196,7 +196,7 @@ decision = { provider = &quot;typesafe&quot;, model = &quot;jev-latest&quot;, th
 <div class="recap">Built-ins need no block; every other kind needs one field naming it, never a <code>kind</code> key. <code>decision</code> is experimental — measured NOT-RECOMMENDED against OpenJev, fail-safe to Abstain on error, skipped-with-warning if its key is missing.</div>
 
 <h2 id="guard">[guard]<a class="anchor" href="#guard" aria-label="Link to this section">#</a></h2>
-<div class="tldr">Optional table, absent by default. <code>block_on_fail</code> lists gate ids whose failure <b>withholds</b> the response. Gates not listed stay record-only. Nothing is redacted or rewritten.</div>
+<div class="tldr">Optional table, absent by default. <code>block_on_fail</code> lists gate ids whose failure <b>withholds</b> the response. Gates not listed fail and escalate as usual but are not withheld. Nothing is redacted or rewritten.</div>
 <div class="tblwrap"><table>
   <thead><tr><th>Key</th><th>Type</th><th>Default</th><th>Meaning</th></tr></thead>
   <tbody>

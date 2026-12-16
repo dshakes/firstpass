@@ -407,7 +407,7 @@ binary, or `bash -c 'jq ... | ...'`.
 | `no-pii` | deterministic | inline | Built in. Contains an email address or a Luhn-valid payment card number. Names, addresses and phone numbers are not checked. |
 | `injection-markers` | deterministic | inline | Built in. Contains a phrase from a short literal list (ASCII case-insensitive). Low recall by design: paraphrase, translation and encoding are missed. |
 
-The three guard gates (`no-secrets`, `no-pii`, `injection-markers`) are record-only by default: a hit
+The three guard gates (`no-secrets`, `no-pii`, `injection-markers`) are not withheld by default: a hit
 fails the attempt, which escalates like any other gate failure, and when every rung fails the best
 attempt is still served. `[guard] block_on_fail = ["no-secrets"]` lists gate ids (built-in or
 `[[gate]]`) whose failure withholds the attempt: it is never served, never becomes the best-attempt
