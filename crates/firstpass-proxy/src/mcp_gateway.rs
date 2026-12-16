@@ -49,7 +49,9 @@ const MAX_SCHEMA_BYTES: usize = 256 * 1024;
 /// MCP tool names are 1..=128 characters; longer names are refused before a receipt is written.
 const MAX_TOOL_NAME_BYTES: usize = 128;
 /// Legacy `Mcp-Session-Id` bindings kept, and for how long (D2-S).
-const MAX_SESSIONS: usize = 10_000;
+/// Legacy session bindings kept per tenant. Eviction is oldest-first *within the tenant*, so no
+/// tenant can push out another's sessions.
+const MAX_SESSIONS_PER_TENANT: usize = 1_000;
 const SESSION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_SESSION_ID_BYTES: usize = 256;
 /// Receipt channel depth. Full ⇒ `audit_backlog` (no slot, no forward).
@@ -146,27 +148,99 @@ fn server_err(id: &str, msg: impl Into<String>) -> McpGatewayError {
 
 // ---- receipts ----------------------------------------------------------------------------------
 
-/// Bounded sender to the single tool-receipt writer, plus its health. A slot is reserved before
-/// any forward; no slot (channel full, writer gone, or a failed append) ⇒ no forward.
+/// One tenant may hold at most `1/RECEIPT_TENANT_SHARE_DIVISOR` of the receipt channel in
+/// reserved-but-unwritten slots. Denied calls never touch the upstream, so they are cheap to send;
+/// without a share, one tenant could fill the whole channel and push every other tenant into
+/// `audit_backlog`. With a quarter each, at least four tenants must saturate at once to do that,
+/// while a single busy tenant still gets 256 slots of headroom at the default capacity.
+const RECEIPT_TENANT_SHARE_DIVISOR: usize = 4;
+
+/// What travels to the writer: the receipt plus the tenant's share ticket, released only after
+/// the append (so "pending" means reserved-but-unwritten).
+#[derive(Debug)]
+pub struct Queued {
+    /// The receipt to append.
+    pub receipt: ToolCallReceipt,
+    _ticket: TenantTicket,
+}
+
+type Pending = Arc<Mutex<HashMap<String, usize>>>;
+
+/// One unit of a tenant's receipt share; returned on drop.
+#[derive(Debug)]
+struct TenantTicket {
+    pending: Pending,
+    tenant: String,
+}
+
+impl Drop for TenantTicket {
+    fn drop(&mut self) {
+        let mut p = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = p.get_mut(&self.tenant) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                p.remove(&self.tenant);
+            }
+        }
+    }
+}
+
+/// A reserved channel slot plus the tenant ticket that pays for it.
+struct Slot {
+    permit: mpsc::OwnedPermit<Queued>,
+    ticket: TenantTicket,
+}
+
+impl Slot {
+    fn send(self, receipt: ToolCallReceipt) {
+        self.permit.send(Queued {
+            receipt,
+            _ticket: self.ticket,
+        });
+    }
+}
+
+/// Why no receipt slot could be reserved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoSlot {
+    /// This tenant already holds its share of pending receipts.
+    TenantShare,
+    /// The channel is full, or the writer is gone or has failed.
+    Backlog,
+}
+
+/// Bounded sender to the single tool-receipt writer, plus its health and per-tenant shares. A
+/// slot is reserved before any forward; no slot ⇒ no forward.
 #[derive(Clone, Debug)]
 pub struct ReceiptSink {
-    tx: mpsc::Sender<ToolCallReceipt>,
+    tx: mpsc::Sender<Queued>,
     healthy: Arc<AtomicBool>,
+    pending: Pending,
+    per_tenant: usize,
 }
 
 impl ReceiptSink {
-    /// Wrap an existing channel (tests drive the receiver directly).
+    /// Wrap an existing channel (tests drive the receiver directly). The per-tenant share is
+    /// `capacity / RECEIPT_TENANT_SHARE_DIVISOR` (at least 1).
     #[must_use]
-    pub fn new(tx: mpsc::Sender<ToolCallReceipt>) -> Self {
+    pub fn new(tx: mpsc::Sender<Queued>) -> Self {
+        let per_tenant = (tx.max_capacity() / RECEIPT_TENANT_SHARE_DIVISOR).max(1);
         Self {
             tx,
             healthy: Arc::new(AtomicBool::new(true)),
+            pending: Pending::default(),
+            per_tenant,
         }
     }
 
     /// Open the store's [`crate::store::ToolReceiptWriter`] and run it on a blocking thread
-    /// behind a bounded channel (the `writer_loop` pattern). A failed append marks the sink
-    /// unhealthy, which stops all further forwarding (fail closed) until restart.
+    /// behind a bounded channel (the `writer_loop` pattern).
+    ///
+    /// **A failed append is fail-closed, on purpose:** the sink turns unhealthy and every later
+    /// `tools/call` is refused (`audit_backlog`) until restart, because a gap in the receipt chain
+    /// cannot be repaired after the fact. It is visible as an error log,
+    /// `firstpass_mcp_receipt_append_failures_total` and the `firstpass_mcp_receipts_healthy`
+    /// gauge (1 → 0).
     ///
     /// # Errors
     /// [`McpGatewayError::Store`] if the database cannot be opened.
@@ -174,32 +248,58 @@ impl ReceiptSink {
         db_path: &str,
     ) -> Result<(Self, tokio::task::JoinHandle<()>), McpGatewayError> {
         let mut writer = crate::store::ToolReceiptWriter::open(db_path)?;
-        let (tx, mut rx) = mpsc::channel::<ToolCallReceipt>(RECEIPT_CHANNEL_CAPACITY);
+        let (tx, mut rx) = mpsc::channel::<Queued>(RECEIPT_CHANNEL_CAPACITY);
         let sink = Self::new(tx);
         let healthy = Arc::clone(&sink.healthy);
+        metrics::gauge!("firstpass_mcp_receipts_healthy").set(1.0);
         let join = tokio::task::spawn_blocking(move || {
-            while let Some(r) = rx.blocking_recv() {
-                if let Err(e) = writer.append(r) {
+            while let Some(q) = rx.blocking_recv() {
+                let Queued {
+                    receipt,
+                    _ticket: ticket,
+                } = q;
+                if let Err(e) = writer.append(receipt) {
                     healthy.store(false, Ordering::SeqCst);
-                    tracing::error!(error = %e, "mcp tool receipt append failed; gateway stops forwarding tool calls");
+                    metrics::counter!("firstpass_mcp_receipt_append_failures_total").increment(1);
+                    metrics::gauge!("firstpass_mcp_receipts_healthy").set(0.0);
+                    tracing::error!(error = %e, "mcp tool receipt append failed; gateway refuses tool calls until restart (fail closed)");
                 }
+                drop(ticket);
             }
         });
         Ok((sink, join))
     }
 
-    fn reserve(&self) -> Option<mpsc::OwnedPermit<ToolCallReceipt>> {
+    fn reserve(&self, tenant: &str) -> Result<Slot, NoSlot> {
         if !self.healthy.load(Ordering::SeqCst) {
-            return None;
+            return Err(NoSlot::Backlog);
         }
-        self.tx.clone().try_reserve_owned().ok()
+        {
+            let mut p = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            let n = p.entry(tenant.to_owned()).or_insert(0);
+            if *n >= self.per_tenant {
+                return Err(NoSlot::TenantShare);
+            }
+            *n += 1;
+        }
+        // The ticket exists from here, so every early return below gives the unit back.
+        let ticket = TenantTicket {
+            pending: Arc::clone(&self.pending),
+            tenant: tenant.to_owned(),
+        };
+        let permit = self
+            .tx
+            .clone()
+            .try_reserve_owned()
+            .map_err(|_| NoSlot::Backlog)?;
+        Ok(Slot { permit, ticket })
     }
 }
 
 /// A reserved receipt slot for a forwarded call. Completed exactly once: by [`Self::finish`], or
 /// on drop with `client_disconnected` (the caller went away before the outcome was known).
 struct ReceiptGuard {
-    slot: Option<(mpsc::OwnedPermit<ToolCallReceipt>, ToolCallReceipt)>,
+    slot: Option<(Slot, ToolCallReceipt)>,
     started: Instant,
     status: Option<u16>,
 }
@@ -241,18 +341,23 @@ enum AddrClass {
 
 fn v4_class(a: Ipv4Addr) -> AddrClass {
     let o = a.octets();
-    if o[0] == 169 && o[1] == 254
+    let never = o[0] == 0 // "this network"; 0.0.0.0 reaches the local host on Linux
+        || (o[0] == 169 && o[1] == 254) // link-local, cloud metadata
         || a == Ipv4Addr::new(100, 100, 100, 200) // Alibaba Cloud metadata
+        || a == Ipv4Addr::new(168, 63, 129, 16) // Azure WireServer
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24 IETF protocol assignments
+        || (o[0] == 192 && o[1] == 0 && o[2] == 2) // TEST-NET-1
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100) // TEST-NET-2
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113) // TEST-NET-3
         || a.is_multicast()
-        || a.is_broadcast()
-        || o[0] >= 240
-    {
+        || o[0] >= 240; // reserved, incl. broadcast
+    if never {
         AddrClass::Never
     } else if a.is_loopback()
         || a.is_private()
-        || o[0] == 0
-        || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        || (o[0] == 100 && (o[1] & 0xc0) == 64) // CGNAT 100.64/10
         || (o[0] == 198 && (o[1] & 0xfe) == 18)
+    // benchmarking 198.18/15
     {
         AddrClass::Private
     } else {
@@ -271,37 +376,71 @@ fn addr_class(ip: IpAddr) -> AddrClass {
         let [l1, l2] = lo.to_be_bytes();
         Ipv4Addr::new(h1, h2, l1, l2)
     };
+    // IPv4-mapped ::ffff:a.b.c.d
     if let Some(m) = a.to_ipv4_mapped() {
         return v4_class(m);
     }
-    // NAT64 (64:ff9b::/96) and IPv4-compatible (::a.b.c.d) embed an IPv4 destination.
-    if (s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0; 4]) || (s[..6] == [0; 6] && s[6] != 0) {
+    // SIIT ::ffff:0:a.b.c.d
+    if s[..4] == [0; 4] && s[4] == 0xffff && s[5] == 0 {
         return v4_class(embedded(s[6], s[7]));
     }
-    // 6to4 (2002::/16) embeds its IPv4 relay target in bits 16..48.
+    // ::/128, ::1, and IPv4-compatible ::a.b.c.d
+    if s[..6] == [0; 6] {
+        return if a.is_unspecified() {
+            AddrClass::Never
+        } else if a.is_loopback() {
+            AddrClass::Private
+        } else {
+            v4_class(embedded(s[6], s[7]))
+        };
+    }
+    // Well-known NAT64 64:ff9b::/96: classify by the embedded IPv4.
+    if s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0; 4] {
+        return v4_class(embedded(s[6], s[7]));
+    }
+    // Local-use NAT64 64:ff9b:1::/48: the translator is local by definition and the embedding
+    // position depends on its prefix length, so never better than Private.
+    if s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1 {
+        return match v4_class(embedded(s[6], s[7])) {
+            AddrClass::Never => AddrClass::Never,
+            _ => AddrClass::Private,
+        };
+    }
+    // 6to4 2002::/16 embeds its IPv4 target in bits 16..48.
     if s[0] == 0x2002 {
         return v4_class(embedded(s[1], s[2]));
     }
-    if a.is_unspecified()
-        || a.is_multicast()
-        || (s[0] & 0xffc0) == 0xfe80
-        || a == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254)
-    // AWS IMDS over IPv6
-    {
+    let never = (s[0] == 0x2001 && s[1] == 0) // Teredo: the target is obfuscated; refuse
+        || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation
+        || a.is_multicast() // ff00::/8
+        || (s[0] & 0xffc0) == 0xfe80 // link-local
+        || a == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254); // AWS IMDS over IPv6
+    if never {
         AddrClass::Never
-    } else if a.is_loopback() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfec0 {
-        AddrClass::Private
+    } else if (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfec0 {
+        AddrClass::Private // ULA fc00::/7, deprecated site-local
     } else {
         AddrClass::Public
     }
 }
 
-fn addr_allowed(ip: IpAddr, allow_private: bool) -> bool {
-    match addr_class(ip) {
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => a.is_loopback(),
+        IpAddr::V6(a) => a.is_loopback() || a.to_ipv4_mapped().is_some_and(|m| m.is_loopback()),
+    }
+}
+
+/// The connect-time policy for one peer. `loopback_only` is set for `http` upstreams: the config
+/// allows cleartext only to loopback, so a name that resolves anywhere else is refused rather
+/// than sending the operator credential in clear text.
+fn addr_allowed(ip: IpAddr, allow_private: bool, loopback_only: bool) -> bool {
+    let class_ok = match addr_class(ip) {
         AddrClass::Public => true,
         AddrClass::Private => allow_private,
         AddrClass::Never => false,
-    }
+    };
+    class_ok && (!loopback_only || is_loopback_ip(ip))
 }
 
 type LookupFuture = Pin<Box<dyn Future<Output = std::io::Result<Vec<IpAddr>>> + Send>>;
@@ -326,18 +465,19 @@ fn system_lookup() -> Lookup {
 /// checked once at startup by [`McpGateway::build_with`].
 struct GuardedResolver {
     allow_private: bool,
+    loopback_only: bool,
     lookup: Lookup,
 }
 
 impl reqwest::dns::Resolve for GuardedResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let fut = (self.lookup)(name.as_str().to_owned());
-        let allow_private = self.allow_private;
+        let (allow_private, loopback_only) = (self.allow_private, self.loopback_only);
         Box::pin(async move {
             let ok: Vec<SocketAddr> = fut
                 .await?
                 .into_iter()
-                .filter(|ip| addr_allowed(*ip, allow_private))
+                .filter(|ip| addr_allowed(*ip, allow_private, loopback_only))
                 .map(|ip| SocketAddr::new(ip, 0))
                 .collect();
             if ok.is_empty() {
@@ -367,8 +507,14 @@ struct ToolCache {
     pins: HashMap<String, String>,
     /// Pin-blocked under `on_tool_change = "deny"`.
     blocked: HashSet<String>,
-    /// A `notifications/tools/list_changed` was relayed; the next first-page list rebuilds.
-    stale: bool,
+}
+
+/// Legacy `Mcp-Session-Id` bindings (D2-S): owner by `(server_id, session_id)`, plus each tenant's
+/// bindings in mint order so eviction is O(1) and stays inside the tenant.
+#[derive(Debug, Default)]
+struct Sessions {
+    owner: HashMap<(String, String), (String, Instant)>,
+    order: HashMap<String, std::collections::VecDeque<((String, String), Instant)>>,
 }
 
 /// Whether a schema uses anything [`crate::gate::schema_violation`] does not enforce.
@@ -434,7 +580,7 @@ pub struct McpGateway {
     receipts: ReceiptSink,
     salt: String,
     caches: Mutex<HashMap<(String, String), ToolCache>>,
-    sessions: Mutex<HashMap<(String, String), (String, Instant)>>,
+    sessions: Mutex<Sessions>,
     streams: Mutex<HashMap<(String, String), u32>>,
 }
 
@@ -475,14 +621,15 @@ fn validate_auth_header(name: &str) -> Result<HeaderName, String> {
     Ok(h)
 }
 
-/// Read `FIRSTPASS_MCP_GATEWAY` and build the gateway for [`crate::run::serve`]. `None` when the
-/// switch is unset or no server is configured (the route then does not exist).
+/// Whether to build the gateway. The open-relay refusal runs as soon as the switch is on, **even
+/// with no `[[mcp_server]]`**: the switch states intent, a server can be added by editing config,
+/// and refusing is the safe direction (doctor reports the same `Fail`).
 ///
 /// # Errors
-/// Any startup refusal from [`check_startup`] or [`McpGateway::build_with`], or a store error.
-pub fn from_env(config: &ProxyConfig) -> Result<Option<Arc<McpGateway>>, McpGatewayError> {
-    if std::env::var("FIRSTPASS_MCP_GATEWAY").as_deref() != Ok("1") {
-        return Ok(None);
+/// [`McpGatewayError::OpenRelay`] from [`check_startup`].
+fn should_build(config: &ProxyConfig, switch_on: bool) -> Result<bool, McpGatewayError> {
+    if !switch_on {
+        return Ok(false);
     }
     check_startup(config)?;
     if config
@@ -491,8 +638,21 @@ pub fn from_env(config: &ProxyConfig) -> Result<Option<Arc<McpGateway>>, McpGate
         .is_none_or(|r| r.mcp_servers.is_empty())
     {
         tracing::warn!(
-            "FIRSTPASS_MCP_GATEWAY=1 but no [[mcp_server]] is configured; /mcp stays 404"
+            "FIRSTPASS_MCP_GATEWAY=1 but no [[mcp_server]] is configured; the gateway is not built and /mcp/* is 404"
         );
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Read `FIRSTPASS_MCP_GATEWAY` and build the gateway for [`crate::run::serve`]. `None` when the
+/// switch is unset or no server is configured (the route then does not exist).
+///
+/// # Errors
+/// Any startup refusal from [`check_startup`] or [`McpGateway::build_with`], or a store error.
+pub fn from_env(config: &ProxyConfig) -> Result<Option<Arc<McpGateway>>, McpGatewayError> {
+    let switch_on = std::env::var("FIRSTPASS_MCP_GATEWAY").as_deref() == Ok("1");
+    if !should_build(config, switch_on)? {
         return Ok(None);
     }
     let (sink, _writer) = ReceiptSink::spawn_writer(&config.db_path)?;
@@ -547,7 +707,7 @@ impl McpGateway {
                 .map(|h| h.trim_start_matches('[').trim_end_matches(']'))
                 .and_then(|h| h.parse::<IpAddr>().ok());
             if let Some(ip) = literal
-                && !addr_allowed(ip, def.allow_private_network)
+                && !addr_allowed(ip, def.allow_private_network, url.scheme() == "http")
             {
                 return Err(server_err(id, "upstream address is not allowed"));
             }
@@ -558,6 +718,7 @@ impl McpGateway {
                 .no_proxy()
                 .dns_resolver(Arc::new(GuardedResolver {
                     allow_private: def.allow_private_network,
+                    loopback_only: url.scheme() == "http",
                     lookup: Arc::clone(&lookup),
                 }))
                 .build()
@@ -582,10 +743,15 @@ impl McpGateway {
         })))
     }
 
-    fn mark_stale(&self, tenant: &str, server_id: &str) {
+    /// A `notifications/tools/list_changed` for `server_id`, seen on any tenant's stream:
+    /// drop that server's cached tools for EVERY tenant, so the next call misses the cache and is
+    /// denied `unknown_tool` until the caller re-lists. Pins and pin blocks are kept.
+    fn invalidate_tools(&self, server_id: &str) {
         let mut caches = self.caches.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(c) = caches.get_mut(&(tenant.to_owned(), server_id.to_owned())) {
-            c.stale = true;
+        for ((_, sid), c) in caches.iter_mut() {
+            if sid == server_id {
+                c.tools.clear();
+            }
         }
     }
 
@@ -594,32 +760,39 @@ impl McpGateway {
     fn session_owned(&self, server_id: &str, sid: &str, tenant: &str) -> bool {
         let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         sessions
+            .owner
             .get(&(server_id.to_owned(), sid.to_owned()))
             .is_some_and(|(t, at)| t == tenant && at.elapsed() < SESSION_TTL)
     }
 
     /// Record an upstream-minted session for `tenant`. `false` if it is already bound to another.
     fn bind_session(&self, server_id: &str, sid: &str, tenant: &str) -> bool {
-        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let Sessions { owner, order } = &mut *guard;
         let key = (server_id.to_owned(), sid.to_owned());
-        if let Some((t, at)) = sessions.get(&key)
+        if let Some((t, at)) = owner.get(&key)
             && at.elapsed() < SESSION_TTL
         {
             return t == tenant;
         }
-        if sessions.len() >= MAX_SESSIONS {
-            // ponytail: O(n) sweep only when full; an ordered index if this shows in a profile.
-            sessions.retain(|_, (_, at)| at.elapsed() < SESSION_TTL);
-            if sessions.len() >= MAX_SESSIONS
-                && let Some(oldest) = sessions
-                    .iter()
-                    .min_by_key(|(_, (_, at))| *at)
-                    .map(|(k, _)| k.clone())
+        let queue = order.entry(tenant.to_owned()).or_default();
+        // Expired entries first, then oldest-first down to the cap: only this tenant's own.
+        while let Some((_, at)) = queue.front()
+            && (at.elapsed() >= SESSION_TTL || queue.len() >= MAX_SESSIONS_PER_TENANT)
+        {
+            let Some((old, at)) = queue.pop_front() else {
+                break;
+            };
+            if owner
+                .get(&old)
+                .is_some_and(|(t, a)| t == tenant && *a == at)
             {
-                sessions.remove(&oldest);
+                owner.remove(&old);
             }
         }
-        sessions.insert(key, (tenant.to_owned(), Instant::now()));
+        let now = Instant::now();
+        queue.push_back((key.clone(), now));
+        owner.insert(key, (tenant.to_owned(), now));
         true
     }
 
@@ -638,22 +811,12 @@ impl McpGateway {
     }
 
     /// Merge one `tools/list` page into the cache and filter it for the caller (D3).
-    fn filter_tools(
-        &self,
-        tenant: &str,
-        server: &Server,
-        result: &mut Map<String, Value>,
-        first_page: bool,
-    ) {
+    fn filter_tools(&self, tenant: &str, server: &Server, result: &mut Map<String, Value>) {
         let def = &server.def;
         let mut caches = self.caches.lock().unwrap_or_else(PoisonError::into_inner);
         let cache = caches
             .entry((tenant.to_owned(), def.id.clone()))
             .or_default();
-        if cache.stale && first_page {
-            cache.tools.clear();
-            cache.stale = false;
-        }
         if let Some(Value::Array(tools)) = result.get_mut("tools") {
             tools.retain(|t| admit_tool(def, cache, t));
         }
@@ -678,16 +841,23 @@ impl McpGateway {
 }
 
 /// Cache one listed tool (bounds permitting) and say whether the caller may see it.
+///
+/// A known tool re-listed with an inadmissible definition (no object `inputSchema`, oversized or
+/// uncanonicalizable) is **removed** from the cache, so a later call is `unknown_tool`, never
+/// forwarded under the stale schema. Removal is per tool, so later pages of the same listing
+/// cannot wipe earlier ones.
 fn admit_tool(def: &McpServerDef, cache: &mut ToolCache, tool: &Value) -> bool {
-    let (Some(name), Some(schema)) = (
-        tool.get("name").and_then(Value::as_str),
-        tool.get("inputSchema").filter(|s| s.is_object()),
-    ) else {
+    let Some(name) = tool
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|n| n.len() <= MAX_TOOL_NAME_BYTES)
+    else {
         return false;
     };
-    if name.len() > MAX_TOOL_NAME_BYTES {
+    let Some(schema) = tool.get("inputSchema").filter(|s| s.is_object()) else {
+        cache.tools.remove(name);
         return false;
-    }
+    };
     let mut unhashed = tool.clone();
     if let Some(o) = unhashed.as_object_mut() {
         o.remove("icons");
@@ -696,9 +866,11 @@ fn admit_tool(def: &McpServerDef, cache: &mut ToolCache, tool: &Value) -> bool {
         firstpass_core::canonical_json(&unhashed),
         firstpass_core::canonical_json(schema),
     ) else {
+        cache.tools.remove(name);
         return false;
     };
     if schema_canon.len() > MAX_SCHEMA_BYTES {
+        cache.tools.remove(name);
         return false;
     }
     let def_hash = sha256_hex(canon.as_bytes());
@@ -1059,16 +1231,27 @@ async fn serve(
     } else {
         None
     };
-    let first_page = msg.pointer("/params/cursor").is_none();
     let ex = Exchange {
         gw: Arc::clone(&gw),
         server,
         tenant,
         kind,
         req_id: id,
-        first_page,
     };
-    forward(ex, headers, body, guard, slot).await
+    // Forward the value that was validated, never the raw bytes: serde_json resolves duplicate
+    // keys last-wins, and an upstream that takes the first would otherwise run a different
+    // `params.name` / `arguments` than policy checked and the receipt hashed.
+    let Ok(validated) = serde_json::to_vec(&msg) else {
+        return rpc_error(
+            StatusCode::BAD_REQUEST,
+            &ex.req_id,
+            -32600,
+            "unserializable body",
+            None,
+        );
+    };
+    drop(body);
+    forward(ex, headers, Bytes::from(validated), guard, slot).await
 }
 
 /// D3 `tools/call` evaluation. `Ok` carries the reserved receipt for the forward; `Err` is the
@@ -1105,14 +1288,26 @@ fn tool_call_policy(
         .unwrap_or_else(|| json!({}));
     // The slot is reserved FIRST, so every decision below (denials included) is receipted. No
     // slot ⇒ nothing is forwarded and nothing could be recorded.
-    let Some(permit) = gw.receipts.reserve() else {
-        return Err(rpc_error(
-            StatusCode::OK,
-            id,
-            -32013,
-            "audit backlog: tool call not forwarded",
-            Some(json!({"server_id": def.id, "reason": "audit_backlog"})),
-        ));
+    let permit = match gw.receipts.reserve(tenant) {
+        Ok(p) => p,
+        Err(NoSlot::TenantShare) => {
+            return Err(rpc_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                id,
+                -32013,
+                "too many unwritten tool receipts for this tenant; retry later",
+                Some(json!({"server_id": def.id, "reason": "receipt_share"})),
+            ));
+        }
+        Err(NoSlot::Backlog) => {
+            return Err(rpc_error(
+                StatusCode::OK,
+                id,
+                -32013,
+                "audit backlog: tool call not forwarded",
+                Some(json!({"server_id": def.id, "reason": "audit_backlog"})),
+            ));
+        }
     };
     let canonical = firstpass_core::canonical_json(&args).unwrap_or_default();
     let mut receipt = ToolCallReceipt {
@@ -1253,7 +1448,6 @@ struct Exchange {
     tenant: String,
     kind: Kind,
     req_id: Value,
-    first_page: bool,
 }
 
 fn input_request_method(k: McpInputRequest) -> &'static str {
@@ -1285,8 +1479,10 @@ impl Exchange {
                     .and_then(Value::as_str)
                     .is_some_and(|m| allowed.iter().any(|k| input_request_method(*k) == m))
             };
+            // No `inputRequests` on an input_required result is not "nothing to block": the
+            // gateway cannot see what is being asked, so it blocks (fail closed).
             let ok = match result.get("inputRequests") {
-                None => true,
+                None => false,
                 Some(Value::Array(a)) => a.iter().all(ok_item),
                 Some(Value::Object(o)) => o.values().all(ok_item),
                 Some(_) => false,
@@ -1297,11 +1493,14 @@ impl Exchange {
                     "data": {"server_id": self.server.def.id, "reason": "input_request_blocked"}}});
                 return (blocked, true, Outcome::InputRequestBlocked, is_error);
             }
+            if self.kind == Kind::List {
+                self.gw.filter_tools(&self.tenant, &self.server, result);
+                return (msg, true, Outcome::InputRequired, is_error);
+            }
             return (msg, false, Outcome::InputRequired, is_error);
         }
         if self.kind == Kind::List {
-            self.gw
-                .filter_tools(&self.tenant, &self.server, result, self.first_page);
+            self.gw.filter_tools(&self.tenant, &self.server, result);
             return (msg, true, Outcome::Complete, is_error);
         }
         let outcome = if is_error == Some(true) {
@@ -1447,7 +1646,15 @@ async fn forward(
         );
         return (status, out_headers, Body::from_stream(tap)).into_response();
     }
-    let bytes = match read_bounded(resp, max, idle).await {
+    // A non-streaming body gets a TOTAL cap as well as the idle one: a trickle under the idle
+    // gap must not hold a slot forever. The cap reuses `response_timeout_secs` (the body of a
+    // JSON response is expected promptly once its headers are out). SSE stays idle-only, because
+    // `subscriptions/listen` is long-lived by design.
+    let total = Duration::from_secs(def.response_timeout_secs);
+    let read = tokio::time::timeout(total, read_bounded(resp, max, idle))
+        .await
+        .unwrap_or(Err(ReadError::Timeout));
+    let bytes = match read {
         Ok(b) => b,
         Err(ReadError::TooLarge) => {
             return upstream_error(&mut guard, &ex.req_id, Outcome::ResultTooLarge);
@@ -1496,10 +1703,19 @@ struct SseTap {
     max: usize,
     idle: Duration,
     sleep: Pin<Box<tokio::time::Sleep>>,
+    /// The line being assembled (bounded by `max`).
     line: Vec<u8>,
-    event: Vec<u8>,
+    /// The previous chunk ended in `\r`: a leading `\n` in the next chunk completes a CRLF.
+    pending_cr: bool,
+    /// No line ended yet: a leading BOM is still to be stripped.
+    first_line: bool,
+    /// Parsed fields of the event being assembled. Only these are ever re-serialized.
+    ev_type: Option<Vec<u8>>,
+    ev_id: Option<Vec<u8>>,
     data: Vec<u8>,
     has_data: bool,
+    /// Bytes of field lines in the current event (bounded by `max`).
+    event_bytes: usize,
     final_seen: bool,
     done: bool,
 }
@@ -1525,70 +1741,125 @@ impl SseTap {
             idle,
             sleep: Box::pin(tokio::time::sleep(idle)),
             line: Vec::new(),
-            event: Vec::new(),
+            pending_cr: false,
+            first_line: true,
+            ev_type: None,
+            ev_id: None,
             data: Vec::new(),
             has_data: false,
+            event_bytes: 0,
             final_seen: false,
             done: false,
         }
     }
 
+    /// Parse `chunk` with the WHATWG event-stream rules clients use: a line ends at `\r\n`, `\n`
+    /// or a bare `\r` (also across chunk boundaries), and one leading BOM is dropped. Output is
+    /// only ever re-serialized from parsed fields, never raw upstream lines, so nothing can be
+    /// framed differently for the client than it was for the policy.
     fn feed(&mut self, chunk: &[u8]) -> Result<Vec<u8>, TooLarge> {
         let mut out = Vec::new();
-        for piece in chunk.split_inclusive(|b| *b == b'\n') {
-            if self.line.len() + piece.len() > self.max {
-                return Err(TooLarge);
-            }
-            self.line.extend_from_slice(piece);
-            if piece.ends_with(b"\n") {
-                let raw = std::mem::take(&mut self.line);
-                self.on_line(raw, &mut out)?;
-            }
+        let mut rest = chunk;
+        if std::mem::take(&mut self.pending_cr)
+            && let Some(r) = rest.strip_prefix(b"\n")
+        {
+            rest = r;
         }
+        while let Some(i) = rest.iter().position(|b| *b == b'\r' || *b == b'\n') {
+            self.push_line_bytes(&rest[..i])?;
+            let line = std::mem::take(&mut self.line);
+            self.on_line(&line, &mut out)?;
+            rest = match (rest[i], rest.get(i + 1)) {
+                (b'\r', Some(b'\n')) => &rest[i + 2..],
+                (b'\r', None) => {
+                    self.pending_cr = true;
+                    &[]
+                }
+                _ => &rest[i + 1..],
+            };
+        }
+        self.push_line_bytes(rest)?;
         Ok(out)
     }
 
-    fn on_line(&mut self, raw: Vec<u8>, out: &mut Vec<u8>) -> Result<(), TooLarge> {
-        let content = raw.strip_suffix(b"\n").unwrap_or(&raw);
-        let content = content.strip_suffix(b"\r").unwrap_or(content);
-        if content.is_empty() {
-            if self.event.is_empty() {
-                out.extend_from_slice(&raw);
-                return Ok(());
-            }
-            let event = std::mem::take(&mut self.event);
-            let data = std::mem::take(&mut self.data);
-            let has_data = std::mem::replace(&mut self.has_data, false);
-            if let Some(ev) = self.on_event(event, &data, has_data) {
-                out.extend_from_slice(&ev);
-                out.extend_from_slice(&raw);
-            }
-            return Ok(());
-        }
-        if content.starts_with(b":") && self.event.is_empty() {
-            out.extend_from_slice(&raw); // keep-alive comment
-            return Ok(());
-        }
-        if self.event.len() + raw.len() > self.max {
+    fn push_line_bytes(&mut self, bytes: &[u8]) -> Result<(), TooLarge> {
+        if self.line.len() + bytes.len() > self.max {
             return Err(TooLarge);
         }
-        if let Some(v) = content.strip_prefix(b"data:") {
-            if self.has_data {
-                self.data.push(b'\n');
-            }
-            self.data
-                .extend_from_slice(v.strip_prefix(b" ").unwrap_or(v));
-            self.has_data = true;
-        }
-        self.event.extend_from_slice(&raw);
+        self.line.extend_from_slice(bytes);
         Ok(())
     }
 
-    /// The bytes to relay for one complete event, or `None` to drop it.
-    fn on_event(&mut self, event: Vec<u8>, data: &[u8], has_data: bool) -> Option<Vec<u8>> {
-        if !has_data {
-            return Some(event);
+    fn on_line(&mut self, line: &[u8], out: &mut Vec<u8>) -> Result<(), TooLarge> {
+        let line = if std::mem::take(&mut self.first_line) {
+            line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(line)
+        } else {
+            line
+        };
+        if line.is_empty() {
+            self.dispatch(out);
+            return Ok(());
         }
+        if line.starts_with(b":") {
+            // Comment / keep-alive: relayed as a bare `:` (its text is not forwarded).
+            out.extend_from_slice(b":\n");
+            return Ok(());
+        }
+        self.event_bytes += line.len();
+        if self.event_bytes > self.max {
+            return Err(TooLarge);
+        }
+        let (field, value) = match line.iter().position(|b| *b == b':') {
+            Some(i) => {
+                let v = &line[i + 1..];
+                (&line[..i], v.strip_prefix(b" ").unwrap_or(v))
+            }
+            None => (line, &b""[..]),
+        };
+        match field {
+            b"data" => {
+                if self.has_data {
+                    self.data.push(b'\n');
+                }
+                self.data.extend_from_slice(value);
+                self.has_data = true;
+            }
+            b"event" => self.ev_type = Some(value.to_vec()),
+            b"id" if !value.contains(&0) => self.ev_id = Some(value.to_vec()),
+            // `retry` (no resumability in pass 1) and unknown fields are dropped.
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// End of an event (blank line): judge it and, if relayed, re-serialize it.
+    fn dispatch(&mut self, out: &mut Vec<u8>) {
+        let data = std::mem::take(&mut self.data);
+        let has_data = std::mem::replace(&mut self.has_data, false);
+        let ev_type = self.ev_type.take();
+        let ev_id = self.ev_id.take();
+        self.event_bytes = 0;
+        if !has_data {
+            return; // clients dispatch nothing for an event without data
+        }
+        let Some(msg) = self.judge(&data) else { return };
+        if let Some(t) = ev_type {
+            out.extend_from_slice(b"event: ");
+            out.extend_from_slice(&t);
+            out.push(b'\n');
+        }
+        if let Some(i) = ev_id {
+            out.extend_from_slice(b"id: ");
+            out.extend_from_slice(&i);
+            out.push(b'\n');
+        }
+        out.extend_from_slice(b"data: ");
+        out.extend_from_slice(msg.to_string().as_bytes());
+        out.extend_from_slice(b"\n\n");
+    }
+
+    /// The message to relay for one event's data, or `None` to drop the event.
+    fn judge(&mut self, data: &[u8]) -> Option<Value> {
         let Ok(msg @ Value::Object(_)) = serde_json::from_slice::<Value>(data) else {
             metrics::counter!("firstpass_mcp_sse_events_dropped_total").increment(1);
             return None;
@@ -1597,11 +1868,9 @@ impl SseTap {
         match (method, msg.get("id")) {
             (Some(m), None) => {
                 if m == "notifications/tools/list_changed" {
-                    self.ex
-                        .gw
-                        .mark_stale(&self.ex.tenant, &self.ex.server.def.id);
+                    self.ex.gw.invalidate_tools(&self.ex.server.def.id);
                 }
-                Some(event)
+                Some(msg)
             }
             (Some(_), Some(_)) => {
                 // Server→client request (legacy): not relayed in pass 1.
@@ -1610,21 +1879,9 @@ impl SseTap {
             }
             (None, Some(i)) if *i == self.ex.req_id && !self.final_seen => {
                 self.final_seen = true;
-                let (msg, changed, outcome, is_error) = self.ex.on_response(msg);
+                let (msg, _, outcome, is_error) = self.ex.on_response(msg);
                 finish(&mut self.guard, outcome, is_error);
-                if !changed {
-                    return Some(event);
-                }
-                let mut rebuilt: Vec<u8> = event
-                    .split_inclusive(|b| *b == b'\n')
-                    .filter(|l| !l.starts_with(b"data:"))
-                    .flatten()
-                    .copied()
-                    .collect();
-                rebuilt.extend_from_slice(b"data: ");
-                rebuilt.extend_from_slice(msg.to_string().as_bytes());
-                rebuilt.push(b'\n');
-                Some(rebuilt)
+                Some(msg)
             }
             _ => {
                 metrics::counter!("firstpass_mcp_sse_events_dropped_total").increment(1);
@@ -1788,7 +2045,7 @@ mod tests {
 
     struct Gw {
         app: Router,
-        rx: mpsc::Receiver<ToolCallReceipt>,
+        rx: mpsc::Receiver<Queued>,
         gw: Arc<McpGateway>,
         _traces: mpsc::Receiver<firstpass_core::Trace>,
     }
@@ -1913,11 +2170,12 @@ mod tests {
         )
     }
 
-    async fn receipt(rx: &mut mpsc::Receiver<ToolCallReceipt>) -> ToolCallReceipt {
+    async fn receipt(rx: &mut mpsc::Receiver<Queued>) -> ToolCallReceipt {
         tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .unwrap()
             .unwrap()
+            .receipt
     }
 
     fn token(parts: &[&str]) -> String {
@@ -2413,7 +2671,7 @@ mod tests {
         // Keep-alive comment passes through; a server→client request is dropped.
         tx.send(Bytes::from(": ping\n")).await.unwrap();
         let ka = next_chunk(&mut s).await.unwrap().unwrap();
-        assert_eq!(&ka[..], b": ping\n");
+        assert_eq!(&ka[..], b":\n");
         tx.send(ev(
             &json!({"jsonrpc": "2.0", "id": 99, "method": "sampling/createMessage"}),
         ))
@@ -2532,7 +2790,6 @@ mod tests {
             tenant: "default".into(),
             kind: Kind::Listen,
             req_id: json!(1),
-            first_page: true,
         };
         let mut tap = SseTap::new(inner, ex, None, slot, 1 << 20, Duration::from_secs(300));
         tokio::spawn(async move {
@@ -2778,7 +3035,7 @@ mod tests {
         let g = gw_with(&[], &server("gh", &m.url, ""), 1, fixed_lookup(vec![]));
         post(&g.app, "/mcp/gh", &[], &rpc("tools/list", 1, json!({}))).await;
         // Fill the single slot and never drain it.
-        let filler = g.gw.receipts.reserve().unwrap();
+        let filler = g.gw.receipts.reserve("someone-else").unwrap();
         let (_, _, v) = post(&g.app, "/mcp/gh", &[], &call("search", json!({"q": "x"}))).await;
         assert_eq!(v["error"]["code"], -32013);
         assert_eq!(v["error"]["data"]["reason"], "audit_backlog");
@@ -2934,6 +3191,7 @@ mod tests {
         use reqwest::dns::Resolve;
         let r = |allow, ips: Vec<IpAddr>| GuardedResolver {
             allow_private: allow,
+            loopback_only: false,
             lookup: Arc::new(move |_| {
                 let ips = ips.clone();
                 Box::pin(async move { Ok(ips) })
