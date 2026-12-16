@@ -41,7 +41,8 @@ or any part of it, is never placed in a result, log line, or error.
 Precision is preferred over recall. Each rule has a minimum length and character class; the OpenAI
 rule defers to the Anthropic rule on `sk-ant-` keys and requires letters and digits, so a slug such
 as a kebab-case identifier does not fire. Patterns compile once; a literal prefilter skips each
-regex unless its prefix occurs, and the card scan is a single linear pass. A 1 MB clean response
+regex unless its prefix occurs. The OpenAI-key, JWT, email and card rules are hand scanners that
+consume each byte at most once, so a text built from repeated prefixes cannot go quadratic. A 1 MB clean response
 is tested to finish well inside 2 s.
 
 **2. Record-only by default; blocking is opt-in.** A new `[guard] block_on_fail = [...]` lists gate
