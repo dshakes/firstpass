@@ -287,8 +287,10 @@ impl VkStore {
                 "rps must be > 0 (omit for no limit)",
             ));
         }
-        if new.models.iter().any(|m| m.trim().is_empty()) {
-            return Err(VkError::InvalidSetting("model patterns must be non-empty"));
+        if !new.models.iter().all(|m| is_model_pattern(m)) {
+            return Err(VkError::InvalidSetting(
+                "model patterns must be provider/model, optionally ending in *",
+            ));
         }
         if self.team_budget(&new.tenant)?.is_none() {
             return Err(VkError::NoTeamBudget(new.tenant.clone()));
@@ -434,7 +436,15 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(KeyRecord, String)> {
             daily_usd: r.get(2)?,
             rps: r.get(3)?,
             max_inflight: r.get(4)?,
-            allowed_models: serde_json::from_str(&models).unwrap_or_default(),
+            // An empty list means "any model", so an unreadable list must be an error, never
+            // a default: that would turn a corrupt row into an unrestricted key.
+            allowed_models: serde_json::from_str(&models).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    5,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?,
             label: r.get(6)?,
             created_at: r.get(7)?,
             expires_at: r.get(8)?,
@@ -442,6 +452,16 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(KeyRecord, String)> {
         },
         r.get(10)?,
     ))
+}
+
+/// ADR 0017 D3: `provider/model`, optionally ending in one `*` (prefix glob). No whitespace.
+fn is_model_pattern(m: &str) -> bool {
+    let body = m.strip_suffix('*').unwrap_or(m);
+    !body.contains('*')
+        && !m.chars().any(|c| c.is_whitespace() || c.is_control())
+        && body
+            .split_once('/')
+            .is_some_and(|(provider, _)| !provider.is_empty())
 }
 
 /// Expired at `now`? An unparseable stored expiry counts as expired (fail closed).
@@ -706,6 +726,27 @@ mod tests {
             s.create(&n, ts(NOW)),
             Err(VkError::InvalidSetting(_))
         ));
+        n.rps = None;
+        for bad in [
+            "",
+            " ",
+            "haiku",
+            "/m",
+            "anthropic/*-5",
+            "a/b c",
+            "*",
+            "a/**",
+        ] {
+            n.models = vec![bad.to_owned()];
+            assert!(
+                matches!(s.create(&n, ts(NOW)), Err(VkError::InvalidSetting(_))),
+                "{bad:?}"
+            );
+        }
+        for ok in ["anthropic/claude-haiku-4-5", "openai/*", "openai/gpt-5*"] {
+            n.models = vec![ok.to_owned()];
+            assert!(s.create(&n, ts(NOW)).is_ok(), "{ok:?}");
+        }
         for t in ["", "a.b", "a b", "a\nb"] {
             assert!(
                 matches!(s.set_team_budget(t, 1.0), Err(VkError::InvalidTenant(_))),
@@ -811,5 +852,19 @@ mod tests {
     #[test]
     fn utc_day_formats() {
         assert_eq!(utc_day(ts("2026-12-16T23:59:59Z")), "2026-12-16");
+    }
+
+    /// An empty allow-list means "any model", so a corrupt stored list must never read as empty.
+    #[test]
+    fn corrupt_model_list_is_an_error_not_an_unrestricted_key() {
+        let s = store();
+        s.set_team_budget("acme", 1.0).unwrap();
+        let k = s.create(&new_key("acme"), ts(NOW)).unwrap();
+        s.conn
+            .execute("UPDATE virtual_keys SET allowed_models = 'not json'", [])
+            .unwrap();
+        assert!(s.lookup(&k.key_id).is_err());
+        assert!(s.verify(&k.plaintext, ts(NOW)).is_err());
+        assert!(s.list(None).is_err());
     }
 }

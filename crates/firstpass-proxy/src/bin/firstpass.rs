@@ -137,10 +137,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// `firstpass key …` (ADR 0017 D6). Prints the plaintext key once on stdout; usage errors exit 2,
 /// store errors exit 1.
 fn cmd_key(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let config = ProxyConfig::from_env()?;
+    // Only the DB path, never the full config: a broken `FIRSTPASS_CONFIG` must not stop an
+    // emergency `key revoke`. Same variable and default as `ProxyConfig`.
+    let db_path = std::env::var("FIRSTPASS_DB").unwrap_or_else(|_| "firstpass.db".to_owned());
     // Whole seconds: timestamps in the store and in `key list` stay readable.
     let now = jiff::Timestamp::from_second(jiff::Timestamp::now().as_second())?;
-    match cli::key_run(args, &config.db_path, now) {
+    match cli::key_run(args, &db_path, now) {
         Ok(out) => {
             print!("{}", out.stdout);
             eprint!("{}", out.stderr);
