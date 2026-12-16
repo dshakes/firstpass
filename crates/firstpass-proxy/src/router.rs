@@ -377,6 +377,7 @@ pub async fn regate_cached(ctx: &EnforceCtx<'_>, resp: &ModelResponse) -> Regate
             gates: gate_results,
             verdict,
             truncated: false,
+            reported_model: resp.reported_model(),
         },
         gate_cost_usd,
         serve,
