@@ -562,6 +562,8 @@ mod tests {
     async fn secret_near_misses_pass() {
         let near = [
             // too short / too long
+            format!("{}{}", "sk-", "Ab1Cd2Ef3"),
+            format!("{}{}", "sk-", "a1".repeat(15)),
             format!("{}{}", "AKIA", "IOSFODNN7EXAMPL"),
             format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE1"),
             // wrong charset (lowercase)
@@ -686,8 +688,8 @@ mod tests {
             "@handle and @another",
             "price 4111111111111112 fails luhn",
             "4111 1111 1111 1112",
-            "411111111111",                    // 12 digits
-            "41111111111111111111",            // 20 digits
+            "411111111117",                    // 12 digits, Luhn-valid
+            "41111111111111111115",            // 20 digits, Luhn-valid
             "id a4111111111111111",            // embedded in a token
             "4111111111111111x",               // trailing alnum
             "2024-01-15 12:30:45",             // timestamp
