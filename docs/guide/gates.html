@@ -153,6 +153,18 @@
 <div class="note"><span class="nt">Key idea</span> The inline checks run synchronously inside the router before any subprocess or judge fires. A <code>non-empty</code> or <code>json-valid</code> failure stops the gate chain immediately and escalates — so you never wait for a subprocess timeout on a blank output. Put them first; they're free.</div>
 <div class="recap"><b>non-empty</b>, <b>json-valid</b> and <b>tool-args-valid</b> are zero-cost, always-on floors — add them to every rung before layering pricier checks.</div>
 
+<h2 id="guards">Output guards<a class="anchor" href="#guards" aria-label="Link to this section">#</a></h2>
+<div class="tldr">Three more built-in gates, <code>no-secrets</code>, <code>no-pii</code> and <code>injection-markers</code>, check what the model wrote for things it should not contain. They are <b>record-only by default</b>: a hit lands on the receipt and the response may still be served. Blocking is opt-in per gate with <code>[guard] block_on_fail</code>. Nothing is ever redacted.</div>
+<div class="defs">
+  <div class="row"><div class="k">no-secrets</div><div class="v">Well-known credential formats in the response text or in any string inside a tool call's arguments.</div></div>
+  <div class="row"><div class="k">no-pii</div><div class="v">Email addresses and Luhn-valid payment card numbers. Names, addresses and phone numbers are not checked.</div></div>
+  <div class="row"><div class="k">injection-markers</div><div class="v">A short literal list of prompt-injection phrases, matched case-insensitively. It misses paraphrase, translation and encoding.</div></div>
+</div>
+<p>The patterns are deterministic and precision-first, not a classifier. They never abstain. On a hit the gate fails and its reason holds only the rule ids (for example <code>secret:jwt</code>); the matched text is never written to a receipt, log line or error. A failing guard escalates like any other gate failure, and when every rung fails the best attempt is still served, unless the gate is blocking.</p>
+<p>List a gate id (built-in or a <code>[[gate]]</code> classifier you supply) in <code>[guard] block_on_fail</code> to make it blocking: an attempt that fails it is never served, never becomes the best-attempt fallback, and never reaches the verified cache. If no rung is clean, the request ends as HTTP 502 <code>engine_error</code>. See <a href="configuration.html#guard">[guard]</a>.</p>
+<div class="note warn"><span class="nt">Limits</span> Only model output on the enforce path is scanned. Observe passthrough, including an enforce request that falls back to passthrough, is not, and there is no input-side check on prompts or tool results. Verified-cache replays are not re-scanned. <code>injection-markers</code> has low recall; for real detection supply a classifier as a subprocess gate and make it blocking. Email matching is syntactic and prefixed-token rules can hit documentation examples, which is why blocking is opt-in. Each blocked attempt increments <code>firstpass_guard_blocked_total{gate}</code>.</div>
+<div class="recap"><b>no-secrets</b>, <b>no-pii</b> and <b>injection-markers</b> record by default and block only when listed in <code>[guard] block_on_fail</code>; they never redact, and they do not cover passthrough or inputs.</div>
+
 <h2 id="schema">schema<a class="anchor" href="#schema" aria-label="Link to this section">#</a></h2>
 <div class="tldr">The <code>schema</code> gate validates structural shape — top-level <code>type</code>, <code>required</code>, and per-property <code>type</code> — against a JSON-Schema subset. <b>Free</b> (no extra model calls) and synchronous. It enforces the contract on a structured output without running a full schema engine.</div>
 <p>The <code>schema</code> gate validates against a JSON-Schema subset: top-level <code>type</code>, <code>required</code>, and per-property <code>type</code>. Enough to enforce the shape of a tool call or a structured response without a full schema engine.</p>
@@ -256,7 +268,7 @@ consistency = { model = &quot;anthropic/claude-haiku-4-5&quot;, k = 5, threshold
 
 <nav class="pager" aria-label="Pagination"><a class="prev" href="request-flow.html"><span class="dir">← Previous</span><span class="t">Every scenario, end to end</span></a><a class="next" href="routing.html"><span class="dir">Next →</span><span class="t">Routing & escalation</span></a></nav>
 </main>
-<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#what" class="">What a gate is</a><a href="#builtin" class="">Built-in inline</a><a href="#schema" class="">schema</a><a href="#subprocess" class="">subprocess — bring your own</a><a href="#judge" class="">judge — native LLM</a><a href="#consistency" class="">consistency</a><a href="#abstain" class="">Abstain &amp; error budget</a><a href="#cost" class="">Gate cost on the receipt</a></nav>
+<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#what" class="">What a gate is</a><a href="#builtin" class="">Built-in inline</a><a href="#guards" class="">Output guards</a><a href="#schema" class="">schema</a><a href="#subprocess" class="">subprocess — bring your own</a><a href="#judge" class="">judge — native LLM</a><a href="#consistency" class="">consistency</a><a href="#abstain" class="">Abstain &amp; error budget</a><a href="#cost" class="">Gate cost on the receipt</a></nav>
 </div>
 <footer class="foot"><div class="wrap">
   <div class="cols">

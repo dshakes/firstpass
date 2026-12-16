@@ -403,6 +403,22 @@ binary, or `bash -c 'jq ... | ...'`.
 | `tests` | deterministic | deferred | The task's test command exits 0 (reported by harness hook / CI). |
 | `judge-diff` | model | inline | Fresh-context LLM judge reviews the candidate against the request. **Maker ≠ checker enforced structurally:** the judge model must differ from the rung that produced the candidate; cross-provider judging is recommended default. |
 | `self-consistency` | model | inline | k cheap samples; disagreement above threshold → fail (escalation by uncertainty). |
+| `no-secrets` | deterministic | inline | Built in. Response text or any tool-call argument string contains a well-known credential format. Fails with rule ids only; the match is never recorded. |
+| `no-pii` | deterministic | inline | Built in. Contains an email address or a Luhn-valid payment card number. Names, addresses and phone numbers are not checked. |
+| `injection-markers` | deterministic | inline | Built in. Contains a phrase from a short literal list (ASCII case-insensitive). Low recall by design: paraphrase, translation and encoding are missed. |
+
+The three guard gates (`no-secrets`, `no-pii`, `injection-markers`) are record-only by default: a hit
+fails the attempt, which escalates like any other gate failure, and when every rung fails the best
+attempt is still served. `[guard] block_on_fail = ["no-secrets"]` lists gate ids (built-in or
+`[[gate]]`) whose failure withholds the attempt: it is never served, never becomes the best-attempt
+fallback, and never reaches the verified cache. If no rung is free of blocking failures the request
+ends as HTTP 502 `engine_error`. A blocking gate that is not in the route's `gates` never runs. An
+id that is neither built in nor defined, or that is in `escalation.elastic.expensive_gates`, is
+rejected at parse. Nothing is redacted or rewritten. Only model output on the enforce path is scanned: observe
+passthrough, and any enforce-to-passthrough fallback, is not, and there is no input-side check.
+Verified-cache replays are not re-scanned. `firstpass_guard_blocked_total{gate}` counts withheld
+attempts. These are precision-first patterns, not a classifier; for broader detection supply a
+subprocess `[[gate]]` and list it in `block_on_fail`.
 
 ### 8.3 Anti-gaming / anti-Goodhart requirements
 
@@ -468,6 +484,36 @@ A suffixed rung prices as its base model, `@batch` at 0.5x. An `@batch` rung is 
 attempt recorded, unless the request sends `x-firstpass-latency` (`<int>s|m|h|d`, clamped to 24h);
 only the Anthropic provider has a batch path.
 
+```toml
+# Replay an answer that already passed the route's gates. Absent = no cache.
+[escalation.verified_cache]
+ttl_secs    = 900         # default 900 (15 min)
+max_entries = 10000       # default 10000, in-process store only
+key         = "canonical" # "raw" (default) | "canonical"
+
+# Opt in to near-match lookup. Absent = off. `threshold` has no default.
+[escalation.verified_cache.similar]
+threshold      = 0.9      # Jaccard similarity in (0, 1]
+max_candidates = 256      # default 256, most recent first
+```
+
+`key = "raw"` hashes the request bytes. `"canonical"` hashes the canonical JSON of the parsed body
+without `stream`, `stream_options`, `metadata` and `user`; every other field, including unknown ones,
+stays in the key, and a body that is not a JSON object falls back to the raw key. Under a
+non-raw key the receipt's `request.cache_key` records the key on the decision that fills the cache
+and on each hit.
+
+`similar` is lexical, not semantic: Jaccard similarity over word 3-shingles of the final user
+message, between requests that are otherwise identical (same tenant, ladder and request frame). A
+candidate at or above `threshold` is not served directly. The route's gates re-run on the cached
+answer for the new request, and it is served only if the serve rule passes and at least one gate that
+reads the request (`cmd`, `consistency` or `decision`) ran and passed; otherwise it is a miss and the
+ladder runs. Config is rejected at parse if no enforce route has such a gate, and the lookup is skipped
+on a route without one. The index is in memory only: with `redis_url` set, `similar` is disabled and
+a warning is logged at startup. A similar hit is `served_from = "cache"` with `final.cache_similarity`
+set. Counters: `firstpass_cache_hits_total{kind}` (`exact`, `canonical`, `similar`) and
+`firstpass_cache_regate_rejections_total`.
+
 On observe passthrough, `per_day_usd` is also applied per caller key (identified by a SHA-256 of
 the credential that path forwards): a key whose spend for the UTC day reaches the cap gets
 HTTP 402 with `{"error":{"type":"budget_exceeded", ...}}`. With a cap set, a new key beyond 10,000
@@ -514,6 +560,8 @@ a wrong promotion costs money, never correctness — and the probe bounds even t
   "request": {
     "api": "anthropic.messages",
     "prompt_hash": "sha256",              // bodies stored only if retention allows
+    // `cache_key`: present only when `[escalation.verified_cache] key` is not "raw"; the key that
+    // fills the cache or was hit, so an auditor can match the two. Omitted otherwise.
     "features": { /* §9.2 */ }
   },
   "attempts": [
@@ -545,7 +593,10 @@ a wrong promotion costs money, never correctness — and the probe bounds even t
     "served_rung": 1, "served_from": "attempt",
     "total_cost_usd": 0.0192, "gate_cost_usd": 0.008,
     "total_latency_ms": 6400, "escalations": 1,
-    "counterfactual_baseline_usd": 0.0410   // what always-top-rung would have cost → savings math
+    "counterfactual_baseline_usd": 0.0410,  // what always-top-rung would have cost → savings math
+    // `cache_similarity`: present only on a verified-cache hit served through the `similar` lookup
+    // (Jaccard score, 0-1); omitted for exact and canonical hits and non-cache decisions.
+    "cache_similarity": 0.93
   }
   // An observe-mode error receipt with no attempt (e.g. an upstream 429) also carries
   // "upstream_provider": "anthropic" | "openai", naming the provider that failed. It is omitted

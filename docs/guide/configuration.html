@@ -157,7 +157,7 @@ gates  = [&quot;non-empty&quot;]</code></pre></div>
 <div class="recap">First matching route wins; <code>match</code> is feature-based, not path-based. Order specific routes before the catch-all.</div>
 
 <h2 id="gate">Gates<a class="anchor" href="#gate" aria-label="Link to this section">#</a></h2>
-<div class="tldr"><code>non-empty</code>, <code>json-valid</code> and <code>tool-args-valid</code> are built in — reference them directly in <code>gates</code>/<code>deferred_gates</code>, no block needed. Every other kind (<code>schema</code>, subprocess, <code>judge</code>, <code>consistency</code>, <code>decision</code>) needs a <code>[[gate]]</code> block with a unique <code>id</code> and <b>exactly one</b> kind-defining field. <b>All gates on a rung must pass.</b> See <a href="gates.html">Gates</a> for full semantics.</div>
+<div class="tldr"><code>non-empty</code>, <code>json-valid</code>, <code>tool-args-valid</code>, <code>no-secrets</code>, <code>no-pii</code> and <code>injection-markers</code> are built in — reference them directly in <code>gates</code>/<code>deferred_gates</code>, no block needed. Every other kind (<code>schema</code>, subprocess, <code>judge</code>, <code>consistency</code>, <code>decision</code>) needs a <code>[[gate]]</code> block with a unique <code>id</code> and <b>exactly one</b> kind-defining field. <b>All gates on a rung must pass.</b> See <a href="gates.html">Gates</a> for full semantics.</div>
 <p>A <code>[[gate]]</code> block has an <code>id</code> plus <b>exactly one</b> of <code>cmd</code> (subprocess), <code>judge</code>, <code>consistency</code>, <code>schema</code>, or <code>decision</code> — there is no <code>kind</code> field; the kind is inferred from which one is set, and setting zero or more than one is rejected at parse.</p>
 <div class="tblwrap"><table>
   <thead><tr><th>Field</th><th>Sets kind</th><th>Required sub-fields</th><th>Meaning</th></tr></thead>
@@ -195,6 +195,26 @@ decision = { provider = &quot;typesafe&quot;, model = &quot;jev-latest&quot;, th
 <div class="note warn"><span class="nt">NOT-RECOMMENDED (measured against OpenJev)</span> Scored on 974 served MBPP answers (111 oracle-wrong, VRBench hidden-test oracle) with <b>local OpenJev</b> as the verifier: catch rate 0.2162 [0.1441, 0.2973], collateral 0.1031 [0.0834, 0.1228], AUC 0.6310 [0.5711, 0.6886] — below the pre-registered bar (catch ≥0.30 and collateral ≤0.05). <b>Verdict: NOT-RECOMMENDED</b> at τ=0.5; treat it as an experimental cheap pre-filter, not a drop-in replacement for <code>judge</code>, and do not pair it with OpenJev as a verifier. Hosted Jev as a gate remains unmeasured. Full numbers: <a href="https://github.com/dshakes/firstpass/blob/main/docs/benchmarks/decision-gate-study.md" rel="noopener">decision-gate-study.md</a>. Two failure paths are fail-safe by design: a timeout, transport error, non-2xx response, or an unparseable reply all resolve to <b>Abstain</b>, never a fabricated pass. If <code>api_key_env</code> names an env var that is unset at startup, the gate is <b>skipped entirely with a logged warning</b> — it does not block startup and does not silently pass everything; check the logs for "decision gate API key env var is unset — skipped".</div>
 <div class="recap">Built-ins need no block; every other kind needs one field naming it, never a <code>kind</code> key. <code>decision</code> is experimental — measured NOT-RECOMMENDED against OpenJev, fail-safe to Abstain on error, skipped-with-warning if its key is missing.</div>
 
+<h2 id="guard">[guard]<a class="anchor" href="#guard" aria-label="Link to this section">#</a></h2>
+<div class="tldr">Optional table, absent by default. <code>block_on_fail</code> lists gate ids whose failure <b>withholds</b> the response. Gates not listed stay record-only. Nothing is redacted or rewritten.</div>
+<div class="tblwrap"><table>
+  <thead><tr><th>Key</th><th>Type</th><th>Default</th><th>Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><code>block_on_fail</code></td><td>list of gate ids</td><td><code>[]</code></td><td>Built-in (<code>no-secrets</code>, <code>no-pii</code>, <code>injection-markers</code>, or any other) or <code>[[gate]]</code> ids. An attempt that fails one is never served and never becomes the best-attempt fallback.</td></tr>
+  </tbody>
+</table></div>
+<div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[[route]]
+match  = {}
+mode   = &quot;enforce&quot;
+ladder = [&quot;anthropic/claude-haiku-4-5&quot;, &quot;anthropic/claude-sonnet-5&quot;]
+gates  = [&quot;non-empty&quot;, &quot;no-secrets&quot;]
+
+[guard]
+block_on_fail = [&quot;no-secrets&quot;]</code></pre></div>
+<p>If no rung yields an attempt free of blocking failures, the request ends as HTTP 502 <code>engine_error</code> and the receipt shows <code>served_from = error</code>. An abstain from a blocking gate is not a block; it follows its <code>on_abstain</code> policy. <code>Config::parse</code> rejects an id that is neither built in nor defined, and one that is also in <code>escalation.elastic.expensive_gates</code>.</p>
+<div class="note warn"><span class="nt">Limits</span> A blocking gate must also be in the route's <code>gates</code>, or it never runs. Observe passthrough is not scanned and there is no input-side check. Listing a gate trades availability for safety: a persistently leaking ladder returns 502 instead of its best attempt. Withheld attempts still cost money and stay on the receipt with their rule ids. See <a href="gates.html#guards">Output guards</a>.</div>
+<div class="recap"><code>[guard] block_on_fail</code> is empty by default, so guard gates only record. List a gate id to withhold what it fails; nothing is redacted.</div>
+
 <h2 id="escalation">[escalation]<a class="anchor" href="#escalation" aria-label="Link to this section">#</a></h2>
 <div class="tldr">Escalation limits and tuning, all under one table. <code>max_rungs_per_request</code> (default <code>3</code>) is the hard ceiling on the climb. <code>speculation</code> (default <code>0</code>, off) fires the next rung in parallel to trade tokens for latency. Every other sub-block here is opt-in and default-off.</div>
 <div class="tblwrap"><table>
@@ -215,6 +235,26 @@ session_promotion = { after_failures = 3, window = &quot;30m&quot; }
 speculation = 0
 <span class="tk-c"># speculation_band = [0.3, 0.7]   # marginal zone; requires a warm bandit</span>
 <span class="tk-c"># serve_threshold = 0.5           # omit to serve on a plain gate Pass</span></code></pre></div>
+<p class="subh" id="verified-cache">[escalation.verified_cache] — canonical key and similar lookup</p>
+<p>The verified cache replays an answer that already passed the route's gates. <code>key</code> chooses what the cache key hashes; <code>similar</code> is an opt-in near-match lookup. Both are off unless set, and <code>raw</code> is byte-identical to the previous behavior.</p>
+<div class="tblwrap"><table>
+  <thead><tr><th>Key</th><th>Type</th><th>Default</th><th>Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><code>ttl_secs</code></td><td>int</td><td><code>900</code></td><td>How long a proven answer stays replayable.</td></tr>
+    <tr><td><code>max_entries</code></td><td>int</td><td><code>10000</code></td><td>Cap on entries, oldest evicted first. In-process store only.</td></tr>
+    <tr><td><code>key</code></td><td><code>"raw"</code> | <code>"canonical"</code></td><td><code>"raw"</code></td><td><code>raw</code> hashes the request bytes. <code>canonical</code> hashes the parsed body's canonical JSON without <code>stream</code>, <code>stream_options</code>, <code>metadata</code> and <code>user</code>; every other field stays in the key. A body that is not JSON falls back to raw.</td></tr>
+    <tr><td><code>similar.threshold</code></td><td>float <code>(0,1]</code></td><td>required</td><td>Minimum Jaccard similarity over word 3-shingles of the final user message.</td></tr>
+    <tr><td><code>similar.max_candidates</code></td><td>int</td><td><code>256</code></td><td>Cached entries compared per lookup, most recent first.</td></tr>
+  </tbody>
+</table></div>
+<div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[escalation.verified_cache]
+key = &quot;canonical&quot;
+
+[escalation.verified_cache.similar]
+threshold      = 0.9
+max_candidates = 256</code></pre></div>
+<p>A similar hit is never served directly. The route's gates re-run on the cached answer for the <em>new</em> request, and it is served only if the serve rule passes and at least one gate that reads the request text (<code>cmd</code>, <code>consistency</code> or <code>decision</code>) ran and passed. Otherwise it is a miss and the ladder runs. The receipt shows the re-gate as one attempt at zero model cost, sets <code>served_from</code> to the cache, and records <code>final.cache_similarity</code>; under a non-raw key it also records <code>request.cache_key</code> (<a href="receipts.html#optional">Receipts</a>).</p>
+<div class="note warn"><span class="nt">Limits</span> Similarity is lexical, not semantic: a reworded prompt will not match, and two prompts that differ in one decisive word can score above the threshold, which is why the re-gate decides. A hit is verified only as well as the route's request-reading gates can verify it. <code>Config::parse</code> rejects <code>similar</code> when no enforce route has such a gate, and a route without one skips the lookup. The index is in memory only: with <code>redis_url</code> set, <code>similar</code> is disabled and a warning is logged at startup. Metrics: <code>firstpass_cache_hits_total{kind}</code> and <code>firstpass_cache_regate_rejections_total</code> (<a href="api.html#metrics">Metrics</a>).</div>
 <p class="subh">[escalation.bandit] — learned start rung</p>
 <p>Default-off. When set, Firstpass learns which start rung tends to win for a given traffic pattern and opens there instead of always at <code>ladder[0]</code>. Gate evaluation and escalation are unchanged — a request that opens on rung 1 because the bandit says so still escalates to rung 2 if rung 1's gate fails (<a href="routing.html#startrung">detail</a>).</p>
 <div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[escalation.bandit]
@@ -385,7 +425,7 @@ action   = "demote"         # demote | alarm</code></pre></div>
 
 <nav class="pager" aria-label="Pagination"><a class="prev" href="providers.html"><span class="dir">← Previous</span><span class="t">Providers</span></a><a class="next" href="cli.html"><span class="dir">Next →</span><span class="t">CLI reference</span></a></nav>
 </main>
-<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#shape" class="">Config shape</a><a href="#route" class="">[[route]]</a><a href="#gate" class="">Gates</a><a href="#escalation" class="">[escalation]</a><a href="#budget" class="">[budget]</a><a href="#provider" class="">[[provider]]</a><a href="#modes" class="">Routing modes</a><a href="#progressive" class="">Progressive delivery</a><a href="#env" class="">Environment variables</a><a href="#tenancy" class="">Multi-tenant</a></nav>
+<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#shape" class="">Config shape</a><a href="#route" class="">[[route]]</a><a href="#gate" class="">Gates</a><a href="#guard" class="">[guard]</a><a href="#escalation" class="">[escalation]</a><a href="#budget" class="">[budget]</a><a href="#provider" class="">[[provider]]</a><a href="#modes" class="">Routing modes</a><a href="#progressive" class="">Progressive delivery</a><a href="#env" class="">Environment variables</a><a href="#tenancy" class="">Multi-tenant</a></nav>
 </div>
 <footer class="foot"><div class="wrap">
   <div class="cols">

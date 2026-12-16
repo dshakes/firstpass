@@ -3,6 +3,29 @@
 ## [Unreleased]
 
 ### Added
+- Output guard gates: built-in `no-secrets`, `no-pii` and `injection-markers` scan the response text
+  and every string in tool-call arguments with deterministic, precision-first patterns (credential
+  formats, email addresses and Luhn-valid card numbers, a short literal phrase list). Record-only by
+  default: the verdict and rule ids (never the matched text) land on the receipt and serving is
+  unchanged. `[guard] block_on_fail = [...]` makes the listed gates blocking: a failing attempt is
+  never served, and if no rung is clean the request ends as a 502 `engine_error`. Nothing is
+  redacted or rewritten. Observe passthrough is not scanned, there is no input-side check, and
+  `injection-markers` is a low-recall heuristic, not a classifier. Withheld attempts increment
+  `firstpass_guard_blocked_total{gate}` (#291, ADR 0015).
+- Verified cache: `[escalation.verified_cache] key = "canonical"` (default `"raw"`) keys on the
+  canonical JSON of the request minus `stream`, `stream_options`, `metadata` and `user`, so key
+  order and transport-only fields no longer split identical requests. Opt-in
+  `[escalation.verified_cache.similar]` (`threshold`, `max_candidates` default 256) offers a cached
+  answer for a lexically close prompt (Jaccard over word 3-shingles of the final user message), but
+  serves it only after the route's gates re-run for the new request and at least one gate that reads
+  the request passes. It needs such a gate on the route, is not semantic, and is in-memory only
+  (disabled with a startup warning under `redis_url`). Receipts gain `request.cache_key` and
+  `final.cache_similarity`; `firstpass_cache_hits_total` gains a `kind` label
+  (`exact`/`canonical`/`similar`) and `firstpass_cache_regate_rejections_total` is new (#292, ADR 0016).
+- Each attempt on an enforce receipt records `reported_model`, the model id the provider's response
+  says it served. It is the provider's own statement, not proof of which weights ran. When it
+  disagrees with the requested model (version and date suffixes aside), the proxy logs a warning and
+  increments `firstpass_reported_model_mismatch_total{provider}`; routing is unchanged (#289).
 - Native Responses enforce path: on a route whose rungs all serve `/v1/responses`, a
   `store: false` request is forwarded to each rung as Responses with only `model` changed, so
   default Codex turns (hosted `web_search`) are gated instead of taking passthrough. A rung that
