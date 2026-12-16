@@ -5,6 +5,13 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+# "Unmaintained" notices on transitive crates with no upgrade available. Neither is a
+# vulnerability; each is listed by id so a NEW unmaintained crate still fails CI.
+# Remove an entry when its parent drops the dependency.
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono, transitive via gcp_auth (Vertex auth); no fixed version" },
+    { id = "RUSTSEC-2026-0441", reason = "pin-utils, transitive via aws-smithy-* (Bedrock SigV4); no fixed version" },
+]
 
 [licenses]
 version = 2
