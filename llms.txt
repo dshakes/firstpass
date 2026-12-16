@@ -22,6 +22,13 @@ What is genuinely new (the cascade mechanism itself is prior art in the model-ca
 - Hash chain: append-only, re-derivable by an external auditor from the stored records alone.
 - Config (SPEC §8.4): declarative routing — routes, ladders, gates, budgets, escalation.
 
+## Rungs, metering and gate details
+- Ladder rung syntax: `provider/model[@low|@medium|@high][@batch]`. Prices as the base model, `@batch` at 0.5x. An `@batch` rung is skipped unless the request sends `x-firstpass-latency` (e.g. `24h`); only the Anthropic provider has a batch path.
+- `[[price]]` takes an optional `cache_read_multiplier` (default 0.1 of the input rate; `google/gemini-2.5-pro` is 0.25).
+- BYOK metering on observe passthrough: per-key spend (SHA-256 of the caller's key), `[budget] per_day_usd` caps each key per UTC day, over-budget requests get HTTP 402 and increment `firstpass_byok_over_budget_total`; more than 10,000 distinct keys a day is refused when a cap is set. In memory, resets on restart.
+- `tool-args-valid` validates Codex `apply_patch` against the full patch grammar, including the lenient `<<EOF` heredoc form.
+- Gemini inbound: a lone positive integer `generationConfig.thinkingConfig.thinkingBudget` is carried as effort; other `thinkingConfig` shapes take observe passthrough.
+
 ## Progressive delivery (ADR 0009, default-off)
 Three composable mechanisms that make adoption incremental instead of a single leap from observe to enforce — `shadow -> ramp -> guard`:
 - **Shadow scoring** (`[route.shadow]`): on a sample of *observed* requests, run the ladder off the hot path and record what would have been served and what it would have cost. The served response is never touched — shadow starts after it has gone back. Makes real model calls, so `sample_rate` has no default and `max_usd_per_day` is required; exhausting the budget records that it stopped rather than silently degrading the measurement. Shadow verdicts are excluded from the conformal calibration set: they describe an answer that was never served.

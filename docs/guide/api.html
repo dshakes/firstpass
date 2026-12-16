@@ -72,12 +72,16 @@
 </div>
 
 <h2 id="endpoints">HTTP endpoints<a class="anchor" href="#endpoints" aria-label="Link to this section">#</a></h2>
-<div class="tldr">The endpoints at a glance. The two inbound endpoints are <b>protocol-preserving drop-ins</b> — change the base URL, keep the rest of your request body exactly as it is. Feedback, capabilities, health, and metrics are separate paths.</div>
+<div class="tldr">The endpoints at a glance. The inbound endpoints (Anthropic Messages, OpenAI Chat Completions and Responses, Gemini <code>generateContent</code>) are <b>protocol-preserving drop-ins</b> — change the base URL, keep the rest of your request body exactly as it is. Feedback, capabilities, health, and metrics are separate paths.</div>
 <div class="tblwrap"><table>
   <thead><tr><th>Method &amp; path</th><th>Purpose</th></tr></thead>
   <tbody>
     <tr><td><code>POST /v1/messages</code></td><td>Anthropic-dialect inbound. Runs the cascade, returns a normal response.</td></tr>
     <tr><td><code>POST /v1/chat/completions</code></td><td>OpenAI-dialect inbound. Same cascade, OpenAI wire format.</td></tr>
+    <tr><td><code>POST /v1/responses</code></td><td>OpenAI Responses inbound (Codex). Served by translating to and from the Chat path, so the same gate, ladder, budget and receipt apply. A streaming request on an enforce route is buffered to the gate, then re-emitted as Responses SSE. Content that cannot be translated faithfully, or no matching enforce route, is relayed ungated to the upstream Responses path.</td></tr>
+    <tr><td><code>POST /v1/messages/count_tokens</code></td><td>Anthropic token counting. Forwarded unchanged in both modes: no routing decision, no gate, no receipt.</td></tr>
+    <tr><td><code>POST /v1beta/models/{model_action}</code></td><td>Gemini inbound (<code>:generateContent</code>, <code>:streamGenerateContent</code>, <code>:countTokens</code>), for Gemini CLI. Enforce translates, gates and re-streams what translates exactly; anything else is relayed ungated, and <code>:countTokens</code> always is. A lone positive integer <code>thinkingBudget</code> is carried as effort; other <code>thinkingConfig</code> shapes are relayed ungated.</td></tr>
+    <tr><td><code>GET /v1/models</code></td><td>OpenAI-shaped model discovery: the distinct ladder rungs across configured routes, each with its per-1M-token price. Behind auth.</td></tr>
     <tr><td><code>POST /v1/feedback</code></td><td>Report a deferred outcome for a past request — drives adaptive calibration.</td></tr>
     <tr><td><code>GET /v1/capabilities</code></td><td>What this instance supports — providers, gates, modes.</td></tr>
     <tr><td><code>GET /v1/receipts?limit=N</code></td><td>The tenant's newest receipts (1 to 200) plus all-time <code>summary</code> totals, including <code>truncated</code>: attempts whose answer stopped at the output-token limit (unknown, so not counted, for observe-mode streamed responses, which are relayed unbuffered). Feeds the panel; behind auth.</td></tr>
@@ -129,15 +133,20 @@ curl http://localhost:8080/healthz           # 200 when ready</code></pre></div>
   <div class="row"><div class="k">firstpass_serve_threshold</div><div class="v">Current serve threshold; moves with adaptive conformal.</div></div>
   <div class="row"><div class="k">firstpass_realized_served_failure</div><div class="v">Measured served-failure rate from reported outcomes — alert on this.</div></div>
 </div>
+<p>One counter covers per-key budgets (<a href="configuration.html#byok">details</a>):</p>
+<div class="defs">
+  <div class="row"><div class="k">firstpass_byok_over_budget_total</div><div class="v">Passthrough requests refused with HTTP 402 because the caller's key was over its daily budget, or because too many distinct keys were already metered that day.</div></div>
+</div>
 <div class="note warn"><span class="nt">Common mistake</span> Watching only <code>firstpass_serve_threshold</code> and assuming it means the guarantee is holding. The threshold is the <em>target</em>; <code>firstpass_realized_served_failure</code> is the <em>measured outcome</em>. They diverge when the gate is mis-calibrated or feedback volume is low. Alert on the realized rate, not the threshold.</div>
 <div class="recap"><code>GET /metrics</code> is Prometheus; alert on <b>firstpass_realized_served_failure</b> — that is the actual served-failure rate from outcomes you reported, not just the target threshold.</div>
 
 <h2 id="headers">Request headers<a class="anchor" href="#headers" aria-label="Link to this section">#</a></h2>
-<div class="tldr">One header controls routing on a per-request basis: <code>x-firstpass-mode</code> overrides the mode for this request only and takes <b>highest precedence</b> over policy and config defaults.</div>
+<div class="tldr"><code>x-firstpass-mode</code> overrides the mode for this request only and takes <b>highest precedence</b> over policy and config defaults. <code>x-firstpass-latency</code> declares how long the caller will wait, which makes <code>@batch</code> ladder rungs eligible.</div>
 <div class="tblwrap"><table>
   <thead><tr><th>Header</th><th>Effect</th></tr></thead>
   <tbody>
     <tr><td><code>x-firstpass-mode</code></td><td>Override the routing mode for this request (highest precedence).</td></tr>
+    <tr><td><code>x-firstpass-latency</code></td><td>How long the caller will wait, as <code>&lt;int&gt;s|m|h|d</code> (e.g. <code>24h</code>); values over 24h are clamped. Without it, <code>@batch</code> rungs are skipped. An absent, zero or unparsable value counts as absent. Only the Anthropic provider has a batch path (<a href="configuration.html#rungs">rung syntax</a>).</td></tr>
   </tbody>
 </table></div>
 <div class="note"><span class="nt">Key idea</span> The mode header is useful for <strong>testing and pinning</strong>: set <code>x-firstpass-mode: observe</code> on a request to run it as a byte-passthrough without touching routing logic, or <code>quality</code> to force the strong rung for a specific call. See <a href="routing.html#precedence">routing precedence</a> for the full override order. Mode headers are not forwarded to the upstream provider — they are consumed by Firstpass and stripped before the call goes out.</div>

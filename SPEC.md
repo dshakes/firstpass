@@ -189,7 +189,8 @@ Feedback API is what no predictive router has.
 ### 6.1 The proxy (data plane)
 
 - **Anthropic-compatible** `/v1/messages` and **OpenAI-compatible** `/v1/chat/completions`
-  endpoints. A harness adopts Firstpass by changing one base URL
+  endpoints, plus `/v1/responses` (OpenAI Responses) and
+  `/v1beta/models/{model}:generateContent` (Gemini). A harness adopts Firstpass by changing one base URL
   (`ANTHROPIC_BASE_URL=https://localhost:4130` or the hosted equivalent) — the same
   insertion pattern proven by compression/caching proxies.
 - Transparent pass-through of everything the policy doesn't touch: tool definitions,
@@ -460,6 +461,17 @@ window         = "30m"    # sliding window, and the idle TTL after which a promo
 probe_every    = 5        # every 5th turn, start one rung LOWER to test whether it is still needed
 max_sessions   = 10000    # hard cap on tracked sessions; oldest evicted first
 ```
+
+A ladder rung is `provider/model`, optionally suffixed `@low`, `@medium` or `@high` (pins the
+reasoning effort for that rung, replacing the caller's) and `@batch` (the provider's Batch API).
+A suffixed rung prices as its base model, `@batch` at 0.5x. An `@batch` rung is skipped, with no
+attempt recorded, unless the request sends `x-firstpass-latency` (`<int>s|m|h|d`, clamped to 24h);
+only the Anthropic provider has a batch path.
+
+On observe passthrough, `per_day_usd` is also applied per caller key (identified by a SHA-256 of
+the credential that path forwards): a key whose spend for the UTC day reaches the cap gets
+HTTP 402 with `{"error":{"type":"budget_exceeded", ...}}`. With a cap set, a new key beyond 10,000
+distinct keys in a day is refused the same way. The meter is in memory and resets on restart.
 
 ```toml
 # Last resort only: condense a conversation that overflowed EVERY rung's context window.
