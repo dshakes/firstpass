@@ -531,17 +531,19 @@ impl CacheStore for VerifiedCache {
         let Ok(mut sim) = self.similar.lock() else {
             return;
         };
-        // ponytail: bucket count is bounded by evicting an arbitrary bucket when full; a proper
-        // LRU over buckets if similarity traffic ever has more frames than `max_entries`.
-        if !sim.contains_key(frame)
-            && sim.len() >= self.max_entries
-            && let Some(k) = sim.keys().next().cloned()
-        {
-            sim.remove(&k);
-        }
         let bucket = sim.entry(frame.to_owned()).or_default();
         bucket.push_front(SimEntry { shingles, entry });
-        bucket.truncate(cap.max(1));
+        bucket.truncate(cap.clamp(1, self.max_entries.max(1)));
+        // `max_entries` bounds the whole index, not each bucket.
+        // ponytail: O(buckets) count per put and arbitrary-bucket eviction; a running total and
+        // an LRU over buckets if similarity traffic ever has more frames than `max_entries`.
+        let mut total: usize = sim.values().map(VecDeque::len).sum();
+        while total > self.max_entries {
+            let Some(k) = sim.keys().find(|k| k.as_str() != frame).cloned() else {
+                break;
+            };
+            total -= sim.remove(&k).map_or(0, |b| b.len());
+        }
     }
 
     async fn find_similar(
@@ -1512,5 +1514,33 @@ mod tests {
         assert_eq!(c.retract(t.trace_id), 1);
         assert_eq!(probe(&c, &near, 0.5, 256, now).await, None);
         assert_eq!(probe(&c, &a, 0.5, 256, now).await, None);
+    }
+
+    #[tokio::test]
+    async fn similarity_index_is_bounded_by_max_entries_in_total() {
+        let c = VerifiedCache::new(Duration::from_secs(60), 4);
+        let (t, now) = (trace(ServedFrom::Attempt, Verdict::Pass), Instant::now());
+        let total = |c: &VerifiedCache| -> usize {
+            c.similar
+                .lock()
+                .expect("lock")
+                .values()
+                .map(VecDeque::len)
+                .sum()
+        };
+        // One bucket cannot outgrow the cache, whatever `cap` says.
+        for _ in 0..10 {
+            c.put_similar("f0", HashSet::new(), Entry::new(resp("x"), &t, now), 256)
+                .await;
+        }
+        assert_eq!(total(&c), 4);
+        // Nor can many buckets together; the bucket just written survives.
+        for i in 1..10 {
+            let f = format!("f{i}");
+            c.put_similar(&f, HashSet::new(), Entry::new(resp("x"), &t, now), 256)
+                .await;
+            assert!(total(&c) <= 4, "index holds {}", total(&c));
+            assert!(c.similar.lock().expect("lock").contains_key(&f));
+        }
     }
 }

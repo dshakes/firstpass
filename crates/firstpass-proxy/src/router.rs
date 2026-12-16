@@ -353,7 +353,16 @@ pub async fn regate_cached(ctx: &EnforceCtx<'_>, resp: &ModelResponse) -> Regate
         .map(|g| g.id())
         .collect();
     let verdict = aggregate_with_policy(&gate_results, &fail_closed);
-    let serve = should_serve(ctx.serve_threshold, &gate_results, verdict);
+    // A similar hit is only as good as a check that read THIS request. `eval_gates` skips an
+    // auto-disabled gate and a fail-open Abstain still aggregates to Pass, so require that at
+    // least one request-reading gate actually ran and passed.
+    let request_checked = ctx.gates.iter().any(|g| {
+        g.reads_request_text()
+            && gate_results
+                .iter()
+                .any(|r| r.gate_id == g.id() && r.verdict == Verdict::Pass)
+    });
+    let serve = request_checked && should_serve(ctx.serve_threshold, &gate_results, verdict);
     let gate_cost_usd: f64 = gate_results.iter().map(|g| g.cost_usd).sum();
     let rung = ctx
         .ladder
@@ -2602,5 +2611,59 @@ mod tests {
         let d = trace.elastic.unwrap();
         assert_eq!(d.action, ElasticAction::Verified);
         assert!((d.signal - 0.3).abs() < 1e-9);
+    }
+
+    /// Reads the request; verdict is the candidate text (`pass` / `abstain` / anything else fails).
+    #[derive(Debug)]
+    struct ReqGate;
+
+    #[async_trait::async_trait]
+    impl Gate for ReqGate {
+        fn id(&self) -> &str {
+            "req"
+        }
+        fn reads_request_text(&self) -> bool {
+            true
+        }
+        async fn evaluate(&self, _req: &ModelRequest, resp: &ModelResponse) -> GateResult {
+            let verdict = match resp.text.as_str() {
+                "pass" => Verdict::Pass,
+                "abstain" => Verdict::Abstain,
+                _ => Verdict::Fail,
+            };
+            GateResult::deterministic(self.id(), verdict, 0)
+        }
+    }
+
+    /// ADR 0016: a similar hit is served only when a request-reading gate ran and passed. A
+    /// skipped (auto-disabled) or abstaining one leaves only response-only gates, which is not a
+    /// check of the new request.
+    #[tokio::test]
+    async fn regate_needs_a_request_reading_gate_to_run_and_pass() {
+        let ladder = vec![HAIKU.to_owned()];
+        let gates: Vec<Box<dyn Gate>> = vec![Box::new(NonEmptyGate), Box::new(ReqGate)];
+        let req = base_request();
+        let providers = registry(vec![]);
+        let (auth, prices) = (Auth::default(), PriceTable::defaults());
+
+        let health = GateHealthRegistry::new();
+        let c = ctx(
+            &ladder, &gates, &req, &providers, &auth, &prices, None, &health,
+        );
+        assert!(regate_cached(&c, &resp(HAIKU, "pass")).await.serve);
+        assert!(!regate_cached(&c, &resp(HAIKU, "fail")).await.serve);
+        // Fail-open abstain aggregates to Pass, but nothing checked the request.
+        assert!(!regate_cached(&c, &resp(HAIKU, "abstain")).await.serve);
+
+        // Auto-disable `req` for this tenant: one abstain over a window of 1.
+        let health = GateHealthRegistry::new().with_budget("req", 1, 0.5);
+        health.record("acme", "req", true);
+        assert!(!health.enabled("acme", "req"));
+        let c = ctx(
+            &ladder, &gates, &req, &providers, &auth, &prices, None, &health,
+        );
+        let rg = regate_cached(&c, &resp(HAIKU, "pass")).await;
+        assert_eq!(rg.attempt.verdict, Verdict::Pass, "non-empty alone passes");
+        assert!(!rg.serve, "served with the request-reading gate skipped");
     }
 }

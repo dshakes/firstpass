@@ -54,7 +54,9 @@ its own bucket, most recent `max_candidates` first. Similarity is Jaccard over w
 **Re-gating.** A candidate at or above the threshold is **not served**. The route's gates are re-run
 against the cached answer for the **new** request, with the same serve rule a fresh attempt faces
 (`should_serve`, fail-closed policy included; elastic skipping is not applied, a skipped gate would
-weaken the check). Pass: served as `ServedFrom::Cache`. Fail: a miss, and the normal ladder runs.
+weaken the check). At least one request-reading gate must have run and returned Pass: if it was
+auto-disabled by its error budget or abstained, the candidate is refused even though the remaining
+gates pass. Pass: served as `ServedFrom::Cache`. Fail: a miss, and the normal ladder runs.
 The receipt carries the re-gate as one attempt (cached model id, zero model cost, the real gate
 results, any gate cost in `total_cost_usd` / `gate_cost_usd`).
 
