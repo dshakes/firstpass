@@ -407,3 +407,41 @@ Run each mutation by hand once (repo habit 2) and note the result in the PR.
   in-flight bound. Its arithmetic is reused instead.
 - **An in-memory key snapshot refreshed on a timer.** Rejected: revocation would lag by up to one
   refresh period.
+
+## Implementation notes (PR 2)
+
+Deviations and choices made while building the serving half. Each is fail-closed.
+
+- **No ambient env keys in VK mode (design-review correction 4, overrides D2 "cross-dialect
+  rungs").** `Auth.no_ambient` switches off the Anthropic provider's `ANTHROPIC_API_KEY` fallback,
+  and `scoped_auth` drops the env-derived `openai_key` on Anthropic/Gemini inbound. Operator keys
+  reach a rung only as the key injected for the inbound path, or through a provider's own
+  `api_key_env` (incl. the built-in OpenAI-compatible hosts). A route with a built-in
+  `anthropic`/`openai` rung on the other dialect's inbound is refused with `503
+  upstream_credential_unavailable` before any upstream call (`enforce_auth`). Gemini-inbound
+  enforce therefore needs `[[provider]]` rungs with `api_key_env`. Shadow, paired challenger and
+  model-calling gates get the same scoped `Auth`: a cross-dialect one runs with no credential
+  (it fails/abstains; it never borrows an ambient key).
+- **Query scrub.** On model routes only `alt` survives (Gemini streaming needs `alt=sse`); every
+  other parameter, including encoded spellings of `key` and `access_token`, is dropped. Other
+  routes lose only `key`.
+- **Gemini actions other than generate / countTokens** are relayed with no receipt today, so
+  they would be unmetered spend: refused for VK requests with `400`.
+- **Handler-level fail-closed.** In VK mode a model handler without an admitted `Grant` returns
+  `401` (guards a path-classification drift between the middleware and the router).
+- **D3 inbound model** is the body's `model` (Anthropic, Chat, Responses) or the path model
+  (Gemini). A restricted key with an unparseable body is refused (`403`). `matched_route` is
+  `route_for`'s result regardless of its mode.
+- **D4.** The in-flight refusal shares the `402 budget_exceeded` body with both caps (one
+  message, no figures). The boot re-seed adds spend only; it never sets an admission estimate.
+  It also reads the durable spill file and runs before the trace writer starts draining it.
+  OQ3 is enforced: VK mode requires `FIRSTPASS_RECEIPTS=durable`. `run::serve` warns that budgets
+  are per process.
+- **Grant threading.** `Option<Arc<vk::Grant>>` is passed through the observe entry points and
+  every enforce pipeline; `vk::Meter` replaces the observe-side `Option<byok::Admit>`.
+  `rewrite_credentials(&mut Request, &OperatorKeys)` derives the path from the request.
+- **T3's compare counter** is thread-local and the middleware verifies in `spawn_blocking`, so
+  the test calls `VkState::verify` on the test thread for the count and checks the HTTP bodies
+  separately.
+- **Not built here (PR 3):** `doctor` checks, `key list` spend, `key_id` in the `/v1/receipts`
+  projection, docs. Failed-lookup rate limiting is still not implemented (D8).
