@@ -457,6 +457,16 @@ fn rung_effort(model: &str) -> Option<Effort> {
     }
 }
 
+/// The wire body for a native Responses rung: the client's body with `model` swapped, and an
+/// `@effort` rung's reasoning pinned as on every other wire body (#283).
+fn native_responses_body(raw: &serde_json::Map<String, Value>, model: &str) -> Value {
+    let mut body = crate::responses::native_wire_body(raw, wire_model(model));
+    if let Some(effort) = rung_effort(model) {
+        crate::responses::pin_reasoning_effort(&mut body, effort.as_str());
+    }
+    body
+}
+
 /// Apply a rung's pinned effort to a wire body, replacing whatever reasoning the caller asked
 /// for and spelling it the way `wire` expects. No-op for a rung without an effort suffix.
 fn pin_effort(body: &mut serde_json::Map<String, Value>, model: &str, wire: Wire) {
@@ -1219,10 +1229,7 @@ impl Provider for OpenAiProvider {
             .as_object()
             .filter(|_| crate::responses::is_responses_body(&req.raw));
         let (body, path) = match responses_raw {
-            Some(raw) => (
-                crate::responses::native_wire_body(raw, wire_model(&req.model)),
-                "/v1/responses",
-            ),
+            Some(raw) => (native_responses_body(raw, &req.model), "/v1/responses"),
             None => (openai_wire_body(req), "/v1/chat/completions"),
         };
 
@@ -3477,6 +3484,24 @@ mod tests {
             Some("interleaved-thinking-2025-05-14"),
             "anthropic-beta must be forwarded verbatim"
         );
+    }
+
+    /// A native Responses rung with an effort suffix pins `reasoning.effort` over the caller's own,
+    /// keeps the rest of `reasoning`, and never sends the suffix (#283); no suffix = untouched.
+    #[test]
+    fn native_responses_rung_pins_effort_and_strips_suffix() {
+        let raw = serde_json::json!({"model": "gpt-5-codex", "input": "hi", "store": false,
+            "reasoning": {"effort": "high", "summary": "auto"}});
+        let m = raw.as_object().unwrap();
+        let b = native_responses_body(m, "openai/gpt-5-mini@low");
+        assert_eq!(b["model"], "gpt-5-mini");
+        assert_eq!(b["reasoning"]["effort"], "low");
+        assert_eq!(b["reasoning"]["summary"], "auto");
+        let plain = native_responses_body(m, "openai/gpt-5-mini");
+        assert_eq!(plain["reasoning"]["effort"], "high");
+        let bare = serde_json::json!({"input": "hi"});
+        let b = native_responses_body(bare.as_object().unwrap(), "openai/gpt-5-mini@medium");
+        assert_eq!(b["reasoning"]["effort"], "medium");
     }
 
     /// An `@effort` rung strips its suffix from the wire model and overrides the caller's own

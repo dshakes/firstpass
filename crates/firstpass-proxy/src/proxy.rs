@@ -5923,6 +5923,15 @@ async fn responses(
                 // translation (or passthrough, for content it cannot translate).
                 if native_request && route_serves_responses(&route, &state.providers) {
                     let stream = is_stream_request(&body);
+                    // Kept for the fallback: a ladder that cannot serve this request's shape
+                    // must not turn it into an error passthrough would not have returned.
+                    let fb = (
+                        state.clone(),
+                        headers.clone(),
+                        body.clone(),
+                        session_header.clone(),
+                        tenant.clone(),
+                    );
                     let run = async move {
                         enforce_pipeline_responses_native(
                             &state,
@@ -5943,7 +5952,13 @@ async fn responses(
                     if stream {
                         let (tx, rx) = tokio::sync::oneshot::channel::<Result<Value, ProxyError>>();
                         tokio::spawn(async move {
-                            let _ = tx.send(run.await);
+                            let out = match run.await {
+                                Err(e) if is_native_shape_failure(&e) => {
+                                    native_fallback_value(fb).await
+                                }
+                                r => r,
+                            };
+                            let _ = tx.send(out);
                         });
                         return sse_keepalive_response(
                             rx,
@@ -5953,6 +5968,18 @@ async fn responses(
                     }
                     return match run.await {
                         Ok(resp) => Json(resp).into_response(),
+                        Err(e) if is_native_shape_failure(&e) => {
+                            let (state, headers, body, session, tenant) = fb;
+                            observe_passthrough_openai_path(
+                                state,
+                                headers,
+                                body,
+                                session,
+                                tenant,
+                                crate::upstream::OPENAI_RESPONSES_PATH,
+                            )
+                            .await
+                        }
                         Err(e) => e.into_response(),
                     };
                 }
@@ -6030,6 +6057,47 @@ async fn responses(
         crate::upstream::OPENAI_RESPONSES_PATH,
     )
     .await
+}
+
+/// Every rung rejected the native Responses request's shape ([`crate::router::RESPONSES_SHAPE_UNSUPPORTED`]).
+fn is_native_shape_failure(e: &ProxyError) -> bool {
+    matches!(e, ProxyError::Engine(m) if m == crate::router::RESPONSES_SHAPE_UNSUPPORTED)
+}
+
+/// Streaming fallback: the SSE response is already committed behind keepalives, so relay the
+/// request through the observe passthrough (budget gate, metering and trace included) buffered,
+/// and hand the upstream's Responses object back to be re-emitted as events. An upstream error
+/// is what passthrough would have returned anyway.
+async fn native_fallback_value(
+    (state, headers, body, session, tenant): (AppState, HeaderMap, Bytes, Option<String>, String),
+) -> Result<Value, ProxyError> {
+    let mut v: Value = serde_json::from_slice(&body)
+        .map_err(|_| ProxyError::Engine("upstream http 400".to_owned()))?;
+    if let Some(m) = v.as_object_mut() {
+        m.remove("stream");
+        m.remove("stream_options");
+    }
+    let resp = observe_passthrough_openai_path(
+        state,
+        headers,
+        Bytes::from(v.to_string()),
+        session,
+        tenant,
+        crate::upstream::OPENAI_RESPONSES_PATH,
+    )
+    .await;
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 64 << 20)
+        .await
+        .map_err(|_| ProxyError::Engine("upstream read error".to_owned()))?;
+    if !status.is_success() {
+        return Err(ProxyError::Engine(format!(
+            "upstream http {}",
+            status.as_u16()
+        )));
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|_| ProxyError::Engine("upstream decode error".to_owned()))
 }
 
 /// Whether every rung of the route — and of its challenger, so the choice is arm-independent —
@@ -14158,6 +14226,66 @@ mod tests {
             let verdicts: Vec<Verdict> = trace.attempts.iter().map(|a| a.verdict).collect();
             assert_eq!(verdicts, [Verdict::Fail, Verdict::Pass]);
             assert_eq!(trace.final_.served_rung, Some(1));
+        }
+    }
+
+    /// The invariant: enabling the native path never turns a request passthrough would serve into
+    /// a client error. An upstream that 400s every ladder rung (unsupported parameter) but serves
+    /// the client's own model must still answer 200 via the passthrough fallback, buffered and
+    /// streaming alike.
+    #[tokio::test]
+    async fn responses_native_shape_rejection_falls_back_to_passthrough() {
+        for stream in [false, true] {
+            let log: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+            let log_c = Arc::clone(&log);
+            let app = axum::Router::new().route(
+                "/v1/responses",
+                axum::routing::post(move |body: Bytes| {
+                    let log = Arc::clone(&log_c);
+                    async move {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        let model = v["model"].as_str().unwrap_or_default().to_owned();
+                        log.lock().unwrap().push(v);
+                        if model == "cheap" || model == "strong" {
+                            return (
+                                axum::http::StatusCode::BAD_REQUEST,
+                                "Unsupported parameter: 'reasoning'".to_owned(),
+                            );
+                        }
+                        (
+                            axum::http::StatusCode::OK,
+                            native_upstream_reply(&model).to_string(),
+                        )
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            let (state, _traces) = native_state(r#"["openai/cheap", "openai/strong"]"#, &upstream);
+            let resp = responses(
+                State(state),
+                Extension(TenantId("default".to_owned())),
+                HeaderMap::new(),
+                Bytes::from(codex_turn(stream).to_string()),
+            )
+            .await;
+            assert_eq!(resp.status(), axum::http::StatusCode::OK, "stream={stream}");
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            assert!(text.contains("relayed"), "stream={stream}: {text}");
+            assert!(!text.contains("response.failed"), "stream={stream}: {text}");
+            let sent = log.lock().unwrap().clone();
+            let models: Vec<&str> = sent.iter().filter_map(|b| b["model"].as_str()).collect();
+            assert_eq!(
+                models,
+                ["cheap", "strong", "gpt-5-codex"],
+                "stream={stream}"
+            );
         }
     }
 

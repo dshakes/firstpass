@@ -587,6 +587,8 @@ pub fn has_untranslatable_content(body: &Value) -> bool {
     if body.get("previous_response_id").is_some()
         || body.get("conversation").is_some()
         || body.get("store").and_then(Value::as_bool) == Some(true)
+        // A queued shell, not an answer; Chat has no `background` and would reject it.
+        || body.get("background").and_then(Value::as_bool) == Some(true)
     {
         return true;
     }
@@ -669,6 +671,10 @@ pub fn native_eligible(body: &Value) -> bool {
     let Some(obj) = body.as_object() else {
         return false;
     };
+    // The provider keys the wire path on this; without it a rung would get Chat.
+    if !is_responses_body(body) {
+        return false;
+    }
     if obj.get("store").and_then(Value::as_bool) != Some(false) {
         return false;
     }
@@ -722,6 +728,20 @@ pub fn native_wire_body(raw: &Map<String, Value>, wire_model: &str) -> Value {
     body.remove("stream");
     body.remove("stream_options");
     Value::Object(body)
+}
+
+/// Pin `reasoning.effort` on a native wire body (an `@low|@medium|@high` rung), overriding the
+/// caller's own and keeping the rest of `reasoning` (`summary`).
+pub fn pin_reasoning_effort(body: &mut Value, effort: &str) {
+    if let Some(m) = body.as_object_mut() {
+        let r = m
+            .entry("reasoning")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !r.is_object() {
+            *r = Value::Object(Map::new());
+        }
+        r["effort"] = Value::String(effort.to_owned());
+    }
 }
 
 /// The text a Responses object answered with: every `output_text` part of every `message` item,
@@ -2291,6 +2311,35 @@ end_patch: "*** End Patch" LF?"#;
         let mut b = base.clone();
         b.as_object_mut().unwrap().remove("store");
         assert!(!native_eligible(&b), "omitted store must not be native");
+    }
+
+    /// `background: true` must not reach the Chat translation (Chat rejects the field), and a body
+    /// without `input` is not a Responses body at all, so it is never native.
+    #[test]
+    fn background_is_untranslatable_and_native_needs_a_responses_body() {
+        let plain = serde_json::json!({"model": "gpt-5", "input": "hi", "store": false});
+        assert!(!has_untranslatable_content(&plain));
+        let mut bg = plain.clone();
+        bg["background"] = true.into();
+        assert!(has_untranslatable_content(&bg), "background -> passthrough");
+        let no_input = serde_json::json!({"model": "gpt-5", "store": false});
+        assert!(
+            !native_eligible(&no_input),
+            "no `input`: not a Responses body"
+        );
+    }
+
+    #[test]
+    fn pin_reasoning_effort_overrides_and_keeps_summary() {
+        let mut b = serde_json::json!({"reasoning": {"effort": "high", "summary": "auto"}});
+        pin_reasoning_effort(&mut b, "low");
+        assert_eq!(
+            b,
+            serde_json::json!({"reasoning": {"effort": "low", "summary": "auto"}})
+        );
+        let mut b = serde_json::json!({"reasoning": null});
+        pin_reasoning_effort(&mut b, "medium");
+        assert_eq!(b["reasoning"]["effort"], "medium");
     }
 
     /// The native wire body is the client's body with only `model` and the stream controls changed.
