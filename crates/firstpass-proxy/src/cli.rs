@@ -182,7 +182,7 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
             "mcp-gateway",
             CheckStatus::Fail,
             format!(
-                "gateway on, FIRSTPASS_REQUIRE_AUTH off and bind {} is not loopback — it would be an open relay for your MCP tokens; startup refuses this",
+                "gateway on, FIRSTPASS_REQUIRE_AUTH off and bind {} is not loopback — it would be an open relay for your MCP tokens; turn auth on or bind to loopback",
                 config.bind
             ),
         ));

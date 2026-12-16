@@ -592,6 +592,8 @@ fn cmd_export(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+// ponytail: `--file` verifies a trace export only; MCP tool receipts are verified from the DB.
+// Add a tool-receipt export + `--file` support when the gateway serves traffic.
 /// `firstpass verify [--file FILE] [--json]` — independently re-derive the receipt hash chain
 /// from genesis and report whether it is intact. With `--file` it verifies an exported JSONL
 /// log (the auditor's path: no proxy, no database, no trust); without it, the local store.

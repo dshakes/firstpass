@@ -478,6 +478,10 @@ impl McpServerDef {
 /// public name and then resolve elsewhere: userinfo, `%`-escapes, backslashes, whitespace and
 /// non-ASCII are rejected, and a host whose last label is numeric is rejected unless it is a plain
 /// dotted-quad (a URL parser would normalise `2852039166` or `0xa9fea9fe` to 169.254.169.254).
+///
+/// **Not the SSRF boundary by itself.** This checks the configured text only: a DNS name that
+/// resolves (or is later re-bound) to a loopback, private or link-local address passes here. The
+/// gateway must apply the same address policy to the resolved peer at connect time (ADR 0018 D5).
 fn validate_mcp_url(url: &str, allow_private: bool) -> std::result::Result<(), String> {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
