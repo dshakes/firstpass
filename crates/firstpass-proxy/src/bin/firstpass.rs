@@ -61,6 +61,8 @@ USAGE:
                                    the live non-inferiority test (certified / halted / undecided),
                                    each arm's success rate and $/request, and what to do next
     firstpass modes               list routing-mode profiles, what each sets, and honest tradeoffs
+    firstpass key <subcommand>    virtual keys (operator-only; not yet served): team-budget,
+                                  create, revoke, list -- run `firstpass key` for usage
     firstpass mcp                 serve MCP over stdio (agent reads traces + submits feedback)
     firstpass --help | --version
 
@@ -106,6 +108,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "ope" => cmd_ope(&args),
         "experiment" => cmd_experiment(&args),
         "modes" => cmd_modes(),
+        "key" => cmd_key(&args[2..]),
         "mcp" => {
             // Synchronous stdio server; run it off the async runtime so nothing else contends.
             // Scoped to a single tenant (ADR 0004 §D3): `--tenant <id>` or the configured default.
@@ -127,6 +130,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         other => {
             eprintln!("firstpass: unknown command `{other}`\n\n{HELP}");
             std::process::exit(2);
+        }
+    }
+}
+
+/// `firstpass key …` (ADR 0017 D6). Prints the plaintext key once on stdout; usage errors exit 2,
+/// store errors exit 1.
+fn cmd_key(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let config = ProxyConfig::from_env()?;
+    // Whole seconds: timestamps in the store and in `key list` stay readable.
+    let now = jiff::Timestamp::from_second(jiff::Timestamp::now().as_second())?;
+    match cli::key_run(args, &config.db_path, now) {
+        Ok(out) => {
+            print!("{}", out.stdout);
+            eprint!("{}", out.stderr);
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("firstpass key: {e}");
+            std::process::exit(if matches!(e, cli::KeyCliError::Usage(_)) {
+                2
+            } else {
+                1
+            });
         }
     }
 }
