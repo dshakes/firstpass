@@ -204,7 +204,7 @@ session_promotion = { after_failures = 2, window = "30m" }
 
 Firstpass is a proxy in front of your provider calls. Your agent keeps its endpoint; the response is byte-identical to the served rung.
 
-<div align="center"><img src="assets/architecture.svg" alt="Architecture: your agent calls the proxy on POST /v1/messages (Anthropic dialect) or POST /v1/chat/completions (OpenAI dialect). Inside, the request flows Route, Gate, Escalate, Serve. Rungs call providers with your own keys, with failover on 5xx. Every decision writes a SHA-256 hash-chained receipt; deferred outcomes on /v1/feedback tune the serve threshold. Coding-agent tool-call turns are gated by non-empty, json-valid and tool-args-valid, and agent conversations are grouped into sessions without a header." width="900"></div>
+<div align="center"><img src="assets/architecture.svg" alt="Architecture: your agent calls the proxy on POST /v1/messages (Anthropic), POST /v1/chat/completions (OpenAI Chat), POST /v1/responses (OpenAI Responses) or POST /v1beta/models/{m}:generateContent (Gemini). Inside, the request flows Route, Gate, Escalate, Serve; a ladder rung can carry an effort level (model@low to model@high). Rungs call providers with your own keys, with failover on 5xx. Every decision writes a SHA-256 hash-chained receipt; deferred outcomes on /v1/feedback tune the serve threshold. Coding-agent tool-call turns are gated by non-empty, json-valid and tool-args-valid, and agent conversations are grouped into sessions without a header." width="900"></div>
 
 | Endpoint | For |
 | --- | --- |
@@ -214,7 +214,9 @@ Firstpass is a proxy in front of your provider calls. Your agent keeps its endpo
 | `POST /v1beta/models/{m}:generateContent` | Gemini CLI inbound (`GOOGLE_GEMINI_BASE_URL`) — observe and enforce |
 | `GET /v1/models` | Model discovery for agent CLIs |
 
-Vendors can be crossed mid-ladder: `reasoning_effort` is carried to Anthropic rungs as `thinking`, and tool calls survive the `/v1/responses` round trip.
+Vendors can be crossed mid-ladder: `reasoning_effort` is carried to Anthropic rungs as `thinking`, and tool calls survive the `/v1/responses` round trip. On the Gemini endpoint a lone positive integer `thinkingBudget` is carried as effort; any other `thinkingConfig` shape is relayed ungated.
+
+Brought-your-own keys are metered on observe passthrough: spend is tracked per caller key (a SHA-256, never the key), and `[budget] per_day_usd` caps each key per UTC day. A key over its cap gets HTTP 402 and increments `firstpass_byok_over_budget_total`. Counters are in memory and reset on restart.
 
 ### Gates
 
@@ -225,7 +227,7 @@ Vendors can be crossed mid-ladder: `reasoning_effort` is carried to Anthropic ru
 | **One config line** (consistency gate) | The model answers *k* times; agreement is the confidence (self-consistency, Wang et al. 2022). |
 | **Your existing tests** | The strongest gate: generated code ships only if your suite passes. |
 
-Built-in gates are `non-empty`, `json-valid` and `tool-args-valid` (agent tool calls); everything else is a `[[gate]]` block. Flaky gates auto-disable on an error budget. Your test runner becomes a gate via `scripts/gates/run-tests.py` ([Gates](https://dshakes.github.io/firstpass/guide/gates.html#wrapper)).
+Built-in gates are `non-empty`, `json-valid` and `tool-args-valid` (agent tool calls); everything else is a `[[gate]]` block. On Codex turns `tool-args-valid` also checks `apply_patch` against Codex's own patch grammar, including its lenient `<<EOF` heredoc form. Flaky gates auto-disable on an error budget. Your test runner becomes a gate via `scripts/gates/run-tests.py` ([Gates](https://dshakes.github.io/firstpass/guide/gates.html#wrapper)).
 
 <div align="center"><img src="assets/gate-wrapper.svg" alt="How a test suite becomes a Firstpass gate. The model's reply arrives as JSON on stdin; run-tests.py extracts the code, writes it to a temp directory with your tests, and runs your real command. All tests pass: the gate returns pass and the answer is served. Some fail: it returns fail with the pass fraction as a graded score and the ladder escalates. Runner missing: it abstains rather than fabricating a verdict." width="900"></div>
 
@@ -244,6 +246,8 @@ model = "groq/llama-3.3-70b-versatile"
 input_per_mtok = 0.59
 output_per_mtok = 0.79
 ```
+
+A rung can also pin a reasoning effort and a service tier: `provider/model[@low|@medium|@high][@batch]`, for example `anthropic/claude-sonnet-5@low` then `anthropic/claude-sonnet-5@high`. It prices as the base model, with `@batch` at 0.5x. An `@batch` rung is skipped unless the request sends `x-firstpass-latency` (e.g. `24h`), and only the Anthropic provider has a batch path.
 
 Prices are deliberately not built in for these platforms: a stale price would write a wrong `cost_usd` into a tamper-evident receipt and mis-feed your `[budget]` caps, so the proxy refuses to start without a `[[price]]` for every rung. `firstpass doctor` fails loudly on a missing API key.
 

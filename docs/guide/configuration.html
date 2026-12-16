@@ -119,7 +119,7 @@ gates  = [&quot;non-empty&quot;]</code></pre></div>
   <tbody>
     <tr><td><code>match</code></td><td>table</td><td><code>{}</code> (matches all)</td><td><code>agent</code>, <code>subagent</code> (string or list), <code>task_kind</code>, <code>language</code> (string or list) — every present field is an AND-constraint.</td></tr>
     <tr><td><code>mode</code></td><td><code>"enforce"</code> | <code>"observe"</code></td><td>—, required</td><td>Gate before serving (enforce) or forward + record only (observe).</td></tr>
-    <tr><td><code>ladder</code></td><td>list of <code>provider/model</code></td><td><code>[]</code></td><td>Ordered cheapest→most capable. Firstpass always opens on entry 0.</td></tr>
+    <tr><td><code>ladder</code></td><td>list of <code>provider/model</code></td><td><code>[]</code></td><td>Ordered cheapest→most capable. Firstpass always opens on entry 0. A rung may carry an effort and tier suffix (<a href="#rungs">below</a>).</td></tr>
     <tr><td><code>gates</code></td><td>list of gate ids</td><td><code>[]</code></td><td>Inline gates run before serving (enforce mode).</td></tr>
     <tr><td><code>deferred_gates</code></td><td>list of gate ids</td><td><code>[]</code></td><td>Run asynchronously after serving; verdicts are a learning signal and never block the response.</td></tr>
     <tr><td><code>routing_mode</code></td><td>mode name</td><td><code>None</code></td><td>Per-route preset; see <a href="#modes">Routing modes</a>.</td></tr>
@@ -143,6 +143,17 @@ mode  = &quot;observe&quot;
 ladder = [&quot;anthropic/claude-opus-4-8&quot;]</code></pre></div>
 <div class="note warn"><span class="nt">Common mistake</span> Writing <code>match = "/v1/chat/completions"</code> to scope a route to one wire endpoint. <code>match</code> is a struct of request <b>features</b> — it has no concept of a URL path. Both inbound endpoints share the same route table and are distinguished only by which wire dialect the caller used to talk to Firstpass, translated transparently either way. Scope routes by <code>agent</code> / <code>subagent</code> / <code>task_kind</code> / <code>language</code> instead.</div>
 <div class="note info"><span class="nt">Under the hood</span> An unlisted inline gate id in <code>gates</code> (misspelled, or never defined by a <code>[[gate]]</code> block) is a parse error: the proxy refuses to start and names the id. It used to be skipped at request time with only a log line, which made a silently dropped gate look identical to a passing one.</div>
+<p class="subh" id="rungs">Effort and tier suffixes on a rung</p>
+<p>A ladder entry is <code>provider/model</code>, optionally followed by <code>@low</code>, <code>@medium</code> or <code>@high</code>, and then <code>@batch</code>: <code>provider/model[@low|@medium|@high][@batch]</code>. Only those exact suffixes are recognised, so a model id that itself contains <code>@</code> passes through as a plain model.</p>
+<ul>
+  <li><b>Effort.</b> The rung pins the reasoning effort for its call and replaces whatever reasoning the caller asked for. It is spelled for the rung's wire (<code>thinking</code> budget for Anthropic, <code>reasoning_effort</code> for OpenAI-style, <code>thinkingConfig</code> for Gemini).</li>
+  <li><b>Price.</b> A suffixed rung prices as its base model; effort bills through output tokens, not the rate. <code>@batch</code> bills at 0.5x on both input and output. A <code>[[price]]</code> block for the exact suffixed id, if you add one, wins.</li>
+  <li><b>Batch.</b> An <code>@batch</code> rung runs only when the request sends <code>x-firstpass-latency</code> (<a href="api.html#headers">header</a>); otherwise it is skipped with no attempt recorded and does not count against <code>max_rungs_per_request</code>. Only the Anthropic provider has a batch path; on any other provider the rung abstains with nothing billed. A batch that does not finish inside the declared window is cancelled and the next rung is tried.</li>
+</ul>
+<div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[[route]]
+mode   = &quot;enforce&quot;
+ladder = [&quot;anthropic/claude-sonnet-5@low&quot;, &quot;anthropic/claude-sonnet-5@high&quot;]
+gates  = [&quot;non-empty&quot;]</code></pre></div>
 <div class="recap">First matching route wins; <code>match</code> is feature-based, not path-based. Order specific routes before the catch-all.</div>
 
 <h2 id="gate">Gates<a class="anchor" href="#gate" aria-label="Link to this section">#</a></h2>
@@ -257,6 +268,15 @@ per_day_usd     = 250.00
 on_exhausted    = &quot;serve_best_attempt&quot;   # serve_best_attempt (default) | error</code></pre></div>
 <div class="note warn"><span class="nt">Common mistake</span> Speculation (<code>[escalation] speculation</code>) pre-pays for the next rung on every marginal call. If most calls in the <code>speculation_band</code> end up passing the cheap rung anyway, you are paying for two model calls on each one — the latency saving is real, but so is the token cost. Profile your gate's actual flip rate in the band before enabling.</div>
 <div class="note"><span class="nt">Key idea</span> Elastic verification (<code>escalation.elastic</code>) is a separate opt-in feature — config-gated and <b>off by default</b>. It adjusts verification intensity proportional to doubt on the serving path and requires a calibrated λ. Do not enable it without reading <a href="elastic-verification.html">Elastic verification</a> first.</div>
+<p class="subh" id="byok">Per-key budgets on observe passthrough</p>
+<p>On observe passthrough (<code>/v1/messages</code>, <code>/v1/chat/completions</code>, <code>/v1/responses</code>, the Gemini endpoint), spend is metered per caller key. The key is identified by a SHA-256 of the credential that path forwards upstream (<code>x-api-key</code> or <code>Authorization: Bearer</code> for Anthropic, <code>Authorization: Bearer</code> for OpenAI-compatible, <code>x-goog-api-key</code> for Gemini); the raw key is never stored or logged. A request with no credential is not metered.</p>
+<ul>
+  <li><b>Cap.</b> <code>per_day_usd</code>, when set, caps each key per UTC day. A key whose spend plus in-flight estimates reaches the cap gets <code>HTTP 402</code> with <code>{"error":{"type":"budget_exceeded","message":"..."}}</code> until 00:00 UTC. The estimate for an in-flight request is the key's last cost, so a burst of concurrent requests cannot all pass a check none has paid for yet.</li>
+  <li><b>Distinct-key limit.</b> At most 10,000 distinct keys are metered per UTC day. With a cap set, a new key beyond that is refused with the same 402 (fail closed: evicting a key would hand it a fresh budget). With no cap, it is left unmetered.</li>
+  <li><b>Receipts.</b> Each metered response emits a structured log event (<code>byok receipt</code>, target <code>firstpass::byok</code>) carrying the key hash, trace id, model, tokens, cost, the key's running spend and <code>prev_hash</code>. The chain is per key per UTC day and re-derives like the trace chain.</li>
+  <li><b>Metric.</b> Each refusal increments <code>firstpass_byok_over_budget_total</code>.</li>
+</ul>
+<div class="note warn"><span class="nt">Limits</span> The meter is in memory: a restart resets today's spend and restarts each key's receipt chain at genesis. It applies to observe passthrough only; it is not a per-key limit on enforce-mode routing.</div>
 <div class="recap">Every cap is <code>None</code> (uncapped) until you set it — the numbers above are an example, not the shipped default. A request that would exceed any set ceiling is rejected before the upstream call, not truncated after.</div>
 
 <h2 id="provider">[[provider]]<a class="anchor" href="#provider" aria-label="Link to this section">#</a></h2>
@@ -283,6 +303,7 @@ auth        = &quot;api_key&quot;            # api_key (default) | aws_sigv4 | g
 model           = &quot;myllm/local-7b&quot;
 input_per_mtok  = 0.0    # USD per 1M input tokens
 output_per_mtok = 0.0    # USD per 1M output tokens</code></pre></div>
+<p><code>cache_read_multiplier</code> is optional: the fraction of the input rate billed for prompt-cache reads. Omit it to keep the model's built-in value, which is <code>0.1</code> except for the built-in <code>google/gemini-2.5-pro</code> at <code>0.25</code> (that figure is not checked against Google's live pricing page; pin your own if it matters). Values must be finite and non-negative.</p>
 <div class="recap">One block per custom provider; reference it in a route's ladder as <code>id/model-id</code>. Every rung needs a price — built in or declared, even <code>0.0</code>. See <a href="providers.html#custom">Providers</a> for API key wiring.</div>
 
 <h2 id="modes">Routing modes<a class="anchor" href="#modes" aria-label="Link to this section">#</a></h2>
