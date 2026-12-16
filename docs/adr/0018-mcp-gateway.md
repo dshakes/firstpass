@@ -558,3 +558,41 @@ Deviations from, and choices within, the decision above. Code: `crates/firstpass
 `app()` is `proxy.rs:695`, `SseTap` is `proxy.rs:4395`, `header_session` is `proxy.rs:2306` and the
 shared client is `run.rs:260`. The Context list of keywords `schema_violation` supports omits
 `pattern`.
+
+**Security review fixes (PR 2, second pass):**
+- **SSE parsing** follows the WHATWG event-stream rules that clients use. A line ends at `\r\n`,
+  `\n` or a bare `\r` (also across chunk boundaries), and one leading BOM is dropped. The tap
+  relays only events it **re-serializes** from parsed fields: `event`, `id`, and `data` rebuilt
+  from the parsed JSON. Upstream lines are never relayed raw. `retry`, unknown fields and comment
+  text are dropped; a comment is relayed as a bare `:`. This supersedes the earlier "bare-CR line
+  endings are not recognised" note.
+- **Receipt share per tenant.** One tenant may hold at most a quarter of the receipt channel in
+  reserved-but-unwritten slots. Past that it gets `429` `-32013` `reason: "receipt_share"`, so it
+  cannot push other tenants into `audit_backlog`.
+- **Legacy sessions** are capped at 1,000 per tenant, and eviction is oldest-first within the
+  requesting tenant only (O(1)).
+- **`list_changed`** seen on any tenant's stream drops that server's cached tools for every tenant.
+  Calls are then `unknown_tool` until the caller re-lists. Pins are kept. A known tool that is
+  re-listed with an inadmissible definition is removed from the cache, so it is never called under
+  a stale schema.
+- `input_required` without `inputRequests` is blocked.
+- **Forwarded body:** the gateway forwards the re-serialized validated JSON, not the raw bytes.
+  Duplicate keys resolve once, last-wins, and the args hash covers exactly what was forwarded.
+- **Address policy.** Never allowed: `0/8`, `192.0.0.0/24`, `168.63.129.16`, the documentation
+  ranges, and Teredo (its target is obfuscated). SIIT, IPv4-compatible and well-known NAT64
+  addresses are classified by their embedded IPv4 address; local-use NAT64 is never better than
+  Private. An `http` upstream accepts loopback peers only.
+- **Receipt append failure** is fail-closed on purpose: a gap in the chain cannot be repaired later.
+  Every later `tools/call` is `audit_backlog` until restart. It shows up as an error log,
+  `firstpass_mcp_receipt_append_failures_total`, and the `firstpass_mcp_receipts_healthy` gauge
+  dropping to 0.
+- **Timeouts.** A non-streaming JSON body must arrive in full within `response_timeout_secs` (a
+  total cap), on top of the idle gap. **Known limit:** SSE has only the idle timeout, because
+  `subscriptions/listen` is long-lived by design. A stream that keeps sending keep-alives holds
+  its slot for as long as it runs.
+- **Switch with no servers.** `FIRSTPASS_MCP_GATEWAY=1` still applies the open-relay refusal when
+  no `[[mcp_server]]` is configured. The switch states intent, and doctor reports the same failure.
+  With a safe bind and no servers, the gateway is not built and `/mcp/*` is `404`.
+- Still unhandled: a tool that drops out of later listings, with no `list_changed`, stays callable
+  under its last admitted definition. Listing pages are additive, so the gateway cannot tell an
+  absent tool from one on an unseen page.
