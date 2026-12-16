@@ -32,6 +32,17 @@ pub trait Gate: Send + Sync + std::fmt::Debug {
     fn abstain_fails_closed(&self) -> bool {
         false
     }
+    /// Whether this gate's verdict depends on the **text of the request**, not just the response.
+    ///
+    /// Default `false`. Only a gate that reads the prompt can say whether a cached answer fits a
+    /// *different* prompt, which is the one question a similarity cache hit raises; the verified
+    /// cache's similarity path therefore requires at least one such gate to pass on the re-gate.
+    /// `non-empty` / `json-valid` / `schema` read `req.tools` only to apply the tool-turn rule, and
+    /// the similarity frame pins the tools identical, so they are response-only here;
+    /// `tool-args-valid` likewise validates against those same pinned tools.
+    fn reads_request_text(&self) -> bool {
+        false
+    }
     /// Whether a **Fail** from this gate withholds the response (ADR 0015, `[guard]
     /// block_on_fail`): an attempt that fails it is never served, whatever the serve rule says.
     /// Default `false` = the gate only informs the serve decision. An Abstain is never a block
@@ -620,6 +631,12 @@ impl Gate for FailClosed {
     async fn evaluate(&self, req: &ModelRequest, resp: &ModelResponse) -> GateResult {
         self.0.evaluate(req, resp).await
     }
+    fn reads_request_text(&self) -> bool {
+        self.0.reads_request_text()
+    }
+    fn blocks_on_fail(&self) -> bool {
+        self.0.blocks_on_fail()
+    }
     fn abstain_fails_closed(&self) -> bool {
         true
     }
@@ -637,6 +654,9 @@ impl Gate for Blocking {
     }
     async fn evaluate(&self, req: &ModelRequest, resp: &ModelResponse) -> GateResult {
         self.0.evaluate(req, resp).await
+    }
+    fn reads_request_text(&self) -> bool {
+        self.0.reads_request_text()
     }
     fn abstain_fails_closed(&self) -> bool {
         self.0.abstain_fails_closed()
@@ -1994,5 +2014,31 @@ mod tests {
             Verdict::Fail,
             "Anthropic tool_use missing name must Fail, not Pass"
         );
+    }
+
+    /// A wrapper must not drop a property of the gate it wraps: each one changes serving.
+    #[test]
+    fn wrappers_forward_every_gate_property_in_either_order() {
+        #[derive(Debug)]
+        struct Reads;
+        #[async_trait]
+        impl Gate for Reads {
+            fn id(&self) -> &str {
+                "reads"
+            }
+            async fn evaluate(&self, _: &ModelRequest, _: &ModelResponse) -> GateResult {
+                GateResult::deterministic("reads", Verdict::Pass, 0)
+            }
+            fn reads_request_text(&self) -> bool {
+                true
+            }
+        }
+        let a: Box<dyn Gate> = Box::new(FailClosed(Box::new(Blocking(Box::new(Reads)))));
+        let b: Box<dyn Gate> = Box::new(Blocking(Box::new(FailClosed(Box::new(Reads)))));
+        for g in [a, b] {
+            assert!(g.reads_request_text());
+            assert!(g.blocks_on_fail());
+            assert!(g.abstain_fails_closed());
+        }
     }
 }

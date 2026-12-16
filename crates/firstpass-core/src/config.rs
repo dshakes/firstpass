@@ -385,6 +385,21 @@ pub struct GateDef {
     pub on_abstain: AbstainPolicy,
 }
 
+impl GateDef {
+    /// Whether this gate's verdict depends on the **text of the request** (not just the response).
+    ///
+    /// Used to decide where a similarity cache hit may be re-gated meaningfully: a gate that never
+    /// reads the prompt text returns the same verdict for the cached answer whatever the new prompt
+    /// says. `cmd` gates get the messages on stdin, `consistency` re-samples the new request, and
+    /// `decision` sends the query text to the decision model. `judge` grades the candidate against
+    /// a fixed rubric and never sees the request; `schema` only validates the response shape.
+    /// Kept in step with `Gate::reads_request_text` in the proxy (a test cross-checks them).
+    #[must_use]
+    pub fn reads_request_text(&self) -> bool {
+        !self.cmd.is_empty() || self.consistency.is_some() || self.decision.is_some()
+    }
+}
+
 /// Per-gate abstain policy (§7.2): what happens to serving when the gate can't produce a verdict.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1019,6 +1034,66 @@ pub struct VerifiedCacheConfig {
     /// identical to one that is working.
     #[serde(default)]
     pub redis_url: Option<String>,
+    /// What the cache key hashes. `"raw"` (default) = the raw request bytes, exactly as before.
+    /// `"canonical"` = the canonical JSON of the parsed body minus transport-only fields (see
+    /// `firstpass_proxy::verified_cache::TRANSPORT_ONLY_FIELDS`), so key order and `stream` do
+    /// not split otherwise identical requests. A body that is not JSON falls back to raw.
+    #[serde(default)]
+    pub key: CacheKeyMode,
+    /// Similarity lookup with re-gating (ADR 0016). Absent (default) = off. See
+    /// [`SimilarCacheConfig`].
+    #[serde(default)]
+    pub similar: Option<SimilarCacheConfig>,
+}
+
+/// `[escalation.verified_cache.similar]` — serve a cached answer for a *near-identical* prompt, but
+/// only after the route's gates are re-run against that answer for the new request.
+///
+/// Lexical, not semantic: Jaccard similarity over word 3-shingles of the final user message. Two
+/// requests are comparable only when everything except that message's text is identical.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SimilarCacheConfig {
+    /// Minimum Jaccard similarity, in `(0, 1]`. Required: there is no safe default for "how alike
+    /// is alike enough".
+    pub threshold: f64,
+    /// Cap on cached entries compared per lookup (most recent first). Bounds lookup cost.
+    #[serde(default = "default_similar_max_candidates")]
+    pub max_candidates: usize,
+}
+
+const fn default_similar_max_candidates() -> usize {
+    256
+}
+
+impl SimilarCacheConfig {
+    /// # Errors
+    /// A message naming the bad field when `threshold` is not in `(0, 1]` or `max_candidates` is 0.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if !(self.threshold > 0.0 && self.threshold <= 1.0) {
+            return Err(format!(
+                "[escalation.verified_cache.similar] threshold must be in (0, 1], got {}",
+                self.threshold
+            ));
+        }
+        if self.max_candidates == 0 {
+            return Err(
+                "[escalation.verified_cache.similar] max_candidates must be >= 1".to_owned(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// How [`VerifiedCacheConfig::key`] derives the cache key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheKeyMode {
+    /// Salted hash of the raw body bytes (the receipt's `prompt_hash`).
+    #[default]
+    Raw,
+    /// Salted hash of the canonical JSON of the body without transport-only fields.
+    Canonical,
 }
 
 const fn default_cache_ttl_secs() -> u64 {
@@ -1327,6 +1402,37 @@ impl Config {
             if p.max_sessions == 0 {
                 return Err(Error::InvalidConfig(
                     "[escalation.session_promotion] max_sessions must be >= 1".to_owned(),
+                ));
+            }
+        }
+        if let Some(sim) = config
+            .escalation
+            .verified_cache
+            .as_ref()
+            .and_then(|c| c.similar.as_ref())
+        {
+            sim.validate().map_err(Error::InvalidConfig)?;
+            // A similar hit is only as safe as the re-gate. Response-only gates (`non-empty`,
+            // `json-valid`, `schema`, `judge`, ...) cannot tell whether an answer fits a different
+            // prompt, so similarity on a route made only of them would serve unchecked answers.
+            let any = config.routes.iter().any(|r| {
+                r.mode == Mode::Enforce
+                    && r.gates.iter().any(|g| {
+                        config
+                            .gate_defs
+                            .iter()
+                            .any(|d| d.id == *g && d.reads_request_text())
+                    })
+            });
+            if !any {
+                return Err(Error::InvalidConfig(
+                    "[escalation.verified_cache.similar] requires at least one enforce route with \
+                     a gate that reads the request text (a `cmd`, `consistency`, or `decision` \
+                     [[gate]]). Response-only gates (non-empty, json-valid, tool-args-valid, \
+                     schema, judge) give the same verdict for a cached answer whatever the new \
+                     prompt says, so a similar hit would be served without a check that applies \
+                     to it."
+                        .to_owned(),
                 ));
             }
         }
@@ -2047,6 +2153,78 @@ project = "my-gcp-project"
         ] {
             assert!(Config::parse(&ok).is_ok(), "{ok}");
         }
+    }
+
+    #[test]
+    fn verified_cache_key_mode_parses_and_defaults_to_raw() {
+        let base = "[[route]]\nmatch = {}\nmode = \"enforce\"\nladder = [\"anthropic/claude-haiku-4-5\"]\ngates = [\"non-empty\"]\n";
+        let key = |extra: &str| {
+            Config::parse(&format!("{base}[escalation.verified_cache]\n{extra}"))
+                .map(|c| c.escalation.verified_cache.map(|v| v.key))
+        };
+        assert_eq!(key("").ok().flatten(), Some(CacheKeyMode::Raw));
+        assert_eq!(
+            key("key = \"canonical\"\n").ok().flatten(),
+            Some(CacheKeyMode::Canonical)
+        );
+        assert!(
+            key("key = \"fuzzy\"\n").is_err(),
+            "unknown mode must not parse"
+        );
+    }
+
+    #[test]
+    fn similar_cache_requires_a_request_reading_gate_and_a_sane_threshold() {
+        let route = |gates: &str| {
+            format!(
+                "[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"anthropic/claude-haiku-4-5\"]\ngates = [{gates}]\n"
+            )
+        };
+        let sim = |t: &str| format!("[escalation.verified_cache.similar]\nthreshold = {t}\n");
+        let cmd = "[[gate]]\nid = \"tests\"\ncmd = [\"true\"]\n";
+        let judge = "[[gate]]\nid = \"j\"\njudge = { model = \"openai/gpt-5-mini\" }\n";
+        let err = |s: String| {
+            Config::parse(&s)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
+        };
+
+        // Response-only routes (built-ins, a judge, a schema) are rejected, with the reason.
+        for gates in [
+            format!(
+                "{}{}",
+                route("\"non-empty\", \"json-valid\", \"tool-args-valid\""),
+                sim("0.9")
+            ),
+            format!("{}{judge}{}", route("\"non-empty\", \"j\""), sim("0.9")),
+        ] {
+            let e = err(gates);
+            assert!(e.contains("reads the request text"), "{e}");
+        }
+        // A subprocess gate reads the messages: accepted.
+        assert!(
+            Config::parse(&format!(
+                "{}{cmd}{}",
+                route("\"non-empty\", \"tests\""),
+                sim("0.9")
+            ))
+            .is_ok()
+        );
+        // Bounds: (0, 1].
+        for bad in ["0.0", "1.5", "-0.1"] {
+            let e = err(format!("{}{cmd}{}", route("\"tests\""), sim(bad)));
+            assert!(e.contains("threshold must be in (0, 1]"), "{bad}: {e}");
+        }
+        assert!(Config::parse(&format!("{}{cmd}{}", route("\"tests\""), sim("1.0"))).is_ok());
+        // `threshold` is required.
+        let e = err(format!(
+            "{}{cmd}[escalation.verified_cache.similar]\n",
+            route("\"tests\"")
+        ));
+        assert!(e.contains("threshold"), "{e}");
+        // Absent table = off, no constraint on gates.
+        assert!(Config::parse(&route("\"non-empty\"")).is_ok());
     }
 
     #[test]

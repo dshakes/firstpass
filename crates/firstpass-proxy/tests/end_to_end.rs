@@ -237,7 +237,8 @@ async fn spawn_proxy_with(
     .await
 }
 
-/// As [`spawn_proxy_with`], with an explicit route `gates = [...]` body.
+/// As [`spawn_proxy_with`], with the route's inline `gates = [..]` list given as TOML (e.g.
+/// `"\"non-empty\", \"req-gate\""`; define custom ones with `[[gate]]` in `extra_toml`).
 async fn spawn_proxy_gated(
     upstream: &str,
     ladder: &[&str],
@@ -2125,6 +2126,204 @@ async fn translated_inbound_effort_reaches_the_gemini_rung() {
         "{}",
         bodies[0]
     );
+}
+
+/// An Anthropic-only upstream that counts how many times a model was actually called, so a test
+/// can assert "the second request never reached the provider".
+async fn spawn_counting_upstream() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = calls.clone();
+    let router = Router::new().route(
+        "/v1/messages",
+        post(move |body: Bytes| {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anthropic_messages(body).await
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (format!("http://{addr}"), calls)
+}
+
+async fn post_raw(proxy: &str, body: &str) -> reqwest::Response {
+    reqwest::Client::new()
+        .post(format!("{proxy}/v1/messages"))
+        .header("x-api-key", "byok-test")
+        .header("content-type", "application/json")
+        .body(body.to_owned())
+        .send()
+        .await
+        .unwrap()
+}
+
+const CANON_A: &str = r#"{"model":"claude-sonnet-5","max_tokens":256,"messages":[{"role":"user","content":"write a hello world"}]}"#;
+// Same request: keys reordered, plus transport-only fields.
+const CANON_B: &str = r#"{"metadata":{"user_id":"u9"},"messages":[{"content":"write a hello world","role":"user"}],"max_tokens":256,"model":"claude-sonnet-5"}"#;
+// Same request again, now asking for a stream.
+const CANON_STREAM: &str = r#"{"stream":true,"messages":[{"role":"user","content":"write a hello world"}],"max_tokens":256,"model":"claude-sonnet-5"}"#;
+
+#[tokio::test]
+async fn canonical_key_serves_a_reordered_and_a_streaming_request_from_one_proof() {
+    let (upstream, calls) = spawn_counting_upstream().await;
+    let (proxy, db) = spawn_proxy_with(
+        &upstream,
+        &["anthropic/claude-sonnet-5"],
+        "",
+        "[escalation.verified_cache]\nkey = \"canonical\"\n",
+    )
+    .await;
+    let n = || calls.load(std::sync::atomic::Ordering::SeqCst);
+
+    assert_eq!(post_raw(&proxy, CANON_A).await.status(), 200);
+    assert_eq!(n(), 1);
+    let second = post_raw(&proxy, CANON_B).await;
+    assert_eq!(second.status(), 200);
+    let body: Value = second.json().await.unwrap();
+    assert_eq!(body["content"][0]["text"], "fn main() {} // compiles");
+    assert_eq!(n(), 1, "the reordered request must not reach the upstream");
+
+    // A streaming caller is served the cached answer as a proper SSE stream.
+    let third = post_raw(&proxy, CANON_STREAM).await;
+    assert_eq!(third.status(), 200);
+    let ct = third.headers()["content-type"].to_str().unwrap().to_owned();
+    assert!(ct.starts_with("text/event-stream"), "{ct}");
+    let sse = third.text().await.unwrap();
+    assert!(sse.contains("event: message_start"), "{sse}");
+    assert!(sse.contains("fn main() {} // compiles"), "{sse}");
+    assert!(sse.contains("event: message_stop"), "{sse}");
+    assert_eq!(n(), 1, "the streaming request must not reach the upstream");
+
+    let all = wait_for_traces(&db, 3).await;
+    let first = all
+        .iter()
+        .find(|t| t.final_.served_from == ServedFrom::Attempt)
+        .expect("filling decision");
+    let hits: Vec<_> = all
+        .iter()
+        .filter(|t| t.final_.served_from == ServedFrom::Cache)
+        .collect();
+    assert_eq!(hits.len(), 2);
+    let key = first.request.cache_key.clone().expect("filler records key");
+    for h in hits {
+        assert_eq!(h.final_.cache_source, Some(first.trace_id));
+        assert_eq!(h.request.cache_key.as_deref(), Some(key.as_str()));
+    }
+    assert!(verify_chain(&all, GENESIS_HASH).is_ok());
+}
+
+#[tokio::test]
+async fn raw_key_still_treats_a_reordered_request_as_new() {
+    let (upstream, calls) = spawn_counting_upstream().await;
+    let (proxy, db) = spawn_proxy_with(
+        &upstream,
+        &["anthropic/claude-sonnet-5"],
+        "",
+        "[escalation.verified_cache]\nttl_secs = 300\n",
+    )
+    .await;
+    assert_eq!(post_raw(&proxy, CANON_A).await.status(), 200);
+    assert_eq!(post_raw(&proxy, CANON_B).await.status(), 200);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let all = wait_for_traces(&db, 2).await;
+    assert!(all.iter().all(|t| t.request.cache_key.is_none()));
+    assert!(
+        all.iter()
+            .all(|t| t.final_.served_from == ServedFrom::Attempt)
+    );
+}
+
+/// Config for the similarity tests: a subprocess gate that FAILS when the request text contains
+/// "forbidden" (it receives the messages on stdin), so the re-gate verdict depends on the NEW
+/// request, not on the cached answer.
+const SIMILAR_TOML: &str = "[escalation.verified_cache]\n[escalation.verified_cache.similar]\nthreshold = 0.7\n\n[[gate]]\nid = \"reqgate\"\ncmd = [\"sh\", \"-c\", \"if grep -q forbidden; then echo {\\\\\\\"verdict\\\\\\\":\\\\\\\"fail\\\\\\\"}; else echo {\\\\\\\"verdict\\\\\\\":\\\\\\\"pass\\\\\\\"}; fi\"]\n";
+
+fn ask(text: &str) -> String {
+    json!({"model": "claude-sonnet-5", "max_tokens": 256,
+           "messages": [{"role": "user", "content": text}]})
+    .to_string()
+}
+
+const SIM_A: &str = "please write a hello world program in rust now";
+// 6 of 8 shingles shared with SIM_A: Jaccard 0.75.
+const SIM_NEAR: &str = "please write a hello world program in rust today";
+const SIM_BAD: &str = "please write a hello world program in rust forbidden";
+
+#[tokio::test]
+async fn a_similar_prompt_is_served_only_after_the_gates_re_run_and_pass() {
+    let (upstream, calls) = spawn_counting_upstream().await;
+    let (proxy, db) = spawn_proxy_gated(
+        &upstream,
+        &["anthropic/claude-sonnet-5"],
+        "",
+        SIMILAR_TOML,
+        "\"non-empty\", \"reqgate\"",
+    )
+    .await;
+    let n = || calls.load(std::sync::atomic::Ordering::SeqCst);
+
+    assert_eq!(post_raw(&proxy, &ask(SIM_A)).await.status(), 200);
+    assert_eq!(n(), 1);
+    let near = post_raw(&proxy, &ask(SIM_NEAR)).await;
+    assert_eq!(near.status(), 200);
+    let body: Value = near.json().await.unwrap();
+    assert_eq!(body["content"][0]["text"], "fn main() {} // compiles");
+    assert_eq!(n(), 1, "a re-gated similar hit must not call the model");
+
+    let all = wait_for_traces(&db, 2).await;
+    let first = all
+        .iter()
+        .find(|t| t.final_.served_from == ServedFrom::Attempt)
+        .expect("filler");
+    let hit = all
+        .iter()
+        .find(|t| t.final_.served_from == ServedFrom::Cache)
+        .expect("similar hit");
+    assert_eq!(hit.final_.cache_source, Some(first.trace_id));
+    let sim = hit.final_.cache_similarity.expect("similarity recorded");
+    assert!((sim - 0.75).abs() < 1e-9, "{sim}");
+    assert!(first.final_.cache_similarity.is_none());
+    // The receipt shows what was checked: one attempt, zero model cost, both gates really ran.
+    assert_eq!(hit.attempts.len(), 1);
+    let a = &hit.attempts[0];
+    assert_eq!((a.cost_usd, a.in_tokens, a.out_tokens), (0.0, 0, 0));
+    assert_eq!(a.verdict, Verdict::Pass);
+    let ids: Vec<_> = a.gates.iter().map(|g| g.gate_id.as_str()).collect();
+    assert_eq!(ids, ["non-empty", "reqgate"]);
+    assert!(verify_chain(&all, GENESIS_HASH).is_ok());
+}
+
+#[tokio::test]
+async fn a_similar_prompt_whose_re_gate_fails_is_not_served_and_the_ladder_runs() {
+    let (upstream, calls) = spawn_counting_upstream().await;
+    let (proxy, db) = spawn_proxy_gated(
+        &upstream,
+        &["anthropic/claude-sonnet-5"],
+        "",
+        SIMILAR_TOML,
+        "\"non-empty\", \"reqgate\"",
+    )
+    .await;
+    assert_eq!(post_raw(&proxy, &ask(SIM_A)).await.status(), 200);
+    // Candidate is at threshold (0.75 >= 0.7) but the gate rejects it for the new request.
+    assert_eq!(post_raw(&proxy, &ask(SIM_BAD)).await.status(), 200);
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "a failed re-gate is a miss: the ladder must run"
+    );
+    let all = wait_for_traces(&db, 2).await;
+    assert!(
+        all.iter()
+            .all(|t| t.final_.served_from != ServedFrom::Cache),
+        "nothing may be served from cache"
+    );
+    assert!(all.iter().all(|t| t.final_.cache_similarity.is_none()));
 }
 
 /// ADR 0015 over real HTTP: a leaking ladder with `[guard] block_on_fail` is withheld (502, no

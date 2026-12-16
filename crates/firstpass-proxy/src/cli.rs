@@ -1132,6 +1132,7 @@ mod tests {
                 api: "anthropic.messages".to_owned(),
                 prompt_hash: "deadbeef".to_owned(),
                 features: Features::new(TaskKind::Other),
+                cache_key: None,
             },
             attempts: vec![Attempt {
                 reported_model: None,
@@ -1159,6 +1160,7 @@ mod tests {
                 counterfactual_baseline_usd: 0.001,
                 savings_usd: 0.0,
                 cache_source: None,
+                cache_similarity: None,
             },
             probe: None,
             rollout: None,
@@ -1242,6 +1244,7 @@ mod tests {
                 api: "anthropic.messages".to_owned(),
                 prompt_hash: "x".to_owned(),
                 features: Features::new(TaskKind::CodeEdit),
+                cache_key: None,
             },
             attempts: attempts
                 .iter()
@@ -1276,6 +1279,7 @@ mod tests {
                 counterfactual_baseline_usd: 0.0,
                 savings_usd: 0.0,
                 cache_source: None,
+                cache_similarity: None,
             },
             deferred: vec![],
             predicted_pass: None,
@@ -1374,6 +1378,7 @@ mod tests {
                 api: "anthropic.messages".to_owned(),
                 prompt_hash: "x".to_owned(),
                 features: Features::new(TaskKind::CodeEdit),
+                cache_key: None,
             },
             attempts: vec![Attempt {
                 reported_model: None,
@@ -1400,6 +1405,7 @@ mod tests {
                 counterfactual_baseline_usd: 0.02,
                 savings_usd: 0.016,
                 cache_source: None,
+                cache_similarity: None,
             },
             deferred: vec![],
             predicted_pass: None,
@@ -1457,6 +1463,7 @@ mod tests {
                 api: "anthropic.messages".to_owned(),
                 prompt_hash: "x".to_owned(),
                 features: Features::new(TaskKind::Other),
+                cache_key: None,
             },
             attempts: vec![
                 Attempt {
@@ -1501,6 +1508,7 @@ mod tests {
                 counterfactual_baseline_usd: 0.02,
                 savings_usd: 0.009,
                 cache_source: None,
+                cache_similarity: None,
             },
             probe: None,
             rollout: None,
