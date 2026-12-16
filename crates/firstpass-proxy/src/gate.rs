@@ -634,6 +634,9 @@ impl Gate for FailClosed {
     fn reads_request_text(&self) -> bool {
         self.0.reads_request_text()
     }
+    fn blocks_on_fail(&self) -> bool {
+        self.0.blocks_on_fail()
+    }
     fn abstain_fails_closed(&self) -> bool {
         true
     }
@@ -651,6 +654,9 @@ impl Gate for Blocking {
     }
     async fn evaluate(&self, req: &ModelRequest, resp: &ModelResponse) -> GateResult {
         self.0.evaluate(req, resp).await
+    }
+    fn reads_request_text(&self) -> bool {
+        self.0.reads_request_text()
     }
     fn abstain_fails_closed(&self) -> bool {
         self.0.abstain_fails_closed()
@@ -2008,5 +2014,31 @@ mod tests {
             Verdict::Fail,
             "Anthropic tool_use missing name must Fail, not Pass"
         );
+    }
+
+    /// A wrapper must not drop a property of the gate it wraps: each one changes serving.
+    #[test]
+    fn wrappers_forward_every_gate_property_in_either_order() {
+        #[derive(Debug)]
+        struct Reads;
+        #[async_trait]
+        impl Gate for Reads {
+            fn id(&self) -> &str {
+                "reads"
+            }
+            async fn evaluate(&self, _: &ModelRequest, _: &ModelResponse) -> GateResult {
+                GateResult::deterministic("reads", Verdict::Pass, 0)
+            }
+            fn reads_request_text(&self) -> bool {
+                true
+            }
+        }
+        let a: Box<dyn Gate> = Box::new(FailClosed(Box::new(Blocking(Box::new(Reads)))));
+        let b: Box<dyn Gate> = Box::new(Blocking(Box::new(FailClosed(Box::new(Reads)))));
+        for g in [a, b] {
+            assert!(g.reads_request_text());
+            assert!(g.blocks_on_fail());
+            assert!(g.abstain_fails_closed());
+        }
     }
 }

@@ -389,7 +389,11 @@ pub async fn regate_cached(ctx: &EnforceCtx<'_>, resp: &ModelResponse) -> Regate
                 .iter()
                 .any(|r| r.gate_id == g.id() && r.verdict == Verdict::Pass)
     });
-    let serve = request_checked && should_serve(ctx.serve_threshold, &gate_results, verdict);
+    // A blocking gate's Fail withholds a cached answer exactly as it withholds a fresh one
+    // (ADR 0015), which matters under `serve_threshold`, where a Fail verdict can still serve.
+    let serve = request_checked
+        && !is_blocked(ctx, &gate_results)
+        && should_serve(ctx.serve_threshold, &gate_results, verdict);
     let gate_cost_usd: f64 = gate_results.iter().map(|g| g.cost_usd).sum();
     let rung = ctx
         .ladder
@@ -2671,6 +2675,23 @@ mod tests {
         }
     }
 
+    /// Reads the request and always passes.
+    #[derive(Debug)]
+    struct PassReqGate;
+
+    #[async_trait::async_trait]
+    impl Gate for PassReqGate {
+        fn id(&self) -> &str {
+            "pass-req"
+        }
+        fn reads_request_text(&self) -> bool {
+            true
+        }
+        async fn evaluate(&self, _req: &ModelRequest, _resp: &ModelResponse) -> GateResult {
+            GateResult::deterministic(self.id(), Verdict::Pass, 0)
+        }
+    }
+
     /// ADR 0016: a similar hit is served only when a request-reading gate ran and passed. A
     /// skipped (auto-disabled) or abstaining one leaves only response-only gates, which is not a
     /// check of the new request.
@@ -2701,6 +2722,27 @@ mod tests {
         let rg = regate_cached(&c, &resp(HAIKU, "pass")).await;
         assert_eq!(rg.attempt.verdict, Verdict::Pass, "non-empty alone passes");
         assert!(!rg.serve, "served with the request-reading gate skipped");
+
+        // A blocking gate's Fail withholds the cached answer even when the score rule would serve.
+        let leak = format!("pass {}{}", "AKIA", "IOSFODNN7EXAMPLE");
+        let health = GateHealthRegistry::new();
+        for (block, served) in [(false, true), (true, false)] {
+            let gates: Vec<Box<dyn Gate>> = vec![
+                Box::new(crate::output_guard::NoSecretsGate),
+                Box::new(PassReqGate),
+            ];
+            let ids = if block {
+                vec!["no-secrets".to_owned()]
+            } else {
+                vec![]
+            };
+            let gates = crate::gate::mark_blocking(gates, &ids);
+            let mut c = ctx(
+                &ladder, &gates, &req, &providers, &auth, &prices, None, &health,
+            );
+            c.serve_threshold = Some(0.0);
+            assert_eq!(regate_cached(&c, &resp(HAIKU, &leak)).await.serve, served);
+        }
     }
 
     // ── ADR 0015: blocking guard gates ───────────────────────────────────────────────────────
