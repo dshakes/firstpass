@@ -152,6 +152,10 @@ fn boundaries<'a>(lines: &'a [&'a str]) -> Result<&'a [&'a str], String> {
     strict(lines).or_else(|e| match lines {
         [first, .., last]
             if matches!(*first, "<<EOF" | "<<'EOF'" | "<<\"EOF\"")
+                // `ends_with`, not `==`, on purpose: this is Codex's own rule
+                // (codex-rs/apply-patch/src/parser.rs `check_patch_boundaries_lenient`:
+                // `last.ends_with("EOF")`). Codex accepts a `junk EOF` closer, so rejecting
+                // it here would fail patches Codex applies.
                 && last.ends_with("EOF")
                 && lines.len() >= 4 =>
         {
@@ -251,6 +255,8 @@ mod tests {
         ok(&format!("<<'EOF'\n{body}\nEOF\n"));
         ok(&format!("<<EOF\n{body}\nEOF"));
         ok(&format!("<<\"EOF\"\n{body}\nEOF"));
+        // Codex parity: its lenient check is `last.ends_with("EOF")`, so this is accepted.
+        ok(&format!("<<EOF\n{body}\nNOT_EOF"));
         bad(&format!("<<'EOT'\n{body}\nEOT"));
     }
 
