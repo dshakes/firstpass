@@ -597,6 +597,7 @@ fn cmd_export(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 /// log (the auditor's path: no proxy, no database, no trust); without it, the local store.
 /// **Exits 1 if the chain is broken** so it drops straight into CI / compliance gates.
 fn cmd_verify(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut tool_rows = Vec::new();
     let traces = match args
         .iter()
         .position(|a| a == "--file")
@@ -608,25 +609,51 @@ fn cmd_verify(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         None => {
             let config = ProxyConfig::from_env()?;
-            store::load_all_traces(std::path::Path::new(&config.db_path)).unwrap_or_default()
+            let db = std::path::Path::new(&config.db_path);
+            // MCP tool receipts (ADR 0018 D6) are their own chain; an absent table is just empty.
+            tool_rows = store::load_all_tool_receipts(db)
+                .map_err(|e| format!("tool receipts unreadable: {e}"))?;
+            store::load_all_traces(db).unwrap_or_default()
         }
     };
     let report = cli::verify_receipts(&traces);
+    // Reported only when tool receipts exist, so output is unchanged for anyone not using the gateway.
+    let tool_report = (!tool_rows.is_empty()).then(|| cli::verify_tool_receipts(&tool_rows));
     if args.iter().any(|a| a == "--json") {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else if report.valid {
-        println!(
-            "OK: {} receipts, hash chain intact from genesis",
-            report.receipts
-        );
+        let mut v = serde_json::to_value(&report)?;
+        if let (Some(t), Some(obj)) = (&tool_report, v.as_object_mut()) {
+            obj.insert("tool_receipts".to_owned(), serde_json::to_value(t)?);
+        }
+        println!("{}", serde_json::to_string_pretty(&v)?);
     } else {
-        println!(
-            "TAMPERED: chain broke at receipt {} — {}",
-            report.broken_at.map_or("?".to_owned(), |i| i.to_string()),
-            report.detail.as_deref().unwrap_or("unknown")
-        );
+        if report.valid {
+            println!(
+                "OK: {} receipts, hash chain intact from genesis",
+                report.receipts
+            );
+        } else {
+            println!(
+                "TAMPERED: chain broke at receipt {} — {}",
+                report.broken_at.map_or("?".to_owned(), |i| i.to_string()),
+                report.detail.as_deref().unwrap_or("unknown")
+            );
+        }
+        if let Some(t) = &tool_report {
+            if t.valid {
+                println!(
+                    "OK: {} tool receipts, hash chain intact from genesis",
+                    t.count
+                );
+            } else {
+                println!(
+                    "TAMPERED: tool-receipt chain broke at receipt {} — {}",
+                    t.broken_at.map_or("?".to_owned(), |i| i.to_string()),
+                    t.detail.as_deref().unwrap_or("unknown")
+                );
+            }
+        }
     }
-    if !report.valid {
+    if !report.valid || tool_report.as_ref().is_some_and(|t| !t.valid) {
         std::process::exit(1);
     }
     Ok(())
