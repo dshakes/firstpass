@@ -207,7 +207,9 @@ fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         s.to_owned()
     } else {
-        format!("{}…", &s[..max])
+        // Snap to a char boundary: gate stderr is arbitrary UTF-8, and a byte slice
+        // through a multibyte char would panic the gate.
+        format!("{}…", &s[..s.floor_char_boundary(max)])
     }
 }
 
@@ -215,6 +217,13 @@ fn truncate(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    #[test]
+    fn truncate_never_splits_a_multibyte_char() {
+        // 'é' is bytes 1..3, so byte 2 lands in the middle of it.
+        assert_eq!(truncate("aéé", 2), "a…");
+        assert_eq!(truncate("abc", 3), "abc");
+    }
 
     fn req() -> ModelRequest {
         ModelRequest {
