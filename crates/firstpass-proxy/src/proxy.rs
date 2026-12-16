@@ -8985,6 +8985,60 @@ mod tests {
         );
     }
 
+    /// ADR 0015: a withheld response is counted per blocking gate, and the HTTP status is the
+    /// existing engine-failure one.
+    #[tokio::test]
+    async fn blocked_response_increments_the_guard_counter() {
+        use tower::ServiceExt;
+
+        let leak = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+        let (mut state, mut rx) = enforce_state(
+            &["anthropic/claude-haiku-4-5"],
+            &["non-empty", "no-secrets"],
+            vec![(
+                "anthropic/claude-haiku-4-5",
+                Ok(model_resp("anthropic/claude-haiku-4-5", &leak)),
+            )],
+        );
+        Arc::get_mut(&mut state.config)
+            .and_then(|c| c.routing.as_mut())
+            .expect("sole owner of a routed config")
+            .guard
+            .block_on_fail = vec!["no-secrets".to_owned()];
+        let router = app(state).expect("prometheus recorder installs");
+
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header("content-type", "application/json")
+            .body(Body::from(user_body()))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_GATEWAY);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains("IOSFODNN7"));
+        rx.try_recv().expect("a trace was enqueued");
+
+        let metrics_req = axum::http::Request::builder()
+            .method("GET")
+            .uri("/metrics")
+            .body(Body::empty())
+            .unwrap();
+        let bytes = axum::body::to_bytes(
+            router.oneshot(metrics_req).await.unwrap().into_body(),
+            1 << 20,
+        )
+        .await
+        .unwrap();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(
+            body.contains(r#"firstpass_guard_blocked_total{gate="no-secrets"} 1"#),
+            "guard counter missing: {body}"
+        );
+    }
+
     /// The observability GA item is about *dimensioning*, not about having series: an
     /// undimensioned latency histogram cannot answer "which provider is slow" and an
     /// undimensioned failure count cannot answer "which upstream is down", which are the first
