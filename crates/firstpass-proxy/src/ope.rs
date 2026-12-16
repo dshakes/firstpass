@@ -816,6 +816,7 @@ mod tests {
             risk: None,
             experiment: None,
             upstream_provider: String::new(),
+            key_id: None,
         };
         trace.recompute_savings();
         trace
@@ -913,6 +914,7 @@ mod tests {
             risk: None,
             experiment: None,
             upstream_provider: String::new(),
+            key_id: None,
         };
         trace.recompute_savings();
         trace
@@ -1338,6 +1340,7 @@ serve_threshold = 0.75
             risk: None,
             experiment: None,
             upstream_provider: String::new(),
+            key_id: None,
         };
         trace.recompute_savings();
         trace

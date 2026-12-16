@@ -60,6 +60,7 @@ pub mod subprocess;
 pub mod tenant_auth;
 pub mod upstream;
 pub mod verified_cache;
+pub mod vk;
 
 pub use config::ProxyConfig;
 pub use error::ProxyError;

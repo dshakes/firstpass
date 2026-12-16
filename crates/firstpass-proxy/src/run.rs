@@ -44,6 +44,14 @@ pub fn build_gate_health(config: &ProxyConfig) -> GateHealthRegistry {
 /// Returns any error from opening the store, building the HTTP client, binding the listener, or
 /// serving.
 pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>> {
+    // ADR 0017 phase 1: the flag parses but serving is not built. Fail closed before touching
+    // the store or binding a port, rather than run with budgets nobody enforces.
+    if config.virtual_keys {
+        let err = crate::config::ConfigError::VirtualKeysNotEnabled;
+        // `main` prints the Debug form of the returned error, which drops the message.
+        tracing::error!("{err}");
+        return Err(err.into());
+    }
     let (traces, spill, writer) = store::open_with_receipts(&config.db_path, config.receipts_mode)?;
     let bind = config.bind.clone();
     // Build the provider registry from any `[[provider]]` entries in the routing config (Groq,
@@ -292,5 +300,33 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
 async fn shutdown_signal() {
     if let Err(err) = tokio::signal::ctrl_c().await {
         tracing::warn!(%err, "failed to install Ctrl-C handler; shutting down anyway");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With `FIRSTPASS_VIRTUAL_KEYS` set the server refuses to start, before it opens the store
+    /// or binds a port (ADR 0017 phase 1: parsed, not served).
+    #[tokio::test]
+    async fn serve_refuses_when_virtual_keys_flag_is_set() {
+        let db =
+            std::env::temp_dir().join(format!("firstpass-vk-refuse-{}.db", uuid::Uuid::now_v7()));
+        let db_s = db.to_string_lossy().into_owned();
+        let cfg = ProxyConfig::from_lookup(|k| match k {
+            "FIRSTPASS_VIRTUAL_KEYS" => Some("1".to_owned()),
+            "FIRSTPASS_DB" => Some(db_s.clone()),
+            "FIRSTPASS_BIND" => Some("127.0.0.1:0".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), serve(cfg))
+            .await
+            .expect("serve must refuse, not start")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not yet enabled"), "{err}");
+        assert!(!db.exists(), "must refuse before opening the store");
     }
 }

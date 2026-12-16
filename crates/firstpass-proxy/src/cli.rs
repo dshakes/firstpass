@@ -1067,6 +1067,273 @@ pub fn experiment_next_step(
     )
 }
 
+// ── `firstpass key` (ADR 0017 D6): operator-only virtual-key management ─────────────────────────
+// Filesystem access to `FIRSTPASS_DB` is the authorisation; nothing here is reachable over HTTP.
+
+/// Usage text for `firstpass key`.
+pub const KEY_USAGE: &str = "\
+USAGE:
+    firstpass key team-budget <tenant> <usd>
+    firstpass key create --tenant T --daily-usd X [--rps N] [--max-inflight N]
+                         [--models a,b*] [--expires 30d|12h] [--label S]
+    firstpass key revoke <key_id>
+    firstpass key list [--tenant T] [--json]";
+
+/// What `firstpass key` prints: `stdout` is the machine-readable result, `stderr` the guidance.
+#[derive(Debug, Default)]
+pub struct KeyOutput {
+    /// Standard output.
+    pub stdout: String,
+    /// Standard error.
+    pub stderr: String,
+}
+
+/// Why `firstpass key` failed. `Usage` maps to exit 2, everything else to exit 1.
+#[derive(Debug, thiserror::Error)]
+pub enum KeyCliError {
+    /// Bad arguments.
+    #[error("{0}\n\n{KEY_USAGE}")]
+    Usage(String),
+    /// The key store refused or failed.
+    #[error(transparent)]
+    Vk(#[from] crate::vk::VkError),
+    /// JSON output could not be produced.
+    #[error("json: {0}")]
+    Json(#[from] serde_json::Error),
+    /// No such key.
+    #[error("no such key {0}")]
+    NotFound(String),
+}
+
+fn usage<T>(msg: impl Into<String>) -> Result<T, KeyCliError> {
+    Err(KeyCliError::Usage(msg.into()))
+}
+
+/// Split `args` into positionals and `--flag value` pairs. A flag in `bare` takes no value; any
+/// flag in neither list is an error, so a typo never silently becomes a default.
+fn split_flags<'a>(
+    args: &'a [String],
+    valued: &[&str],
+    bare: &[&str],
+) -> Result<(Vec<&'a str>, std::collections::HashMap<&'a str, &'a str>), KeyCliError> {
+    let mut pos = Vec::new();
+    let mut flags = std::collections::HashMap::new();
+    let mut it = args.iter().map(String::as_str);
+    while let Some(a) = it.next() {
+        if bare.contains(&a) {
+            flags.insert(a, "");
+        } else if valued.contains(&a) {
+            match it.next() {
+                Some(v) => {
+                    flags.insert(a, v);
+                }
+                None => return usage(format!("{a} needs a value")),
+            }
+        } else if a.starts_with("--") {
+            return usage(format!("unknown flag {a}"));
+        } else {
+            pos.push(a);
+        }
+    }
+    Ok((pos, flags))
+}
+
+fn parse_num<T: std::str::FromStr>(flag: &str, v: &str) -> Result<T, KeyCliError> {
+    v.parse()
+        .or_else(|_| usage(format!("{flag}: {v:?} is not a valid number")))
+}
+
+/// `30d` or `12h` -> a duration. Zero and anything else is rejected.
+fn parse_expiry(s: &str) -> Result<jiff::SignedDuration, KeyCliError> {
+    let (n, unit) = s.split_at(s.len().saturating_sub(1));
+    let n: i64 = match n.parse() {
+        Ok(n) if n > 0 => n,
+        _ => return usage(format!("--expires: {s:?} is not like 30d or 12h")),
+    };
+    let secs = match unit {
+        "d" => n.checked_mul(86_400),
+        "h" => n.checked_mul(3_600),
+        _ => None,
+    };
+    match secs {
+        Some(secs) => Ok(jiff::SignedDuration::from_secs(secs)),
+        None => usage(format!("--expires: {s:?} is not like 30d or 12h")),
+    }
+}
+
+/// One row of `key list`: the stored record (never the hash) plus today's spend and status.
+#[derive(Debug, serde::Serialize)]
+struct KeyListing {
+    #[serde(flatten)]
+    record: crate::vk::KeyRecord,
+    spent_today_usd: f64,
+    status: &'static str,
+}
+
+/// Run `firstpass key <args…>` against the database at `db_path`, at time `now`.
+///
+/// # Errors
+/// [`KeyCliError::Usage`] for bad arguments; [`KeyCliError::Vk`] when the store refuses (for
+/// example a team with no budget, or a non-positive `--daily-usd`).
+pub fn key_run(
+    args: &[String],
+    db_path: &str,
+    now: jiff::Timestamp,
+) -> Result<KeyOutput, KeyCliError> {
+    use crate::vk::{self, NewKey, Revoked, VkStore};
+    let Some((sub, rest)) = args.split_first() else {
+        return usage("missing subcommand");
+    };
+    match sub.as_str() {
+        "team-budget" => {
+            let (pos, _) = split_flags(rest, &[], &[])?;
+            let [tenant, usd] = pos[..] else {
+                return usage("team-budget takes <tenant> <usd>");
+            };
+            let usd: f64 = parse_num("<usd>", usd)?;
+            VkStore::open(db_path)?.set_team_budget(tenant, usd)?;
+            Ok(KeyOutput {
+                stdout: format!("team {tenant}: daily budget ${usd:.2}\n"),
+                ..KeyOutput::default()
+            })
+        }
+        "create" => {
+            let (pos, f) = split_flags(
+                rest,
+                &[
+                    "--tenant",
+                    "--daily-usd",
+                    "--rps",
+                    "--max-inflight",
+                    "--models",
+                    "--expires",
+                    "--label",
+                ],
+                &[],
+            )?;
+            if !pos.is_empty() {
+                return usage(format!("unexpected argument {:?}", pos[0]));
+            }
+            let (Some(tenant), Some(daily)) = (f.get("--tenant"), f.get("--daily-usd")) else {
+                return usage("create needs --tenant and --daily-usd");
+            };
+            let new = NewKey {
+                tenant: (*tenant).to_owned(),
+                daily_usd: parse_num("--daily-usd", daily)?,
+                rps: f.get("--rps").map(|v| parse_num("--rps", v)).transpose()?,
+                max_inflight: match f.get("--max-inflight") {
+                    Some(v) => parse_num("--max-inflight", v)?,
+                    None => vk::DEFAULT_MAX_INFLIGHT,
+                },
+                models: f
+                    .get("--models")
+                    .map(|m| m.split(',').map(|s| s.trim().to_owned()).collect())
+                    .unwrap_or_default(),
+                label: f.get("--label").map(|s| (*s).to_owned()),
+                expires_at: match f.get("--expires") {
+                    Some(e) => Some(
+                        now.checked_add(parse_expiry(e)?)
+                            .or_else(|_| usage("--expires is out of range"))?,
+                    ),
+                    None => None,
+                },
+            };
+            let created = VkStore::open(db_path)?.create(&new, now)?;
+            Ok(KeyOutput {
+                stdout: format!("{}\n", created.plaintext()),
+                stderr: format!(
+                    "created {} for team {}. The key above is shown ONCE and is not stored; \
+                     keep it now.\n",
+                    created.key_id, new.tenant
+                ),
+            })
+        }
+        "revoke" => {
+            let (pos, _) = split_flags(rest, &[], &[])?;
+            let [id] = pos[..] else {
+                return usage("revoke takes <key_id>");
+            };
+            let msg = match VkStore::open(db_path)?.revoke(id, now)? {
+                Revoked::Now => format!("revoked {id}\n"),
+                Revoked::Already => format!("{id} was already revoked\n"),
+                Revoked::NotFound => return Err(KeyCliError::NotFound(id.to_owned())),
+            };
+            Ok(KeyOutput {
+                stdout: msg,
+                ..KeyOutput::default()
+            })
+        }
+        "list" => {
+            let (pos, f) = split_flags(rest, &["--tenant"], &["--json"])?;
+            if !pos.is_empty() {
+                return usage(format!("unexpected argument {:?}", pos[0]));
+            }
+            let store = VkStore::open(db_path)?;
+            let spend = store.spend_since(&vk::utc_day(now))?;
+            let rows: Vec<KeyListing> = store
+                .list(f.get("--tenant").copied())?
+                .into_iter()
+                .map(|record| {
+                    let spent = spend
+                        .iter()
+                        .find(|(id, _, _)| *id == record.key_id)
+                        .map_or(0.0, |s| s.2);
+                    let status =
+                        if record.revoked_at.is_some() {
+                            "revoked"
+                        } else if record.expires_at.as_deref().is_some_and(|e| {
+                            e.parse::<jiff::Timestamp>().map_or(true, |t| t <= now)
+                        }) {
+                            "expired"
+                        } else {
+                            "active"
+                        };
+                    KeyListing {
+                        record,
+                        spent_today_usd: spent,
+                        status,
+                    }
+                })
+                .collect();
+            let stdout = if f.contains_key("--json") {
+                format!("{}\n", serde_json::to_string_pretty(&rows)?)
+            } else {
+                render_key_table(&rows)
+            };
+            Ok(KeyOutput {
+                stdout,
+                ..KeyOutput::default()
+            })
+        }
+        other => usage(format!("unknown subcommand {other:?}")),
+    }
+}
+
+fn render_key_table(rows: &[KeyListing]) -> String {
+    if rows.is_empty() {
+        return "no virtual keys\n".to_owned();
+    }
+    let mut out = String::from(
+        "KEY_ID               TENANT       STATUS   DAILY_USD  SPENT_TODAY  RPS  INFLIGHT  EXPIRES               LABEL\n",
+    );
+    for r in rows {
+        let k = &r.record;
+        out.push_str(&format!(
+            "{:<20} {:<12} {:<8} {:>9.2}  {:>11.4}  {:>3}  {:>8}  {:<21} {}\n",
+            k.key_id,
+            k.tenant,
+            r.status,
+            k.daily_usd,
+            r.spent_today_usd,
+            k.rps.map_or("-".to_owned(), |n| n.to_string()),
+            k.max_inflight,
+            k.expires_at.as_deref().unwrap_or("never"),
+            k.label.as_deref().unwrap_or(""),
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1487,6 +1754,7 @@ mod tests {
             risk: None,
             experiment: None,
             upstream_provider: String::new(),
+            key_id: None,
         };
         let t0 = mk(GENESIS_HASH, "s0");
         let t1 = mk(&t0.hash().unwrap(), "s1");
@@ -1607,6 +1875,7 @@ mod tests {
             route_ix: None,
             experiment: None,
             upstream_provider: String::new(),
+            key_id: None,
         }
     }
 
@@ -1733,6 +2002,7 @@ mod tests {
             route_ix: None,
             experiment: None,
             upstream_provider: String::new(),
+            key_id: None,
         };
 
         let rows = export_training_jsonl(&[mk(Some(0.25), true), mk(None, false)]);
@@ -1835,6 +2105,7 @@ mod tests {
             risk: None,
             experiment: None,
             upstream_provider: String::new(),
+            key_id: None,
         };
         let ex = explain_trace(&t);
         assert_eq!(
@@ -1999,5 +2270,266 @@ mod tests {
             ),
             Channel::Pipx
         );
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use crate::vk::{Verification, VkError, VkStore};
+
+    const NOW: &str = "2026-12-16T12:00:00Z";
+
+    fn now() -> jiff::Timestamp {
+        NOW.parse().unwrap()
+    }
+
+    fn db() -> String {
+        std::env::temp_dir()
+            .join(format!("firstpass-key-cli-{}.db", uuid::Uuid::now_v7()))
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn run(db: &str, line: &str) -> Result<KeyOutput, KeyCliError> {
+        let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+        key_run(&args, db, now())
+    }
+
+    /// Create a team + key through the CLI; returns the plaintext from stdout.
+    fn create(db: &str, extra: &str) -> String {
+        run(db, "team-budget acme 100").unwrap();
+        let out = run(db, &format!("create --tenant acme --daily-usd 5 {extra}")).unwrap();
+        out.stdout.trim_end().to_owned()
+    }
+
+    #[test]
+    fn create_prints_the_key_once_and_it_verifies() {
+        let db = db();
+        let out = {
+            run(&db, "team-budget acme 100").unwrap();
+            run(&db, "create --tenant acme --daily-usd 5 --label ci --rps 3").unwrap()
+        };
+        let key = out.stdout.trim_end();
+        assert_eq!(out.stdout.matches(key).count(), 1);
+        assert!(key.starts_with("vk_") && key.contains('.'));
+        let secret = key.split_once('.').unwrap().1;
+        assert!(
+            !out.stderr.contains(secret),
+            "stderr must not repeat the secret"
+        );
+        let store = VkStore::open(&db).unwrap();
+        assert!(matches!(
+            store.verify(key, now()).unwrap(),
+            Verification::Valid(_)
+        ));
+    }
+
+    /// Neither `key list` (table or JSON) nor the DB row contains the secret or its hash.
+    #[test]
+    fn list_never_shows_secret_or_hash() {
+        let db = db();
+        let key = create(&db, "");
+        let secret = key.split_once('.').unwrap().1.to_owned();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let stored: String = conn
+            .query_row("SELECT secret_hash FROM virtual_keys", [], |r| r.get(0))
+            .unwrap();
+        assert_ne!(stored, secret);
+        for line in [
+            "list",
+            "list --json",
+            "list --tenant acme",
+            "list --tenant acme --json",
+        ] {
+            let out = run(&db, line).unwrap();
+            let all = format!("{}{}", out.stdout, out.stderr);
+            assert!(
+                all.contains(key.split_once('.').unwrap().0),
+                "{line}: lists the id"
+            );
+            assert!(!all.contains(&secret), "{line}: secret leaked");
+            assert!(!all.contains(&stored), "{line}: hash leaked");
+            assert!(!all.contains("secret_hash"), "{line}");
+        }
+        let raw: String = conn
+            .query_row(
+                "SELECT group_concat(key_id||tenant||secret_hash||ifnull(label,''), '|') FROM virtual_keys",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!raw.contains(&secret));
+    }
+
+    #[test]
+    fn list_json_reports_spend_status_and_filters() {
+        let db = db();
+        let key = create(&db, "--expires 30d");
+        let id = key.split_once('.').unwrap().0.to_owned();
+        run(&db, "team-budget other 9").unwrap();
+        run(&db, "create --tenant other --daily-usd 1").unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        for (ts, cost) in [
+            ("2026-12-16T01:00:00Z", 0.5),
+            ("2026-12-15T23:00:00Z", 40.0),
+        ] {
+            conn.execute(
+                "INSERT INTO traces (trace_id, ts, prev_hash, hash, tenant, session, body, key_id)
+                 VALUES (?1, ?2, 'p', 'h', 'acme', 's', ?3, ?4)",
+                rusqlite::params![
+                    uuid::Uuid::now_v7().to_string(),
+                    ts,
+                    format!("{{\"final\":{{\"total_cost_usd\":{cost}}}}}"),
+                    id
+                ],
+            )
+            .unwrap();
+        }
+        let v: serde_json::Value =
+            serde_json::from_str(&run(&db, "list --tenant acme --json").unwrap().stdout).unwrap();
+        let rows = v.as_array().unwrap();
+        assert_eq!(rows.len(), 1, "tenant filter");
+        let r = &rows[0];
+        assert_eq!(r["key_id"], id);
+        assert_eq!(r["status"], "active");
+        assert_eq!(r["daily_usd"], 5.0);
+        assert!(
+            (r["spent_today_usd"].as_f64().unwrap() - 0.5).abs() < 1e-9,
+            "{r}"
+        );
+        assert_eq!(r["expires_at"], "2027-01-15T12:00:00Z");
+        let all: serde_json::Value =
+            serde_json::from_str(&run(&db, "list --json").unwrap().stdout).unwrap();
+        assert_eq!(all.as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn revoke_shows_in_list_and_invalidates_the_key() {
+        let db = db();
+        let key = create(&db, "");
+        let id = key.split_once('.').unwrap().0;
+        assert!(
+            run(&db, &format!("revoke {id}"))
+                .unwrap()
+                .stdout
+                .contains("revoked")
+        );
+        assert!(run(&db, "list").unwrap().stdout.contains("revoked"));
+        assert_eq!(
+            VkStore::open(&db).unwrap().verify(&key, now()).unwrap(),
+            Verification::Invalid
+        );
+        assert!(
+            run(&db, &format!("revoke {id}"))
+                .unwrap()
+                .stdout
+                .contains("already")
+        );
+        assert!(matches!(
+            run(&db, "revoke vk_0000000000000000"),
+            Err(KeyCliError::NotFound(_))
+        ));
+        assert!(matches!(
+            run(&db, "revoke nonsense"),
+            Err(KeyCliError::Vk(VkError::InvalidKeyId(_)))
+        ));
+    }
+
+    #[test]
+    fn create_rejects_bad_budgets_and_unbudgeted_teams() {
+        let db = db();
+        assert!(matches!(
+            run(&db, "create --tenant ghost --daily-usd 5"),
+            Err(KeyCliError::Vk(VkError::NoTeamBudget(_)))
+        ));
+        run(&db, "team-budget acme 100").unwrap();
+        for bad in ["0", "-1", "NaN", "inf", "-inf"] {
+            let r = run(&db, &format!("create --tenant acme --daily-usd {bad}"));
+            assert!(
+                matches!(r, Err(KeyCliError::Vk(VkError::InvalidBudget))),
+                "{bad}: {r:?}"
+            );
+            let r = run(&db, &format!("team-budget acme {bad}"));
+            assert!(
+                matches!(r, Err(KeyCliError::Vk(VkError::InvalidBudget))),
+                "{bad}: {r:?}"
+            );
+        }
+        assert_eq!(run(&db, "list").unwrap().stdout, "no virtual keys\n");
+    }
+
+    #[test]
+    fn usage_errors_are_usage_errors() {
+        let db = db();
+        for line in [
+            "",
+            "frobnicate",
+            "create --tenant a",
+            "create --tenant a --daily-usd",
+            "create --tenant a --daily-usd 1 --bogus 2",
+            "create --tenant a --daily-usd x",
+            "create --tenant a --daily-usd 1 --expires 0d",
+            "create --tenant a --daily-usd 1 --expires 5m",
+            "create --tenant a --daily-usd 1 --expires d",
+            "create --tenant a --daily-usd 1 --expires 99999999999999999d",
+            "team-budget onlyone",
+            "revoke",
+            "list extra",
+        ] {
+            assert!(
+                matches!(run(&db, line), Err(KeyCliError::Usage(_))),
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn models_expiry_and_limits_are_stored() {
+        let db = db();
+        run(&db, "team-budget acme 100").unwrap();
+        run(
+            &db,
+            "create --tenant acme --daily-usd 2 --max-inflight 3 --models anthropic/claude-haiku-4-5,openai/* --expires 12h",
+        )
+        .unwrap();
+        let r = &VkStore::open(&db).unwrap().list(None).unwrap()[0];
+        assert_eq!(r.allowed_models, ["anthropic/claude-haiku-4-5", "openai/*"]);
+        assert_eq!(r.max_inflight, 3);
+        assert_eq!(r.rps, None);
+        assert_eq!(r.expires_at.as_deref(), Some("2026-12-17T00:00:00Z"));
+    }
+
+    /// T15 (CLI half): nothing the create path logs contains the secret.
+    #[test]
+    fn create_logs_never_contain_the_secret() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
+            type Writer = Buf;
+            fn make_writer(&'a self) -> Buf {
+                self.clone()
+            }
+        }
+        let buf = Buf::default();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        let db = db();
+        let key = tracing::subscriber::with_default(sub, || create(&db, "--label x"));
+        let secret = key.split_once('.').unwrap().1;
+        let logged = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(!logged.contains(secret), "secret in logs: {logged}");
     }
 }

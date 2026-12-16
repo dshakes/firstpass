@@ -207,6 +207,7 @@ fn cache_hit_trace(
         route_ix: None,
         experiment: None,
         upstream_provider: String::new(),
+        key_id: None,
     }
 }
 
@@ -5142,6 +5143,7 @@ fn base_trace(
         risk: None,
         experiment: None,
         upstream_provider: String::new(),
+        key_id: None,
     }
 }
 
