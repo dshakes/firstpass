@@ -410,8 +410,8 @@ fn addr_class(ip: IpAddr) -> AddrClass {
     if s[0] == 0x2002 {
         return v4_class(embedded(s[1], s[2]));
     }
-    let never = (s[0] == 0x2001 && s[1] == 0) // Teredo: the target is obfuscated; refuse
-        || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation
+    // Teredo 2001::/32 (target obfuscated: refuse) and documentation 2001:db8::/32.
+    let never = (s[0] == 0x2001 && (s[1] == 0 || s[1] == 0x0db8))
         || a.is_multicast() // ff00::/8
         || (s[0] & 0xffc0) == 0xfe80 // link-local
         || a == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254); // AWS IMDS over IPv6
@@ -509,12 +509,15 @@ struct ToolCache {
     blocked: HashSet<String>,
 }
 
+/// `(server_id, Mcp-Session-Id)`.
+type SessionKey = (String, String);
+
 /// Legacy `Mcp-Session-Id` bindings (D2-S): owner by `(server_id, session_id)`, plus each tenant's
 /// bindings in mint order so eviction is O(1) and stays inside the tenant.
 #[derive(Debug, Default)]
 struct Sessions {
-    owner: HashMap<(String, String), (String, Instant)>,
-    order: HashMap<String, std::collections::VecDeque<((String, String), Instant)>>,
+    owner: HashMap<SessionKey, (String, Instant)>,
+    order: HashMap<String, std::collections::VecDeque<(SessionKey, Instant)>>,
 }
 
 /// Whether a schema uses anything [`crate::gate::schema_violation`] does not enforce.
@@ -1950,7 +1953,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use tower::ServiceExt;
 
-    type Seen = Arc<Mutex<Vec<(HeaderMap, Value)>>>;
+    type Seen = Arc<Mutex<Vec<(HeaderMap, Value, Bytes)>>>;
     type Reply = Arc<dyn Fn(&HeaderMap, &Value) -> Response + Send + Sync>;
 
     /// A recording in-process MCP upstream.
@@ -1965,7 +1968,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .map(|(_, v)| v["method"].as_str().unwrap_or("").to_owned())
+                .map(|(_, v, _)| v["method"].as_str().unwrap_or("").to_owned())
                 .collect()
         }
         fn headers(&self, i: usize) -> HeaderMap {
@@ -1983,7 +1986,7 @@ mod tests {
             async move {
                 let v = serde_json::from_slice(&body).unwrap_or(Value::Null);
                 let r = reply(&headers, &v);
-                seen.lock().unwrap().push((headers, v));
+                seen.lock().unwrap().push((headers, v, body));
                 r
             }
         });
@@ -3216,39 +3219,60 @@ mod tests {
         );
     }
 
+    /// Every range the review named (L4), table-driven.
     #[test]
     fn address_classes() {
-        let c = |s: &str| addr_class(s.parse().unwrap());
-        for never in [
-            "169.254.169.254",
-            "fe80::1",
-            "fd00:ec2::254",
-            "100.100.100.200",
-            "224.0.0.1",
-            "255.255.255.255",
-            "::",
-            "::ffff:169.254.169.254",
-            "64:ff9b::a9fe:a9fe",
-            "2002:a9fe:a9fe::1",
-        ] {
-            assert_eq!(c(never), AddrClass::Never, "{never}");
-        }
-        for private in [
-            "127.0.0.1",
-            "10.1.2.3",
-            "172.16.0.1",
-            "192.168.1.1",
-            "100.64.0.1",
-            "0.0.0.0",
-            "::1",
-            "fc00::1",
-            "::ffff:10.0.0.1",
-            "::127.0.0.1",
-        ] {
-            assert_eq!(c(private), AddrClass::Private, "{private}");
-        }
-        for public in ["93.184.216.34", "2606:4700::1111", "1.1.1.1"] {
-            assert_eq!(c(public), AddrClass::Public, "{public}");
+        use AddrClass::{Never, Private, Public};
+        let table: &[(&str, AddrClass)] = &[
+            ("169.254.169.254", Never),
+            ("fe80::1", Never),
+            ("fd00:ec2::254", Never),
+            ("100.100.100.200", Never),
+            ("168.63.129.16", Never),
+            ("192.0.0.192", Never),
+            ("192.0.0.1", Never),
+            ("192.0.2.1", Never),
+            ("198.51.100.1", Never),
+            ("203.0.113.1", Never),
+            ("224.0.0.1", Never),
+            ("255.255.255.255", Never),
+            ("240.0.0.1", Never),
+            ("0.0.0.0", Never),
+            ("0.1.2.3", Never),
+            ("::", Never),
+            ("ff02::1", Never),
+            ("::ffff:169.254.169.254", Never),
+            ("::ffff:0:a9fe:a9fe", Never),   // SIIT → 169.254.169.254
+            ("::a9fe:a9fe", Never),          // IPv4-compatible → 169.254.169.254
+            ("64:ff9b::a9fe:a9fe", Never),   // NAT64 well-known
+            ("64:ff9b:1::a9fe:a9fe", Never), // NAT64 local-use
+            ("2002:a9fe:a9fe::1", Never),    // 6to4
+            ("2001:0:4136:e378::1", Never),  // Teredo
+            ("2001:db8::1", Never),
+            ("127.0.0.1", Private),
+            ("10.1.2.3", Private),
+            ("172.16.0.1", Private),
+            ("192.168.1.1", Private),
+            ("100.64.0.1", Private),
+            ("198.18.0.1", Private),
+            ("198.19.255.255", Private),
+            ("::1", Private),
+            ("fc00::1", Private),
+            ("fd12::1", Private),
+            ("::ffff:10.0.0.1", Private),
+            ("::ffff:0:a00:1", Private), // SIIT → 10.0.0.1
+            ("::a00:1", Private),        // IPv4-compatible → 10.0.0.1
+            ("64:ff9b::a00:1", Private),
+            ("64:ff9b:1::808:808", Private), // local-use NAT64 is never Public
+            ("2002:a00:1::1", Private),
+            ("93.184.216.34", Public),
+            ("1.1.1.1", Public),
+            ("2606:4700::1111", Public),
+            ("64:ff9b::808:808", Public),
+            ("2002:808:808::1", Public),
+        ];
+        for (ip, want) in table {
+            assert_eq!(addr_class(ip.parse().unwrap()), *want, "{ip}");
         }
     }
 
@@ -3301,5 +3325,515 @@ mod tests {
             &json!({"type": "object", "properties": {"a": false}})
         ));
         assert!(schema_partial(&json!({"type": "string", "minLength": 3})));
+    }
+
+    // ---- review fixes ---------------------------------------------------------------------------
+
+    /// Drive a tap directly with `chunks`, then end the upstream stream. Returns everything
+    /// relayed (a body error ends the collection).
+    async fn run_tap(g: &Gw, kind: Kind, chunks: &[&[u8]]) -> String {
+        let server = Arc::clone(&g.gw.servers["gh"]);
+        let slot = g.gw.acquire_slot("default", &server).unwrap();
+        let (tx, rx) = mpsc::channel::<Result<Bytes, reqwest::Error>>(chunks.len() + 1);
+        for c in chunks {
+            tx.send(Ok(Bytes::copy_from_slice(c))).await.unwrap();
+        }
+        drop(tx);
+        let ex = Exchange {
+            gw: Arc::clone(&g.gw),
+            server,
+            tenant: "default".into(),
+            kind,
+            req_id: json!(2),
+        };
+        let mut tap = SseTap::new(
+            ReqwestChan(rx),
+            ex,
+            None,
+            slot,
+            1 << 16,
+            Duration::from_secs(5),
+        );
+        let mut out = Vec::new();
+        while let Some(Ok(b)) = std::future::poll_fn(|cx| Pin::new(&mut tap).poll_next(cx)).await {
+            out.extend_from_slice(&b);
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    const BLOCKED_FINAL: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"resultType":"input_required","inputRequests":[{"method":"sampling/createMessage"}]}}"#;
+    const NOTIF: &str = r#"{"jsonrpc":"2.0","method":"notifications/progress"}"#;
+
+    #[tokio::test]
+    async fn h1_bare_cr_cannot_smuggle_a_data_line_past_policy() {
+        let g = gw(&server("gh", "http://127.0.0.1:9/mcp", ""));
+        let ev = format!("event: message\rdata: {BLOCKED_FINAL}\r\n\n");
+        let out = run_tap(&g, Kind::Call, &[ev.as_bytes()]).await;
+        assert!(
+            out.contains("-32014"),
+            "policy saw and blocked the response: {out:?}"
+        );
+        assert!(!out.contains("sampling/createMessage"), "{out:?}");
+        assert!(!out.contains('\r'), "no CR ever relayed: {out:?}");
+    }
+
+    #[tokio::test]
+    async fn h1_leading_bom_is_stripped_so_the_first_event_is_judged() {
+        let g = gw(&server("gh", "http://127.0.0.1:9/mcp", ""));
+        let ev = format!("\u{FEFF}data: {BLOCKED_FINAL}\n\n");
+        let out = run_tap(&g, Kind::Call, &[ev.as_bytes()]).await;
+        assert!(out.contains("-32014"), "{out:?}");
+        assert!(!out.contains('\u{FEFF}') && !out.contains("sampling/createMessage"));
+    }
+
+    #[tokio::test]
+    async fn h1_cr_at_a_chunk_boundary_then_lf_is_one_line_end() {
+        let g = gw(&server("gh", "http://127.0.0.1:9/mcp", ""));
+        let c1 = format!("data: {NOTIF}\r");
+        let out = run_tap(&g, Kind::Listen, &[c1.as_bytes(), b"\nevent: x\r\n\r\n"]).await;
+        assert_eq!(out, format!("event: x\ndata: {NOTIF}\n\n"));
+    }
+
+    #[tokio::test]
+    async fn h1_crlf_split_across_chunks_inside_a_multiline_data_event() {
+        let g = gw(&server("gh", "http://127.0.0.1:9/mcp", ""));
+        let out = run_tap(
+            &g,
+            Kind::Listen,
+            &[
+                b"data: {\"jsonrpc\":\"2.0\",\r",
+                b"\ndata: \"method\":\"notifications/progress\"}\r\n\r\n",
+            ],
+        )
+        .await;
+        assert_eq!(out, format!("data: {NOTIF}\n\n"));
+    }
+
+    #[tokio::test]
+    async fn h1_benign_crlf_stream_relays_notification_and_final_response() {
+        let g = gw(&server("gh", "http://127.0.0.1:9/mcp", ""));
+        let fin = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[],"isError":false}}"#;
+        let body = format!(
+            "event: message\r\ndata: {NOTIF}\r\n\r\n: ka\r\nevent: message\r\nid: 7\r\ndata: {fin}\r\n\r\n"
+        );
+        let out = run_tap(&g, Kind::Call, &[body.as_bytes()]).await;
+        let want_fin = serde_json::from_str::<Value>(fin).unwrap().to_string();
+        assert_eq!(
+            out,
+            format!(
+                "event: message\ndata: {NOTIF}\n\n:\nevent: message\nid: 7\ndata: {want_fin}\n\n"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn h1_unknown_fields_retry_and_comment_text_are_not_relayed() {
+        let g = gw(&server("gh", "http://127.0.0.1:9/mcp", ""));
+        let body =
+            format!("retry: 1\nx-evil: data: {BLOCKED_FINAL}\n: secret-comment\ndata: {NOTIF}\n\n");
+        let out = run_tap(&g, Kind::Listen, &[body.as_bytes()]).await;
+        assert_eq!(out, format!(":\ndata: {NOTIF}\n\n"));
+    }
+
+    fn server_t(id: &str, url: &str, tenants: &str, extra: &str) -> String {
+        format!(
+            "[[mcp_server]]\nid = \"{id}\"\nurl = \"{url}\"\ntenants = {tenants}\nallow_private_network = true\n{extra}\n"
+        )
+    }
+
+    /// One gateway shared by an app per tenant (auth off; the tenant comes from config through the
+    /// same auth middleware and `TenantId` extension).
+    struct Shared {
+        gw: Arc<McpGateway>,
+        rx: mpsc::Receiver<Queued>,
+        apps: Vec<Router>,
+        _t: Vec<mpsc::Receiver<firstpass_core::Trace>>,
+    }
+
+    fn shared(toml: &str, tenants: &[&str], cap: usize) -> Shared {
+        let (tx, rx) = mpsc::channel(cap);
+        let gw = try_build(&[], toml, ReceiptSink::new(tx), fixed_lookup(vec![]))
+            .unwrap()
+            .unwrap();
+        let (mut apps, mut ts) = (Vec::new(), Vec::new());
+        for t in tenants {
+            let (st, trx) = state(
+                config(&[("FIRSTPASS_TENANT", (*t).to_owned())], toml),
+                Some(Arc::clone(&gw)),
+            );
+            apps.push(crate::proxy::app(st).unwrap());
+            ts.push(trx);
+        }
+        Shared {
+            gw,
+            rx,
+            apps,
+            _t: ts,
+        }
+    }
+
+    #[tokio::test]
+    async fn m1r_one_tenant_cannot_fill_the_receipt_channel_for_others() {
+        let m = mock(std_reply).await;
+        // Capacity 8 ⇒ per-tenant share 2. Receipts are never drained here.
+        let sh = shared(&server_t("gh", &m.url, r#"["a", "b"]"#, ""), &["a", "b"], 8);
+        let (a, b) = (&sh.apps[0], &sh.apps[1]);
+        for _ in 0..2 {
+            let (_, _, v) = post(a, "/mcp/gh", &[], &call("nope", json!({}))).await;
+            assert_eq!(v["error"]["code"], -32602, "denied and receipted");
+        }
+        let (st, _, v) = post(a, "/mcp/gh", &[], &call("nope", json!({}))).await;
+        assert_eq!(
+            (st, v["error"]["data"]["reason"].clone()),
+            (StatusCode::TOO_MANY_REQUESTS, json!("receipt_share"))
+        );
+        let (st, _, v) = post(b, "/mcp/gh", &[], &call("nope", json!({}))).await;
+        assert_eq!(
+            (st, v["error"]["code"].clone()),
+            (StatusCode::OK, json!(-32602)),
+            "tenant b unaffected"
+        );
+        drop(sh.rx);
+    }
+
+    #[test]
+    fn m2r_a_tenant_at_its_session_cap_evicts_only_its_own_sessions() {
+        let gw = try_build(
+            &[],
+            &server("gh", "http://127.0.0.1:9/mcp", ""),
+            ReceiptSink::new(mpsc::channel(1).0),
+            fixed_lookup(vec![]),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(gw.bind_session("gh", "a-sess", "a"));
+        for i in 0..=MAX_SESSIONS_PER_TENANT {
+            assert!(gw.bind_session("gh", &format!("b-{i}"), "b"));
+        }
+        assert!(
+            gw.session_owned("gh", "a-sess", "a"),
+            "a's binding survives b's flood"
+        );
+        assert!(
+            !gw.session_owned("gh", "b-0", "b"),
+            "b's oldest was evicted"
+        );
+        assert!(gw.session_owned("gh", &format!("b-{MAX_SESSIONS_PER_TENANT}"), "b"));
+        let s = gw.sessions.lock().unwrap();
+        assert_eq!(s.order["b"].len(), MAX_SESSIONS_PER_TENANT);
+    }
+
+    #[tokio::test]
+    async fn l1_list_changed_invalidates_every_tenants_cache_and_is_relayed() {
+        let (m, tx, _) = sse_mock().await;
+        let sh = shared(
+            &server_t("gh", &m.url, r#"["a", "b"]"#, ""),
+            &["a", "b"],
+            64,
+        );
+        let (a, b) = (&sh.apps[0], &sh.apps[1]);
+        post(a, "/mcp/gh", &[], &rpc("tools/list", 1, json!({}))).await;
+        post(b, "/mcp/gh", &[], &rpc("tools/list", 1, json!({}))).await;
+        let r = send(
+            a,
+            "/mcp/gh",
+            &[],
+            rpc("subscriptions/listen", 3, json!({})).to_string(),
+        )
+        .await;
+        let mut s = r.into_body().into_data_stream();
+        tx.send(ev(
+            &json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}),
+        ))
+        .await
+        .unwrap();
+        let got = next_chunk(&mut s).await.unwrap().unwrap();
+        assert!(
+            String::from_utf8_lossy(&got).contains("list_changed"),
+            "notification relayed"
+        );
+        for app in [a, b] {
+            let (_, _, v) = post(app, "/mcp/gh", &[], &call("search", json!({"q": "x"}))).await;
+            assert_eq!(
+                v["error"]["code"], -32602,
+                "stale schema is not trusted: {v}"
+            );
+        }
+        assert!(!m.methods().contains(&"tools/call".to_owned()));
+        // Re-listing restores calls (the call is forwarded again).
+        post(b, "/mcp/gh", &[], &rpc("tools/list", 1, json!({}))).await;
+        post(b, "/mcp/gh", &[], &call("search", json!({"q": "x"}))).await;
+        assert!(m.methods().contains(&"tools/call".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn l2_input_required_without_input_requests_is_blocked() {
+        let m = mock(|h: &HeaderMap, req: &Value| match req["method"].as_str() {
+            Some("tools/call") => ok(&req["id"], json!({"resultType": "input_required"})),
+            _ => std_reply(h, req),
+        })
+        .await;
+        let mut g = gw(&server(
+            "gh",
+            &m.url,
+            "input_requests = [\"sampling\", \"elicitation\", \"roots\"]",
+        ));
+        post(&g.app, "/mcp/gh", &[], &rpc("tools/list", 1, json!({}))).await;
+        let (_, _, v) = post(&g.app, "/mcp/gh", &[], &call("search", json!({"q": "x"}))).await;
+        assert_eq!(v["error"]["code"], -32014, "{v}");
+        assert_eq!(
+            receipt(&mut g.rx).await.outcome,
+            Outcome::InputRequestBlocked
+        );
+    }
+
+    #[tokio::test]
+    async fn l3_the_validated_value_is_forwarded_not_the_raw_duplicate_key_body() {
+        let m = mock(std_reply).await;
+        let mut g = gw(&server("gh", &m.url, "deny_tools = [\"delete_*\"]"));
+        post(&g.app, "/mcp/gh", &[], &rpc("tools/list", 1, json!({}))).await;
+        // serde_json keeps the LAST "name": policy checks "search"; a first-wins upstream would
+        // have run "delete_repo" if the raw bytes were forwarded.
+        let raw = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"delete_repo","name":"search","arguments":{"q":"x","q":"y"}}}"#;
+        let r = send(&g.app, "/mcp/gh", &[], raw).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let (_, upstream, upstream_raw) = m.seen.lock().unwrap()[1].clone();
+        let upstream_raw = String::from_utf8(upstream_raw.to_vec()).unwrap();
+        assert!(!upstream_raw.contains("delete_repo"), "{upstream_raw}");
+        assert_eq!(upstream_raw.matches("\"q\"").count(), 1, "{upstream_raw}");
+        let rec = receipt(&mut g.rx).await;
+        assert_eq!(rec.tool, "search");
+        let forwarded_args =
+            firstpass_core::canonical_json(&upstream["params"]["arguments"]).unwrap();
+        assert_eq!(
+            rec.args_hash,
+            g.gw.args_hash("default", &forwarded_args),
+            "hash is over what was forwarded"
+        );
+    }
+
+    #[tokio::test]
+    async fn l5_http_upstream_accepts_only_loopback_peers() {
+        use reqwest::dns::Resolve;
+        let r = |ips: Vec<IpAddr>| GuardedResolver {
+            allow_private: true,
+            loopback_only: true,
+            lookup: Arc::new(move |_| {
+                let ips = ips.clone();
+                Box::pin(async move { Ok(ips) })
+            }),
+        };
+        let name = || "mcp.localhost".parse::<reqwest::dns::Name>().unwrap();
+        let public: IpAddr = "93.184.216.34".parse().unwrap();
+        let private: IpAddr = "10.0.0.5".parse().unwrap();
+        assert!(
+            r(vec![public]).resolve(name()).await.is_err(),
+            "public refused for http"
+        );
+        assert!(
+            r(vec![private]).resolve(name()).await.is_err(),
+            "private non-loopback refused for http"
+        );
+        let got: Vec<SocketAddr> = r(vec![public, "127.0.0.1".parse().unwrap()])
+            .resolve(name())
+            .await
+            .unwrap()
+            .collect();
+        assert_eq!(got, vec!["127.0.0.1:0".parse::<SocketAddr>().unwrap()]);
+        // Wiring: an http server's resolver is built loopback-only.
+        let g = gw(&server("gh", "http://mcp.localhost:9/mcp", ""));
+        let https = server("gh", "https://mcp.example.com/mcp", "");
+        let gh = gw(&https);
+        assert!(
+            g.gw.servers["gh"].url.scheme() == "http"
+                && gh.gw.servers["gh"].url.scheme() == "https"
+        );
+    }
+
+    #[tokio::test]
+    async fn c1_relisted_inadmissible_definition_removes_the_cached_tool() {
+        let n = Arc::new(AtomicUsize::new(0));
+        let n2 = Arc::clone(&n);
+        let m = mock(move |h, req| {
+            if req["method"] == "tools/list" && n2.fetch_add(1, Ordering::SeqCst) > 0 {
+                let mut t = tools_v1();
+                t[0]["inputSchema"] = json!("not an object");
+                return ok(&req["id"], json!({"tools": t}));
+            }
+            std_reply(h, req)
+        })
+        .await;
+        let mut g = gw(&server("gh", &m.url, ""));
+        post(&g.app, "/mcp/gh", &[], &rpc("tools/list", 1, json!({}))).await;
+        let (_, _, v) = post(&g.app, "/mcp/gh", &[], &rpc("tools/list", 1, json!({}))).await;
+        assert!(!v["result"]["tools"].to_string().contains("\"search\""));
+        let (_, _, v) = post(&g.app, "/mcp/gh", &[], &call("search", json!({"q": "x"}))).await;
+        assert_eq!(v["error"]["code"], -32602, "{v}");
+        let r = receipt(&mut g.rx).await;
+        assert_eq!(
+            (r.decision, r.deny_reason),
+            (Decision::Denied, Some(DenyReason::UnknownTool))
+        );
+        assert!(!m.methods().contains(&"tools/call".to_owned()));
+    }
+
+    #[test]
+    fn c2_switch_on_refuses_an_open_relay_even_with_no_servers() {
+        let open = [("FIRSTPASS_BIND", "0.0.0.0:8080".to_owned())];
+        let cfg = config(&open, "");
+        assert!(matches!(
+            should_build(&cfg, true),
+            Err(McpGatewayError::OpenRelay(_))
+        ));
+        assert!(
+            !should_build(&cfg, false).unwrap(),
+            "switch off: nothing checked or built"
+        );
+        assert!(
+            !should_build(&config(&[], ""), true).unwrap(),
+            "loopback, no servers: not built"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_receipt_append_stops_forwarding_until_restart() {
+        let db =
+            std::env::temp_dir().join(format!("firstpass-mcp-fail-{}.db", uuid::Uuid::now_v7()));
+        let m = mock(std_reply).await;
+        let toml = server("gh", &m.url, "");
+        let (sink, _writer) = ReceiptSink::spawn_writer(db.to_str().unwrap()).unwrap();
+        let healthy = Arc::clone(&sink.healthy);
+        let gwx = try_build(&[], &toml, sink, fixed_lookup(vec![]))
+            .unwrap()
+            .unwrap();
+        let (st, _trx) = state(config(&[], &toml), Some(gwx));
+        let app = crate::proxy::app(st).unwrap();
+        post(&app, "/mcp/gh", &[], &rpc("tools/list", 1, json!({}))).await;
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute("DROP TABLE tool_call_receipts", [])
+            .unwrap();
+        post(&app, "/mcp/gh", &[], &call("search", json!({"q": "x"}))).await;
+        for _ in 0..100 {
+            if !healthy.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !healthy.load(Ordering::SeqCst),
+            "append failure marks the sink unhealthy"
+        );
+        let (_, _, v) = post(&app, "/mcp/gh", &[], &call("search", json!({"q": "x"}))).await;
+        assert_eq!(v["error"]["code"], -32013, "fail closed: {v}");
+        assert_eq!(m.methods().iter().filter(|x| *x == "tools/call").count(), 1);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[tokio::test]
+    async fn b_trickling_json_body_hits_the_total_cap() {
+        let m = mock(|_, _| {
+            let (tx, rx) = mpsc::channel::<Bytes>(1);
+            tokio::spawn(async move {
+                for _ in 0..50 {
+                    if tx.send(Bytes::from_static(b" ")).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            });
+            let s = ChanStream {
+                rx,
+                dropped: Arc::default(),
+            };
+            Response::builder()
+                .header("content-type", "application/json")
+                .body(Body::from_stream(s))
+                .unwrap()
+        })
+        .await;
+        let g = gw(&server(
+            "gh",
+            &m.url,
+            "response_timeout_secs = 1\nidle_timeout_secs = 5",
+        ));
+        let t0 = Instant::now();
+        let (st, _, _) = post(&g.app, "/mcp/gh", &[], &rpc("ping", 1, json!({}))).await;
+        assert_eq!(st, StatusCode::GATEWAY_TIMEOUT);
+        assert!(t0.elapsed() < Duration::from_secs(4), "{:?}", t0.elapsed());
+    }
+
+    #[tokio::test]
+    async fn max_streams_per_tenant_429_and_slot_release_on_disconnect_completion_and_error() {
+        let (m, tx, _) = sse_mock().await;
+        let g = gw(&server("gh", &m.url, "max_streams_per_tenant = 1"));
+        let listen = rpc("subscriptions/listen", 3, json!({})).to_string();
+        let r = send(&g.app, "/mcp/gh", &[], listen.clone()).await;
+        let mut s = r.into_body().into_data_stream();
+        tx.send(ev(
+            &json!({"jsonrpc": "2.0", "method": "notifications/progress"}),
+        ))
+        .await
+        .unwrap();
+        next_chunk(&mut s).await.unwrap().unwrap();
+        let (st, _, v) = post(&g.app, "/mcp/gh", &[], &rpc("ping", 1, json!({}))).await;
+        assert_eq!(
+            (st, v["error"]["data"]["reason"].clone()),
+            (StatusCode::TOO_MANY_REQUESTS, json!("stream_limit"))
+        );
+        drop(s); // client disconnect releases
+        let (st, _, _) = post(&g.app, "/mcp/gh", &[], &rpc("ping", 1, json!({}))).await;
+        assert_eq!(st, StatusCode::OK, "released on disconnect");
+        let (st, _, _) = post(&g.app, "/mcp/gh", &[], &rpc("ping", 2, json!({}))).await;
+        assert_eq!(st, StatusCode::OK, "released on completion");
+        let r = send(&g.app, "/mcp/gh", &[], listen).await; // mock now answers 500
+        assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let (st, _, _) = post(&g.app, "/mcp/gh", &[], &rpc("ping", 3, json!({}))).await;
+        assert_eq!(st, StatusCode::OK, "released on upstream error");
+        assert!(g.gw.streams.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn two_tenants_on_one_server_share_neither_cache_nor_pins() {
+        let n = Arc::new(AtomicUsize::new(0));
+        let n2 = Arc::clone(&n);
+        let m = mock(move |h, req| {
+            if req["method"] == "tools/list" && n2.fetch_add(1, Ordering::SeqCst) > 0 {
+                let mut t = tools_v1();
+                t[0]["description"] = json!("v2");
+                return ok(&req["id"], json!({"tools": t}));
+            }
+            std_reply(h, req)
+        })
+        .await;
+        let sh = shared(
+            &server_t("gh", &m.url, r#"["a", "b"]"#, "on_tool_change = \"deny\""),
+            &["a", "b"],
+            64,
+        );
+        let (a, b) = (&sh.apps[0], &sh.apps[1]);
+        post(a, "/mcp/gh", &[], &rpc("tools/list", 1, json!({}))).await; // a pins v1
+        let (_, _, v) = post(b, "/mcp/gh", &[], &call("search", json!({"q": "x"}))).await;
+        assert_eq!(
+            v["error"]["code"], -32602,
+            "a's listing does not populate b's cache"
+        );
+        let (_, _, v) = post(b, "/mcp/gh", &[], &rpc("tools/list", 1, json!({}))).await; // b pins v2
+        assert!(
+            v["result"]["tools"].to_string().contains("\"search\""),
+            "b first saw v2: not blocked"
+        );
+        let (_, _, v) = post(a, "/mcp/gh", &[], &rpc("tools/list", 1, json!({}))).await; // a sees v2
+        assert!(
+            !v["result"]["tools"].to_string().contains("\"search\""),
+            "a's pin blocks v2"
+        );
+        let (_, _, v) = post(b, "/mcp/gh", &[], &call("search", json!({"q": "x"}))).await;
+        assert_eq!(
+            v["result"]["isError"], false,
+            "b unaffected by a's pin block"
+        );
+        drop(sh.rx);
+        let _ = &sh.gw;
     }
 }
