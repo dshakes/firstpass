@@ -3782,6 +3782,28 @@ mod serving_tests {
         assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
     }
 
+    /// Finding B: the detector on its own: nested and escaped duplicates, trailing bytes and
+    /// non-objects fail; distinct keys in sibling objects pass.
+    #[test]
+    fn unambiguous_object_detects_duplicates_anywhere() {
+        assert!(unambiguous_object(br#"{"a":{"b":1},"c":[{"b":2},{"b":3}]}"#).is_ok());
+        for bad in [
+            &br#"{"a":1,"a":2}"#[..],
+            br#"{"a":{"b":1,"b":2}}"#,
+            br#"{"a":[{"b":1,"b":2}]}"#,
+            br#"{"a":1} {"b":2}"#,
+            br#"[]"#,
+            br#""s""#,
+            br#"{"a":"#,
+        ] {
+            assert!(
+                unambiguous_object(bad).is_err(),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
     /// Finding C: spend history does not skip the floor. After one cheap request, a request
     /// whose worst case does not fit what is left is refused.
     #[tokio::test]
