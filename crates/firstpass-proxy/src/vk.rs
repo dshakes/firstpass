@@ -806,13 +806,13 @@ pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 32_768;
 /// (`max_tokens` / `max_completion_tokens` / `max_output_tokens` /
 /// `generationConfig.maxOutputTokens`, else [`DEFAULT_MAX_OUTPUT_TOKENS`]) at the output rate,
 /// priced as the most expensive of `models`. A model with no price (an observe model the table
-/// lacks) prices at the table's highest rates.
+/// lacks) prices at the table's highest rates. Returns `(total, output part)`.
 #[must_use]
 pub fn fallback_cost<'a>(
     prices: &firstpass_core::cost::PriceTable,
     models: impl Iterator<Item = &'a str>,
     body: &[u8],
-) -> f64 {
+) -> (f64, f64) {
     #[derive(serde::Deserialize, Default)]
     struct Caps {
         max_tokens: Option<u64>,
@@ -839,9 +839,9 @@ pub fn fallback_cost<'a>(
     .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
     let input = u64::try_from(body.len()).unwrap_or(u64::MAX);
     models
-        .map(|m| prices.get(m).or_else(|| prices.max_rates()))
-        .map(|p| p.map_or(0.0, |p| p.cost(input, out)))
-        .fold(0.0, f64::max)
+        .filter_map(|m| prices.get(m).or_else(|| prices.max_rates()))
+        .map(|p| (p.cost(input, out), p.cost(0, out)))
+        .fold((0.0, 0.0), |a, b| if b.0 > a.0 { b } else { a })
 }
 
 /// Per-key and per-team spend for the current UTC day, plus per-key in-flight counts (D4).
@@ -923,6 +923,7 @@ impl SpendMeter {
             team_cap,
             reserved: AtomicU64::new(est.to_bits()),
             floor: AtomicU64::new(0),
+            floor_out: AtomicU64::new(0),
             partial: AtomicBool::new(false),
             settled: AtomicBool::new(false),
             meter: Arc::clone(self),
@@ -976,6 +977,8 @@ pub struct Grant {
     reserved: AtomicU64,
     /// f64 bits: this request's worst-case cost ([`fallback_cost`]), set by the handler.
     floor: AtomicU64,
+    /// f64 bits: the output-cap part of `floor`.
+    floor_out: AtomicU64,
     /// The response ended without final usage (dropped, cut short, or never reported).
     partial: AtomicBool,
     settled: AtomicBool,
@@ -1009,12 +1012,14 @@ impl Grant {
     /// estimate was 0) it is also reserved now, against both caps; `false` means it does not fit
     /// and the request must be refused (402). Never refuses a request admitted on history.
     #[must_use]
-    pub fn reserve_floor(&self, floor: f64) -> bool {
+    pub fn reserve_floor(&self, (floor, floor_out): (f64, f64)) -> bool {
         let floor = billable(floor);
         let Ok(mut g) = self.meter.inner.lock() else {
             return false;
         };
         self.floor.store(floor.to_bits(), Ordering::Release);
+        self.floor_out
+            .store(billable(floor_out).to_bits(), Ordering::Release);
         if load(&self.reserved) > 0.0 || self.settled.load(Ordering::Acquire) {
             return true;
         }
@@ -1038,8 +1043,10 @@ impl Grant {
     /// reservation the first time. The day is the trace's UTC day (monotonic roll).
     ///
     /// A served response with no usable usage (marked partial, or a $0 model answer: usage
-    /// missing or the model unpriced) is charged at least the request's floor and reservation,
-    /// never $0. An upstream error response and a cache hit are charged what the trace says.
+    /// missing or the model unpriced) is charged `max(receipt + output-cap cost, floor,
+    /// reservation)`: the reported input stands when it exceeds the byte estimate, and unreported
+    /// output is assumed to have run to the cap. Never $0. An upstream error response and a cache
+    /// hit are charged what the trace says.
     pub fn debit(&self, trace: &mut Trace) {
         use firstpass_core::trace::ServedFrom;
         trace.key_id = Some(self.key_id.clone());
@@ -1053,7 +1060,9 @@ impl Grant {
             ServedFrom::Attempt | ServedFrom::BestAttempt
         );
         if self.partial.load(Ordering::Acquire) || (answered && cost <= 0.0) {
-            cost = cost.max(load(&self.floor)).max(reserved);
+            cost = (cost + load(&self.floor_out))
+                .max(load(&self.floor))
+                .max(reserved);
         }
         let reserved = if self.settled.swap(true, Ordering::AcqRel) {
             0.0
@@ -2534,9 +2543,8 @@ mod serving_tests {
             .body(Body::from(body))
             .unwrap();
         let resp = app(h.state.clone()).unwrap().oneshot(req).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert_eq!(h.grants().key_usage(&k.key_id).2, 1);
-        drop(resp);
+        read_first_chunk_then_drop(resp).await;
         let t = h.trace().await;
         assert_eq!(t.key_id.as_deref(), Some(k.key_id.as_str()));
         let (spent, reserved, inflight) = h.grants().key_usage(&k.key_id);
@@ -2545,8 +2553,9 @@ mod serving_tests {
         // charged the output-inclusive floor (haiku $1/$5: body bytes in + max_tokens 16 out),
         // not the input-only receipt.
         let floor = (body.len() as f64 * 1.0 + 16.0 * 5.0) / 1e6;
+        assert!(t.final_.total_cost_usd > 0.0, "message_start input parsed");
         assert!(
-            spent >= floor - 1e-12 && spent > t.final_.total_cost_usd,
+            spent >= floor - 1e-12 && spent >= t.final_.total_cost_usd + 16.0 * 5.0 / 1e6 - 1e-12,
             "partial stream debited {spent}, floor {floor}, receipt {}",
             t.final_.total_cost_usd
         );
@@ -2567,6 +2576,15 @@ mod serving_tests {
         let (status, _) = h.send(req).await;
         assert!(status.is_client_error(), "{status}");
         assert_eq!(h.grants().key_usage(&k.key_id), (spent, 0.0, 0));
+    }
+
+    /// Read the first body chunk (so the SSE tap parses the first event, as a real client
+    /// would), then disconnect.
+    async fn read_first_chunk_then_drop(resp: Response) {
+        use futures_core::Stream as _;
+        let mut s = resp.into_body().into_data_stream();
+        let first = std::future::poll_fn(|cx| std::pin::Pin::new(&mut s).poll_next(cx)).await;
+        assert!(matches!(first, Some(Ok(_))), "first chunk");
     }
 
     // ── Findings 2/3: streams are never metered at $0 ────────────────────────────────────
@@ -2609,8 +2627,7 @@ mod serving_tests {
         let resp = app(h.state.clone()).unwrap().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "{uri}");
         if drop_early {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            drop(resp);
+            read_first_chunk_then_drop(resp).await;
         } else {
             axum::body::to_bytes(resp.into_body(), 1 << 20)
                 .await
@@ -2662,8 +2679,9 @@ mod serving_tests {
     }
 
     /// Finding 3: a client that disconnects before the final usage is debited at least the
-    /// output-inclusive floor on the OpenAI chat, Responses and Gemini streams. (Gemini has
-    /// already reported a partial running count, so its receipt is > $0 but below the floor.)
+    /// output-inclusive floor on the OpenAI chat, Responses and Gemini streams. Gemini has
+    /// already reported a partial running count, so its receipt is > $0 (and so not caught by
+    /// the "$0 answer" rule) but below the floor.
     #[tokio::test]
     async fn dropped_streams_are_debited_the_fallback() {
         for (uri, body, i, o) in [
@@ -2673,6 +2691,9 @@ mod serving_tests {
         ] {
             let (spent, t) = stream_spend(uri, body, false, true).await;
             let floor = (body.len() as f64 * i + 100.0 * o) / 1e6;
+            if uri == GEM_STREAM_URI {
+                assert!(t.final_.total_cost_usd > 0.0, "partial Gemini usage parsed");
+            }
             assert!(
                 spent >= floor - 1e-12,
                 "{uri}: spent {spent}, floor {floor}"
