@@ -153,7 +153,7 @@ cp firstpass.example.toml firstpass.toml
 FIRSTPASS_MODE=enforce FIRSTPASS_CONFIG=./firstpass.toml firstpass-proxy
 ```
 
-Or let Firstpass start the agent already pointed at it (`firstpass launch claude`; also `codex`, or `openai -- <any OpenAI-compatible command>`). It refuses to start if no proxy is listening, or if something that is not Firstpass holds the port.
+Or let Firstpass start the agent already pointed at it (`firstpass launch claude`; also `codex`, `gemini`, or `openai -- <any OpenAI-compatible command>`). It refuses to start if no proxy is listening, or if something that is not Firstpass holds the port.
 
 Leaving is `unset ANTHROPIC_BASE_URL`.
 
@@ -204,7 +204,7 @@ session_promotion = { after_failures = 2, window = "30m" }
 
 Firstpass is a proxy in front of your provider calls. Your agent keeps its endpoint; the response is byte-identical to the served rung.
 
-<div align="center"><img src="assets/architecture.svg" alt="Architecture: your agent calls the proxy on POST /v1/messages (Anthropic), POST /v1/chat/completions (OpenAI Chat), POST /v1/responses (OpenAI Responses) or POST /v1beta/models/{m}:generateContent (Gemini). Inside, the request flows Route, Gate, Escalate, Serve; a ladder rung can carry an effort level (model@low to model@high). Rungs call providers with your own keys, with failover on 5xx. Every decision writes a SHA-256 hash-chained receipt; deferred outcomes on /v1/feedback tune the serve threshold. Coding-agent tool-call turns are gated by non-empty, json-valid and tool-args-valid, and agent conversations are grouped into sessions without a header." width="900"></div>
+<div align="center"><img src="assets/architecture.svg" alt="Architecture: your agent calls the proxy on POST /v1/messages (Anthropic), POST /v1/chat/completions (OpenAI Chat), POST /v1/responses (OpenAI Responses) or POST /v1beta/models/{m}:generateContent (Gemini). Inside, the request flows Route, Gate, Escalate, Serve; a ladder rung can carry an effort level (model@low to model@high). Rungs call providers with your own keys, with failover on 5xx. Every decision writes a SHA-256 hash-chained receipt; deferred outcomes on /v1/feedback tune the serve threshold. Coding-agent tool-call turns are gated by non-empty, json-valid and tool-args-valid, and agent conversations are grouped into sessions without a header. A dashed box below the proxy marks the experimental, default-off MCP gateway at POST /mcp/{server_id}." width="900"></div>
 
 | Endpoint | For |
 | --- | --- |
@@ -294,6 +294,23 @@ redis_url      = "redis://cache:6379/0"
 Setting `redis_url` without the feature, or pointing it at an unreachable server, fails at startup rather than silently falling back.
 
 The verified cache key defaults to the raw request bytes; `key = "canonical"` hashes the parsed body minus `stream`, `stream_options`, `metadata` and `user`. An opt-in `[escalation.verified_cache.similar]` (`threshold`, `max_candidates`) nominates a cached answer for a lexically close prompt (not a semantic match), then re-runs the route's gates on it for the new request and serves it only if a gate that reads the request passes. It needs such a gate on the route and is in-memory only: with `redis_url` set it is disabled with a startup warning. Receipts record `request.cache_key` and `final.cache_similarity`; metrics are `firstpass_cache_hits_total{kind}` and `firstpass_cache_regate_rejections_total` ([ADR 0016](docs/adr/0016-cache-canonical-and-similar.md)).
+
+### MCP gateway (experimental)
+
+**Experimental and default-off.** It is pending external security review and is not yet recommended for production use with untrusted tenants. With `FIRSTPASS_MCP_GATEWAY=1` and at least one `[[mcp_server]]` block, `POST /mcp/{server_id}` forwards MCP tool calls over Streamable HTTP to a server you name in config. Without the variable, or with no server, the path is 404. Each server lists the tenants it admits, optional `allow_tools` / `deny_tools`, and what to do when a tool definition changes.
+
+```toml
+[[mcp_server]]
+id          = "github"
+url         = "https://mcp.example.com/mcp"
+tenants     = ["acme"]
+auth_env    = "GITHUB_MCP_TOKEN"   # the name of an env var, never the token
+deny_tools  = ["delete_*"]
+```
+
+The caller's credential is not forwarded: the gateway sends the operator's one credential for that upstream. Upstream addresses are checked when the connection is made. Every tool call, denials included, gets a receipt in a second hash chain; a receipt slot is reserved before anything is forwarded, and with none free the call is not forwarded. Arguments are stored as a hash and a size only. `firstpass verify` reports that chain when it has records.
+
+Limits: HTTP upstreams only (no stdio); one shared operator credential per upstream, no per-user OAuth; tool results are not scanned; argument validation covers a subset of JSON Schema and marks partial validation on the receipt; session bindings, tool pins and caches are per process, so multiple replicas are not supported yet; a tool that silently drops out of later listings stays callable under its last admitted definition until a list-changed notification or re-listing; SSE streams have an idle timeout only; `firstpass verify --file` does not cover tool receipts. Reference: [Configuration](https://dshakes.github.io/firstpass/guide/configuration.html#mcp-gateway), [ADR 0018](docs/adr/0018-mcp-gateway.md).
 
 ### Modes
 

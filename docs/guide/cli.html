@@ -95,6 +95,20 @@ firstpass doctor
 firstpass up</code></pre></div>
 <div class="recap">Onboard once, doctor to confirm, <b><code>up</code></b> to start — <b><code>offboard</code></b> if you ever need to cleanly remove the proxy.</div>
 
+<p class="subh" id="mcp-gateway-checks">Doctor checks for the MCP gateway (experimental)</p>
+<p><code>firstpass doctor</code> adds lines only when <code>FIRSTPASS_MCP_GATEWAY=1</code> is set or a <code>[[mcp_server]]</code> is configured, so a setup that does not use the <a href="configuration.html#mcp-gateway">gateway</a> sees the same report as before. The gateway is experimental, default-off and pending external security review.</p>
+<div class="tblwrap"><table>
+  <thead><tr><th>Check</th><th>Status</th><th>When</th></tr></thead>
+  <tbody>
+    <tr><td><code>mcp-gateway</code></td><td>Warn</td><td><code>FIRSTPASS_MCP_GATEWAY=1</code> but no <code>[[mcp_server]]</code>: <code>/mcp</code> stays 404.</td></tr>
+    <tr><td><code>mcp-gateway</code></td><td>Fail</td><td>Gateway on, <code>FIRSTPASS_REQUIRE_AUTH</code> off and the bind is not loopback: an open relay for your MCP tokens.</td></tr>
+    <tr><td><code>mcp:&lt;id&gt;:auth</code></td><td>Ok / Fail</td><td>The server has <code>auth_env</code>; Ok if that variable is set and non-empty, Fail otherwise.</td></tr>
+    <tr><td><code>mcp:&lt;id&gt;:tenants</code></td><td>Warn</td><td>Auth is on and <code>tenants</code> contains <code>"*"</code>: every tenant shares the one upstream identity.</td></tr>
+    <tr><td><code>mcp:&lt;id&gt;:schema</code></td><td>Ok</td><td><code>on_unsupported_schema = "allow"</code>: argument validation can be partial (receipts record <code>schema_check</code>).</td></tr>
+  </tbody>
+</table></div>
+<p><code>firstpass verify</code> (store, not <code>--file</code>) also re-derives the tool-receipt chain and prints a second line when tool receipts exist; <code>--file</code> does not cover them (<a href="receipts.html#tool-receipts">details</a>).</p>
+
 <h2 id="inspect">Inspect<a class="anchor" href="#inspect" aria-label="Link to this section">#</a></h2>
 <div class="tldr">Two concerns: <b>per-request visibility</b> (<code>trace</code>, <code>explain</code>) and <b>aggregate performance</b> (<code>savings</code>, <code>evals</code>, <code>modes</code>). Reach for <code>explain &lt;trace-id&gt;</code> when a specific decision looks wrong; reach for <code>savings</code> to see whether routing is paying off overall.</div>
 <div class="tblwrap"><table>

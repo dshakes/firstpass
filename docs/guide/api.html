@@ -81,6 +81,7 @@
     <tr><td><code>POST /v1/responses</code></td><td>OpenAI Responses inbound (Codex). Served by translating to and from the Chat path, so the same gate, ladder, budget and receipt apply. When every rung of the route is a provider that serves <code>/v1/responses</code> itself and the request sets <code>store: false</code> (with no <code>previous_response_id</code>, <code>conversation</code> or <code>background: true</code>), the request is instead forwarded to each rung as a Responses request with only <code>model</code> changed (a rung's <code>@effort</code> is applied), so hosted tools such as <code>web_search</code> are gated too. If a rung answers 400, 404 or 422 to that shape the ladder moves to the next rung; if every rung does, the request is relayed ungated and gets one passthrough receipt. A streaming request on an enforce route is buffered to the gate, then re-emitted as Responses SSE. Content that cannot be translated faithfully, or no matching enforce route, is relayed ungated to the upstream Responses path.</td></tr>
     <tr><td><code>POST /v1/messages/count_tokens</code></td><td>Anthropic token counting. Forwarded unchanged in both modes: no routing decision, no gate, no receipt.</td></tr>
     <tr><td><code>POST /v1beta/models/{model_action}</code></td><td>Gemini inbound (<code>:generateContent</code>, <code>:streamGenerateContent</code>, <code>:countTokens</code>), for Gemini CLI. Enforce translates, gates and re-streams what translates exactly; anything else is relayed ungated, and <code>:countTokens</code> always is. A lone positive integer <code>thinkingBudget</code> is carried as effort; other <code>thinkingConfig</code> shapes are relayed ungated.</td></tr>
+    <tr><td><code>POST /mcp/{server_id}</code></td><td><b>Experimental, default-off</b> (<code>FIRSTPASS_MCP_GATEWAY=1</code>; 404 otherwise). Forwards MCP tool calls over Streamable HTTP to a configured <code>[[mcp_server]]</code> (<a href="#mcp-gateway">below</a>). Behind auth. <code>GET</code> and <code>DELETE</code> are 405.</td></tr>
     <tr><td><code>GET /v1/models</code></td><td>OpenAI-shaped model discovery: the distinct ladder rungs across configured routes, each with its per-1M-token price. Behind auth.</td></tr>
     <tr><td><code>POST /v1/feedback</code></td><td>Report a deferred outcome for a past request — drives adaptive calibration.</td></tr>
     <tr><td><code>GET /v1/capabilities</code></td><td>What this instance supports — providers, gates, modes.</td></tr>
@@ -176,6 +177,36 @@ curl http://localhost:8080/healthz           # 200 when ready</code></pre></div>
 </table></div>
 <div class="recap"><code>GET /v1/experiments</code> is read-only: it reports, and never changes what a route serves.</div>
 
+<h2 id="mcp-gateway">MCP gateway (experimental)<a class="anchor" href="#mcp-gateway" aria-label="Link to this section">#</a></h2>
+<div class="tldr"><code>POST /mcp/{server_id}</code> forwards MCP tool calls to an upstream declared in <code>[[mcp_server]]</code> (<a href="configuration.html#mcp-gateway">config</a>). It is <b>off by default</b> and is not the stdio server described <a href="#mcp">below</a>. Requests need the same tenant auth as the other endpoints.</div>
+<div class="note warn"><span class="nt">Status</span> Experimental and <b>default-off</b> behind <code>FIRSTPASS_MCP_GATEWAY=1</code>. It is pending external security review and is not yet recommended for production use with untrusted tenants.</div>
+<p>Methods forwarded: <code>tools/list</code>, <code>tools/call</code>, <code>subscriptions/listen</code>, <code>server/discover</code>, <code>ping</code>, <code>initialize</code>, <code>notifications/initialized</code>. <code>tools/list</code> results are filtered by <code>allow_tools</code> and <code>deny_tools</code>. Status codes:</p>
+<div class="tblwrap"><table>
+  <thead><tr><th>Status</th><th>When</th></tr></thead>
+  <tbody>
+    <tr><td><code>403</code></td><td><code>Origin</code> header present: the gateway serves no browser clients.</td></tr>
+    <tr><td><code>404</code></td><td>Unknown <code>server_id</code>, or the caller's tenant is not admitted (the same response for both); an unsupported method (<code>-32601</code>); an unknown or foreign session id.</td></tr>
+    <tr><td><code>400</code></td><td>Not a single JSON-RPC 2.0 object (batches are refused); a client JSON-RPC response; <code>Mcp-Method</code> / <code>Mcp-Name</code> missing or not matching the body (<code>-32020</code>).</td></tr>
+    <tr><td><code>413</code></td><td>Body over the server's <code>max_request_bytes</code>.</td></tr>
+    <tr><td><code>429</code></td><td><code>-32010</code> with <code>reason: &quot;stream_limit&quot;</code> (<code>max_streams_per_tenant</code>), or <code>-32013</code> with <code>reason: &quot;receipt_share&quot;</code> (the tenant holds too many unwritten receipts). Neither is receipted.</td></tr>
+    <tr><td><code>200</code></td><td>Policy denial: JSON-RPC error <code>-32010</code> with <code>data: {server_id, reason, rule}</code>, reason one of <code>deny_list</code>, <code>not_allowed</code>, <code>tool_changed</code>, <code>unsupported_schema</code>. An unknown tool is <code>-32602</code>; no receipt slot is <code>-32013</code> (<code>audit_backlog</code>). Arguments that violate the schema return a result with <code>isError: true</code> and are not forwarded.</td></tr>
+    <tr><td><code>200</code></td><td>A result asking the client for input that policy does not allow is replaced by <code>-32014</code>.</td></tr>
+    <tr><td><code>502</code></td><td><code>-32011</code> upstream error (also an unparsable upstream body, or one over <code>max_response_bytes</code>); <code>-32012</code> the upstream rejected the gateway credential.</td></tr>
+    <tr><td><code>504</code></td><td><code>-32011</code> upstream response headers did not arrive within <code>response_timeout_secs</code>.</td></tr>
+  </tbody>
+</table></div>
+<p>Counters and a gauge, all prefixed <code>firstpass_mcp_</code>:</p>
+<div class="defs">
+  <div class="row"><div class="k">firstpass_mcp_tool_changed_total</div><div class="v">A tool definition changed after it was first seen (both <code>on_tool_change</code> settings).</div></div>
+  <div class="row"><div class="k">firstpass_mcp_server_requests_dropped_total</div><div class="v">Server-to-client requests dropped from a relayed stream.</div></div>
+  <div class="row"><div class="k">firstpass_mcp_sse_events_dropped_total</div><div class="v">SSE events dropped by the relay.</div></div>
+  <div class="row"><div class="k">firstpass_mcp_receipt_append_failures_total</div><div class="v">Tool receipts that failed to append. After one, every later <code>tools/call</code> is <code>audit_backlog</code> until restart.</div></div>
+  <div class="row"><div class="k">firstpass_mcp_receipts_healthy</div><div class="v">Gauge: <code>1</code> while the tool-receipt writer is healthy, <code>0</code> after an append failure.</div></div>
+</div>
+<p>Every <code>tools/call</code>, denials included, gets a receipt in a second hash chain; see <a href="receipts.html#tool-receipts">Receipts</a>. Arguments are stored as a hash and a size only.</p>
+<div class="note warn"><span class="nt">Limits</span> HTTP transport only: there are no stdio upstreams. Each upstream gets one shared operator credential, so there is no per-user OAuth. Tool results are not scanned. Argument validation covers a subset of JSON Schema, and a call checked only in part is marked <code>schema_check: &quot;partial&quot;</code> on its receipt. Session bindings, tool pins and caches are per-process, so multi-replica deployments are not supported yet. A tool that silently drops out of later listings stays callable under its last admitted definition until a list-changed notification or re-listing. SSE streams have an idle timeout only. <code>firstpass verify --file</code> does not cover tool receipts.</div>
+<div class="recap">One experimental route, default-off. Denials are JSON-RPC errors in an HTTP 200; transport problems use 4xx and 5xx.</div>
+
 <h2 id="mcp">MCP server tools<a class="anchor" href="#mcp" aria-label="Link to this section">#</a></h2>
 <div class="tldr"><code>firstpass mcp</code> is a <b>stdio MCP server that reads the router's own trace store</b> — inspection, audit, explanation, and off-policy rehearsal as native agent tools. It is a <b>self-audit surface</b>, not an MCP proxy on the routed data plane. Your agent's MCP tool traffic passes through the HTTP inbound endpoints byte-for-byte; <code>firstpass mcp</code> is a separate server you wire up to <em>inspect</em> what the router did.</div>
 <p class="subh">Audit server, not data-plane proxy</p>
@@ -201,7 +232,7 @@ curl http://localhost:8080/healthz           # 200 when ready</code></pre></div>
 
 <nav class="pager" aria-label="Pagination"><a class="prev" href="cli.html"><span class="dir">← Previous</span><span class="t">CLI reference</span></a><a class="next" href="elastic-verification.html"><span class="dir">Next →</span><span class="t">Elastic verification</span></a></nav>
 </main>
-<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#endpoints" class="">HTTP endpoints</a><a href="#messages" class="">Chat &amp; messages</a><a href="#feedback" class="">Feedback</a><a href="#caps" class="">Capabilities &amp; health</a><a href="#metrics" class="">Metrics</a><a href="#headers" class="">Request headers</a><a href="#mcp" class="">MCP server tools</a></nav>
+<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#endpoints" class="">HTTP endpoints</a><a href="#messages" class="">Chat &amp; messages</a><a href="#feedback" class="">Feedback</a><a href="#caps" class="">Capabilities &amp; health</a><a href="#metrics" class="">Metrics</a><a href="#headers" class="">Request headers</a><a href="#mcp-gateway" class="">MCP gateway</a><a href="#mcp" class="">MCP server tools</a></nav>
 </div>
 <footer class="foot"><div class="wrap">
   <div class="cols">
