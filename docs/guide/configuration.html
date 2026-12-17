@@ -405,14 +405,14 @@ action   = "demote"         # demote | alarm</code></pre></div>
 <div class="tblwrap"><table>
   <thead><tr><th>Key</th><th>Type</th><th>Default</th><th>Meaning</th></tr></thead>
   <tbody>
-    <tr><td><code>id</code></td><td>string</td><td>required</td><td><code>^[a-z0-9_-]{1,64}$</code>, unique. The <code>{server_id}</code> in <code>POST /mcp/{server_id}</code>.</td></tr>
+    <tr><td><code>id</code></td><td>string</td><td>required</td><td><code>^[a-z0-9_-]{1,64}$</code>, no duplicates. The <code>{server_id}</code> in <code>POST /mcp/{server_id}</code>.</td></tr>
     <tr><td><code>url</code></td><td>string</td><td>required</td><td>Absolute upstream URL. <code>https</code> unless the host is loopback. Link-local literals are always rejected; private and loopback hosts need <code>allow_private_network</code>. Comes from config only, never from a request.</td></tr>
     <tr><td><code>tenants</code></td><td>list</td><td>required</td><td>Tenants admitted to this server; must be non-empty. <code>[&quot;*&quot;]</code> admits every tenant, and they then share the one upstream credential.</td></tr>
     <tr><td><code>auth_env</code></td><td>string</td><td>none</td><td>Name of the env var holding the upstream credential (never the value). Absent means no upstream auth. If set and the variable is unset or empty, startup is refused.</td></tr>
     <tr><td><code>auth_header</code></td><td>string</td><td><code>authorization</code></td><td>Header that carries the credential. <code>authorization</code> is sent as <code>Bearer &lt;value&gt;</code>; any other name gets the raw value.</td></tr>
     <tr><td><code>allow_tools</code></td><td>list</td><td>all tools</td><td>Exact names or a trailing-<code>*</code> prefix. <code>*</code> is allowed only as the last character.</td></tr>
     <tr><td><code>deny_tools</code></td><td>list</td><td><code>[]</code></td><td>Same pattern syntax; deny wins over allow.</td></tr>
-    <tr><td><code>on_tool_change</code></td><td><code>warn</code> | <code>deny</code></td><td><code>warn</code></td><td>When a tool's definition differs from the first one seen in this process. <code>warn</code> updates the cache, logs and counts it; <code>deny</code> filters the tool from lists and denies calls until restart.</td></tr>
+    <tr><td><code>on_tool_change</code></td><td><code>warn</code> | <code>deny</code></td><td><code>warn</code></td><td>When a tool's definition differs from the definition seen earliest in this process. <code>warn</code> updates the cache, logs and counts it; <code>deny</code> filters the tool from lists and denies calls until restart.</td></tr>
     <tr><td><code>on_unsupported_schema</code></td><td><code>allow</code> | <code>deny</code></td><td><code>allow</code></td><td>A schema using keywords the validator does not enforce: <code>allow</code> forwards and records <code>schema_check: &quot;partial&quot;</code>; <code>deny</code> refuses the call.</td></tr>
     <tr><td><code>input_requests</code></td><td>list of <code>elicitation</code> | <code>sampling</code> | <code>roots</code></td><td><code>[]</code></td><td>Server-to-client request kinds an upstream result may carry. Empty blocks all of them.</td></tr>
     <tr><td><code>allow_private_network</code></td><td>bool</td><td><code>false</code></td><td>Permit a loopback or private upstream host.</td></tr>
