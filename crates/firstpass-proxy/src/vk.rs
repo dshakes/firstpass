@@ -2508,6 +2508,33 @@ mod serving_tests {
         }
     }
 
+    /// D2 defence in depth: should a rung lose its credential after startup (simulated by
+    /// clearing the operator key in the live config), the enforce request is refused with 503
+    /// before any upstream call, never sent keyless.
+    #[tokio::test]
+    async fn c1_request_time_guard_refuses_a_rung_without_credential() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let toml = enforce_toml(
+            r#"["openai/gpt-4o-mini", "anthropic/claude-haiku-4-5"]"#,
+            "",
+        );
+        let mut h = harness(vk_config(
+            &db,
+            &upstream,
+            Some(toml),
+            &["anthropic", "openai"],
+            &[],
+        ))
+        .await;
+        Arc::make_mut(&mut h.state.config).operator_keys.openai = None;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let (status, body) = h.send(msg_req(k.plaintext())).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(mock.hits().is_empty(), "{:?}", mock.hits());
+    }
+
     /// C1: startup and request time cannot disagree. For every (ladder, operator keys) pair,
     /// startup accepts iff every inbound path's enforce request reaches an upstream (no 503).
     #[tokio::test]
