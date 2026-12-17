@@ -491,3 +491,59 @@ Deviations and choices made while building the serving half. Each is fail-closed
 - **Not covered by the floor:** judge-gate cost on enforce routes, a body that tokenizes above
   one token per byte, and shadow / paired-challenger evaluations. Those are budgeted per
   deployment (`[shadow]` / `max_usd_per_day`) and not debited to the key.
+
+### Second review (PR 2, third pass)
+
+One settlement rule replaces the "partial" and "$0 answer" special cases. Each upstream call is
+recorded on the grant just before it is sent: `Meter::dispatch` at the observe forward sites,
+and `router::call_rung` through `Auth.grant`. The call carries its model's floor. Settlement
+charges the receipt plus the largest floors of dispatches that reported usage does not prove;
+a cut stream proves none. "Unknown" is never $0.
+
+- **Cancellation (A).** VK model handlers run on a spawned task (`tenant_auth::vk_auth`), so a
+  disconnect cannot cancel the upstream call. The call completes and its receipt is written. A
+  grant dropped without a receipt (a panic, a forgotten path) charges every floor it dispatched.
+  One that never dispatched (a 400/403/402 refusal) releases at $0, still without a receipt.
+- **Errors count.** A rung that errored or timed out after dispatch is charged its floor. This
+  includes a 4xx/5xx answer and a refused connection, because a provider may still bill a call
+  it received.
+- **Admission (C, D).** Each admission reserves `max(this key's last cost, Σ floors)`. The VK
+  ledger refuses a reservation that does not fit what is left, even with nothing committed
+  (`vk::overdraws`; BYOK's `Tally::refuses` is unchanged). A request whose worst case exceeds the
+  whole daily cap can never be admitted. The 402 body says to send a smaller `max_tokens` or
+  have the operator raise the cap.
+- **Day roll (J).** A reservation remembers its UTC day. If it settles after the roll, today's
+  ledger is charged the cost and keeps its own reservations.
+- **Bodies (B).** A VK model body must be one JSON object with no duplicate key at any depth,
+  also after unescaping, checked in the middleware before anything else. `vk::inspect` and
+  `vk::floors` fail closed on anything they cannot read.
+- **Off-path calls (E).** Skipped for VK requests: the probe, shadow evaluations and paired
+  challengers. `shadow.rs` `may_spend` is unchanged, so its race remains for non-VK traffic.
+- **Unpriceable (F).** Refused with 400:
+  - a model the table cannot price, checked when the call is made (an observe inbound model
+    included; a dated snapshot needs its own `[[price]]`);
+  - a `service_tier` other than `auto` / `default` / `standard_only`;
+  - Responses `previous_response_id`, `conversation` and `prompt`;
+  - Gemini `cachedContent`;
+  - any `file_id`, `file_url`, `fileData` or `fileUri`, a `url`/`file` `source`, or a non-`data:`
+    `image_url`;
+  - a `cache_control.ttl` other than `5m` (only the 5-minute write premium is priced).
+
+  Inline base64 media is allowed. Schemas and tool arguments are not inspected.
+- **Redirects (G).** `upstream::client_builder` (observe relay and enforce providers) follows no
+  redirects. This applies with VK mode off too.
+- **Verification (H).** A request waits up to `VERIFY_SLOT_WAIT` (50 ms) for one of the 64 slots
+  before 429. The slot covers only the blocking lookup. Per-IP limiting is out of scope.
+- **Team names (I).** The boot check runs on every start, against every store team.
+- **Overshoot.** Per key and per team, admitted spend plus reservations never exceeds the cap,
+  and a request costs at most its reservation, assuming:
+  - input tokens ≤ body bytes;
+  - output ≤ the declared cap, or `DEFAULT_MAX_OUTPUT_TOKENS` when none is sent (an OpenAI
+    model's own maximum can be higher);
+  - each model is called at most once per request;
+  - judge and consistency gate calls are excluded (their known cost is in the receipt; a failed
+    one is not floored).
+
+  Beyond these assumptions the overshoot is at most `max_inflight` × the excess per request (per
+  team: summed over its keys). A restart re-seeds from receipts, so floor surcharges are
+  forgotten across restarts.
