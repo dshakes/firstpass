@@ -445,3 +445,49 @@ Deviations and choices made while building the serving half. Each is fail-closed
   separately.
 - **Not built here (PR 3):** `doctor` checks, `key list` spend, `key_id` in the `/v1/receipts`
   projection, docs. Failed-lookup rate limiting is still not implemented (D8).
+
+### Security-review fixes (PR 2, second pass)
+
+- **Gemini path (finding 1).** The middleware class, the handler and the upstream URL all use the
+  percent-DECODED `{model_action}`, through one validator (`gemini::split_model_action`): exactly
+  `<model>:<action>`, each `[A-Za-z0-9._-]+`, else `400`. The URL appends it as one encoded path
+  segment (`upstream::gemini_url`). This applies with VK mode off too.
+- **No $0 streams (findings 2, 3).** A Responses stream is priced from `response.completed` /
+  `response.incomplete` usage (also with VK mode off, where those receipts were $0). VK chat
+  streams are sent `stream_options.include_usage = true`. The extra final chunk (empty `choices`
+  plus `usage`) reaches the caller, because stripping it would break the byte-identical relay.
+  Each VK request records a floor: body bytes as input tokens, plus the output cap
+  (`max_tokens` / `max_completion_tokens` / `max_output_tokens` /
+  `generationConfig.maxOutputTokens`, else `DEFAULT_MAX_OUTPUT_TOKENS` = 32 768) at the output
+  rate. The floor is summed over the inbound model and every rung the request can reach; an
+  unpriced model uses the table's top rates.
+  - A served response without usable usage is debited `max(receipt + output-cap cost, floor,
+    reservation)`. That covers a drop or cut before the final usage, a terminal event with no
+    usage, and a $0 answer.
+  - Upstream error responses and cache hits are debited what the receipt says.
+  - The receipt keeps the measured cost; only the ledger uses the floor. A restart re-seeds from
+    receipts, so it forgets the surcharge.
+  - With no spend history the floor is reserved before forwarding, and a request it does not fit
+    gets `402`.
+  - `x-firstpass-mode: observe` stays honoured for VKs and is metered like any observe request.
+- **Mixed built-in ladders (C1).** The enforce `Auth` in VK mode carries each built-in
+  dialect's operator key from `config.operator_keys`, so the earlier "cross-dialect rung is a 503"
+  note above no longer holds. Each provider client reads only its own field. Observe still
+  forwards only the inbound dialect's injected key. Startup and request time share
+  `vk::uncredentialed_rung`. An inbound path whose own operator key is unset is still a `503`,
+  even if the ladder never calls that provider.
+- **Server-side tools (finding 4).** These are refused with `400` before admission spend, using
+  per-API allow-lists of client-executed tools (`vk::client_tools_only`). `mcp_servers`,
+  `container` and `web_search_options` are refused too. `anthropic-beta` keeps only
+  `vk::ALLOWED_ANTHROPIC_BETAS`.
+- **Verification (finding 5).** Four pooled SQLite connections (the first free one wins) replace
+  the single mutex. At most 64 verifications run at once; the excess gets `429` before any store
+  read. There is no cache, so revocation is still seen by the next request.
+- **Team names (finding 6).** Startup refuses a store team, whether it has a budget row or only
+  keys, that is also a `FIRSTPASS_TENANT_KEYS` tenant. `key team-budget` / `key create` refuse
+  such a name when the roster is readable from the same env vars.
+- **Rate limit (finding 7).** The per-key limiter already covered count-tokens. A key with
+  `rps` NULL now gets `DEFAULT_RPS` = 20, with no schema change.
+- **Not covered by the floor:** judge-gate cost on enforce routes, a body that tokenizes above
+  one token per byte, and shadow / paired-challenger evaluations. Those are budgeted per
+  deployment (`[shadow]` / `max_usd_per_day`) and not debited to the key.
