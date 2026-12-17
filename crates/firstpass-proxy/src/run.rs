@@ -61,6 +61,9 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
              each cap"
         );
     }
+    // MCP gateway (ADR 0018), default-off. First, so its startup refusals (open relay, bad
+    // `auth_header`, missing credential, forbidden upstream address) fire before anything binds.
+    let mcp_gateway = crate::mcp_gateway::from_env(&config)?;
     let (traces, spill, writer) = store::open_with_receipts(&config.db_path, config.receipts_mode)?;
     let bind = config.bind.clone();
     // Build the provider registry from any `[[provider]]` entries in the routing config (Groq,
@@ -277,6 +280,7 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
         gate_health: Arc::new(gate_health),
         shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
         byok: Default::default(),
+        mcp_gateway,
         paired_ledger,
         experiments,
         guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),

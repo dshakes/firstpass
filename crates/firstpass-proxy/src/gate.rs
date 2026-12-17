@@ -117,7 +117,7 @@ impl Gate for JsonValidGate {
 /// `additionalProperties: false`. Unknown keywords are silently ignored — don't fail on them.
 ///
 /// Pure function so it is used by both [`SchemaGate`] and [`validate_tool_args_against_tools`].
-fn schema_violation(
+pub(crate) fn schema_violation(
     value: &serde_json::Value,
     schema: &serde_json::Value,
     path: &str,

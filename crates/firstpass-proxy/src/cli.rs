@@ -240,7 +240,7 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
 
 /// Whether a `host:port` bind address is loopback-only. An unparseable host other than
 /// `localhost` counts as NOT loopback (fail closed).
-fn bind_is_loopback(bind: &str) -> bool {
+pub(crate) fn bind_is_loopback(bind: &str) -> bool {
     if let Ok(addr) = bind.parse::<std::net::SocketAddr>() {
         return addr.ip().is_loopback();
     }

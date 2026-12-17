@@ -115,6 +115,9 @@ pub struct AppState {
     pub vk: Option<Arc<crate::vk::VkState>>,
     /// Per-BYOK-key daily spend and receipt-chain heads for observe passthrough (#284).
     pub byok: Arc<crate::byok::ByokMeter>,
+    /// MCP gateway (ADR 0018), `None` unless `FIRSTPASS_MCP_GATEWAY=1` and a `[[mcp_server]]`
+    /// is configured. `None` ⇒ `/mcp/*` is not routed (404).
+    pub mcp_gateway: Option<Arc<crate::mcp_gateway::McpGateway>>,
 }
 
 /// Build the per-tenant keyed rate limiter from config (ADR 0004 §D6). Returns `None` when
@@ -843,6 +846,7 @@ pub fn app(state: AppState) -> Result<Router, ProxyError> {
         .route("/v1/receipts", get(receipts))
         // Same tenant scoping as receipts: an experiment is built from one tenant's outcomes only.
         .route("/v1/experiments", get(experiments))
+        .merge(crate::mcp_gateway::routes(&state))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             tenant_rate_limit_middleware,
@@ -2458,7 +2462,7 @@ fn hashed_session(kind: &str, salt: &str, raw: &str) -> Option<String> {
 /// Header-only session lookup: explicit `x-firstpass-session` (verbatim, operator-chosen), then
 /// an agent session header (`agent:<hash>`). Touches no body, so it is safe on every path,
 /// including the observe-only one that promises zero on-path parsing.
-fn header_session(headers: &HeaderMap, salt: &str) -> Option<String> {
+pub(crate) fn header_session(headers: &HeaderMap, salt: &str) -> Option<String> {
     if let Some(v) = header_str(headers, SESSION_HEADER) {
         let v = v.trim();
         if !v.is_empty() {
@@ -7324,6 +7328,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
             guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
@@ -8098,6 +8103,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
             guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
@@ -8344,6 +8350,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
             guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
@@ -8803,6 +8810,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
             guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
@@ -8865,6 +8873,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
             guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
@@ -9104,6 +9113,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
             guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
@@ -9535,6 +9545,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
             guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
@@ -9968,6 +9979,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
             guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
@@ -10365,6 +10377,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
             guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
@@ -10492,6 +10505,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
             guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
@@ -10780,6 +10794,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
             guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
@@ -10877,6 +10892,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
             guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
@@ -11072,6 +11088,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments,
             guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
@@ -12901,6 +12918,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
             guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
@@ -12996,6 +13014,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
             guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
@@ -13368,6 +13387,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
             guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
@@ -13677,6 +13697,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
             guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
@@ -14385,6 +14406,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
             guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
@@ -14660,6 +14682,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
             guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
@@ -15041,6 +15064,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
             guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
