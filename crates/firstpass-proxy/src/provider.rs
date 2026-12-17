@@ -251,6 +251,10 @@ pub struct Auth {
     /// then reach a rung only as the credential the auth middleware injected for the inbound
     /// path, or through a provider's own `api_key_env`. `false` (the default) is today's behavior.
     pub no_ambient: bool,
+    /// The virtual-key grant this request spends against (ADR 0017), if any: every rung call is
+    /// recorded on it as it is sent (`router::call_rung`), and off-path evaluations (probe,
+    /// paired challenger) are skipped for it.
+    pub grant: Option<std::sync::Arc<crate::vk::Grant>>,
 }
 
 impl std::fmt::Debug for Auth {
@@ -267,6 +271,7 @@ impl std::fmt::Debug for Auth {
             .field("gemini_key", &self.gemini_key.as_ref().map(|_| "***"))
             .field("latency", &self.latency)
             .field("no_ambient", &self.no_ambient)
+            .field("grant", &self.grant.as_ref().map(|g| g.key_id().to_owned()))
             .finish()
     }
 }
@@ -372,6 +377,7 @@ impl Auth {
             gemini_key,
             latency,
             no_ambient: false,
+            grant: None,
         }
     }
 }
@@ -2055,8 +2061,7 @@ impl ProviderRegistry {
     /// Falls back to a default client if the builder fails (only on TLS backend init, which is
     /// fatal anyway).
     fn build_http_client() -> reqwest::Client {
-        reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
+        crate::upstream::client_builder()
             .timeout(std::time::Duration::from_secs(600))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
@@ -3227,6 +3232,7 @@ mod tests {
             gemini_key: None,
             latency: None,
             no_ambient: false,
+            grant: None,
         };
         let debug = format!("{auth:?}");
         assert!(!debug.contains("super-secret"));
@@ -3617,6 +3623,7 @@ mod tests {
             gemini_key: None,
             latency: None,
             no_ambient: false,
+            grant: None,
         };
         provider.complete(&req, &auth).await.expect("must succeed");
 
@@ -4032,6 +4039,7 @@ mod tests {
             gemini_key: None,
             latency: None,
             no_ambient: false,
+            grant: None,
         };
         provider.complete(&req, &auth).await.expect("must succeed");
 
@@ -4099,6 +4107,7 @@ mod tests {
             gemini_key: None,
             latency: None,
             no_ambient: false,
+            grant: None,
         };
         provider.complete(&req, &auth).await.expect("must succeed");
 
@@ -4130,6 +4139,7 @@ mod tests {
             gemini_key: None,
             latency: None,
             no_ambient: false,
+            grant: None,
         };
         // configured = Option<Option<String>>
         //   None           → api_key_env not set → use client creds + ambient
@@ -4232,6 +4242,7 @@ mod tests {
             gemini_key: None,
             latency: None,
             no_ambient: false,
+            grant: None,
         };
         provider.complete(&req, &auth).await.expect("must succeed");
 

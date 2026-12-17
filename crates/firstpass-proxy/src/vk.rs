@@ -752,37 +752,115 @@ pub fn filter_anthropic_beta(headers: &mut HeaderMap) {
     }
 }
 
-/// Finding 4: a VK request may declare only client-executed tools. A server-side tool (web
-/// search, code execution, hosted file search, MCP connectors, Gemini grounding...) is billed
-/// by the provider outside token usage, so no receipt could price it. Allow-lists, so anything
-/// new is refused until reviewed. `Err` names what was refused (for the 400).
+/// Finding B: a VK model request body must be ONE unambiguous JSON object. `Err` (400) for
+/// invalid JSON, a non-object, or a duplicate key at any depth: serde keeps the last duplicate
+/// while a typed parse fails on it, so the proxy and the upstream could read different bodies.
+/// Keys are compared after unescaping (`"to\u006fls"` is `"tools"`).
 ///
 /// # Errors
-/// The first offending tool type or top-level field.
-pub fn client_tools_only(api: Api, body: &[u8]) -> Result<(), String> {
-    #[derive(serde::Deserialize)]
-    struct Req {
-        #[serde(default)]
-        tools: Vec<serde_json::Value>,
-        mcp_servers: Option<serde_json::Value>,
-        container: Option<serde_json::Value>,
-        web_search_options: Option<serde_json::Value>,
+/// The reason, for the 400 body.
+pub fn unambiguous_object(body: &[u8]) -> Result<(), &'static str> {
+    use serde::de::{self, MapAccess, SeqAccess, Visitor};
+    struct NoDup;
+    impl<'de> serde::Deserialize<'de> for NoDup {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(NoDupVisitor)
+        }
     }
-    // A body that is not this shape carries no tools we could misprice; the upstream rejects it.
-    let Ok(req) = serde_json::from_slice::<Req>(body) else {
-        return Ok(());
-    };
-    let field = match api {
-        Api::Messages if req.mcp_servers.is_some() => Some("mcp_servers"),
-        Api::Messages if req.container.is_some() => Some("container"),
-        Api::Chat if req.web_search_options.is_some() => Some("web_search_options"),
-        _ => None,
-    };
-    if let Some(f) = field {
-        return Err(f.to_owned());
+    struct NoDupVisitor;
+    impl<'de> Visitor<'de> for NoDupVisitor {
+        type Value = NoDup;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("JSON")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<NoDup, A::Error> {
+            let mut seen = std::collections::HashSet::new();
+            while let Some(k) = map.next_key::<String>()? {
+                if !seen.insert(k) {
+                    return Err(de::Error::custom("duplicate key"));
+                }
+                map.next_value::<NoDup>()?;
+            }
+            Ok(NoDup)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<NoDup, A::Error> {
+            while seq.next_element::<NoDup>()?.is_some() {}
+            Ok(NoDup)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<NoDup, E> {
+            Ok(NoDup)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<NoDup, E> {
+            Ok(NoDup)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<NoDup, E> {
+            Ok(NoDup)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<NoDup, E> {
+            Ok(NoDup)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<NoDup, E> {
+            Ok(NoDup)
+        }
+        fn visit_unit<E>(self) -> Result<NoDup, E> {
+            Ok(NoDup)
+        }
     }
-    for tool in &req.tools {
-        let ty = tool.get("type").and_then(serde_json::Value::as_str);
+    if !body.trim_ascii_start().starts_with(b"{") {
+        return Err("the request body must be a JSON object");
+    }
+    let mut de = serde_json::Deserializer::from_slice(body);
+    serde::Deserialize::deserialize(&mut de)
+        .and_then(|NoDup| de.end())
+        .map_err(|_| "the request body must be valid JSON with no duplicate keys")?;
+    Ok(())
+}
+
+/// Refuse a VK request this proxy cannot price or bound. `Err` names what was refused (400).
+/// Allow-lists, so anything new is refused until reviewed; fails closed on a body it cannot
+/// read.
+///
+/// - Finding 4: only client-executed tools. A server-side tool (web search, code execution,
+///   hosted file search, MCP connectors, Gemini grounding...) is billed outside token usage.
+/// - Finding F: a `service_tier` other than the standard one; inputs that cost tokens without body
+///   bytes (stored responses, conversations, prompt templates, file ids, remote file / image URLs,
+///   Gemini `fileData`, `cachedContent`), since the floor counts body bytes; and prompt-cache TTLs
+///   other than 5 minutes (the price table models only the 5-minute write premium). Inline
+///   base64 media stays allowed: it is counted in body bytes.
+///
+/// # Errors
+/// The first offending field, tool type or input.
+pub fn inspect(api: Api, body: &[u8]) -> Result<(), String> {
+    use serde_json::Value;
+    let v: Value =
+        serde_json::from_slice(body).map_err(|_| "a body that is not valid JSON".to_owned())?;
+    let Some(obj) = v.as_object() else {
+        return Err("a body that is not a JSON object".to_owned());
+    };
+    let refused: &[&str] = match api {
+        Api::Messages => &["mcp_servers", "container"],
+        Api::Chat => &["web_search_options"],
+        Api::Responses => &["previous_response_id", "conversation", "prompt"],
+        Api::Gemini => &["cachedContent"],
+    };
+    if let Some(f) = refused
+        .iter()
+        .find(|f| obj.get(**f).is_some_and(|v| !v.is_null()))
+    {
+        return Err(format!("`{f}`"));
+    }
+    if let Some(t) = obj.get("service_tier").filter(|t| !t.is_null())
+        && !matches!(t.as_str(), Some("auto" | "default" | "standard_only"))
+    {
+        return Err(format!("service_tier {t}"));
+    }
+    let tools = match obj.get("tools") {
+        None | Some(Value::Null) => &[][..],
+        Some(Value::Array(a)) => a.as_slice(),
+        Some(_) => return Err("`tools` that is not an array".to_owned()),
+    };
+    for tool in tools {
+        let ty = tool.get("type").and_then(Value::as_str);
         let ok = match api {
             Api::Messages => match ty {
                 None | Some("custom") => true,
@@ -801,14 +879,65 @@ pub fn client_tools_only(api: Api, body: &[u8]) -> Result<(), String> {
             let gemini_key = tool
                 .as_object()
                 .and_then(|o| o.keys().find(|k| *k != "functionDeclarations"));
-            return Err(match (api, ty) {
-                (Api::Gemini, _) => gemini_key.map_or("tools", String::as_str).to_owned(),
-                (_, Some(t)) => t.to_owned(),
-                (_, None) => "untyped tool".to_owned(),
-            });
+            let name = match (api, ty) {
+                (Api::Gemini, _) => gemini_key.map_or("tools", String::as_str),
+                (_, Some(t)) => t,
+                (_, None) => "untyped tool",
+            };
+            return Err(format!("server-side tool {name}"));
         }
     }
-    Ok(())
+    by_reference(&v)
+}
+
+/// Finding F: by-reference inputs and unpriced cache TTLs anywhere in the body, except inside
+/// schemas and tool arguments (caller data whose key names mean nothing to the provider).
+fn by_reference(v: &serde_json::Value) -> Result<(), String> {
+    use serde_json::Value;
+    let s = |v: &Value| v.as_str().map(str::to_owned);
+    match v {
+        Value::Array(a) => a.iter().try_for_each(by_reference),
+        Value::Object(o) => {
+            let tool_use = o.get("type").and_then(Value::as_str) == Some("tool_use");
+            for (k, x) in o {
+                match k.as_str() {
+                    "input_schema"
+                    | "parameters"
+                    | "functionDeclarations"
+                    | "response_format"
+                    | "responseSchema"
+                    | "responseJsonSchema"
+                    | "arguments"
+                    | "args" => {}
+                    "input" if tool_use => {}
+                    "file_id" | "file_url" | "fileData" | "fileUri" => {
+                        return Err(format!("by-reference input `{k}`"));
+                    }
+                    "source"
+                        if matches!(
+                            x.get("type").and_then(Value::as_str),
+                            Some("url" | "file")
+                        ) =>
+                    {
+                        return Err("by-reference `source`".to_owned());
+                    }
+                    "image_url"
+                        if s(x)
+                            .or_else(|| x.get("url").and_then(s))
+                            .is_some_and(|u| !u.starts_with("data:")) =>
+                    {
+                        return Err("a remote `image_url`".to_owned());
+                    }
+                    "cache_control" if x.get("ttl").is_some_and(|t| t.as_str() != Some("5m")) => {
+                        return Err("a prompt-cache ttl other than 5m".to_owned());
+                    }
+                    _ => by_reference(x)?,
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// D3: is `model` covered by `allowed`? Both sides drop `@effort`/`@batch`; a pattern ending in
@@ -943,20 +1072,22 @@ pub fn validate_config(
 /// callers send `max_tokens`.
 pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 32_768;
 
-/// A conservative worst-case USD cost for one request (finding 2c): every body byte counted as an
-/// input token (text tokenizes at well under one token per byte) plus the request's output cap
-/// (`max_tokens` / `max_completion_tokens` / `max_output_tokens` /
-/// `generationConfig.maxOutputTokens`, else [`DEFAULT_MAX_OUTPUT_TOKENS`]) at the output rate,
-/// SUMMED over `models` (the inbound model and every rung the request could escalate through:
-/// each may be called once). A model with no price (an observe model the table lacks) prices at
-/// the table's highest rates. Returns `(total, output part)`.
-#[must_use]
-pub fn fallback_cost<'a>(
+/// The conservative worst-case USD cost of ONE call to each of `models` for this request
+/// (finding 2c): every body byte counted as an input token (text tokenizes at well under one token
+/// per byte) plus the request's output cap (`max_tokens` / `max_completion_tokens` /
+/// `max_output_tokens` / `generationConfig.maxOutputTokens`, the largest present, else
+/// [`DEFAULT_MAX_OUTPUT_TOKENS`]) at the output rate.
+///
+/// # Errors
+/// Fails closed (finding B), naming the reason: an output cap that is not a non-negative integer,
+/// or a body that is not a JSON object. A model with no price gets no entry; calling it is refused
+/// at [`Grant::dispatch`] (finding F: an unpriced call would be recorded at $0).
+pub fn floors<'a>(
     prices: &firstpass_core::cost::PriceTable,
     models: impl Iterator<Item = &'a str>,
     body: &[u8],
-) -> (f64, f64) {
-    #[derive(serde::Deserialize, Default)]
+) -> Result<HashMap<String, f64>, String> {
+    #[derive(serde::Deserialize)]
     struct Caps {
         max_tokens: Option<u64>,
         max_completion_tokens: Option<u64>,
@@ -964,12 +1095,13 @@ pub fn fallback_cost<'a>(
         #[serde(rename = "generationConfig")]
         generation_config: Option<GenCfg>,
     }
-    #[derive(serde::Deserialize, Default)]
+    #[derive(serde::Deserialize)]
     struct GenCfg {
         #[serde(rename = "maxOutputTokens")]
         max_output_tokens: Option<u64>,
     }
-    let c: Caps = serde_json::from_slice(body).unwrap_or_default();
+    let c: Caps = serde_json::from_slice(body)
+        .map_err(|_| "the output token cap must be a non-negative integer".to_owned())?;
     let out = [
         c.max_tokens,
         c.max_completion_tokens,
@@ -981,10 +1113,9 @@ pub fn fallback_cost<'a>(
     .max()
     .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
     let input = u64::try_from(body.len()).unwrap_or(u64::MAX);
-    models
-        .filter_map(|m| prices.get(m).or_else(|| prices.max_rates()))
-        .map(|p| (p.cost(input, out), p.cost(0, out)))
-        .fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1))
+    Ok(models
+        .filter_map(|m| prices.get(m).map(|p| (m.to_owned(), p.cost(input, out))))
+        .collect())
 }
 
 /// Per-key and per-team spend for the current UTC day, plus per-key in-flight counts (D4).
@@ -999,7 +1130,6 @@ struct Ledger {
     day: i64,
     keys: HashMap<String, Tally>,
     teams: HashMap<String, Tally>,
-    last_cost: f64,
     // Not day-scoped: a request admitted before 00:00 UTC is still in flight after it.
     inflight: HashMap<String, u32>,
 }
@@ -1030,9 +1160,9 @@ impl SpendMeter {
     /// Admit one request on `key`, reserving an estimate on the key AND the team under one lock.
     /// `None` (refuse) when either cap is reached or the estimate does not fit, the key is at
     /// `max_inflight`, the team has no budget row (`team_cap` is `None`: fail closed), or the lock
-    /// is poisoned. The estimate is the key's last cost, else the team's, else the global one;
-    /// with no history it is 0 HERE and the handler reserves the request's worst case through
-    /// [`Grant::reserve_floor`] once it has the body (never free, finding 2d).
+    /// is poisoned. The estimate is this key's last cost (0 with no history); the handler then
+    /// tops the reservation up to the request's worst case through [`Grant::reserve_floor`] once
+    /// it has the body (findings 2d, C).
     #[must_use]
     pub fn admit(
         self: &Arc<Self>,
@@ -1042,17 +1172,16 @@ impl SpendMeter {
     ) -> Option<Grant> {
         let team_cap = team_cap?;
         let mut g = self.inner.lock().ok()?;
-        g.roll(crate::shadow::day_of(now));
+        let day = crate::shadow::day_of(now);
+        g.roll(day);
         if g.inflight.get(&key.key_id).copied().unwrap_or(0) >= key.max_inflight {
             return None;
         }
         let k = g.keys.get(&key.key_id).copied().unwrap_or_default();
         let t = g.teams.get(&key.tenant).copied().unwrap_or_default();
-        let est = [k.last_cost, t.last_cost, g.last_cost]
-            .into_iter()
-            .find(|c| *c > 0.0)
-            .unwrap_or(0.0);
-        if k.refuses(key.daily_usd, est) || t.refuses(team_cap, est) {
+        // Per key (finding C): another key's or team's history says nothing about this request.
+        let est = k.last_cost;
+        if overdraws(&k, key.daily_usd, est) || overdraws(&t, team_cap, est) {
             return None;
         }
         g.keys.entry(key.key_id.clone()).or_default().reserved += est;
@@ -1064,9 +1193,10 @@ impl SpendMeter {
             allowed_models: key.allowed_models.clone(),
             key_cap: key.daily_usd,
             team_cap,
+            day,
             reserved: AtomicU64::new(est.to_bits()),
-            floor: AtomicU64::new(0),
-            floor_out: AtomicU64::new(0),
+            floors: Mutex::default(),
+            dispatched: Mutex::default(),
             partial: AtomicBool::new(false),
             settled: AtomicBool::new(false),
             meter: Arc::clone(self),
@@ -1107,8 +1237,27 @@ impl SpendMeter {
     }
 }
 
+/// The VK admission rule (finding D): refuse when the cap is reached or `add` would overdraw it,
+/// INCLUDING with nothing committed (unlike BYOK's [`Tally::refuses`]): a request whose worst case
+/// exceeds the whole daily cap is never admitted.
+fn overdraws(t: &Tally, cap: f64, add: f64) -> bool {
+    let committed = t.spent + t.reserved;
+    committed >= cap || committed + add > cap
+}
+
+/// Per-model worst cases of one request, set by the handler ([`Grant::reserve_floor`]).
+#[derive(Debug, Default)]
+struct Floors {
+    by_model: HashMap<String, f64>,
+    inbound: Option<String>,
+}
+
 /// An admitted VK request. Holds its reservation and one in-flight slot until the last `Arc` is
-/// dropped; [`Grant::debit`] converts the reservation into the receipt's actual cost.
+/// dropped; [`Grant::debit`] converts the reservation into the charge.
+///
+/// One rule (ADR 0017 notes, second review): every upstream call is recorded as it is sent
+/// ([`Grant::dispatch`]) with its model's floor, and a call that real usage does not prove is
+/// charged that floor. "Unknown" is never $0.
 #[derive(Debug)]
 pub struct Grant {
     key_id: String,
@@ -1116,13 +1265,14 @@ pub struct Grant {
     allowed_models: Vec<String>,
     key_cap: f64,
     team_cap: f64,
+    /// The UTC day the reservation was taken on (finding J).
+    day: i64,
     /// f64 bits; written only under the ledger lock.
     reserved: AtomicU64,
-    /// f64 bits: this request's worst-case cost ([`fallback_cost`]), set by the handler.
-    floor: AtomicU64,
-    /// f64 bits: the output-cap part of `floor`.
-    floor_out: AtomicU64,
-    /// The response ended without final usage (dropped, cut short, or never reported).
+    floors: Mutex<Floors>,
+    /// The floor of every upstream call sent so far; drained by the first debit.
+    dispatched: Mutex<Vec<f64>>,
+    /// A stream ended without final usage (dropped, cut short, or never reported).
     partial: AtomicBool,
     settled: AtomicBool,
     meter: Arc<SpendMeter>,
@@ -1151,30 +1301,59 @@ impl Grant {
         self.allowed_models.is_empty()
     }
 
-    /// Record this request's worst-case cost (finding 2c/2d). With no spend history (the admitted
-    /// estimate was 0) it is also reserved now, against both caps; `false` means it does not fit
-    /// and the request must be refused (402). Never refuses a request admitted on history.
+    /// Record this request's per-model worst cases (`model -> floor`, `inbound` naming the
+    /// observe model) and top the reservation up to `max(admission estimate, Σ floors)` against
+    /// both caps (findings C, D). `false`: it does not fit, refuse with 402.
     #[must_use]
-    pub fn reserve_floor(&self, (floor, floor_out): (f64, f64)) -> bool {
-        let floor = billable(floor);
+    pub fn reserve_floor(&self, by_model: HashMap<String, f64>, inbound: Option<String>) -> bool {
+        let total: f64 = by_model.values().copied().map(billable).sum();
         let Ok(mut g) = self.meter.inner.lock() else {
             return false;
         };
-        self.floor.store(floor.to_bits(), Ordering::Release);
-        self.floor_out
-            .store(billable(floor_out).to_bits(), Ordering::Release);
-        if load(&self.reserved) > 0.0 || self.settled.load(Ordering::Acquire) {
-            return true;
-        }
-        let k = g.keys.get(&self.key_id).copied().unwrap_or_default();
-        let t = g.teams.get(&self.tenant).copied().unwrap_or_default();
-        if k.refuses(self.key_cap, floor) || t.refuses(self.team_cap, floor) {
+        if let Ok(mut f) = self.floors.lock() {
+            *f = Floors { by_model, inbound };
+        } else {
             return false;
         }
-        g.keys.entry(self.key_id.clone()).or_default().reserved += floor;
-        g.teams.entry(self.tenant.clone()).or_default().reserved += floor;
-        self.reserved.store(floor.to_bits(), Ordering::Release);
+        let add = (total - load(&self.reserved)).max(0.0);
+        let k = g.keys.get(&self.key_id).copied().unwrap_or_default();
+        let t = g.teams.get(&self.tenant).copied().unwrap_or_default();
+        if overdraws(&k, self.key_cap, add) || overdraws(&t, self.team_cap, add) {
+            return false;
+        }
+        g.keys.entry(self.key_id.clone()).or_default().reserved += add;
+        g.teams.entry(self.tenant.clone()).or_default().reserved += add;
+        self.reserved
+            .store((load(&self.reserved) + add).to_bits(), Ordering::Release);
         true
+    }
+
+    /// Record an upstream call to `model` (a ladder rung, or `None` for the observe call to the
+    /// inbound model) just before it is sent. Its floor is charged unless the receipt proves its
+    /// usage. A rung missing from the floors is charged the largest floor this request has.
+    /// `false` (nothing recorded; the caller must not send): the observe call's model has no
+    /// price (finding F), or the grant's state is poisoned.
+    #[must_use]
+    pub fn dispatch(&self, model: Option<&str>) -> bool {
+        let Ok(f) = self.floors.lock() else {
+            return false;
+        };
+        let floor = match model {
+            Some(m) => f
+                .by_model
+                .get(m)
+                .copied()
+                .unwrap_or_else(|| f.by_model.values().copied().fold(0.0, f64::max)),
+            None => match f.inbound.as_ref().and_then(|m| f.by_model.get(m)) {
+                Some(x) => *x,
+                None => return false,
+            },
+        };
+        drop(f);
+        self.dispatched
+            .lock()
+            .map(|mut d| d.push(billable(floor)))
+            .is_ok()
     }
 
     /// The response ended without usable final usage: [`Grant::debit`] charges the floor.
@@ -1182,52 +1361,68 @@ impl Grant {
         self.partial.store(true, Ordering::Release);
     }
 
-    /// D4/D7: stamp `trace.key_id` and debit its cost to the key and the team, releasing the
-    /// reservation the first time. The day is the trace's UTC day (monotonic roll).
-    ///
-    /// A served response with no usable usage (marked partial, or a $0 model answer: usage
-    /// missing or the model unpriced) is charged `max(receipt + output-cap cost, floor,
-    /// reservation)`: the reported input stands when it exceeds the byte estimate, and unreported
-    /// output is assumed to have run to the cap. Never $0. An upstream error response and a cache
-    /// hit are charged what the trace says.
+    /// The floors of dispatched calls the receipt does not prove: as many as there are dispatches
+    /// beyond the attempts that report usage (none, if the stream was cut), largest first.
+    fn unproven(&self, trace: Option<&Trace>) -> f64 {
+        let mut d = self
+            .dispatched
+            .lock()
+            .map(|mut d| std::mem::take(&mut *d))
+            .unwrap_or_default();
+        let proven = match trace {
+            Some(t) if !self.partial.load(Ordering::Acquire) => t
+                .attempts
+                .iter()
+                .filter(|a| {
+                    a.in_tokens + a.out_tokens + a.cache_read_tokens + a.cache_write_tokens > 0
+                })
+                .count(),
+            _ => 0,
+        };
+        // Which dispatch a proven attempt belongs to is not tracked, so the proven ones are
+        // assumed to be the cheapest: the unproven charged are the largest floors.
+        d.sort_by(|a, b| b.total_cmp(a));
+        d.iter().take(d.len().saturating_sub(proven)).sum()
+    }
+
+    /// D4/D7: stamp `trace.key_id` and debit the receipt's cost plus the floor of every
+    /// dispatched call it does not prove, releasing the reservation the first time (only if it
+    /// was taken today: finding J). The day is the trace's UTC day (monotonic roll).
     pub fn debit(&self, trace: &mut Trace) {
-        use firstpass_core::trace::ServedFrom;
         trace.key_id = Some(self.key_id.clone());
-        let mut cost = billable(trace.final_.total_cost_usd);
+        let cost = billable(trace.final_.total_cost_usd) + self.unproven(Some(trace));
         let Ok(mut g) = self.meter.inner.lock() else {
             return;
         };
-        let reserved = load(&self.reserved);
-        let answered = matches!(
-            trace.final_.served_from,
-            ServedFrom::Attempt | ServedFrom::BestAttempt
-        );
-        if self.partial.load(Ordering::Acquire) || (answered && cost <= 0.0) {
-            cost = (cost + load(&self.floor_out))
-                .max(load(&self.floor))
-                .max(reserved);
-        }
-        let reserved = if self.settled.swap(true, Ordering::AcqRel) {
+        g.roll(crate::shadow::day_of(trace.ts));
+        let reserved = if self.settled.swap(true, Ordering::AcqRel) || g.day != self.day {
             0.0
         } else {
-            reserved
+            load(&self.reserved)
         };
-        g.roll(crate::shadow::day_of(trace.ts));
-        if cost > 0.0 {
-            g.last_cost = cost;
-        }
         g.settle(&self.key_id, &self.tenant, reserved, cost);
     }
 }
 
 impl Drop for Grant {
+    /// Never debited (no receipt was written): every dispatched call is charged its floor, and a
+    /// grant that never dispatched releases at $0.
     fn drop(&mut self) {
+        let unproven = if *self.settled.get_mut() {
+            0.0
+        } else {
+            self.unproven(None)
+        };
         let Ok(mut g) = self.meter.inner.lock() else {
             return;
         };
         if !*self.settled.get_mut() {
-            let reserved = f64::from_bits(*self.reserved.get_mut());
-            g.settle(&self.key_id, &self.tenant, reserved, 0.0);
+            let reserved = if g.day == self.day {
+                f64::from_bits(*self.reserved.get_mut())
+            } else {
+                0.0
+            };
+            g.settle(&self.key_id, &self.tenant, reserved, unproven);
         }
         if let Some(n) = g.inflight.get_mut(&self.key_id) {
             *n = n.saturating_sub(1);
@@ -1258,6 +1453,19 @@ impl Meter {
             Meter::Vk(grant) => grant.debit(trace),
         }
     }
+    /// Record the observe upstream call just before it is sent (a VK only).
+    ///
+    /// # Errors
+    /// [`ProxyError::BadRequest`] for a VK whose inbound model has no price (finding F): the
+    /// call must not be sent.
+    pub(crate) fn dispatch(&self) -> Result<(), ProxyError> {
+        match self {
+            Meter::Vk(grant) if !grant.dispatch(None) => Err(ProxyError::BadRequest(
+                "not available with a virtual key: this model has no price".to_owned(),
+            )),
+            _ => Ok(()),
+        }
+    }
 }
 
 type Limiter = governor::DefaultDirectRateLimiter;
@@ -1267,6 +1475,9 @@ const VERIFY_CONNECTIONS: usize = 4;
 
 /// Concurrent key verifications allowed before the middleware answers 429 (finding 5).
 pub const MAX_CONCURRENT_VERIFICATIONS: usize = 64;
+
+/// How long a request waits for a verification slot before 429 (finding H).
+pub const VERIFY_SLOT_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// The serving-time VK state hung off `AppState.vk`.
 pub struct VkState {
@@ -1334,12 +1545,17 @@ impl VkState {
         &self.meter
     }
 
-    /// A verification slot, or `None` when [`MAX_CONCURRENT_VERIFICATIONS`] are in flight (the
-    /// caller answers 429: excess load, not a statement about the key). Owned, so it moves into
+    /// A verification slot, waiting up to [`VERIFY_SLOT_WAIT`] for one (finding H: a burst of fake
+    /// keys delays real ones briefly instead of failing them at once), else `None` (the caller
+    /// answers 429: excess load, not a statement about the key). Owned, so it moves into
     /// the blocking task and is held until the query ends even if the request is cancelled.
     #[must_use]
-    pub fn verify_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        Arc::clone(&self.verify_slots).try_acquire_owned().ok()
+    pub async fn verify_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let slot = Arc::clone(&self.verify_slots).acquire_owned();
+        tokio::time::timeout(VERIFY_SLOT_WAIT, slot)
+            .await
+            .ok()?
+            .ok()
     }
 
     /// Verify a presented key and read its team's cap. Blocking (SQLite): call it from
@@ -1881,6 +2097,8 @@ mod serving_tests {
         hold: Option<Arc<tokio::sync::Notify>>,
         /// Streams never report usage (as an upstream that ignores `include_usage`).
         no_usage: bool,
+        /// Answer every request with `307` to this URL.
+        redirect_to: Option<String>,
     }
 
     impl Mock {
@@ -1983,6 +2201,13 @@ mod serving_tests {
         m.max.fetch_max(cur, Ordering::SeqCst);
         tokio::time::sleep(std::time::Duration::from_millis(m.delay_ms)).await;
         m.now.fetch_sub(1, Ordering::SeqCst);
+        if let Some(to) = &m.redirect_to {
+            return (
+                StatusCode::TEMPORARY_REDIRECT,
+                [(axum::http::header::LOCATION, to.clone())],
+            )
+                .into_response();
+        }
         let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         let usage_a = json!({ "input_tokens": 1000, "output_tokens": 500 });
         let streams = v["stream"] == true || path.ends_with(":streamGenerateContent");
@@ -2085,7 +2310,8 @@ mod serving_tests {
         [[price]]\nmodel = \"openai/gpt-4o-mini\"\ninput_per_mtok = 0.15\n\
         output_per_mtok = 0.6\n[[price]]\nmodel = \"op/m1\"\ninput_per_mtok = 0.15\n\
         output_per_mtok = 0.6\n[[price]]\nmodel = \"gemini/gemini-2.0-flash\"\n\
-        input_per_mtok = 0.1\noutput_per_mtok = 0.4\n";
+        input_per_mtok = 0.1\noutput_per_mtok = 0.4\n[[price]]\n\
+        model = \"google/gemini-2.0-flash\"\ninput_per_mtok = 0.1\noutput_per_mtok = 0.4\n";
 
     /// One enforce route matching everything with `ladder`, plus extra TOML.
     fn enforce_toml(ladder: &str, extra: &str) -> String {
@@ -2728,13 +2954,15 @@ mod serving_tests {
             &db,
             100.0,
             &KeySpec {
-                daily: 1e-9,
+                // Fits one request's floor (finding D: a floor above the cap is never admitted)
+                // but not its real cost (the mock reports $0.0035).
+                daily: 0.002,
                 ..KeySpec::default()
             },
         );
         assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
         let t = h.trace().await;
-        assert!(t.final_.total_cost_usd > 1e-9);
+        assert!(t.final_.total_cost_usd > 0.002);
         let (status, body) = h.send(msg_req(k.plaintext())).await;
         assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
         let v: Value = serde_json::from_str(&body).unwrap();
@@ -2820,7 +3048,12 @@ mod serving_tests {
         assert!(status.is_server_error(), "{status}");
         let t = h.trace().await;
         assert_eq!(t.key_id.as_deref(), Some(k.key_id.as_str()));
-        assert_eq!(h.grants().key_usage(&k.key_id), (0.0, 0.0, 0));
+        // Dispatched with no usage back: "unknown" is charged the floor, never $0 (second
+        // review), and the slot and reservation are freed.
+        let floor = (MSG.len() as f64 + 16.0 * 5.0) / 1e6;
+        let (spent, reserved, inflight) = h.grants().key_usage(&k.key_id);
+        assert!((spent - floor).abs() < 1e-12, "{spent} {floor}");
+        assert_eq!((reserved, inflight), (0.0, 0));
 
         // (b) Client disconnects mid-stream.
         let hold = Arc::new(tokio::sync::Notify::new());
@@ -2997,21 +3230,29 @@ mod serving_tests {
         }
     }
 
-    /// The floor sums the inbound model and every rung (each may be called once), and prices an
-    /// unknown model at the table's top rates.
+    /// Each model's floor is one call's worst case (body bytes in, the largest output cap out);
+    /// an unpriced model gets no floor (refused at dispatch); a non-integer cap fails closed.
     #[test]
-    fn fallback_cost_sums_models_and_prices_unknown_at_the_top() {
+    fn floors_price_each_model_and_fail_closed() {
         let prices = firstpass_core::cost::PriceTable::new()
             .with_rates("a/x", 1.0, 2.0, None)
             .with_rates("b/y", 3.0, 10.0, None);
-        let body = br#"{"max_tokens":1000}"#;
+        let body = br#"{"max_tokens":10,"max_completion_tokens":1000}"#;
         let n = body.len() as f64;
-        let (t, o) = fallback_cost(&prices, ["a/x", "b/y"].into_iter(), body);
-        assert!((t - (n * 1.0 + 2000.0 + n * 3.0 + 10_000.0) / 1e6).abs() < 1e-15);
-        assert!((o - 12_000.0 / 1e6).abs() < 1e-15);
-        let (t, _) = fallback_cost(&prices, ["z/unknown"].into_iter(), b"{}");
-        let want = (2.0 * 3.0 + DEFAULT_MAX_OUTPUT_TOKENS as f64 * 10.0) / 1e6;
-        assert!((t - want).abs() < 1e-15, "{t} {want}");
+        let f = floors(&prices, ["a/x", "b/y", "z/unpriced"].into_iter(), body).unwrap();
+        assert_eq!(f.len(), 2);
+        assert!((f["a/x"] - (n + 2000.0) / 1e6).abs() < 1e-15);
+        assert!((f["b/y"] - (n * 3.0 + 10_000.0) / 1e6).abs() < 1e-15);
+        let f = floors(&prices, ["a/x"].into_iter(), b"{}").unwrap();
+        assert!((f["a/x"] - (2.0 + DEFAULT_MAX_OUTPUT_TOKENS as f64 * 2.0) / 1e6).abs() < 1e-15);
+        for bad in [
+            &br#"{"max_tokens":1.5}"#[..],
+            br#"{"max_tokens":"9"}"#,
+            b"[1]",
+            b"{",
+        ] {
+            assert!(floors(&prices, ["a/x"].into_iter(), bad).is_err());
+        }
     }
 
     /// Finding 2d: with no spend history the first requests reserve the floor, so a concurrent
@@ -3022,7 +3263,7 @@ mod serving_tests {
             delay_ms: 300,
             ..Mock::default()
         };
-        let upstream = spawn_mock(mock).await;
+        let upstream = spawn_mock(mock.clone()).await;
         let db = temp_db();
         let h = harness(vk_config(
             &db,
@@ -3063,6 +3304,23 @@ mod serving_tests {
             .filter(|c| **c == StatusCode::PAYMENT_REQUIRED)
             .count();
         assert_eq!((ok, refused), (2, 4), "{codes:?}");
+        // Finding D: a floor above the whole daily cap is refused even with nothing committed.
+        let hits = mock.hits().len();
+        let tiny = mk_key(
+            &db,
+            100.0,
+            &KeySpec {
+                daily: 0.5 * floor,
+                ..KeySpec::default()
+            },
+        );
+        let req = post("/v1/chat/completions")
+            .header("x-firstpass-key", tiny.plaintext())
+            .body(Body::from(body))
+            .unwrap();
+        assert_eq!(h.send(req).await.0, StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(mock.hits().len(), hits, "nothing forwarded");
+        assert_eq!(h.grants().key_usage(&tiny.key_id), (0.0, 0.0, 0));
     }
 
     /// Finding 2e: `x-firstpass-mode: observe` is honoured for a VK on an enforce route, and the
@@ -3176,7 +3434,7 @@ mod serving_tests {
                 .unwrap();
             let (status, out) = h.send(req).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {body}: {out}");
-            assert!(out.contains("server-side tools"), "{out}");
+            assert!(out.contains("not available with a virtual key"), "{out}");
         }
         assert!(mock.hits().is_empty(), "{:?}", mock.hits());
         let allowed = [
@@ -3344,6 +3602,415 @@ mod serving_tests {
         assert_eq!(s.team_names().unwrap(), vec!["orphan".to_owned()]);
     }
 
+    // ── Second review: one settlement rule, fail-closed inspection ──────────────────────
+
+    /// Haiku ($1/$5) floor of one call with `MSG`: its bytes in, `max_tokens` 16 out.
+    fn msg_floor() -> f64 {
+        (MSG.len() as f64 + 16.0 * 5.0) / 1e6
+    }
+
+    /// Send `req`, then drop the client future after `after_ms` (mid-flight).
+    async fn send_and_abandon(h: &Harness, req: axum::http::Request<Body>, after_ms: u64) {
+        let router = app(h.state.clone()).unwrap();
+        let task = tokio::spawn(async move { router.oneshot(req).await });
+        tokio::time::sleep(std::time::Duration::from_millis(after_ms)).await;
+        task.abort();
+        let _ = task.await;
+    }
+
+    /// Finding A: a non-streaming request whose caller disconnects mid-flight still completes
+    /// upstream, writes its receipt and is debited (observe and enforce): never released at $0.
+    #[tokio::test]
+    async fn cancelled_non_stream_request_is_still_receipted_and_debited() {
+        for toml in [
+            None,
+            Some(enforce_toml(r#"["anthropic/claude-haiku-4-5"]"#, "")),
+        ] {
+            let mock = Mock {
+                delay_ms: 300,
+                ..Mock::default()
+            };
+            let upstream = spawn_mock(mock.clone()).await;
+            let db = temp_db();
+            let mut h = harness(vk_config(&db, &upstream, toml.clone(), &["anthropic"], &[])).await;
+            let k = mk_key(&db, 100.0, &KeySpec::default());
+            send_and_abandon(&h, msg_req(k.plaintext()), 100).await;
+            let t = h.trace().await;
+            assert_eq!(t.key_id.as_deref(), Some(k.key_id.as_str()));
+            let (spent, reserved, inflight) = h.grants().key_usage(&k.key_id);
+            assert!(
+                spent >= msg_floor() && spent >= t.final_.total_cost_usd - 1e-12,
+                "{spent}"
+            );
+            assert_eq!((reserved, inflight), (0.0, 0), "enforce={}", toml.is_some());
+        }
+    }
+
+    /// Finding A (backstop): a grant dropped with no receipt is charged the floor of every call
+    /// it dispatched; one that never dispatched (refused before sending) releases at $0.
+    #[test]
+    fn unreceipted_grant_is_charged_its_dispatched_floors() {
+        let m = Arc::new(SpendMeter::default());
+        let now = Timestamp::now();
+        let rec = test_key_record(10.0);
+        let floors: HashMap<String, f64> =
+            [("a/x".to_owned(), 0.25), ("b/y".to_owned(), 0.5)].into();
+        let g = m.admit(&rec, Some(10.0), now).unwrap();
+        assert!(g.reserve_floor(floors.clone(), None));
+        drop(g);
+        assert_eq!(m.key_usage(&rec.key_id), (0.0, 0.0, 0), "never dispatched");
+        let g = m.admit(&rec, Some(10.0), now).unwrap();
+        assert!(g.reserve_floor(floors, Some("a/x".to_owned())));
+        assert!(g.dispatch(None) && g.dispatch(Some("b/y")));
+        drop(g);
+        assert_eq!(m.key_usage(&rec.key_id), (0.75, 0.0, 0));
+    }
+
+    fn test_key_record(daily: f64) -> KeyRecord {
+        KeyRecord {
+            key_id: "vk_00000000000000aa".to_owned(),
+            tenant: "acme".to_owned(),
+            daily_usd: daily,
+            rps: None,
+            max_inflight: 8,
+            allowed_models: vec![],
+            label: None,
+            created_at: String::new(),
+            expires_at: None,
+            revoked_at: None,
+        }
+    }
+
+    /// Finding A: an enforce rung that errored after dispatch (transport failure: the same path
+    /// as a timeout) is charged its floor on top of the real cost of the rung that served.
+    #[tokio::test]
+    async fn errored_rung_is_charged_its_floor() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let toml = enforce_toml(
+            r#"["anthropic/claude-haiku-4-5", "openai/gpt-4o-mini"]"#,
+            "",
+        );
+        let mut h = harness(vk_config(
+            &db,
+            &upstream,
+            Some(toml),
+            &["anthropic", "openai"],
+            &[("FIRSTPASS_UPSTREAM_ANTHROPIC", "http://127.0.0.1:1")],
+        ))
+        .await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+        let t = h.trace().await;
+        assert!((t.final_.total_cost_usd - 0.00045).abs() < 1e-12, "{t:?}");
+        let spent = h.grants().key_usage(&k.key_id).0;
+        let want = 0.00045 + msg_floor();
+        assert!((spent - want).abs() < 1e-12, "spent {spent}, want {want}");
+    }
+
+    /// A request refused before any dispatch (400 / 403 / 402) is charged nothing.
+    #[tokio::test]
+    async fn refusal_before_dispatch_costs_nothing() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let k = mk_key(
+            &db,
+            100.0,
+            &KeySpec {
+                models: &["anthropic/claude-haiku*"],
+                ..KeySpec::default()
+            },
+        );
+        let bodies = [
+            (
+                r#"{"model":"claude-haiku-4-5","max_tokens":16,"messages":[],"tools":[{"type":"web_search_20250305","name":"w"}]}"#,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                r#"{"model":"claude-opus-4-8","max_tokens":16,"messages":[]}"#,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                r#"{"model":"claude-haiku-4-5","max_tokens":100000000,"messages":[]}"#,
+                StatusCode::PAYMENT_REQUIRED,
+            ),
+        ];
+        for (body, want) in bodies {
+            let req = post("/v1/messages")
+                .header("x-api-key", k.plaintext())
+                .body(Body::from(body))
+                .unwrap();
+            assert_eq!(h.send(req).await.0, want, "{body}");
+        }
+        assert!(mock.hits().is_empty());
+        assert_eq!(h.grants().key_usage(&k.key_id), (0.0, 0.0, 0));
+    }
+
+    /// Finding B: an ambiguous body (duplicate key at any depth, also after unescaping),
+    /// invalid JSON or a non-object is refused before anything inspects it.
+    #[tokio::test]
+    async fn ambiguous_bodies_are_refused() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let m = r#""model":"claude-haiku-4-5","messages":[{"role":"user","content":"hi"}]"#;
+        for body in [
+            format!(
+                r#"{{{m},"max_tokens":16,"tools":[{{"name":"f","input_schema":{{}}}}],"tools":[{{"type":"web_search_20250305","name":"w"}}]}}"#
+            ),
+            format!(r#"{{{m},"max_tokens":16,"max_tokens":100000}}"#),
+            format!(r#"{{{m},"max_tokens":16,"tools":[],"tools":[]}}"#),
+            format!(r#"{{{m},"max_tokens":16,"metadata":{{"user_id":"a","user_id":"b"}}}}"#),
+            r#"[{"model":"claude-haiku-4-5"}]"#.to_owned(),
+            "not json".to_owned(),
+            format!(r#"{{{m},"max_tokens":16}} trailing"#),
+        ] {
+            let req = post("/v1/messages")
+                .header("x-api-key", k.plaintext())
+                .body(Body::from(body.clone()))
+                .unwrap();
+            let (status, out) = h.send(req).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {out}");
+        }
+        assert!(mock.hits().is_empty());
+        assert_eq!(h.grants().key_usage(&k.key_id), (0.0, 0.0, 0));
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+    }
+
+    /// Finding C: spend history does not skip the floor. After one cheap request, a request
+    /// whose worst case does not fit what is left is refused.
+    #[tokio::test]
+    async fn floor_is_reserved_with_spend_history() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let mut h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let k = mk_key(
+            &db,
+            100.0,
+            &KeySpec {
+                daily: 0.05,
+                ..KeySpec::default()
+            },
+        );
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+        h.trace().await;
+        // haiku: 20 000 output tokens at $5/M = $0.10 > the $0.0465 left.
+        let big = r#"{"model":"claude-haiku-4-5","max_tokens":20000,"messages":[{"role":"user","content":"hi"}]}"#;
+        let req = post("/v1/messages")
+            .header("x-api-key", k.plaintext())
+            .body(Body::from(big))
+            .unwrap();
+        assert_eq!(h.send(req).await.0, StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(mock.hits().len(), 1);
+    }
+
+    /// Finding E: a VK request never triggers the shadow probe's extra model calls.
+    #[tokio::test]
+    async fn probe_is_skipped_for_virtual_keys() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let toml = enforce_toml(
+            r#"["anthropic/claude-haiku-4-5"]"#,
+            "[escalation.probe]\nk = 3\nsample_rate = 1.0\n",
+        );
+        let mut h = harness(vk_config(&db, &upstream, Some(toml), &["anthropic"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+        let t = h.trace().await;
+        assert!(t.probe.is_none());
+        assert_eq!(mock.hits().len(), 1);
+    }
+
+    /// Finding E: no shadow evaluation (rollout control arm) and no paired challenger is spawned
+    /// for a VK request: only the served call reaches the upstream.
+    #[tokio::test]
+    async fn shadow_and_paired_challenger_are_skipped_for_virtual_keys() {
+        for extra in [
+            "[route.rollout]\npercent = 0.0\nkey = \"request\"\n\
+             [route.shadow]\nsample_rate = 1.0\nmax_usd_per_day = 5.0\n",
+            "[route.challenger]\nladder = [\"openai/gpt-4o-mini\"]\nmode = \"paired\"\n\
+             max_usd_per_day = 1.0\n",
+        ] {
+            let mock = Mock::default();
+            let upstream = spawn_mock(mock.clone()).await;
+            let db = temp_db();
+            // Paired mode needs a real gate; `json-valid` fails the mock's text, which is fine.
+            let toml = format!(
+                "{PRICES}[[route]]\nmatch = {{}}\nmode = \"enforce\"\n\
+                 ladder = [\"anthropic/claude-haiku-4-5\"]\ngates = [\"json-valid\"]\n{extra}"
+            );
+            let mut h = harness(vk_config(
+                &db,
+                &upstream,
+                Some(toml),
+                &["anthropic", "openai"],
+                &[],
+            ))
+            .await;
+            let k = mk_key(&db, 100.0, &KeySpec::default());
+            assert_eq!(
+                h.send(msg_req(k.plaintext())).await.0,
+                StatusCode::OK,
+                "{extra}"
+            );
+            h.trace().await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(mock.hits().len(), 1, "{extra}: {:?}", mock.hits());
+        }
+    }
+
+    /// Finding F: inputs the floor cannot bound, unpriced tiers and models are refused; inline
+    /// media and schema keys that merely look like references pass.
+    #[tokio::test]
+    async fn unpriceable_inputs_are_refused() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(
+            &db,
+            &upstream,
+            Some(PRICES.to_owned()),
+            &["anthropic", "openai", "gemini"],
+            &[],
+        ))
+        .await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let msg = |c: &str| {
+            format!(
+                r#"{{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{{"role":"user","content":{c}}}]}}"#
+            )
+        };
+        let chat = |extra: &str| {
+            format!(
+                r#"{{"model":"gpt-4o-mini","messages":[{{"role":"user","content":"hi"}}]{extra}}}"#
+            )
+        };
+        let gem = "/v1beta/models/gemini-2.0-flash:generateContent";
+        let refused = [
+            ("/v1/chat/completions", chat(r#","service_tier":"priority""#)),
+            ("/v1/responses", r#"{"model":"gpt-4o-mini","input":"hi","previous_response_id":"r"}"#.to_owned()),
+            ("/v1/responses", r#"{"model":"gpt-4o-mini","input":"hi","conversation":"c"}"#.to_owned()),
+            ("/v1/responses", r#"{"model":"gpt-4o-mini","input":"hi","prompt":{"id":"p"}}"#.to_owned()),
+            ("/v1/responses", r#"{"model":"gpt-4o-mini","input":[{"role":"user","content":[{"type":"input_file","file_id":"f"}]}]}"#.to_owned()),
+            ("/v1/chat/completions", chat(r#","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://x/y.png"}}]}]"#).replacen(r#""messages":[{"role":"user","content":"hi"}],"#, "", 1)),
+            ("/v1/messages", msg(r#"[{"type":"image","source":{"type":"url","url":"https://x/y.png"}}]"#)),
+            ("/v1/messages", msg(r#"[{"type":"text","text":"hi","cache_control":{"type":"ephemeral","ttl":"1h"}}]"#)),
+            (gem, r#"{"contents":[{"role":"user","parts":[{"fileData":{"fileUri":"gs://b/o"}}]}]}"#.to_owned()),
+            (gem, r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"cachedContent":"c"}"#.to_owned()),
+            ("/v1/chat/completions", r#"{"model":"gpt-unpriced","messages":[{"role":"user","content":"hi"}]}"#.to_owned()),
+        ];
+        for (uri, body) in &refused {
+            let req = post(uri)
+                .header("x-firstpass-key", k.plaintext())
+                .body(Body::from(body.clone()))
+                .unwrap();
+            let (status, out) = h.send(req).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {body}: {out}");
+        }
+        assert!(mock.hits().is_empty(), "{:?}", mock.hits());
+        let allowed = [
+            msg(
+                r#"[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]"#,
+            ),
+            msg(r#"[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]"#),
+            r#"{"model":"claude-haiku-4-5","max_tokens":16,"service_tier":"auto","messages":[{"role":"user","content":"hi"}],"tools":[{"name":"f","input_schema":{"type":"object","properties":{"file_id":{"type":"string"}}}}]}"#.to_owned(),
+        ];
+        for body in &allowed {
+            let req = post("/v1/messages")
+                .header("x-firstpass-key", k.plaintext())
+                .body(Body::from(body.clone()))
+                .unwrap();
+            let (status, out) = h.send(req).await;
+            assert_eq!(status, StatusCode::OK, "{body}: {out}");
+        }
+    }
+
+    /// Finding G: provider-facing clients never follow a redirect (observe relay and enforce
+    /// rungs), so `x-api-key` / `x-goog-api-key` cannot be carried to another host.
+    #[tokio::test]
+    async fn redirects_are_not_followed() {
+        let target = Mock::default();
+        let target_url = spawn_mock(target.clone()).await;
+        let redirector = Mock {
+            redirect_to: Some(format!("{target_url}/v1/messages")),
+            ..Mock::default()
+        };
+        let upstream = spawn_mock(redirector).await;
+        let client = crate::upstream::client_builder().build().unwrap();
+        let resp = client
+            .post(format!("{upstream}/v1/messages"))
+            .header("x-api-key", op("anthropic"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+        let db = temp_db();
+        let toml = enforce_toml(r#"["anthropic/claude-haiku-4-5"]"#, "");
+        let h = harness(vk_config(&db, &upstream, Some(toml), &["anthropic"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let _ = h.send(msg_req(k.plaintext())).await;
+        assert!(target.hits().is_empty(), "{:?}", target.hits());
+    }
+
+    /// Finding H: a request waits briefly for a verification slot instead of failing at once.
+    #[tokio::test]
+    async fn verification_waits_briefly_for_a_slot() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let vk = h.state.vk.clone().unwrap();
+        let all = u32::try_from(MAX_CONCURRENT_VERIFICATIONS).unwrap();
+        let taken = Arc::clone(&vk.verify_slots)
+            .try_acquire_many_owned(all)
+            .unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            drop(taken);
+        });
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+    }
+
+    /// Finding J: a reservation taken yesterday settles into today's ledger as its actual cost
+    /// only; it never releases a reservation today's ledger did not take.
+    #[tokio::test]
+    async fn yesterdays_reservation_settles_without_touching_todays() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let mut h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+        let mut t = h.trace().await; // a real receipt to debit with
+        let m = Arc::new(SpendMeter::default());
+        let rec = test_key_record(10.0);
+        let day1 = Timestamp::now();
+        let day2 = day1
+            .checked_add(jiff::SignedDuration::from_hours(24))
+            .unwrap();
+        let g1 = m.admit(&rec, Some(10.0), day1).unwrap();
+        assert!(g1.reserve_floor([("a/x".to_owned(), 0.5)].into(), None));
+        let g2 = m.admit(&rec, Some(10.0), day2).unwrap(); // rolls the ledger
+        assert!(g2.reserve_floor([("a/x".to_owned(), 0.3)].into(), None));
+        t.ts = day2;
+        t.final_.total_cost_usd = 0.1;
+        g1.debit(&mut t);
+        drop(g1);
+        let (spent, reserved, _) = m.key_usage(&rec.key_id);
+        assert!(
+            (spent - 0.1).abs() < 1e-12 && (reserved - 0.3).abs() < 1e-12,
+            "{spent} {reserved}"
+        );
+    }
+
     /// T6: two keys of one team exhaust the team cap; a third key of the team gets 402 although
     /// its own cap is untouched. Another team is unaffected.
     #[tokio::test]
@@ -3366,10 +4033,13 @@ mod serving_tests {
         assert_eq!(h.send(msg_req(a.plaintext())).await.0, StatusCode::OK);
         let cost = h.trace().await.final_.total_cost_usd;
         assert!(cost > 0.0);
-        // The team cap is read per request: lower it to 2.5 requests' worth.
+        // The team cap is read per request: lower it to 2 requests' worth plus half of one
+        // request's floor (haiku $1/$5: MSG's bytes in, max_tokens 16 out), so a third key's
+        // floor no longer fits.
+        let floor = (MSG.len() as f64 + 16.0 * 5.0) / 1e6;
         VkStore::open(&db)
             .unwrap()
-            .set_team_budget("acme", 2.5 * cost)
+            .set_team_budget("acme", 2.0 * cost + floor / 2.0)
             .unwrap();
         assert_eq!(h.send(msg_req(b.plaintext())).await.0, StatusCode::OK);
         h.trace().await;
@@ -3445,7 +4115,7 @@ mod serving_tests {
                 &db,
                 100.0,
                 &KeySpec {
-                    daily: 1e-9,
+                    daily: 0.002, // one floor fits; one real cost ($0.0035) exhausts it
                     ..KeySpec::default()
                 },
             );
@@ -3964,8 +4634,8 @@ mod serving_tests {
         let smuggled = [
             "/v1beta/models/gemini-2.5-pro:generateContent%23:countTokens",
             "/v1beta/models/gemini-2.5-pro:generateContent%3F:countTokens",
-            "/v1beta/models/gemini-2.5-flash%2F..%2Fgemini-2.5-pro:generateContent",
-            "/v1beta/models/gemini-2.5-flash%2F..%2Fgemini-2.5-pro:countTokens",
+            "/v1beta/models/gemini-2.5-pro%2F..%2Fgemini-3.6-flash:generateContent",
+            "/v1beta/models/gemini-2.5-pro%2F..%2Fgemini-3.6-flash:countTokens",
             "/v1beta/models/gemini-2.5-pro",
         ];
         let gem = r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
@@ -3979,7 +4649,7 @@ mod serving_tests {
                     &db,
                     100.0,
                     &KeySpec {
-                        models: &["gemini/gemini-2.5-flash*"],
+                        models: &["gemini/gemini-2.5-pro*"],
                         ..KeySpec::default()
                     },
                 );
@@ -4005,7 +4675,7 @@ mod serving_tests {
             }
             assert!(mock.hits().is_empty(), "vk={vk_on}: {:?}", mock.hits());
             for action in ["countTokens", "generateContent"] {
-                let uri = format!("/v1beta/models/gemini-2.5-flash:{action}");
+                let uri = format!("/v1beta/models/gemini-2.5-pro:{action}");
                 let req = post(&uri)
                     .header("x-goog-api-key", &key)
                     .body(Body::from(gem))

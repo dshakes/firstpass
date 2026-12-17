@@ -240,6 +240,16 @@ pub async fn forward_gemini_streaming_path(
     Ok((status, out_headers, response))
 }
 
+/// The base of every provider-facing HTTP client (observe relay and enforce providers): a connect
+/// timeout, and NO redirects (finding G). A provider API never needs one, and following one
+/// would carry `x-api-key` / `x-goog-api-key` (which the client does not strip, unlike
+/// `Authorization`) to whatever host the redirect names.
+pub fn client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+}
+
 /// The OpenAI-compatible inbound paths this proxy relays for.
 pub const OPENAI_CHAT_PATH: &str = "/v1/chat/completions";
 /// The Responses API path. A Responses-shaped body relayed to [`OPENAI_CHAT_PATH`] is rejected by

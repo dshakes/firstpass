@@ -539,9 +539,9 @@ fn vk_check(
     let Some(grant) = grant else {
         return Err(ProxyError::Unauthorized);
     };
-    if let Err(what) = crate::vk::client_tools_only(api, body) {
+    if let Err(what) = crate::vk::inspect(api, body) {
         return Err(ProxyError::BadRequest(format!(
-            "server-side tools are not available with a virtual key: {what}"
+            "not available with a virtual key: {what}"
         )));
     }
     let (provider, price_prefix) = (api.provider(), api.price_prefix());
@@ -567,7 +567,8 @@ fn vk_check(
             return Err(ProxyError::ModelNotAllowed);
         }
     }
-    // An inbound model already written `provider/name` is priced as written, as traces do.
+    // An inbound model already written `provider/name` is priced as written, as traces do. It
+    // is only CALLED on an observe path; an unpriced one is refused there, at dispatch.
     let priced = inbound.map(|m| {
         if m.starts_with(&format!("{price_prefix}/")) {
             m.to_owned()
@@ -575,15 +576,17 @@ fn vk_check(
             format!("{price_prefix}/{m}")
         }
     });
-    let floor = crate::vk::fallback_cost(
+    let floors = crate::vk::floors(
         &state.config.prices,
         priced
             .iter()
             .map(String::as_str)
             .chain(rungs.iter().copied()),
         body,
-    );
-    if grant.reserve_floor(floor) {
+    )
+    .map_err(|why| ProxyError::BadRequest(format!("not available with a virtual key: {why}")))?;
+    let inbound_key = priced.filter(|p| floors.contains_key(p));
+    if grant.reserve_floor(floors, inbound_key) {
         Ok(())
     } else {
         metrics::counter!("firstpass_vk_over_budget_total").increment(1);
@@ -627,6 +630,7 @@ fn enforce_auth(
     headers: &HeaderMap,
     dialect: Dialect,
     route: &Route,
+    vk: Option<&Arc<crate::vk::Grant>>,
 ) -> Result<Auth, ProxyError> {
     if state.vk.is_some() {
         let providers = state
@@ -641,7 +645,9 @@ fn enforce_auth(
             return Err(ProxyError::CredentialUnavailable);
         }
     }
-    Ok(scoped_auth(state, headers, dialect))
+    let mut auth = scoped_auth(state, headers, dialect);
+    auth.grant = vk.cloned();
+    Ok(auth)
 }
 
 /// Record the real signals every trace carries: enforce-mode latency/escalations (observe mode
@@ -805,7 +811,7 @@ fn record_trace_metrics(trace: &Trace) {
 /// Max accepted request body. Explicit (not axum's ~2 MB default) so it's an intentional ceiling:
 /// generous enough to pass through large multimodal/long-context requests, bounded so a single
 /// oversized body can't exhaust memory.
-const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 // ── Epsilon-greedy helpers ────────────────────────────────────────────────────
 
@@ -2242,7 +2248,8 @@ async fn messages(
                     firstpass_core::rollout::decide(&state.config.prompt_salt, rollout, &key_value);
                 if !decision.enforced {
                     // The control arm. Served exactly as it would be without Firstpass.
-                    let shadow_ctx = route.shadow.map(|_| {
+                    // Finding E: no detached, undebited shadow calls for a VK request.
+                    let shadow_ctx = route.shadow.filter(|_| vk.is_none()).map(|_| {
                         (
                             body.clone(),
                             scoped_auth(&state, &headers, Dialect::Anthropic),
@@ -3522,6 +3529,8 @@ async fn enforce_pipeline_inner(
         .routing
         .as_ref()
         .and_then(|c| c.escalation.probe)
+        // Finding E: a VK request never triggers the probe's k extra, undebited model calls.
+        && auth.grant.is_none()
         && u01(Uuid::now_v7().as_u128()) < probe_cfg.sample_rate
     {
         // Clamp start_rung to the ladder bounds (same as run_serial/run_speculative).
@@ -3671,6 +3680,8 @@ async fn enforce_pipeline_inner(
     // `paired_spawn_data` was cloned before EnforceCtx took ownership of the originals.
     if let Some((ch, rec)) = &experiment
         && ch.is_paired()
+        // Finding E: no detached, undebited challenger calls for a VK request.
+        && auth.grant.is_none()
     {
         let trace_id_str = trace.trace_id.to_string();
         if ch.paired_sampled(&state.config.prompt_salt, &trace_id_str)
@@ -3736,7 +3747,7 @@ async fn enforce_pipeline(
             "request body is not a valid Anthropic Messages request".to_owned(),
         ));
     };
-    let auth = enforce_auth(state, headers, Dialect::Anthropic, route)?;
+    let auth = enforce_auth(state, headers, Dialect::Anthropic, route, vk.as_ref())?;
     let resp = enforce_pipeline_inner(
         state,
         body,
@@ -3836,7 +3847,7 @@ async fn enforce_pipeline_openai_as(
             "request body is not a valid OpenAI Chat Completions request".to_owned(),
         ));
     };
-    let auth = enforce_auth(state, headers, Dialect::Openai, route)?;
+    let auth = enforce_auth(state, headers, Dialect::Openai, route, vk.as_ref())?;
     let resp = enforce_pipeline_inner(
         state,
         receipt_body,
@@ -4334,6 +4345,10 @@ async fn observe_passthrough(
     if is_stream_request(&body) {
         return observe_stream(state, headers, body, session_header, tenant, key).await;
     }
+    // A VK records this call (and its floor) before it is sent.
+    if let Err(e) = key.dispatch() {
+        return e.into_response();
+    }
     let start = Instant::now();
     let result = forward_anthropic(
         &state.http,
@@ -4396,6 +4411,10 @@ async fn observe_stream(
     tenant: String,
     key: crate::vk::Meter,
 ) -> Response {
+    // A VK records this call (and its floor) before it is sent.
+    if let Err(e) = key.dispatch() {
+        return e.into_response();
+    }
     let start = Instant::now();
     let result = forward_anthropic_streaming(
         &state.http,
@@ -6078,6 +6097,10 @@ async fn observe_passthrough_openai_path(
         return observe_stream_openai_path(state, headers, body, session_header, tenant, path, key)
             .await;
     }
+    // A VK records this call (and its floor) before it is sent.
+    if let Err(e) = key.dispatch() {
+        return e.into_response();
+    }
     let start = Instant::now();
     let result = crate::upstream::forward_openai_path(
         &state.http,
@@ -6163,6 +6186,10 @@ async fn observe_stream_openai_path(
         } else {
             body
         };
+    // A VK records this call (and its floor) before it is sent.
+    if let Err(e) = key.dispatch() {
+        return e.into_response();
+    }
     let start = Instant::now();
     let result = crate::upstream::forward_openai_streaming_path(
         &state.http,
@@ -6648,7 +6675,7 @@ async fn enforce_pipeline_responses_native(
     });
     base_request.tools = crate::responses::native_gate_tools(&parsed);
     base_request.raw = parsed;
-    let auth = enforce_auth(state, headers, Dialect::Openai, route)?;
+    let auth = enforce_auth(state, headers, Dialect::Openai, route, vk.as_ref())?;
     let resp = enforce_pipeline_inner(
         state,
         body,
@@ -7072,6 +7099,10 @@ async fn observe_passthrough_gemini(
         Err(blocked) => return *blocked,
     };
     if is_streaming {
+        // A VK records this call (and its floor) before it is sent.
+        if let Err(e) = key.dispatch() {
+            return e.into_response();
+        }
         let start = Instant::now();
         let result = crate::upstream::forward_gemini_streaming_path(
             &state.http,
@@ -7117,6 +7148,10 @@ async fn observe_passthrough_gemini(
                 return err.into_response();
             }
         }
+    }
+    // A VK records this call (and its floor) before it is sent.
+    if let Err(e) = key.dispatch() {
+        return e.into_response();
     }
     let start = Instant::now();
     let result = crate::upstream::forward_gemini_path(
@@ -7206,7 +7241,7 @@ async fn enforce_pipeline_gemini_as(
     };
     // Gemini-scoped auth: x-goog-api-key → Auth::gemini_key only; never populates openai_key
     // from the inbound Gemini header, never sends the Google key to Anthropic/OpenAI rungs.
-    let auth = enforce_auth(state, headers, Dialect::Gemini, route)?;
+    let auth = enforce_auth(state, headers, Dialect::Gemini, route, vk.as_ref())?;
     let resp = enforce_pipeline_inner(
         state,
         receipt_body,

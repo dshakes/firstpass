@@ -107,7 +107,9 @@ impl ProxyError {
             ProxyError::Internal(_) => "internal error".to_owned(),
             ProxyError::RateLimited => "rate limited".to_owned(),
             ProxyError::BudgetExceeded => {
-                "this key's daily budget or concurrency limit is reached; daily budgets reset at \
+                "this key's daily budget or concurrency limit is reached, or this request's worst \
+                 case (body size plus max_tokens) does not fit what the budget has left: send a \
+                 smaller max_tokens, or ask the operator to raise the cap; daily budgets reset at \
                  00:00 UTC"
                     .to_owned()
             }

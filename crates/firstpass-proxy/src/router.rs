@@ -926,6 +926,14 @@ async fn call_rung(
     req: &ModelRequest,
     auth: &Auth,
 ) -> Result<ModelResponse, ProviderError> {
+    // A VK records the call, and so its floor, before it is sent (ADR 0017, second review).
+    if let Some(grant) = &auth.grant
+        && !grant.dispatch(Some(&req.model))
+    {
+        return Err(ProviderError::Transport(
+            "virtual-key state unavailable; not sent".to_owned(),
+        ));
+    }
     if firstpass_core::cost::split_rung(&req.model).2 {
         provider.complete_batch(req, auth).await
     } else {

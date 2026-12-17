@@ -228,7 +228,7 @@ async fn vk_auth(
     let now = jiff::Timestamp::now();
     // Finding 5: bounded concurrent verifications; the excess is 429 (retryable load shedding,
     // the same answer for every key, so it says nothing about validity).
-    let Some(slot) = vk.verify_slot() else {
+    let Some(slot) = vk.verify_slot().await else {
         metrics::counter!("firstpass_vk_verify_shed_total").increment(1);
         return ProxyError::RateLimited.into_response();
     };
@@ -259,6 +259,18 @@ async fn vk_auth(
         )
         .into_response();
     }
+    // Finding B: a model request's body must be one unambiguous JSON object before anything
+    // inspects it (no grant is taken for a body we would refuse).
+    if let RouteClass::Model(_) = class {
+        let (parts, body) = req.into_parts();
+        let Ok(bytes) = axum::body::to_bytes(body, crate::proxy::MAX_BODY_BYTES).await else {
+            return ProxyError::BadRequest("unreadable request body".to_owned()).into_response();
+        };
+        if let Err(why) = crate::vk::unambiguous_object(&bytes) {
+            return ProxyError::BadRequest(why.to_owned()).into_response();
+        }
+        req = Request::from_parts(parts, axum::body::Body::from(bytes));
+    }
     if let Err(e) = crate::vk::rewrite_credentials(&mut req, &state.config.operator_keys) {
         return e.into_response();
     }
@@ -272,6 +284,15 @@ async fn vk_auth(
         req.extensions_mut().insert(std::sync::Arc::new(grant));
     }
     req.extensions_mut().insert(TenantId(key.tenant));
+    if let RouteClass::Model(_) = class {
+        // Finding A: the handler runs on its own task, so a caller that disconnects cannot cancel
+        // an upstream call mid-flight: the call completes, its receipt is written and the grant
+        // settles from real usage (or its floor), never released at $0.
+        return tokio::spawn(next.run(req)).await.unwrap_or_else(|e| {
+            tracing::error!(error = %e, "virtual-key request task failed");
+            ProxyError::Internal("request task failed".to_owned()).into_response()
+        });
+    }
     next.run(req).await
 }
 
