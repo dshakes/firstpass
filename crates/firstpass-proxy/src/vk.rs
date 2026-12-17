@@ -72,6 +72,12 @@ pub enum VkError {
     /// A lock was poisoned by a panicking holder (callers must treat this as a denial).
     #[error("virtual-key state lock poisoned")]
     Poisoned,
+    /// A VK team has the name of a legacy `FIRSTPASS_TENANT_KEYS` tenant (finding 6): the two
+    /// would share one tenant id in receipts and budgets.
+    #[error(
+        "team {0:?} is also a tenant in FIRSTPASS_TENANT_KEYS; a virtual-key team needs its own name"
+    )]
+    TenantCollision(String),
 }
 
 impl From<rusqlite::Error> for VkError {
@@ -271,6 +277,18 @@ impl VkStore {
             rusqlite::params![tenant, usd],
         )?;
         Ok(())
+    }
+
+    /// Every team the store knows: those with a budget and those with keys.
+    ///
+    /// # Errors
+    /// [`VkError::Store`] on a database error.
+    pub fn team_names(&self) -> Result<Vec<String>, VkError> {
+        let mut st = self.conn.prepare(
+            "SELECT tenant FROM virtual_key_teams UNION SELECT tenant FROM virtual_keys",
+        )?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// A team's daily USD cap, if one is set.
@@ -1385,7 +1403,22 @@ pub fn build(
         return Ok(None);
     }
     validate_config(config, env)?;
-    Ok(Some(Arc::new(VkState::open(&config.db_path, now)?)))
+    let state = VkState::open(&config.db_path, now)?;
+    let teams = state
+        .stores
+        .first()
+        .ok_or(VkError::Poisoned)?
+        .lock()
+        .map_err(|_| VkError::Poisoned)?
+        .team_names()?;
+    if let Some(t) = config
+        .tenant_keys
+        .tenant_ids()
+        .find(|t| teams.iter().any(|x| x == t))
+    {
+        return Err(Box::new(VkError::TenantCollision(t.to_owned())));
+    }
+    Ok(Some(Arc::new(state)))
 }
 
 #[cfg(test)]
@@ -3218,6 +3251,43 @@ mod serving_tests {
         assert!(mock.hits().is_empty());
         drop(taken);
         assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+    }
+
+    /// Finding 6: startup refuses when a store team (with a budget, or only with keys) has the
+    /// name of a legacy `FIRSTPASS_TENANT_KEYS` tenant; a distinct legacy tenant is fine.
+    #[test]
+    fn team_named_like_a_legacy_tenant_refuses_startup() {
+        let hash =
+            crate::tenant_auth::TenantKeys::hash_key(&format!("legacy-{}", "secret")).unwrap();
+        for (legacy, refused) in [("acme", true), ("other", false)] {
+            let db = temp_db();
+            mk_key(&db, 100.0, &KeySpec::default()); // team "acme"
+            let roster = json!({ legacy: hash }).to_string();
+            let cfg = vk_config(
+                &db,
+                "http://127.0.0.1:1",
+                None,
+                &["anthropic"],
+                &[("FIRSTPASS_TENANT_KEYS_JSON", &roster)],
+            );
+            let r = build(&cfg, env_seam, Timestamp::now());
+            assert_eq!(r.is_err(), refused, "{legacy}");
+            if let Err(e) = r {
+                assert!(e.to_string().contains("\"acme\""), "{e}");
+            }
+        }
+        // A team that has keys but no budget row is still a team.
+        let db = temp_db();
+        let s = VkStore::open(&db).unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO virtual_keys (key_id, tenant, secret_hash, daily_usd, max_inflight, \
+                 allowed_models, created_at) VALUES ('vk_0000000000000000', 'orphan', 'x', 1.0, 1, \
+                 '[]', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(s.team_names().unwrap(), vec!["orphan".to_owned()]);
     }
 
     /// T6: two keys of one team exhaust the team cap; a third key of the team gets 402 although

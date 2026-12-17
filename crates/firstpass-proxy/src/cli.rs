@@ -1161,6 +1161,18 @@ fn parse_expiry(s: &str) -> Result<jiff::SignedDuration, KeyCliError> {
     }
 }
 
+/// The tenant ids of a `FIRSTPASS_TENANT_KEYS` JSON roster (`{ tenant_id: hash }`); empty when
+/// there is none or it does not parse (the server refuses to start on a bad roster anyway).
+#[must_use]
+pub fn tenant_ids_of(roster: Option<&str>) -> Vec<String> {
+    roster
+        .and_then(|j| {
+            serde_json::from_str::<std::collections::HashMap<String, serde_json::Value>>(j).ok()
+        })
+        .map(|m| m.into_keys().collect())
+        .unwrap_or_default()
+}
+
 /// One row of `key list`: the stored record (never the hash) plus today's spend and status.
 #[derive(Debug, serde::Serialize)]
 struct KeyListing {
@@ -1175,10 +1187,14 @@ struct KeyListing {
 /// # Errors
 /// [`KeyCliError::Usage`] for bad arguments; [`KeyCliError::Vk`] when the store refuses (for
 /// example a team with no budget, or a non-positive `--daily-usd`).
+/// `legacy_tenants` are the `FIRSTPASS_TENANT_KEYS` tenant ids when the caller could read them
+/// (see [`tenant_ids_of`]); `team-budget` and `create` refuse those names (finding 6). Server
+/// startup re-checks against the store either way.
 pub fn key_run(
     args: &[String],
     db_path: &str,
     now: jiff::Timestamp,
+    legacy_tenants: &[String],
 ) -> Result<KeyOutput, KeyCliError> {
     use crate::vk::{self, NewKey, Revoked, VkStore};
     let Some((sub, rest)) = args.split_first() else {
@@ -1191,6 +1207,9 @@ pub fn key_run(
                 return usage("team-budget takes <tenant> <usd>");
             };
             let usd: f64 = parse_num("<usd>", usd)?;
+            if legacy_tenants.iter().any(|t| t == tenant) {
+                return Err(vk::VkError::TenantCollision(tenant.to_owned()).into());
+            }
             VkStore::open(db_path)?.set_team_budget(tenant, usd)?;
             Ok(KeyOutput {
                 stdout: format!("team {tenant}: daily budget ${usd:.2}\n"),
@@ -1217,6 +1236,9 @@ pub fn key_run(
             let (Some(tenant), Some(daily)) = (f.get("--tenant"), f.get("--daily-usd")) else {
                 return usage("create needs --tenant and --daily-usd");
             };
+            if legacy_tenants.iter().any(|t| t == tenant) {
+                return Err(vk::VkError::TenantCollision((*tenant).to_owned()).into());
+            }
             let new = NewKey {
                 tenant: (*tenant).to_owned(),
                 daily_usd: parse_num("--daily-usd", daily)?,
@@ -2293,7 +2315,7 @@ mod key_tests {
 
     fn run(db: &str, line: &str) -> Result<KeyOutput, KeyCliError> {
         let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
-        key_run(&args, db, now())
+        key_run(&args, db, now(), &[])
     }
 
     /// Create a team + key through the CLI; returns the plaintext from stdout.
@@ -2301,6 +2323,29 @@ mod key_tests {
         run(db, "team-budget acme 100").unwrap();
         let out = run(db, &format!("create --tenant acme --daily-usd 5 {extra}")).unwrap();
         out.stdout.trim_end().to_owned()
+    }
+
+    /// Finding 6: with the legacy roster known, `team-budget` and `create` refuse a legacy
+    /// tenant's name; other names work. The roster parser reads only the tenant ids.
+    #[test]
+    fn team_named_like_a_legacy_tenant_is_refused_by_the_cli() {
+        let db = db();
+        let legacy = tenant_ids_of(Some(r#"{"acme": "h1", "beta": "h2"}"#));
+        assert_eq!(legacy.len(), 2);
+        assert!(tenant_ids_of(Some("not json")).is_empty() && tenant_ids_of(None).is_empty());
+        let go = |line: &str| {
+            let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+            key_run(&args, &db, now(), &legacy)
+        };
+        for line in ["team-budget acme 100", "create --tenant beta --daily-usd 5"] {
+            let e = go(line).unwrap_err();
+            assert!(
+                matches!(e, KeyCliError::Vk(crate::vk::VkError::TenantCollision(_))),
+                "{line}: {e}"
+            );
+        }
+        go("team-budget gamma 100").unwrap();
+        go("create --tenant gamma --daily-usd 5").unwrap();
     }
 
     #[test]

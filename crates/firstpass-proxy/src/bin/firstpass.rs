@@ -142,7 +142,17 @@ fn cmd_key(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let db_path = std::env::var("FIRSTPASS_DB").unwrap_or_else(|_| "firstpass.db".to_owned());
     // Whole seconds: timestamps in the store and in `key list` stay readable.
     let now = jiff::Timestamp::from_second(jiff::Timestamp::now().as_second())?;
-    match cli::key_run(args, &db_path, now) {
+    // Legacy tenant names, when readable, so `team-budget`/`create` refuse a colliding name
+    // (finding 6). Best effort, same sources as `ProxyConfig`; startup re-checks.
+    let roster = std::env::var("FIRSTPASS_TENANT_KEYS_JSON")
+        .ok()
+        .or_else(|| {
+            std::env::var("FIRSTPASS_TENANT_KEYS")
+                .ok()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+        });
+    let legacy = cli::tenant_ids_of(roster.as_deref());
+    match cli::key_run(args, &db_path, now, &legacy) {
         Ok(out) => {
             print!("{}", out.stdout);
             eprint!("{}", out.stderr);
