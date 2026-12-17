@@ -50,6 +50,23 @@ use serde_json::{Map, Value};
 
 // ── inbound (Gemini → Chat) ───────────────────────────────────────────────────
 
+/// Split a percent-DECODED Gemini `{model_action}` path segment into `(model, action)`.
+///
+/// `None` unless it is exactly `<model>:<action>`, both non-empty, made only of
+/// `[A-Za-z0-9._-]`. Everything that classifies, routes or forwards this segment goes through
+/// here, so a value cannot be read one way and relayed another (`%23`, `%3F` or `%2F..%2F`
+/// smuggling a generate call past the free `countTokens` class, or past a model allow-list).
+#[must_use]
+pub fn split_model_action(decoded: &str) -> Option<(&str, &str)> {
+    let (model, action) = decoded.split_once(':')?;
+    let ok = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    (ok(model) && ok(action)).then_some((model, action))
+}
+
 /// Convert a Gemini `generateContent` request body to Chat Completions.
 ///
 /// `model` is the wire model name (extracted from the URL path by the caller, absent from body).

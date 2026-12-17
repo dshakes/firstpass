@@ -6629,7 +6629,7 @@ fn parse_gemini_query(raw: Option<&str>) -> (Option<String>, String) {
 /// Minimal percent-decoder for URL query parameter values. Handles `%HH` sequences; `+` is NOT
 /// decoded as a space (query param values, not form data). Non-UTF-8 sequences are replaced with
 /// the replacement character via `String::from_utf8_lossy`.
-fn percent_decode_ascii(s: &str) -> String {
+pub(crate) fn percent_decode_ascii(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -6696,11 +6696,15 @@ async fn gemini_generate_content(
         headers
     };
 
-    // Split "gemini-2.0-flash:generateContent" → ("gemini-2.0-flash", "generateContent")
-    // Last colon: the action never contains one, a model name might.
-    let (model, action) = model_action
-        .rsplit_once(':')
-        .unwrap_or((model_action.as_str(), ""));
+    // Split "gemini-2.0-flash:generateContent" → ("gemini-2.0-flash", "generateContent").
+    // `model_action` is percent-DECODED by `Path`; anything but exactly `<model>:<action>` in a
+    // safe charset is refused, so the value classified here is the value forwarded upstream.
+    let Some((model, action)) = crate::gemini::split_model_action(&model_action) else {
+        return ProxyError::BadRequest(
+            "invalid Gemini model path: expected /v1beta/models/<model>:<action>".to_owned(),
+        )
+        .into_response();
+    };
     // Owned copy before any possible move of `model_action`; used as model_hint in observe traces.
     let model_owned = model.to_owned();
 
@@ -6708,15 +6712,11 @@ async fn gemini_generate_content(
     // other or missing action relay transparently and write NO receipt (same as
     // `/v1/messages/count_tokens`): exact Gemini endpoint semantics, no proxy-specific guess.
     if !matches!(action, "generateContent" | "streamGenerateContent") {
-        let path = if scrubbed_query.is_empty() {
-            format!("/v1beta/models/{model_action}")
-        } else {
-            format!("/v1beta/models/{model_action}?{scrubbed_query}")
-        };
         let result = crate::upstream::forward_gemini_path(
             &state.http,
             &state.config.upstream_gemini,
-            &path,
+            &model_action,
+            &scrubbed_query,
             &headers,
             body,
         )
@@ -6967,17 +6967,13 @@ async fn observe_passthrough_gemini(
         Ok(k) => k,
         Err(blocked) => return *blocked,
     };
-    let path = if scrubbed_query.is_empty() {
-        format!("/v1beta/models/{model_action}")
-    } else {
-        format!("/v1beta/models/{model_action}?{scrubbed_query}")
-    };
     if is_streaming {
         let start = Instant::now();
         let result = crate::upstream::forward_gemini_streaming_path(
             &state.http,
             &state.config.upstream_gemini,
-            &path,
+            &model_action,
+            &scrubbed_query,
             &headers,
             body.clone(),
         )
@@ -7022,7 +7018,8 @@ async fn observe_passthrough_gemini(
     let result = crate::upstream::forward_gemini_path(
         &state.http,
         &state.config.upstream_gemini,
-        &path,
+        &model_action,
+        &scrubbed_query,
         &headers,
         body.clone(),
     )

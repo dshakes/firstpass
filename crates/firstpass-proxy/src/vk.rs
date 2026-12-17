@@ -524,15 +524,19 @@ pub fn route_class(path: &str) -> RouteClass {
         "/v1/messages/count_tokens" => RouteClass::Free(Dialect::Anthropic),
         "/v1/chat/completions" | "/v1/responses" => RouteClass::Model(Dialect::Openai),
         p => match p.strip_prefix("/v1beta/models/") {
-            // Percent-decoding the path can add colons but never remove one, so the raw last
-            // segment is the action the handler will see.
-            Some(rest) => match rest.rsplit_once(':').map(|(_, a)| a) {
-                Some("generateContent" | "streamGenerateContent") => {
-                    RouteClass::Model(Dialect::Gemini)
+            // Classified on the DECODED segment, through the same validator the handler routes
+            // and forwards with, so the raw and decoded readings cannot disagree.
+            Some(rest) => {
+                match crate::gemini::split_model_action(&crate::proxy::percent_decode_ascii(rest))
+                    .map(|(_, a)| a)
+                {
+                    Some("generateContent" | "streamGenerateContent") => {
+                        RouteClass::Model(Dialect::Gemini)
+                    }
+                    Some("countTokens") => RouteClass::Free(Dialect::Gemini),
+                    _ => RouteClass::Unmetered,
                 }
-                Some("countTokens") => RouteClass::Free(Dialect::Gemini),
-                _ => RouteClass::Unmetered,
-            },
+            }
             None => RouteClass::Other,
         },
     }
@@ -2944,6 +2948,80 @@ mod serving_tests {
         assert!(mock.hits().is_empty());
     }
 
+    /// Finding 1: a percent-encoded `#`, `?` or `/..` in the Gemini `{model_action}` segment
+    /// cannot smuggle a generate call through the free countTokens class or past an allow-list.
+    /// Refused with 400 and nothing reaches the upstream, with VK mode on and (a general fix)
+    /// off. A normal countTokens and generateContent still reach the exact upstream path.
+    #[tokio::test]
+    async fn encoded_gemini_model_path_is_refused_on_and_off() {
+        let smuggled = [
+            "/v1beta/models/gemini-2.5-pro:generateContent%23:countTokens",
+            "/v1beta/models/gemini-2.5-pro:generateContent%3F:countTokens",
+            "/v1beta/models/gemini-2.5-flash%2F..%2Fgemini-2.5-pro:generateContent",
+            "/v1beta/models/gemini-2.5-flash%2F..%2Fgemini-2.5-pro:countTokens",
+            "/v1beta/models/gemini-2.5-pro",
+        ];
+        let gem = r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
+        for vk_on in [true, false] {
+            let mock = Mock::default();
+            let upstream = spawn_mock(mock.clone()).await;
+            let db = temp_db();
+            let (h, key) = if vk_on {
+                let h = harness(vk_config(&db, &upstream, None, &["gemini"], &[])).await;
+                let k = mk_key(
+                    &db,
+                    100.0,
+                    &KeySpec {
+                        models: &["gemini/gemini-2.5-flash*"],
+                        ..KeySpec::default()
+                    },
+                );
+                (h, k.plaintext().to_owned())
+            } else {
+                let mut cfg = vk_config(
+                    &db,
+                    &upstream,
+                    None,
+                    &[],
+                    &[("FIRSTPASS_REQUIRE_AUTH", "0")],
+                );
+                cfg.virtual_keys = false;
+                (harness_without_vk(cfg), format!("{DECOY}-own"))
+            };
+            for uri in smuggled {
+                let req = post(uri)
+                    .header("x-goog-api-key", &key)
+                    .body(Body::from(gem))
+                    .unwrap();
+                let (status, body) = h.send(req).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "vk={vk_on} {uri}: {body}");
+            }
+            assert!(mock.hits().is_empty(), "vk={vk_on}: {:?}", mock.hits());
+            for action in ["countTokens", "generateContent"] {
+                let uri = format!("/v1beta/models/gemini-2.5-flash:{action}");
+                let req = post(&uri)
+                    .header("x-goog-api-key", &key)
+                    .body(Body::from(gem))
+                    .unwrap();
+                assert_eq!(h.send(req).await.0, StatusCode::OK, "vk={vk_on} {action}");
+                assert_eq!(mock.hits().last().map(|h| h.path.clone()), Some(uri));
+            }
+        }
+    }
+
+    #[test]
+    fn gemini_url_appends_one_encoded_segment() {
+        let u = crate::upstream::gemini_url("http://h:1/base/", "m:generateContent", "alt=sse")
+            .unwrap();
+        assert_eq!(
+            u.as_str(),
+            "http://h:1/base/v1beta/models/m:generateContent?alt=sse"
+        );
+        let u = crate::upstream::gemini_url("http://h:1", "a/../b#:x?y", "").unwrap();
+        assert_eq!(u.path(), "/v1beta/models/a%2F..%2Fb%23:x%3Fy");
+        assert_eq!((u.query(), u.fragment()), (None, None));
+    }
+
     /// With `FIRSTPASS_VIRTUAL_KEYS` unset nothing changes: the caller's own credentials reach
     /// the upstream untouched (BYOK), a `vk_`-looking value is just a caller key, and the
     /// receipt carries no `key_id`.
@@ -3075,9 +3153,17 @@ mod serving_tests {
             route_class("/v1beta/models/m:embedContent"),
             RouteClass::Unmetered
         );
+        // Classified on the decoded segment, as the handler sees it.
         assert_eq!(
             route_class("/v1beta/models/m%3AgenerateContent"),
-            RouteClass::Unmetered
+            RouteClass::Model(Dialect::Gemini)
         );
+        for smuggled in [
+            "/v1beta/models/m:generateContent%23:countTokens",
+            "/v1beta/models/m:generateContent%3F:countTokens",
+            "/v1beta/models/a%2F..%2Fb:generateContent",
+        ] {
+            assert_eq!(route_class(smuggled), RouteClass::Unmetered, "{smuggled}");
+        }
     }
 }

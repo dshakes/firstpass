@@ -151,18 +151,34 @@ fn relayed_gemini(name: &str) -> bool {
 fn build_gemini_request(
     client: &reqwest::Client,
     base: &str,
-    path: &str,
+    model_action: &str,
+    query: &str,
     headers: &HeaderMap,
     body: Bytes,
-) -> reqwest::RequestBuilder {
-    let url = format!("{}{path}", base.trim_end_matches('/'));
-    let mut req = client.post(url);
+) -> Result<reqwest::RequestBuilder, ProxyError> {
+    let mut req = client.post(gemini_url(base, model_action, query)?);
     for name in FORWARDED_GEMINI_REQUEST_HEADERS {
         if let Some(value) = headers.get(*name) {
             req = req.header(*name, value.clone());
         }
     }
-    req.body(body)
+    Ok(req.body(body))
+}
+
+/// `{base}/v1beta/models/{model_action}?{query}`, with `model_action` appended as ONE encoded
+/// path segment (a `/`, `?` or `#` in it can never change the path, query or fragment).
+///
+/// # Errors
+/// [`ProxyError::Internal`] if the configured base URL cannot carry a path.
+pub fn gemini_url(base: &str, model_action: &str, query: &str) -> Result<reqwest::Url, ProxyError> {
+    let bad = || ProxyError::Internal("invalid Gemini upstream base url".to_owned());
+    let mut url = reqwest::Url::parse(base).map_err(|_| bad())?;
+    url.path_segments_mut()
+        .map_err(|()| bad())?
+        .pop_if_empty()
+        .extend(["v1beta", "models", model_action]);
+    url.set_query((!query.is_empty()).then_some(query));
+    Ok(url)
 }
 
 /// Copy the response headers observe mode relays on the Gemini path.
@@ -182,18 +198,19 @@ fn passthrough_headers_gemini(response: &reqwest::Response) -> HeaderMap {
 /// Forward one Gemini `generateContent` request to an explicit upstream path and return its
 /// response **buffered**. Observe-mode passthrough — a byte-identical relay.
 ///
-/// The path must be the full Gemini path (e.g. `/v1beta/models/gemini-2.0-flash:generateContent`).
+/// `model_action` is the `{model}:{action}` segment; `query` the already-scrubbed query string.
 ///
 /// # Errors
 /// Returns [`ProxyError::Upstream`] on a transport-level failure.
 pub async fn forward_gemini_path(
     client: &reqwest::Client,
     base: &str,
-    path: &str,
+    model_action: &str,
+    query: &str,
     headers: &HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, HeaderMap, Bytes), ProxyError> {
-    let response = build_gemini_request(client, base, path, headers, body)
+    let response = build_gemini_request(client, base, model_action, query, headers, body)?
         .send()
         .await?;
     let status = response.status();
@@ -210,11 +227,12 @@ pub async fn forward_gemini_path(
 pub async fn forward_gemini_streaming_path(
     client: &reqwest::Client,
     base: &str,
-    path: &str,
+    model_action: &str,
+    query: &str,
     headers: &HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, HeaderMap, reqwest::Response), ProxyError> {
-    let response = build_gemini_request(client, base, path, headers, body)
+    let response = build_gemini_request(client, base, model_action, query, headers, body)?
         .send()
         .await?;
     let status = response.status();
