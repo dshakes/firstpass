@@ -252,6 +252,7 @@ async fn vk_auth(
     if let Err(e) = crate::vk::rewrite_credentials(&mut req, &state.config.operator_keys) {
         return e.into_response();
     }
+    crate::vk::filter_anthropic_beta(req.headers_mut());
     if let RouteClass::Model(_) = class {
         let Some(grant) = vk.meter().admit(&key, team_cap, now) else {
             metrics::counter!("firstpass_vk_over_budget_total").increment(1);

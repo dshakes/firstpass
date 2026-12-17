@@ -521,15 +521,14 @@ fn observe_meter(
 /// ADR 0017 D3 + D4, checked once per request before any branch. With VK mode off: `Ok`,
 /// nothing parsed. With it on: a model handler without an admitted grant is refused (fail
 /// closed); a restricted key must cover `{inbound} ∪ matched route ladder ∪ its challenger
-/// ladder`; and the request's worst-case cost over those models is recorded on the grant (and
-/// reserved, when the key has no spend history) — 402 if it does not fit. `features` is the
-/// same feature extraction the handler routes on; `price_prefix` the inbound model's price-table
-/// provider (`google` for Gemini).
+/// ladder`; only client-executed tools may be declared (finding 4, 400); and the request's
+/// worst-case cost over those models is recorded on the grant (and reserved, when the key has no
+/// spend history) — 402 if it does not fit. `features` is the same feature extraction the
+/// handler routes on.
 fn vk_check(
     state: &AppState,
     grant: Option<&crate::vk::Grant>,
-    provider: &str,
-    price_prefix: &str,
+    api: crate::vk::Api,
     inbound: Option<&str>,
     body: &[u8],
     features: impl FnOnce() -> Option<Features>,
@@ -540,6 +539,12 @@ fn vk_check(
     let Some(grant) = grant else {
         return Err(ProxyError::Unauthorized);
     };
+    if let Err(what) = crate::vk::client_tools_only(api, body) {
+        return Err(ProxyError::BadRequest(format!(
+            "server-side tools are not available with a virtual key: {what}"
+        )));
+    }
+    let (provider, price_prefix) = (api.provider(), api.price_prefix());
     let route = state
         .config
         .routing
@@ -2150,8 +2155,7 @@ async fn messages(
     if let Err(denied) = vk_check(
         &state,
         vk.as_deref(),
-        "anthropic",
-        "anthropic",
+        crate::vk::Api::Messages,
         body_model(&body).as_deref(),
         &body,
         || Some(extract_features(&headers, &body)),
@@ -6220,8 +6224,7 @@ async fn chat_completions(
     if let Err(denied) = vk_check(
         &state,
         vk.as_deref(),
-        "openai",
-        "openai",
+        crate::vk::Api::Chat,
         body_model(&body).as_deref(),
         &body,
         || Some(extract_openai_features(&headers, &body)),
@@ -6320,8 +6323,7 @@ async fn responses(
     if let Err(denied) = vk_check(
         &state,
         vk.as_deref(),
-        "openai",
-        "openai",
+        crate::vk::Api::Responses,
         body_model(&body).as_deref(),
         &body,
         || {
@@ -6828,8 +6830,7 @@ async fn gemini_generate_content(
     if let Err(denied) = vk_check(
         &state,
         vk.as_deref(),
-        "gemini",
-        "google",
+        crate::vk::Api::Gemini,
         Some(model),
         &body,
         || {

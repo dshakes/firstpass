@@ -662,6 +662,132 @@ pub fn rewrite_credentials(req: &mut Request, keys: &OperatorKeys) -> Result<(),
     Ok(())
 }
 
+/// The inbound model API of a VK request, for the per-API checks in the handlers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Api {
+    /// `POST /v1/messages`.
+    Messages,
+    /// `POST /v1/chat/completions`.
+    Chat,
+    /// `POST /v1/responses`.
+    Responses,
+    /// `POST /v1beta/models/{model}:generateContent` / `streamGenerateContent`.
+    Gemini,
+}
+
+impl Api {
+    /// The allow-list provider prefix of the inbound model.
+    #[must_use]
+    pub fn provider(self) -> &'static str {
+        match self {
+            Api::Messages => "anthropic",
+            Api::Chat | Api::Responses => "openai",
+            Api::Gemini => "gemini",
+        }
+    }
+
+    /// The price-table provider prefix of the inbound model.
+    #[must_use]
+    pub fn price_prefix(self) -> &'static str {
+        match self {
+            Api::Gemini => "google",
+            other => other.provider(),
+        }
+    }
+}
+
+/// `anthropic-beta` flags a VK request may send (finding 4). Each only changes wire format,
+/// identification, or token accounting the receipt already prices; none enables a server-side
+/// tool or a price tier the table lacks (excluded, e.g.: `context-1m-*`, `code-execution-*`,
+/// `mcp-client-*`, `web-fetch-*`, `files-api-*`, `computer-use-*`).
+pub const ALLOWED_ANTHROPIC_BETAS: &[&str] = &[
+    "claude-code-20250219",
+    "interleaved-thinking-2025-05-14",
+    "fine-grained-tool-streaming-2025-05-14",
+    "token-efficient-tools-2025-02-19",
+    "prompt-caching-2024-07-31",
+    "output-128k-2025-02-19",
+];
+
+/// Finding 4: keep only [`ALLOWED_ANTHROPIC_BETAS`] in `anthropic-beta`; drop the header when
+/// none remain. A dropped flag disables a feature; the upstream refuses a body that needs it.
+pub fn filter_anthropic_beta(headers: &mut HeaderMap) {
+    let kept: Vec<&str> = headers
+        .get_all("anthropic-beta")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .filter(|b| ALLOWED_ANTHROPIC_BETAS.contains(b))
+        .collect();
+    let value = (!kept.is_empty())
+        .then(|| HeaderValue::from_str(&kept.join(",")).ok())
+        .flatten();
+    headers.remove("anthropic-beta");
+    if let Some(v) = value {
+        headers.insert("anthropic-beta", v);
+    }
+}
+
+/// Finding 4: a VK request may declare only client-executed tools. A server-side tool (web
+/// search, code execution, hosted file search, MCP connectors, Gemini grounding...) is billed
+/// by the provider outside token usage, so no receipt could price it. Allow-lists, so anything
+/// new is refused until reviewed. `Err` names what was refused (for the 400).
+///
+/// # Errors
+/// The first offending tool type or top-level field.
+pub fn client_tools_only(api: Api, body: &[u8]) -> Result<(), String> {
+    #[derive(serde::Deserialize)]
+    struct Req {
+        #[serde(default)]
+        tools: Vec<serde_json::Value>,
+        mcp_servers: Option<serde_json::Value>,
+        container: Option<serde_json::Value>,
+        web_search_options: Option<serde_json::Value>,
+    }
+    // A body that is not this shape carries no tools we could misprice; the upstream rejects it.
+    let Ok(req) = serde_json::from_slice::<Req>(body) else {
+        return Ok(());
+    };
+    let field = match api {
+        Api::Messages if req.mcp_servers.is_some() => Some("mcp_servers"),
+        Api::Messages if req.container.is_some() => Some("container"),
+        Api::Chat if req.web_search_options.is_some() => Some("web_search_options"),
+        _ => None,
+    };
+    if let Some(f) = field {
+        return Err(f.to_owned());
+    }
+    for tool in &req.tools {
+        let ty = tool.get("type").and_then(serde_json::Value::as_str);
+        let ok = match api {
+            Api::Messages => match ty {
+                None | Some("custom") => true,
+                Some(t) => t.starts_with("bash_") || t.starts_with("text_editor_"),
+            },
+            Api::Chat => matches!(ty, Some("function" | "custom")),
+            Api::Responses => matches!(
+                ty,
+                Some("function" | "custom" | "local_shell" | "shell" | "apply_patch")
+            ),
+            Api::Gemini => tool
+                .as_object()
+                .is_some_and(|o| o.keys().all(|k| k == "functionDeclarations")),
+        };
+        if !ok {
+            let gemini_key = tool
+                .as_object()
+                .and_then(|o| o.keys().find(|k| *k != "functionDeclarations"));
+            return Err(match (api, ty) {
+                (Api::Gemini, _) => gemini_key.map_or("tools", String::as_str).to_owned(),
+                (_, Some(t)) => t.to_owned(),
+                (_, None) => "untyped tool".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// D3: is `model` covered by `allowed`? Both sides drop `@effort`/`@batch`; a pattern ending in
 /// `*` is a prefix glob. An empty list allows everything.
 #[must_use]
@@ -2841,6 +2967,174 @@ mod serving_tests {
         assert_eq!(t.key_id.as_deref(), Some(k.key_id.as_str()));
         let (spent, _, _) = h.grants().key_usage(&k.key_id);
         assert!((spent - 0.0035).abs() < 1e-12, "spent {spent}");
+    }
+
+    // ── Finding 4: server-side tools and betas ──────────────────────────────────────────
+
+    /// Finding 4: a VK request declaring a server-side tool (or field) is refused with 400 on
+    /// each API and nothing reaches the upstream; client-executed tools pass.
+    #[tokio::test]
+    async fn server_side_tools_are_refused_client_tools_pass() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(
+            &db,
+            &upstream,
+            Some(PRICES.to_owned()),
+            &["anthropic", "openai", "gemini"],
+            &[],
+        ))
+        .await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let msg = |extra: &str| {
+            format!(
+                r#"{{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{{"role":"user","content":"hi"}}]{extra}}}"#
+            )
+        };
+        let chat = |extra: &str| {
+            format!(
+                r#"{{"model":"gpt-4o-mini","messages":[{{"role":"user","content":"hi"}}]{extra}}}"#
+            )
+        };
+        let resp = |extra: &str| format!(r#"{{"model":"gpt-4o-mini","input":"hi"{extra}}}"#);
+        let gem = |extra: &str| {
+            format!(r#"{{"contents":[{{"role":"user","parts":[{{"text":"hi"}}]}}]{extra}}}"#)
+        };
+        let gem_uri = "/v1beta/models/gemini-2.5-pro:generateContent";
+        let fun = r#"{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}"#;
+        let refused = [
+            (
+                "/v1/messages",
+                msg(r#","tools":[{"type":"web_search_20250305","name":"web_search"}]"#),
+            ),
+            (
+                "/v1/messages",
+                msg(r#","tools":[{"type":"code_execution_20250522","name":"code_execution"}]"#),
+            ),
+            (
+                "/v1/messages",
+                msg(r#","mcp_servers":[{"type":"url","url":"http://x","name":"x"}]"#),
+            ),
+            ("/v1/chat/completions", chat(r#","web_search_options":{}"#)),
+            (
+                "/v1/chat/completions",
+                chat(r#","tools":[{"type":"web_search"}]"#),
+            ),
+            ("/v1/responses", resp(r#","tools":[{"type":"web_search"}]"#)),
+            (
+                "/v1/responses",
+                resp(r#","tools":[{"type":"web_search_preview"}]"#),
+            ),
+            (
+                "/v1/responses",
+                resp(r#","tools":[{"type":"file_search","vector_store_ids":["v"]}]"#),
+            ),
+            (
+                "/v1/responses",
+                resp(r#","tools":[{"type":"code_interpreter","container":{"type":"auto"}}]"#),
+            ),
+            (
+                "/v1/responses",
+                resp(r#","tools":[{"type":"image_generation"}]"#),
+            ),
+            (
+                "/v1/responses",
+                resp(r#","tools":[{"type":"mcp","server_label":"x","server_url":"http://x"}]"#),
+            ),
+            (gem_uri, gem(r#","tools":[{"googleSearch":{}}]"#)),
+            (gem_uri, gem(r#","tools":[{"codeExecution":{}}]"#)),
+            (
+                gem_uri,
+                gem(r#","tools":[{"functionDeclarations":[],"urlContext":{}}]"#),
+            ),
+        ];
+        for (uri, body) in &refused {
+            let req = post(uri)
+                .header("x-firstpass-key", k.plaintext())
+                .body(Body::from(body.clone()))
+                .unwrap();
+            let (status, out) = h.send(req).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {body}: {out}");
+            assert!(out.contains("server-side tools"), "{out}");
+        }
+        assert!(mock.hits().is_empty(), "{:?}", mock.hits());
+        let allowed = [
+            (
+                "/v1/messages",
+                msg(r#","tools":[{"name":"f","input_schema":{"type":"object"}}]"#),
+            ),
+            (
+                "/v1/messages",
+                msg(r#","tools":[{"type":"bash_20250124","name":"bash"}]"#),
+            ),
+            (
+                "/v1/chat/completions",
+                chat(&format!(r#","tools":[{fun}]"#)),
+            ),
+            (
+                "/v1/responses",
+                resp(r#","tools":[{"type":"function","name":"f","parameters":{"type":"object"}}]"#),
+            ),
+            (
+                gem_uri,
+                gem(r#","tools":[{"functionDeclarations":[{"name":"f"}]}]"#),
+            ),
+        ];
+        for (uri, body) in &allowed {
+            let req = post(uri)
+                .header("x-firstpass-key", k.plaintext())
+                .body(Body::from(body.clone()))
+                .unwrap();
+            let (status, out) = h.send(req).await;
+            assert_eq!(status, StatusCode::OK, "{uri} {body}: {out}");
+        }
+        assert_eq!(mock.hits().len(), allowed.len());
+    }
+
+    /// Finding 4: `anthropic-beta` reaches the upstream holding only allow-listed flags (observe
+    /// and enforce), and is dropped when none are allowed.
+    #[tokio::test]
+    async fn anthropic_beta_is_filtered_to_the_allow_list() {
+        for toml in [
+            None,
+            Some(enforce_toml(r#"["anthropic/claude-haiku-4-5"]"#, "")),
+        ] {
+            let mock = Mock::default();
+            let upstream = spawn_mock(mock.clone()).await;
+            let db = temp_db();
+            let h = harness(vk_config(&db, &upstream, toml.clone(), &["anthropic"], &[])).await;
+            let k = mk_key(&db, 100.0, &KeySpec::default());
+            for beta in [
+                "claude-code-20250219, mcp-client-2025-04-04,context-1m-2025-08-07",
+                "code-execution-2025-05-22",
+            ] {
+                let req = post("/v1/messages")
+                    .header("x-api-key", k.plaintext())
+                    .header("anthropic-beta", beta)
+                    .body(Body::from(MSG))
+                    .unwrap();
+                assert_eq!(h.send(req).await.0, StatusCode::OK);
+            }
+            let hits = mock.hits();
+            assert_eq!(hits.len(), 2);
+            let enforce = toml.is_some();
+            assert!(
+                hits[0].dump.contains("claude-code-20250219"),
+                "{enforce}: {}",
+                hits[0].dump
+            );
+            for hit in &hits {
+                for bad in ["mcp-client", "context-1m", "code-execution"] {
+                    assert!(!hit.dump.contains(bad), "{enforce} {bad}: {}", hit.dump);
+                }
+            }
+            assert!(
+                !hits[1].dump.contains("anthropic-beta"),
+                "{enforce}: {}",
+                hits[1].dump
+            );
+        }
     }
 
     /// T6: two keys of one team exhaust the team cap; a third key of the team gets 402 although
