@@ -1805,6 +1805,7 @@ mod serving_tests {
             tenant_rate_limiter: None,
             spill: None,
             vk,
+            mcp_gateway: None,
         };
         Harness { state, rx }
     }
@@ -3001,6 +3002,7 @@ mod serving_tests {
             tenant_rate_limiter: None,
             spill: None,
             vk: None,
+            mcp_gateway: None,
         };
         Harness { state, rx }
     }

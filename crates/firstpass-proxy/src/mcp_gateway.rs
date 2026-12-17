@@ -2065,6 +2065,7 @@ mod tests {
             gate_health: Arc::new(crate::gate::GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            vk: None,
             mcp_gateway: gw,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
