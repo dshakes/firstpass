@@ -37,6 +37,11 @@ use crate::store::{self, StoreError};
 
 /// Prefix of every virtual key and key id.
 pub const KEY_PREFIX: &str = "vk_";
+/// Requests/sec for a key stored without `rps` (finding 7). Every key is rate limited, on every
+/// route it can call (model and count-tokens alike); 20/s leaves room for an agent's parallel
+/// tool turns and token counting while bounding a leaked key. No schema change: `NULL` means this.
+pub const DEFAULT_RPS: u32 = 20;
+
 /// Default `max_inflight` (ADR 0017 OQ4).
 pub const DEFAULT_MAX_INFLIGHT: u32 = 8;
 
@@ -93,7 +98,7 @@ pub struct NewKey {
     pub tenant: String,
     /// Per-key daily USD cap. Must be finite and > 0.
     pub daily_usd: f64,
-    /// Per-key requests/sec limit; `None` = no per-key limit.
+    /// Per-key requests/sec limit; `None` = [`DEFAULT_RPS`].
     pub rps: Option<u32>,
     /// Concurrent in-flight request bound.
     pub max_inflight: u32,
@@ -138,7 +143,7 @@ pub struct KeyRecord {
     pub tenant: String,
     /// Per-key daily USD cap.
     pub daily_usd: f64,
-    /// Per-key requests/sec limit.
+    /// Per-key requests/sec limit; `None` (or 0) = [`DEFAULT_RPS`].
     pub rps: Option<u32>,
     /// In-flight bound.
     pub max_inflight: u32,
@@ -1364,12 +1369,16 @@ impl VkState {
         }
     }
 
-    /// D5: the key's own requests/sec limit (`true` = allowed). The limiter is rebuilt when the
-    /// row's `rps` changes; a poisoned lock refuses.
+    /// D5: the key's own requests/sec limit, [`DEFAULT_RPS`] when it has none (`true` =
+    /// allowed). The limiter is rebuilt when the row's `rps` changes; a poisoned lock refuses.
     #[must_use]
     pub fn rate_ok(&self, key: &KeyRecord) -> bool {
-        let Some(rps) = key.rps.and_then(NonZeroU32::new) else {
-            return true;
+        let rps = key
+            .rps
+            .and_then(NonZeroU32::new)
+            .or(NonZeroU32::new(DEFAULT_RPS));
+        let Some(rps) = rps else {
+            return false;
         };
         let Ok(mut m) = self.limiters.lock() else {
             return false;
@@ -3344,6 +3353,7 @@ mod serving_tests {
             100.0,
             &KeySpec {
                 inflight: 4,
+                rps: Some(1000), // isolate the in-flight bound from DEFAULT_RPS
                 ..KeySpec::default()
             },
         );
@@ -3841,6 +3851,46 @@ mod serving_tests {
             StatusCode::OK,
             "per key"
         );
+    }
+
+    /// Finding 7: the per-key limit covers count-tokens (free, but it spends operator quota), and
+    /// a key stored without `rps` gets [`DEFAULT_RPS`], not unlimited.
+    #[tokio::test]
+    async fn rps_covers_count_tokens_and_defaults_when_unset() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let count = |k: &str| {
+            post("/v1/messages/count_tokens")
+                .header("x-api-key", k)
+                .body(Body::from(MSG))
+                .unwrap()
+        };
+        let one = mk_key(
+            &db,
+            100.0,
+            &KeySpec {
+                rps: Some(1),
+                ..KeySpec::default()
+            },
+        );
+        assert_eq!(h.send(count(one.plaintext())).await.0, StatusCode::OK);
+        assert_eq!(
+            h.send(count(one.plaintext())).await.0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let unset = mk_key(&db, 100.0, &KeySpec::default());
+        let mut codes = Vec::new();
+        for _ in 0..2 * DEFAULT_RPS {
+            codes.push(h.send(count(unset.plaintext())).await.0);
+        }
+        let first = usize::try_from(DEFAULT_RPS).unwrap();
+        assert!(
+            codes[..first].iter().all(|c| *c == StatusCode::OK),
+            "{codes:?}"
+        );
+        assert!(codes.contains(&StatusCode::TOO_MANY_REQUESTS), "{codes:?}");
     }
 
     /// A Gemini action that writes no receipt (anything but generate / countTokens) would spend
