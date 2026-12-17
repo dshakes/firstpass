@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use argon2::password_hash::Output;
@@ -796,6 +796,54 @@ pub fn validate_config(
     Ok(())
 }
 
+/// Output tokens assumed for a VK request that names no output cap (finding 2c). Fixed rather than
+/// per model: there is no model-limit table, and an operator who needs a different bound can have
+/// callers send `max_tokens`.
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 32_768;
+
+/// A conservative worst-case USD cost for one request (finding 2c): every body byte counted as an
+/// input token (text tokenizes at well under one token per byte) plus the request's output cap
+/// (`max_tokens` / `max_completion_tokens` / `max_output_tokens` /
+/// `generationConfig.maxOutputTokens`, else [`DEFAULT_MAX_OUTPUT_TOKENS`]) at the output rate,
+/// priced as the most expensive of `models`. A model with no price (an observe model the table
+/// lacks) prices at the table's highest rates.
+#[must_use]
+pub fn fallback_cost<'a>(
+    prices: &firstpass_core::cost::PriceTable,
+    models: impl Iterator<Item = &'a str>,
+    body: &[u8],
+) -> f64 {
+    #[derive(serde::Deserialize, Default)]
+    struct Caps {
+        max_tokens: Option<u64>,
+        max_completion_tokens: Option<u64>,
+        max_output_tokens: Option<u64>,
+        #[serde(rename = "generationConfig")]
+        generation_config: Option<GenCfg>,
+    }
+    #[derive(serde::Deserialize, Default)]
+    struct GenCfg {
+        #[serde(rename = "maxOutputTokens")]
+        max_output_tokens: Option<u64>,
+    }
+    let c: Caps = serde_json::from_slice(body).unwrap_or_default();
+    let out = [
+        c.max_tokens,
+        c.max_completion_tokens,
+        c.max_output_tokens,
+        c.generation_config.and_then(|g| g.max_output_tokens),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
+    let input = u64::try_from(body.len()).unwrap_or(u64::MAX);
+    models
+        .map(|m| prices.get(m).or_else(|| prices.max_rates()))
+        .map(|p| p.map_or(0.0, |p| p.cost(input, out)))
+        .fold(0.0, f64::max)
+}
+
 /// Per-key and per-team spend for the current UTC day, plus per-key in-flight counts (D4).
 /// One lock covers both ledgers, so admission checks and reserves them atomically.
 #[derive(Debug, Default)]
@@ -839,7 +887,9 @@ impl SpendMeter {
     /// Admit one request on `key`, reserving an estimate on the key AND the team under one lock.
     /// `None` (refuse) when either cap is reached or the estimate does not fit, the key is at
     /// `max_inflight`, the team has no budget row (`team_cap` is `None`: fail closed), or the lock
-    /// is poisoned. The estimate is the key's last cost, else the team's, else the global one.
+    /// is poisoned. The estimate is the key's last cost, else the team's, else the global one;
+    /// with no history it is 0 HERE and the handler reserves the request's worst case through
+    /// [`Grant::reserve_floor`] once it has the body (never free, finding 2d).
     #[must_use]
     pub fn admit(
         self: &Arc<Self>,
@@ -869,7 +919,11 @@ impl SpendMeter {
             key_id: key.key_id.clone(),
             tenant: key.tenant.clone(),
             allowed_models: key.allowed_models.clone(),
-            reserved: est,
+            key_cap: key.daily_usd,
+            team_cap,
+            reserved: AtomicU64::new(est.to_bits()),
+            floor: AtomicU64::new(0),
+            partial: AtomicBool::new(false),
             settled: AtomicBool::new(false),
             meter: Arc::clone(self),
         })
@@ -916,9 +970,20 @@ pub struct Grant {
     key_id: String,
     tenant: String,
     allowed_models: Vec<String>,
-    reserved: f64,
+    key_cap: f64,
+    team_cap: f64,
+    /// f64 bits; written only under the ledger lock.
+    reserved: AtomicU64,
+    /// f64 bits: this request's worst-case cost ([`fallback_cost`]), set by the handler.
+    floor: AtomicU64,
+    /// The response ended without final usage (dropped, cut short, or never reported).
+    partial: AtomicBool,
     settled: AtomicBool,
     meter: Arc<SpendMeter>,
+}
+
+fn load(a: &AtomicU64) -> f64 {
+    f64::from_bits(a.load(Ordering::Acquire))
 }
 
 impl Grant {
@@ -940,23 +1005,66 @@ impl Grant {
         self.allowed_models.is_empty()
     }
 
+    /// Record this request's worst-case cost (finding 2c/2d). With no spend history (the admitted
+    /// estimate was 0) it is also reserved now, against both caps; `false` means it does not fit
+    /// and the request must be refused (402). Never refuses a request admitted on history.
+    #[must_use]
+    pub fn reserve_floor(&self, floor: f64) -> bool {
+        let floor = billable(floor);
+        let Ok(mut g) = self.meter.inner.lock() else {
+            return false;
+        };
+        self.floor.store(floor.to_bits(), Ordering::Release);
+        if load(&self.reserved) > 0.0 || self.settled.load(Ordering::Acquire) {
+            return true;
+        }
+        let k = g.keys.get(&self.key_id).copied().unwrap_or_default();
+        let t = g.teams.get(&self.tenant).copied().unwrap_or_default();
+        if k.refuses(self.key_cap, floor) || t.refuses(self.team_cap, floor) {
+            return false;
+        }
+        g.keys.entry(self.key_id.clone()).or_default().reserved += floor;
+        g.teams.entry(self.tenant.clone()).or_default().reserved += floor;
+        self.reserved.store(floor.to_bits(), Ordering::Release);
+        true
+    }
+
+    /// The response ended without usable final usage: [`Grant::debit`] charges the floor.
+    pub fn mark_partial(&self) {
+        self.partial.store(true, Ordering::Release);
+    }
+
     /// D4/D7: stamp `trace.key_id` and debit its cost to the key and the team, releasing the
     /// reservation the first time. The day is the trace's UTC day (monotonic roll).
+    ///
+    /// A served response with no usable usage (marked partial, or a $0 model answer: usage
+    /// missing or the model unpriced) is charged at least the request's floor and reservation,
+    /// never $0. An upstream error response and a cache hit are charged what the trace says.
     pub fn debit(&self, trace: &mut Trace) {
+        use firstpass_core::trace::ServedFrom;
         trace.key_id = Some(self.key_id.clone());
-        let cost = billable(trace.final_.total_cost_usd);
+        let mut cost = billable(trace.final_.total_cost_usd);
+        let Ok(mut g) = self.meter.inner.lock() else {
+            return;
+        };
+        let reserved = load(&self.reserved);
+        let answered = matches!(
+            trace.final_.served_from,
+            ServedFrom::Attempt | ServedFrom::BestAttempt
+        );
+        if self.partial.load(Ordering::Acquire) || (answered && cost <= 0.0) {
+            cost = cost.max(load(&self.floor)).max(reserved);
+        }
         let reserved = if self.settled.swap(true, Ordering::AcqRel) {
             0.0
         } else {
-            self.reserved
+            reserved
         };
-        if let Ok(mut g) = self.meter.inner.lock() {
-            g.roll(crate::shadow::day_of(trace.ts));
-            if cost > 0.0 {
-                g.last_cost = cost;
-            }
-            g.settle(&self.key_id, &self.tenant, reserved, cost);
+        g.roll(crate::shadow::day_of(trace.ts));
+        if cost > 0.0 {
+            g.last_cost = cost;
         }
+        g.settle(&self.key_id, &self.tenant, reserved, cost);
     }
 }
 
@@ -966,7 +1074,8 @@ impl Drop for Grant {
             return;
         };
         if !*self.settled.get_mut() {
-            g.settle(&self.key_id, &self.tenant, self.reserved, 0.0);
+            let reserved = f64::from_bits(*self.reserved.get_mut());
+            g.settle(&self.key_id, &self.tenant, reserved, 0.0);
         }
         if let Some(n) = g.inflight.get_mut(&self.key_id) {
             *n = n.saturating_sub(1);
@@ -1564,8 +1673,10 @@ mod serving_tests {
         delay_ms: u64,
         now: Arc<AtomicU32>,
         max: Arc<AtomicU32>,
-        /// When set, an Anthropic stream holds after `message_start` until notified.
+        /// When set, a stream holds after its first event until notified.
         hold: Option<Arc<tokio::sync::Notify>>,
+        /// Streams never report usage (as an upstream that ignores `include_usage`).
+        no_usage: bool,
     }
 
     impl Mock {
@@ -1588,6 +1699,61 @@ mod serving_tests {
 
     fn sse(event: &str, data: &Value) -> Bytes {
         Bytes::from(format!("event: {event}\ndata: {data}\n\n"))
+    }
+
+    fn data(d: &Value) -> Bytes {
+        Bytes::from(format!("data: {d}\n\n"))
+    }
+
+    /// The OpenAI chat / Responses / Gemini stream events: `(first, rest)`. Usage (1000 in, 500
+    /// out) only where that API reports it: chat only when `include_usage` was asked for; Gemini
+    /// with a partial running count in the first chunk.
+    fn other_stream(path: &str, v: &Value, no_usage: bool) -> (Bytes, Vec<Bytes>) {
+        let model = v["model"].as_str().unwrap_or("gpt-4o-mini");
+        let usage = !no_usage;
+        if path == "/v1/chat/completions" {
+            let chunk = |delta: Value, fr: Value| {
+                data(
+                    &json!({ "id": "c1", "object": "chat.completion.chunk", "model": model,
+                              "choices": [{ "index": 0, "delta": delta, "finish_reason": fr }] }),
+                )
+            };
+            let mut rest = vec![chunk(json!({}), json!("stop"))];
+            if usage && v["stream_options"]["include_usage"] == true {
+                rest.push(data(
+                    &json!({ "id": "c1", "object": "chat.completion.chunk",
+                    "model": model, "choices": [],
+                    "usage": { "prompt_tokens": 1000, "completion_tokens": 500 } }),
+                ));
+            }
+            rest.push(Bytes::from_static(b"data: [DONE]\n\n"));
+            (chunk(json!({ "content": "hello" }), Value::Null), rest)
+        } else if path == "/v1/responses" {
+            let created = json!({ "type": "response.created",
+                                  "response": { "id": "r1", "model": model } });
+            let mut resp = json!({ "id": "r1", "model": model, "status": "completed" });
+            if usage {
+                resp["usage"] = json!({ "input_tokens": 1000, "output_tokens": 500 });
+            }
+            let done = json!({ "type": "response.completed", "response": resp });
+            (
+                sse("response.created", &created),
+                vec![sse("response.completed", &done)],
+            )
+        } else {
+            let part =
+                |t: &str| json!([{ "content": { "role": "model", "parts": [{ "text": t }] } }]);
+            let mut first = json!({ "candidates": part("hel") });
+            let mut last = json!({ "candidates": part("lo") });
+            last["candidates"][0]["finishReason"] = json!("STOP");
+            if usage {
+                first["usageMetadata"] =
+                    json!({ "promptTokenCount": 1000, "candidatesTokenCount": 10 });
+                last["usageMetadata"] =
+                    json!({ "promptTokenCount": 1000, "candidatesTokenCount": 500 });
+            }
+            (data(&first), vec![data(&last)])
+        }
     }
 
     async fn mock_handler(
@@ -1615,6 +1781,26 @@ mod serving_tests {
         m.now.fetch_sub(1, Ordering::SeqCst);
         let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         let usage_a = json!({ "input_tokens": 1000, "output_tokens": 500 });
+        let streams = v["stream"] == true || path.ends_with(":streamGenerateContent");
+        if streams && path != "/v1/messages" {
+            let (first, rest) = other_stream(&path, &v, m.no_usage);
+            let (tx, rx) = mpsc::channel(8);
+            let hold = m.hold.clone();
+            tokio::spawn(async move {
+                let _ = tx.send(first).await;
+                if let Some(h) = hold {
+                    h.notified().await;
+                }
+                for b in rest {
+                    let _ = tx.send(b).await;
+                }
+            });
+            return (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(ChanBody(rx)),
+            )
+                .into_response();
+        }
         if path == "/v1/messages" && v["stream"] == true {
             let (tx, rx) = mpsc::channel(4);
             let hold = m.hold.clone();
@@ -2355,9 +2541,14 @@ mod serving_tests {
         assert_eq!(t.key_id.as_deref(), Some(k.key_id.as_str()));
         let (spent, reserved, inflight) = h.grants().key_usage(&k.key_id);
         assert_eq!((reserved, inflight), (0.0, 0));
+        // Finding 3: dropped before `message_delta`, so the output is unreported; the key is
+        // charged the output-inclusive floor (haiku $1/$5: body bytes in + max_tokens 16 out),
+        // not the input-only receipt.
+        let floor = (body.len() as f64 * 1.0 + 16.0 * 5.0) / 1e6;
         assert!(
-            (spent - t.final_.total_cost_usd).abs() < 1e-12,
-            "partial stream debited"
+            spent >= floor - 1e-12 && spent > t.final_.total_cost_usd,
+            "partial stream debited {spent}, floor {floor}, receipt {}",
+            t.final_.total_cost_usd
         );
         hold.notify_one();
 
@@ -2376,6 +2567,193 @@ mod serving_tests {
         let (status, _) = h.send(req).await;
         assert!(status.is_client_error(), "{status}");
         assert_eq!(h.grants().key_usage(&k.key_id), (spent, 0.0, 0));
+    }
+
+    // ── Findings 2/3: streams are never metered at $0 ────────────────────────────────────
+
+    const CHAT_STREAM: &str = r#"{"model":"gpt-4o-mini","stream":true,"max_tokens":100,"messages":[{"role":"user","content":"hi"}]}"#;
+    const RESP_STREAM: &str =
+        r#"{"model":"gpt-4o-mini","stream":true,"max_output_tokens":100,"input":"hi"}"#;
+    const GEM_STREAM: &str = r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":100}}"#;
+    const GEM_STREAM_URI: &str = "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse";
+
+    /// One observe stream on a fresh key: `(spent, receipt)`. With `drop_early` the client
+    /// disconnects after the first event (the mock holds there).
+    async fn stream_spend(
+        uri: &str,
+        body: &'static str,
+        no_usage: bool,
+        drop_early: bool,
+    ) -> (f64, Trace) {
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let mock = Mock {
+            hold: drop_early.then(|| Arc::clone(&hold)),
+            no_usage,
+            ..Mock::default()
+        };
+        let upstream = spawn_mock(mock).await;
+        let db = temp_db();
+        let mut h = harness(vk_config(
+            &db,
+            &upstream,
+            Some(PRICES.to_owned()),
+            &["openai", "gemini"],
+            &[],
+        ))
+        .await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let req = post(uri)
+            .header("x-firstpass-key", k.plaintext())
+            .body(Body::from(body))
+            .unwrap();
+        let resp = app(h.state.clone()).unwrap().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        if drop_early {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            drop(resp);
+        } else {
+            axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+        }
+        let t = h.trace().await;
+        let (spent, reserved, inflight) = h.grants().key_usage(&k.key_id);
+        assert_eq!((reserved, inflight), (0.0, 0), "{uri}");
+        hold.notify_one();
+        (spent, t)
+    }
+
+    /// Finding 2b: a VK chat stream that did not ask for usage is sent `include_usage` and is
+    /// debited its true cost (gpt-4o-mini $0.15/$0.6: 1000 in + 500 out = $0.00045), not $0 and
+    /// not the floor.
+    #[tokio::test]
+    async fn chat_stream_without_include_usage_is_debited_true_cost() {
+        let (spent, t) = stream_spend("/v1/chat/completions", CHAT_STREAM, false, false).await;
+        assert!((spent - 0.00045).abs() < 1e-12, "spent {spent}");
+        assert!((t.final_.total_cost_usd - 0.00045).abs() < 1e-12);
+    }
+
+    /// Finding 2a: a Responses stream is priced from `response.completed`'s usage, receipt and
+    /// debit alike.
+    #[tokio::test]
+    async fn responses_stream_is_debited_from_response_completed() {
+        let (spent, t) = stream_spend("/v1/responses", RESP_STREAM, false, false).await;
+        assert!((t.final_.total_cost_usd - 0.00045).abs() < 1e-12, "{t:?}");
+        assert!((spent - 0.00045).abs() < 1e-12, "spent {spent}");
+    }
+
+    /// Finding 2c: a stream that completes but never reports usage is debited the floor: body
+    /// bytes in + `max_tokens` (100) out at the model's rates. Each API's stream.
+    #[tokio::test]
+    async fn stream_without_usage_is_debited_the_fallback() {
+        for (uri, body, i, o) in [
+            ("/v1/chat/completions", CHAT_STREAM, 0.15, 0.6),
+            ("/v1/responses", RESP_STREAM, 0.15, 0.6),
+            (GEM_STREAM_URI, GEM_STREAM, 1.25, 10.0),
+        ] {
+            let (spent, t) = stream_spend(uri, body, true, false).await;
+            let floor = (body.len() as f64 * i + 100.0 * o) / 1e6;
+            assert_eq!(t.final_.total_cost_usd, 0.0, "{uri}");
+            assert!(
+                (spent - floor).abs() < 1e-12,
+                "{uri}: spent {spent}, floor {floor}"
+            );
+        }
+    }
+
+    /// Finding 3: a client that disconnects before the final usage is debited at least the
+    /// output-inclusive floor on the OpenAI chat, Responses and Gemini streams. (Gemini has
+    /// already reported a partial running count, so its receipt is > $0 but below the floor.)
+    #[tokio::test]
+    async fn dropped_streams_are_debited_the_fallback() {
+        for (uri, body, i, o) in [
+            ("/v1/chat/completions", CHAT_STREAM, 0.15, 0.6),
+            ("/v1/responses", RESP_STREAM, 0.15, 0.6),
+            (GEM_STREAM_URI, GEM_STREAM, 1.25, 10.0),
+        ] {
+            let (spent, t) = stream_spend(uri, body, false, true).await;
+            let floor = (body.len() as f64 * i + 100.0 * o) / 1e6;
+            assert!(
+                spent >= floor - 1e-12,
+                "{uri}: spent {spent}, floor {floor}"
+            );
+            assert!(spent > t.final_.total_cost_usd, "{uri}");
+        }
+    }
+
+    /// Finding 2d: with no spend history the first requests reserve the floor, so a concurrent
+    /// first burst on a fresh key is bounded by the cap: cap = 2.5 floors admits exactly 2.
+    #[tokio::test]
+    async fn first_request_burst_is_bounded_by_the_floor() {
+        let mock = Mock {
+            delay_ms: 300,
+            ..Mock::default()
+        };
+        let upstream = spawn_mock(mock).await;
+        let db = temp_db();
+        let h = harness(vk_config(
+            &db,
+            &upstream,
+            Some(PRICES.to_owned()),
+            &["openai"],
+            &[],
+        ))
+        .await;
+        let body = r#"{"model":"gpt-4o-mini","max_tokens":1000,"messages":[{"role":"user","content":"hi"}]}"#;
+        let floor = (body.len() as f64 * 0.15 + 1000.0 * 0.6) / 1e6;
+        let k = mk_key(
+            &db,
+            100.0,
+            &KeySpec {
+                daily: 2.5 * floor,
+                inflight: 16,
+                ..KeySpec::default()
+            },
+        );
+        let tasks: Vec<_> = (0..6)
+            .map(|_| {
+                let router = app(h.state.clone()).unwrap();
+                let req = post("/v1/chat/completions")
+                    .header("x-firstpass-key", k.plaintext())
+                    .body(Body::from(body))
+                    .unwrap();
+                tokio::spawn(async move { router.oneshot(req).await.unwrap().status() })
+            })
+            .collect();
+        let mut codes = Vec::new();
+        for t in tasks {
+            codes.push(t.await.unwrap());
+        }
+        let ok = codes.iter().filter(|c| **c == StatusCode::OK).count();
+        let refused = codes
+            .iter()
+            .filter(|c| **c == StatusCode::PAYMENT_REQUIRED)
+            .count();
+        assert_eq!((ok, refused), (2, 4), "{codes:?}");
+    }
+
+    /// Finding 2e: `x-firstpass-mode: observe` is honoured for a VK on an enforce route, and the
+    /// observe stream it takes is debited like any other (haiku: 1000 in + 500 out = $0.0035).
+    #[tokio::test]
+    async fn observe_header_on_enforce_route_is_debited() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let toml = enforce_toml(r#"["anthropic/claude-haiku-4-5"]"#, "");
+        let mut h = harness(vk_config(&db, &upstream, Some(toml), &["anthropic"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let body = r#"{"model":"claude-haiku-4-5","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+        let req = post("/v1/messages")
+            .header("x-api-key", k.plaintext())
+            .header("x-firstpass-mode", "observe")
+            .body(Body::from(body))
+            .unwrap();
+        assert_eq!(h.send(req).await.0, StatusCode::OK);
+        let t = h.trace().await;
+        assert_eq!(t.mode, firstpass_core::Mode::Observe);
+        assert_eq!(t.key_id.as_deref(), Some(k.key_id.as_str()));
+        let (spent, _, _) = h.grants().key_usage(&k.key_id);
+        assert!((spent - 0.0035).abs() < 1e-12, "spent {spent}");
     }
 
     /// T6: two keys of one team exhaust the team cap; a third key of the team gets 402 although

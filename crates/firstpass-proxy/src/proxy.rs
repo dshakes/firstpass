@@ -518,15 +518,20 @@ fn observe_meter(
     Ok(byok_gate(state, headers, creds)?.map_or(crate::vk::Meter::None, crate::vk::Meter::Byok))
 }
 
-/// ADR 0017 D3, checked once per request before any branch. With VK mode off: `Ok`, nothing
-/// parsed. With it on: a model handler without an admitted grant is refused (fail closed), and
-/// a restricted key must cover `{inbound} ∪ matched route ladder ∪ its challenger ladder`.
-/// `features` is the same feature extraction the handler routes on.
+/// ADR 0017 D3 + D4, checked once per request before any branch. With VK mode off: `Ok`,
+/// nothing parsed. With it on: a model handler without an admitted grant is refused (fail
+/// closed); a restricted key must cover `{inbound} ∪ matched route ladder ∪ its challenger
+/// ladder`; and the request's worst-case cost over those models is recorded on the grant (and
+/// reserved, when the key has no spend history) — 402 if it does not fit. `features` is the
+/// same feature extraction the handler routes on; `price_prefix` the inbound model's price-table
+/// provider (`google` for Gemini).
 fn vk_check(
     state: &AppState,
     grant: Option<&crate::vk::Grant>,
     provider: &str,
+    price_prefix: &str,
     inbound: Option<&str>,
+    body: &[u8],
     features: impl FnOnce() -> Option<Features>,
 ) -> Result<(), ProxyError> {
     if state.vk.is_none() {
@@ -535,26 +540,49 @@ fn vk_check(
     let Some(grant) = grant else {
         return Err(ProxyError::Unauthorized);
     };
-    if grant.any_model() {
-        return Ok(());
-    }
-    let Some(inbound) = inbound.map(|m| format!("{provider}/{m}")) else {
-        return Err(ProxyError::ModelNotAllowed);
-    };
     let route = state
         .config
         .routing
         .as_ref()
         .and_then(|r| features().and_then(|f| r.route_for(&f)));
-    let rungs = route.into_iter().flat_map(|r| {
-        r.ladder
-            .iter()
-            .chain(r.challenger.iter().flat_map(|c| c.ladder.iter()))
+    let rungs: Vec<&str> = route
+        .into_iter()
+        .flat_map(|r| {
+            r.ladder
+                .iter()
+                .chain(r.challenger.iter().flat_map(|c| c.ladder.iter()))
+        })
+        .map(String::as_str)
+        .collect();
+    if !grant.any_model() {
+        let Some(inbound) = inbound.map(|m| format!("{provider}/{m}")) else {
+            return Err(ProxyError::ModelNotAllowed);
+        };
+        if !grant.allows(std::iter::once(inbound.as_str()).chain(rungs.iter().copied())) {
+            return Err(ProxyError::ModelNotAllowed);
+        }
+    }
+    // An inbound model already written `provider/name` is priced as written, as traces do.
+    let priced = inbound.map(|m| {
+        if m.starts_with(&format!("{price_prefix}/")) {
+            m.to_owned()
+        } else {
+            format!("{price_prefix}/{m}")
+        }
     });
-    if grant.allows(std::iter::once(inbound.as_str()).chain(rungs.map(String::as_str))) {
+    let floor = crate::vk::fallback_cost(
+        &state.config.prices,
+        priced
+            .iter()
+            .map(String::as_str)
+            .chain(rungs.iter().copied()),
+        body,
+    );
+    if grant.reserve_floor(floor) {
         Ok(())
     } else {
-        Err(ProxyError::ModelNotAllowed)
+        metrics::counter!("firstpass_vk_over_budget_total").increment(1);
+        Err(ProxyError::BudgetExceeded)
     }
 }
 
@@ -2120,7 +2148,9 @@ async fn messages(
         &state,
         vk.as_deref(),
         "anthropic",
+        "anthropic",
         body_model(&body).as_deref(),
+        &body,
         || Some(extract_features(&headers, &body)),
     ) {
         return denied.into_response();
@@ -4429,6 +4459,18 @@ fn stream_trace_callback(
     let spill = state.spill.clone();
     let byok = state.byok.clone();
     move |usage: SseUsage, reason: SseEndReason| {
+        // A VK is charged its floor when a 2xx stream ends without final usage (finding 2c/3):
+        // dropped or cut before the terminal event, or terminal with no usage reported.
+        if let crate::vk::Meter::Vk(grant) = &key {
+            let reported = usage.in_tokens
+                + usage.out_tokens
+                + usage.cache_read_tokens
+                + usage.cache_write_tokens
+                > 0;
+            if upstream_success && !(usage.completed && reported) {
+                grant.mark_partial();
+            }
+        }
         let mut trace = if !upstream_success {
             // Non-2xx HTTP status: the upstream returned an error response (e.g. 429, 500).
             // No model call usage to record.
@@ -4707,6 +4749,24 @@ fn process_sse_line(line: &[u8], usage: &mut SseUsage) {
             }
         }
         Some("message_stop") => usage.completed = true,
+        // OpenAI Responses: the terminal event carries the whole response, usage included.
+        Some(t @ ("response.completed" | "response.incomplete")) => {
+            let u = |ptr: &str| json.pointer(ptr).and_then(Value::as_u64).unwrap_or(0);
+            let cached = u("/response/usage/input_tokens_details/cached_tokens");
+            usage.in_tokens = u("/response/usage/input_tokens").saturating_sub(cached);
+            usage.cache_read_tokens = cached;
+            usage.out_tokens = u("/response/usage/output_tokens");
+            if usage.model.is_none() {
+                usage.model = json
+                    .pointer("/response/model")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+            if t == "response.incomplete" {
+                usage.stop_reason = Some("length".to_owned());
+            }
+            usage.completed = true;
+        }
         _ => {
             // Gemini: each SSE chunk carries the cumulative `usageMetadata`. The last chunk
             // also sets `candidates[0].finishReason`. Model is in the URL path, not in the
@@ -6056,6 +6116,25 @@ async fn observe_passthrough_openai_path(
     }
 }
 
+/// `body` with `stream_options.include_usage = true`, unchanged if already set or not a JSON
+/// object (the upstream rejects that anyway).
+fn with_include_usage(body: Bytes) -> Bytes {
+    let Ok(Value::Object(mut obj)) = serde_json::from_slice::<Value>(&body) else {
+        return body;
+    };
+    let opts = obj
+        .entry("stream_options")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    let Value::Object(opts) = opts else {
+        return body;
+    };
+    if opts.get("include_usage") == Some(&Value::Bool(true)) {
+        return body;
+    }
+    opts.insert("include_usage".to_owned(), Value::Bool(true));
+    serde_json::to_vec(&obj).map_or(body, Bytes::from)
+}
+
 /// Observe streaming for `POST /v1/chat/completions`.
 /// As [`observe_stream_openai`], relaying to an explicit upstream path — see
 /// [`observe_passthrough_openai_path`] for why the path has to be preserved.
@@ -6068,6 +6147,15 @@ async fn observe_stream_openai_path(
     path: &'static str,
     key: crate::vk::Meter,
 ) -> Response {
+    // A VK chat stream always asks for the final usage chunk (finding 2b): without it the
+    // stream reports no usage and is charged the fallback floor. The extra chunk (empty
+    // `choices`, a `usage` object) reaches the caller; the relay stays byte-identical.
+    let body =
+        if matches!(key, crate::vk::Meter::Vk(_)) && path == crate::upstream::OPENAI_CHAT_PATH {
+            with_include_usage(body)
+        } else {
+            body
+        };
     let start = Instant::now();
     let result = crate::upstream::forward_openai_streaming_path(
         &state.http,
@@ -6130,7 +6218,9 @@ async fn chat_completions(
         &state,
         vk.as_deref(),
         "openai",
+        "openai",
         body_model(&body).as_deref(),
+        &body,
         || Some(extract_openai_features(&headers, &body)),
     ) {
         return denied.into_response();
@@ -6228,7 +6318,9 @@ async fn responses(
         &state,
         vk.as_deref(),
         "openai",
+        "openai",
         body_model(&body).as_deref(),
+        &body,
         || {
             let parsed = serde_json::from_slice::<Value>(&body).ok()?;
             let chat = Bytes::from(crate::responses::request_to_chat(&parsed).to_string());
@@ -6730,11 +6822,19 @@ async fn gemini_generate_content(
     }
 
     let is_streaming = action == "streamGenerateContent";
-    if let Err(denied) = vk_check(&state, vk.as_deref(), "gemini", Some(model), || {
-        let parsed = serde_json::from_slice::<Value>(&body).ok()?;
-        let chat = Bytes::from(crate::gemini::request_to_chat(&parsed, model).to_string());
-        Some(extract_openai_features(&headers, &chat))
-    }) {
+    if let Err(denied) = vk_check(
+        &state,
+        vk.as_deref(),
+        "gemini",
+        "google",
+        Some(model),
+        &body,
+        || {
+            let parsed = serde_json::from_slice::<Value>(&body).ok()?;
+            let chat = Bytes::from(crate::gemini::request_to_chat(&parsed, model).to_string());
+            Some(extract_openai_features(&headers, &chat))
+        },
+    ) {
         return denied.into_response();
     }
 

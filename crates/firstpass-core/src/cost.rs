@@ -200,6 +200,17 @@ impl PriceTable {
         })
     }
 
+    /// The highest input and the highest output rate in the table (each taken independently),
+    /// for pricing a worst case when the model is unknown. `None` for an empty table.
+    #[must_use]
+    pub fn max_rates(&self) -> Option<ModelPrice> {
+        self.prices.values().copied().reduce(|a, b| ModelPrice {
+            input_per_mtok: a.input_per_mtok.max(b.input_per_mtok),
+            output_per_mtok: a.output_per_mtok.max(b.output_per_mtok),
+            cache_read_multiplier: CACHE_READ_MULTIPLIER,
+        })
+    }
+
     /// Cost in USD of a call to `model` with the given token counts.
     ///
     /// **Only correct for a response with no prompt-cache traffic.** Any path pricing a real
@@ -408,5 +419,15 @@ mod tests {
         assert!((new.get("x/y").unwrap().cache_read_multiplier - 0.1).abs() < 1e-12);
         let set = t.with_rates("x/y", 1.0, 1.0, Some(0.5));
         assert!((set.get("x/y").unwrap().cache_read_multiplier - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn max_rates_takes_each_maximum_independently() {
+        assert!(PriceTable::new().max_rates().is_none());
+        let t = PriceTable::new()
+            .with_rates("a/x", 10.0, 1.0, None)
+            .with_rates("b/y", 1.0, 20.0, None);
+        let m = t.max_rates().unwrap();
+        assert_eq!((m.input_per_mtok, m.output_per_mtok), (10.0, 20.0));
     }
 }
