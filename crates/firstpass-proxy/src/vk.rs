@@ -677,7 +677,7 @@ pub fn model_allowed(allowed: &[String], model: &str) -> bool {
 
 /// Where a rung's credential comes from in VK mode.
 enum Cred<'a> {
-    /// The operator key the middleware injects for this dialect's inbound path.
+    /// The operator key of this dialect (`config.operator_keys`).
     Injected(Dialect),
     /// The provider's own env var.
     Env(&'a str),
@@ -706,22 +706,29 @@ fn rung_cred<'a>(rung: &str, providers: &'a [ProviderDef]) -> Cred<'a> {
     }
 }
 
-/// Request-time half of D2 (c) under correction 4: with ambient env fallbacks off, a built-in
-/// `anthropic`/`openai` rung has a credential only on its own inbound dialect. `false` means some
-/// rung of the route (or its challenger) would reach its upstream with no credential.
+/// D2 (c): the first rung of `route` (or its challenger) that would reach its upstream with no
+/// credential in VK mode, if any. THE one predicate: startup ([`validate_config`]) and every
+/// enforce request ([`crate::proxy`]'s `enforce_auth`) call it, so they cannot disagree. A
+/// built-in `anthropic`/`openai` rung uses the operator key of ITS dialect on every inbound path
+/// (the enforce `Auth` carries all of them; each provider client reads only its own field).
 #[must_use]
-pub fn route_credentials_ok(
-    route: &firstpass_core::config::Route,
-    inbound: Dialect,
+pub fn uncredentialed_rung<'r>(
+    route: &'r firstpass_core::config::Route,
     providers: &[ProviderDef],
-) -> bool {
+    keys: &OperatorKeys,
+    env: impl Fn(&str) -> Option<String>,
+) -> Option<&'r str> {
     route
         .ladder
         .iter()
         .chain(route.challenger.iter().flat_map(|c| c.ladder.iter()))
-        .all(|rung| match rung_cred(rung, providers) {
-            Cred::Injected(d) => d == inbound,
-            Cred::Env(_) | Cred::OwnChain => true,
+        .map(String::as_str)
+        .find(|rung| !match rung_cred(rung, providers) {
+            Cred::Injected(Dialect::Anthropic) => keys.anthropic.is_some(),
+            Cred::Injected(Dialect::Openai) => keys.openai.is_some(),
+            Cred::Injected(Dialect::Gemini) => keys.gemini.is_some(),
+            Cred::Env(e) => env(e).is_some_and(|v| !v.trim().is_empty()),
+            Cred::OwnChain => true,
             Cred::Missing => false,
         })
 }
@@ -770,27 +777,13 @@ pub fn validate_config(
             p.id
         ));
     }
-    let present = |v: Option<String>| v.is_some_and(|v| !v.trim().is_empty());
     for (i, route) in routing.routes.iter().enumerate() {
-        let rungs = route
-            .ladder
-            .iter()
-            .chain(route.challenger.iter().flat_map(|c| c.ladder.iter()));
-        for rung in rungs {
-            let ok = match rung_cred(rung, &routing.providers) {
-                Cred::Injected(Dialect::Anthropic) => config.operator_keys.anthropic.is_some(),
-                Cred::Injected(Dialect::Openai) => config.operator_keys.openai.is_some(),
-                Cred::Injected(Dialect::Gemini) => config.operator_keys.gemini.is_some(),
-                Cred::Env(e) => present(env(e)),
-                Cred::OwnChain => true,
-                Cred::Missing => false,
-            };
-            if !ok {
-                return fail(format!(
-                    "route[{i}] rung {rung:?} has no credential: set its provider's API key env \
-                     var"
-                ));
-            }
+        if let Some(rung) =
+            uncredentialed_rung(route, &routing.providers, &config.operator_keys, &env)
+        {
+            return fail(format!(
+                "route[{i}] rung {rung:?} has no credential: set its provider's API key env var"
+            ));
         }
     }
     Ok(())
@@ -2258,28 +2251,101 @@ mod serving_tests {
         }
     }
 
-    /// Correction 4: with ambient fallbacks off, an Anthropic request whose enforce ladder has a
-    /// built-in OpenAI rung (no injected OpenAI key on this path) is refused before any upstream
-    /// call, instead of the rung reading OPENAI_API_KEY from the server env.
+    /// C1: a mixed built-in ladder escalates across dialects, and each upstream sees only ITS
+    /// dialect's operator key (never the caller's, never the other dialect's), on both inbound
+    /// paths. `json-valid` fails every rung, so both rungs are called.
     #[tokio::test]
-    async fn t1_cross_dialect_rung_is_refused_not_served_from_ambient_env() {
-        let mock = Mock::default();
-        let upstream = spawn_mock(mock.clone()).await;
-        let db = temp_db();
-        let toml = enforce_toml(r#"["openai/gpt-4o-mini"]"#, "");
-        let h = harness(vk_config(
-            &db,
-            &upstream,
-            Some(toml),
-            &["anthropic", "openai"],
-            &[],
-        ))
-        .await;
-        let k = mk_key(&db, 100.0, &KeySpec::default());
-        let (status, body) = h.send(msg_req(k.plaintext())).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-        assert!(body.contains("upstream_credential_unavailable"));
-        assert!(mock.hits().is_empty(), "no upstream call");
+    async fn c1_mixed_builtin_ladder_uses_each_dialects_own_operator_key() {
+        let ladders = [
+            (
+                r#"["openai/gpt-4o-mini", "anthropic/claude-haiku-4-5"]"#,
+                "/v1/messages",
+                MSG,
+            ),
+            (
+                r#"["anthropic/claude-haiku-4-5", "openai/gpt-4o-mini"]"#,
+                "/v1/chat/completions",
+                r#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+        ];
+        for (ladder, uri, body) in ladders {
+            let mock = Mock::default();
+            let upstream = spawn_mock(mock.clone()).await;
+            let db = temp_db();
+            let toml = format!(
+                "{PRICES}[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = {ladder}\n\
+                 gates = [\"json-valid\"]\n"
+            );
+            let mut h = harness(vk_config(
+                &db,
+                &upstream,
+                Some(toml),
+                &["anthropic", "openai"],
+                &[],
+            ))
+            .await;
+            let k = mk_key(&db, 100.0, &KeySpec::default());
+            let (status, out) = h.send(decoyed(uri, body, k.plaintext(), false)).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {out}");
+            let t = h.trace().await;
+            assert_eq!(t.attempts.len(), 2, "{uri}: escalated");
+            let hits = mock.hits();
+            assert_eq!(hits.len(), 2, "{uri}");
+            for hit in hits {
+                let want = if hit.path == "/v1/messages" {
+                    ("x-api-key".to_owned(), op("anthropic"))
+                } else {
+                    assert_eq!(hit.path, "/v1/chat/completions");
+                    (
+                        "authorization".to_owned(),
+                        format!("Bearer {}", op("openai")),
+                    )
+                };
+                assert_eq!(hit.creds, vec![want], "{uri} -> {}", hit.path);
+                assert!(!hit.dump.contains(DECOY), "{uri} -> {}", hit.path);
+            }
+        }
+    }
+
+    /// C1: startup and request time cannot disagree. For every (ladder, operator keys) pair,
+    /// startup accepts iff every inbound path's enforce request reaches an upstream (no 503).
+    #[tokio::test]
+    async fn c1_startup_and_request_time_agree_on_credentials() {
+        let anth = r#"{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
+        let chat = r#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}"#;
+        for ladder in [
+            r#"["anthropic/claude-haiku-4-5"]"#,
+            r#"["openai/gpt-4o-mini"]"#,
+            r#"["openai/gpt-4o-mini", "anthropic/claude-haiku-4-5"]"#,
+        ] {
+            for ops in [&["anthropic", "openai"][..], &["anthropic"], &["openai"]] {
+                let mock = Mock::default();
+                let upstream = spawn_mock(mock.clone()).await;
+                let db = temp_db();
+                let cfg = vk_config(&db, &upstream, Some(enforce_toml(ladder, "")), ops, &[]);
+                let starts = build(&cfg, env_seam, Timestamp::now()).is_ok();
+                let needs_all = ["anthropic", "openai"]
+                    .iter()
+                    .filter(|p| ladder.contains(&format!("\"{p}/")))
+                    .all(|p| ops.contains(p));
+                assert_eq!(starts, needs_all, "{ladder} {ops:?}");
+                if !starts {
+                    continue;
+                }
+                let h = harness(cfg).await;
+                let k = mk_key(&db, 100.0, &KeySpec::default());
+                for (uri, body, p) in [
+                    ("/v1/messages", anth, "anthropic"),
+                    ("/v1/chat/completions", chat, "openai"),
+                ] {
+                    if !ops.contains(&p) {
+                        continue; // that inbound path has no key to inject: T2's 503.
+                    }
+                    let (status, out) = h.send(decoyed(uri, body, k.plaintext(), false)).await;
+                    assert_eq!(status, StatusCode::OK, "{ladder} {ops:?} {uri}: {out}");
+                }
+            }
+        }
     }
 
     // ── T2 ─────────────────────────────────────────────────────────────────────────────────

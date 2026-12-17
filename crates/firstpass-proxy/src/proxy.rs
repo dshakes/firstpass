@@ -595,28 +595,28 @@ fn body_model(body: &[u8]) -> Option<String> {
     serde_json::from_slice::<M>(body).ok().map(|m| m.model)
 }
 
-/// [`Auth::from_headers`], scoped for VK mode (ADR 0017, correction 4): no ambient env key ever
-/// fills a gap, so an operator key reaches a rung only as the credential injected for this
-/// inbound path, or through a provider's own `api_key_env`. VK mode off: unchanged.
+/// [`Auth::from_headers`], scoped for VK mode (ADR 0017, correction 4 + C1): no ambient env key
+/// ever fills a gap, and no caller header supplies a key. Each built-in dialect's operator key
+/// comes from `config.operator_keys` (typed, read once at startup), so a mixed built-in ladder
+/// resolves on any inbound path; each provider client reads only its own dialect's field
+/// (`anthropic_key` / `openai_key` / `gemini_key`), and a `[[provider]]` rung uses its own
+/// `api_key_env`. VK mode off: unchanged.
 fn scoped_auth(state: &AppState, headers: &HeaderMap, dialect: Dialect) -> Auth {
     let mut auth = Auth::from_headers(headers, dialect);
     if state.vk.is_some() {
+        let keys = &state.config.operator_keys;
         auth.no_ambient = true;
-        auth.openai_key = match dialect {
-            Dialect::Openai => headers
-                .get(axum::http::header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.strip_prefix("Bearer "))
-                .map(str::to_owned),
-            Dialect::Anthropic | Dialect::Gemini => None,
-        };
+        auth.anthropic_key.clone_from(&keys.anthropic);
+        auth.anthropic_bearer = None;
+        auth.openai_key.clone_from(&keys.openai);
+        auth.gemini_key.clone_from(&keys.gemini);
     }
     auth
 }
 
-/// [`scoped_auth`] for an enforce pipeline. In VK mode, a route with a rung that would get no
-/// credential on this inbound dialect is refused before any upstream call (D2: never reach an
-/// upstream with no credential).
+/// [`scoped_auth`] for an enforce pipeline. In VK mode, a route with a rung that has no credential
+/// is refused before any upstream call (D2: never reach an upstream with no credential), by the
+/// same predicate startup validated with.
 fn enforce_auth(
     state: &AppState,
     headers: &HeaderMap,
@@ -629,7 +629,10 @@ fn enforce_auth(
             .routing
             .as_ref()
             .map_or(&[][..], |r| r.providers.as_slice());
-        if !crate::vk::route_credentials_ok(route, dialect, providers) {
+        let env = |k: &str| std::env::var(k).ok();
+        if crate::vk::uncredentialed_rung(route, providers, &state.config.operator_keys, env)
+            .is_some()
+        {
             return Err(ProxyError::CredentialUnavailable);
         }
     }
