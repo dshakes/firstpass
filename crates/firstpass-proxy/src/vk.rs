@@ -1238,9 +1238,20 @@ impl Meter {
 
 type Limiter = governor::DefaultDirectRateLimiter;
 
+/// Pooled SQLite connections for key verification (finding 5).
+const VERIFY_CONNECTIONS: usize = 4;
+
+/// Concurrent key verifications allowed before the middleware answers 429 (finding 5).
+pub const MAX_CONCURRENT_VERIFICATIONS: usize = 64;
+
 /// The serving-time VK state hung off `AppState.vk`.
 pub struct VkState {
-    store: Mutex<VkStore>,
+    /// A small connection pool (finding 5): a slow query on one connection never serialises
+    /// every other verification behind a single mutex.
+    stores: Vec<Mutex<VkStore>>,
+    next: std::sync::atomic::AtomicUsize,
+    /// Bounds concurrent verifications (and so blocking threads) under a flood of bad keys.
+    verify_slots: Arc<tokio::sync::Semaphore>,
     meter: Arc<SpendMeter>,
     limiters: Mutex<HashMap<String, (u32, Arc<Limiter>)>>,
 }
@@ -1280,8 +1291,14 @@ impl VkState {
                 meter.seed(k, &t.tenant_id, t.final_.total_cost_usd, now);
             }
         }
+        let mut stores = vec![Mutex::new(store)];
+        for _ in 1..VERIFY_CONNECTIONS {
+            stores.push(Mutex::new(VkStore::open(db_path)?));
+        }
         Ok(Self {
-            store: Mutex::new(store),
+            stores,
+            next: std::sync::atomic::AtomicUsize::new(0),
+            verify_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_VERIFICATIONS)),
             meter,
             limiters: Mutex::default(),
         })
@@ -1293,8 +1310,18 @@ impl VkState {
         &self.meter
     }
 
+    /// A verification slot, or `None` when [`MAX_CONCURRENT_VERIFICATIONS`] are in flight (the
+    /// caller answers 429: excess load, not a statement about the key). Owned, so it moves into
+    /// the blocking task and is held until the query ends even if the request is cancelled.
+    #[must_use]
+    pub fn verify_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.verify_slots).try_acquire_owned().ok()
+    }
+
     /// Verify a presented key and read its team's cap. Blocking (SQLite): call it from
-    /// `spawn_blocking`. Every store error is returned, and callers deny on it (correction 5).
+    /// `spawn_blocking`, holding a [`VkState::verify_slot`]. Uses the first free pooled
+    /// connection (waiting on one only when all are busy). No caching: a revocation is seen by
+    /// the next request. Every store error is returned, and callers deny on it (correction 5).
     ///
     /// # Errors
     /// [`VkError::Store`] / [`VkError::Poisoned`].
@@ -1303,7 +1330,13 @@ impl VkState {
         presented: &str,
         now: Timestamp,
     ) -> Result<Option<(KeyRecord, Option<f64>)>, VkError> {
-        let store = self.store.lock().map_err(|_| VkError::Poisoned)?;
+        let n = self.stores.len();
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % n;
+        let free = (0..n).find_map(|i| self.stores[(start + i) % n].try_lock().ok());
+        let store = match free {
+            Some(g) => g,
+            None => self.stores[start].lock().map_err(|_| VkError::Poisoned)?,
+        };
         match store.verify(presented, now)? {
             Verification::Valid(rec) => {
                 let cap = store.team_budget(&rec.tenant)?;
@@ -3135,6 +3168,56 @@ mod serving_tests {
                 hits[1].dump
             );
         }
+    }
+
+    // ── Finding 5: verification under load ──────────────────────────────────────────────
+
+    /// Finding 5: one busy (locked) store connection does not block verification: another pooled
+    /// connection serves it.
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the held connection IS the busy one under test; verify runs on blocking threads"
+    )]
+    async fn verification_is_not_serialised_on_one_connection() {
+        let db = temp_db();
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let vk = Arc::new(VkState::open(&db, Timestamp::now()).unwrap());
+        let held = vk.stores[0].lock().unwrap();
+        for _ in 0..VERIFY_CONNECTIONS {
+            let (v, p) = (Arc::clone(&vk), k.plaintext().to_owned());
+            let r = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                tokio::task::spawn_blocking(move || v.verify(&p, Timestamp::now())),
+            )
+            .await
+            .expect("verified while connection 0 is busy")
+            .unwrap()
+            .unwrap();
+            assert!(r.is_some());
+        }
+        drop(held);
+    }
+
+    /// Finding 5: with every verification slot taken, a request is shed with 429 before any
+    /// store read or upstream call; a freed slot serves again.
+    #[tokio::test]
+    async fn verification_flood_is_shed_with_429() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let vk = h.state.vk.clone().unwrap();
+        let all = u32::try_from(MAX_CONCURRENT_VERIFICATIONS).unwrap();
+        let taken = Arc::clone(&vk.verify_slots)
+            .try_acquire_many_owned(all)
+            .unwrap();
+        let (status, body) = h.send(msg_req(k.plaintext())).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        assert!(mock.hits().is_empty());
+        drop(taken);
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
     }
 
     /// T6: two keys of one team exhaust the team cap; a third key of the team gets 402 although

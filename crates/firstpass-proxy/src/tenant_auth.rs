@@ -226,8 +226,18 @@ async fn vk_auth(
         Presented::None | Presented::Conflict => return ProxyError::Unauthorized.into_response(),
     };
     let now = jiff::Timestamp::now();
+    // Finding 5: bounded concurrent verifications; the excess is 429 (retryable load shedding,
+    // the same answer for every key, so it says nothing about validity).
+    let Some(slot) = vk.verify_slot() else {
+        metrics::counter!("firstpass_vk_verify_shed_total").increment(1);
+        return ProxyError::RateLimited.into_response();
+    };
     let v = std::sync::Arc::clone(&vk);
-    let verified = tokio::task::spawn_blocking(move || v.verify(&presented, now)).await;
+    let verified = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        v.verify(&presented, now)
+    })
+    .await;
     let (key, team_cap) = match verified {
         Ok(Ok(Some(found))) => found,
         Ok(Ok(None)) => return ProxyError::Unauthorized.into_response(),
