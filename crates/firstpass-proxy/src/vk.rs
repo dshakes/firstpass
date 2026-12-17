@@ -947,8 +947,9 @@ pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 32_768;
 /// input token (text tokenizes at well under one token per byte) plus the request's output cap
 /// (`max_tokens` / `max_completion_tokens` / `max_output_tokens` /
 /// `generationConfig.maxOutputTokens`, else [`DEFAULT_MAX_OUTPUT_TOKENS`]) at the output rate,
-/// priced as the most expensive of `models`. A model with no price (an observe model the table
-/// lacks) prices at the table's highest rates. Returns `(total, output part)`.
+/// SUMMED over `models` (the inbound model and every rung the request could escalate through:
+/// each may be called once). A model with no price (an observe model the table lacks) prices at
+/// the table's highest rates. Returns `(total, output part)`.
 #[must_use]
 pub fn fallback_cost<'a>(
     prices: &firstpass_core::cost::PriceTable,
@@ -983,7 +984,7 @@ pub fn fallback_cost<'a>(
     models
         .filter_map(|m| prices.get(m).or_else(|| prices.max_rates()))
         .map(|p| (p.cost(input, out), p.cost(0, out)))
-        .fold((0.0, 0.0), |a, b| if b.0 > a.0 { b } else { a })
+        .fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1))
 }
 
 /// Per-key and per-team spend for the current UTC day, plus per-key in-flight counts (D4).
@@ -2994,6 +2995,23 @@ mod serving_tests {
             );
             assert!(spent > t.final_.total_cost_usd, "{uri}");
         }
+    }
+
+    /// The floor sums the inbound model and every rung (each may be called once), and prices an
+    /// unknown model at the table's top rates.
+    #[test]
+    fn fallback_cost_sums_models_and_prices_unknown_at_the_top() {
+        let prices = firstpass_core::cost::PriceTable::new()
+            .with_rates("a/x", 1.0, 2.0, None)
+            .with_rates("b/y", 3.0, 10.0, None);
+        let body = br#"{"max_tokens":1000}"#;
+        let n = body.len() as f64;
+        let (t, o) = fallback_cost(&prices, ["a/x", "b/y"].into_iter(), body);
+        assert!((t - (n * 1.0 + 2000.0 + n * 3.0 + 10_000.0) / 1e6).abs() < 1e-15);
+        assert!((o - 12_000.0 / 1e6).abs() < 1e-15);
+        let (t, _) = fallback_cost(&prices, ["z/unknown"].into_iter(), b"{}");
+        let want = (2.0 * 3.0 + DEFAULT_MAX_OUTPUT_TOKENS as f64 * 10.0) / 1e6;
+        assert!((t - want).abs() < 1e-15, "{t} {want}");
     }
 
     /// Finding 2d: with no spend history the first requests reserve the floor, so a concurrent
