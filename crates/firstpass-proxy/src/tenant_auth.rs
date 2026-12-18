@@ -218,12 +218,19 @@ async fn vk_auth(
 ) -> Response {
     use crate::vk::{Presented, RouteClass};
     let class = crate::vk::route_class(req.uri().path());
-    let presented = match crate::vk::presented_key(req.headers(), req.uri().query()) {
-        Presented::One(k) => k,
-        Presented::None if class == RouteClass::Other => {
+    let presented = match (
+        crate::vk::presented_key(req.headers(), req.uri().query()),
+        class,
+    ) {
+        (Presented::None, RouteClass::Other | RouteClass::Mcp) => {
             return tenant_auth(state, req, next).await;
         }
-        Presented::None | Presented::Conflict => return ProxyError::Unauthorized.into_response(),
+        // Third review: no virtual key on the MCP gateway, valid or not. Refused before verify,
+        // with the opaque 401 a legacy key gets on a model route, so it says nothing about the key.
+        (_, RouteClass::Mcp) | (Presented::None | Presented::Conflict, _) => {
+            return ProxyError::Unauthorized.into_response();
+        }
+        (Presented::One(k), _) => k,
     };
     let now = jiff::Timestamp::now();
     // Finding 5: bounded concurrent verifications; the excess is 429 (retryable load shedding,
@@ -255,7 +262,7 @@ async fn vk_auth(
     }
     if class == RouteClass::Unmetered {
         return ProxyError::BadRequest(
-            "this Gemini action is not available with a virtual key".to_owned(),
+            "this Gemini action is not available with virtual keys".to_owned(),
         )
         .into_response();
     }

@@ -211,6 +211,12 @@ impl ProviderError {
             ProviderError::Decode(_) => false,
         }
     }
+
+    /// A complete HTTP 4xx answer: the provider refused the call and does not bill it.
+    #[must_use]
+    pub fn is_rejection(&self) -> bool {
+        matches!(self, ProviderError::Http { status, .. } if (400..500).contains(status))
+    }
 }
 
 /// BYOK credentials for one request, extracted from headers with env-var fallback.
@@ -703,9 +709,23 @@ impl Provider for AnthropicProvider {
         let submit = serde_json::json!({
             "requests": [{ "custom_id": "firstpass", "params": anthropic_wire_body(req) }]
         });
-        let batch = self
+        // Only a refused SUBMIT is free (ADR 0017, third review): once the batch is accepted it
+        // may run and bill, so a later 4xx (polling, results, an `errored` result) keeps the
+        // virtual key's floor. `call_rung` leaves batch rejections to this function.
+        let batch = match self
             .send(self.http.post(self.url("/batches")).json(&submit), auth)
-            .await?;
+            .await
+        {
+            Ok(b) => b,
+            Err(e) => {
+                if let Some(grant) = &auth.grant
+                    && e.is_rejection()
+                {
+                    grant.rejected(Some(&req.model));
+                }
+                return Err(e);
+            }
+        };
         let id = batch
             .get("id")
             .and_then(Value::as_str)

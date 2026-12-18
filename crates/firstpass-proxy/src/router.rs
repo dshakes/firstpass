@@ -934,14 +934,14 @@ async fn call_rung(
             "virtual-key state unavailable; not sent".to_owned(),
         ));
     }
-    let out = if firstpass_core::cost::split_rung(&req.model).2 {
-        provider.complete_batch(req, auth).await
-    } else {
-        provider.complete(req, auth).await
-    };
+    if firstpass_core::cost::split_rung(&req.model).2 {
+        // Frees the floor itself, and only on a refused submit (a later 4xx may follow billing).
+        return provider.complete_batch(req, auth).await;
+    }
+    let out = provider.complete(req, auth).await;
     // A complete 4xx answer is proven free: the provider rejected the call and does not bill it.
-    if let (Some(grant), Err(ProviderError::Http { status, .. })) = (&auth.grant, &out)
-        && (400..500).contains(status)
+    if let (Some(grant), Err(e)) = (&auth.grant, &out)
+        && e.is_rejection()
     {
         grant.rejected(Some(&req.model));
     }

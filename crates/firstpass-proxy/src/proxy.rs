@@ -539,11 +539,9 @@ fn vk_check(
     let Some(grant) = grant else {
         return Err(ProxyError::Unauthorized);
     };
-    if let Err(what) = crate::vk::inspect(api, body) {
-        return Err(ProxyError::BadRequest(format!(
-            "not available with a virtual key: {what}"
-        )));
-    }
+    let images = crate::vk::inspect(api, body).map_err(|what| {
+        ProxyError::BadRequest(format!("{what}: not available with virtual keys"))
+    })?;
     let (provider, price_prefix) = (api.provider(), api.price_prefix());
     let route = state
         .config
@@ -583,8 +581,9 @@ fn vk_check(
             .map(String::as_str)
             .chain(rungs.iter().copied()),
         body,
+        images,
     )
-    .map_err(|why| ProxyError::BadRequest(format!("not available with a virtual key: {why}")))?;
+    .map_err(|why| ProxyError::BadRequest(format!("{why}: not available with virtual keys")))?;
     let inbound_key = priced.filter(|p| floors.contains_key(p));
     if grant.reserve_floor(floors, inbound_key) {
         Ok(())

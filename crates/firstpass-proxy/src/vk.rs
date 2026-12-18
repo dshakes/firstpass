@@ -535,6 +535,9 @@ pub enum RouteClass {
     /// A Gemini action other than generate / countTokens. It would be relayed with no receipt,
     /// so its spend could not be metered: refused for VK requests (fail closed).
     Unmetered,
+    /// The MCP gateway (`/mcp/*`): a virtual key is a model-spend credential only, so it is
+    /// refused here with the opaque 401 a legacy key gets on a model route (third review).
+    Mcp,
     /// Not a model route (`/v1/receipts`, `/v1/feedback`, ...): nothing injected.
     Other,
 }
@@ -546,6 +549,7 @@ pub fn route_class(path: &str) -> RouteClass {
         "/v1/messages" => RouteClass::Model(Dialect::Anthropic),
         "/v1/messages/count_tokens" => RouteClass::Free(Dialect::Anthropic),
         "/v1/chat/completions" | "/v1/responses" => RouteClass::Model(Dialect::Openai),
+        p if p == "/mcp" || p.starts_with("/mcp/") => RouteClass::Mcp,
         p => match p.strip_prefix("/v1beta/models/") {
             // Classified on the DECODED segment, through the same validator the handler routes
             // and forwards with, so the raw and decoded readings cannot disagree.
@@ -661,7 +665,7 @@ pub fn rewrite_credentials(req: &mut Request, keys: &OperatorKeys) -> Result<(),
     }
     let dialect = match class {
         RouteClass::Model(d) | RouteClass::Free(d) => d,
-        RouteClass::Unmetered | RouteClass::Other => return Ok(()),
+        RouteClass::Unmetered | RouteClass::Mcp | RouteClass::Other => return Ok(()),
     };
     let (name, value) = match dialect {
         Dialect::Anthropic => (
@@ -816,46 +820,208 @@ pub fn unambiguous_object(body: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Refuse a VK request this proxy cannot price or bound. `Err` names what was refused (400).
-/// Allow-lists, so anything new is refused until reviewed; fails closed on a body it cannot
-/// read.
+/// Top-level fields a VK request may carry, per API (third review, must-fix 1). An allow-list:
+/// an upstream field this proxy has not reviewed (a new hosted feature, a by-reference input, an
+/// output modality) is refused until it is, because the raw body is carried to the provider
+/// (`openai_wire_body`, `anthropic_wire_body`) and the floor bounds only what it can see.
+const MESSAGES_FIELDS: &[&str] = &[
+    "model",
+    "messages",
+    "system",
+    "max_tokens",
+    "temperature",
+    "top_p",
+    "top_k",
+    "stop_sequences",
+    "stream",
+    "tools",
+    "tool_choice",
+    "metadata",
+    "thinking",
+    "service_tier",
+];
+const CHAT_FIELDS: &[&str] = &[
+    "model",
+    "messages",
+    "max_tokens",
+    "max_completion_tokens",
+    "temperature",
+    "top_p",
+    "stop",
+    "seed",
+    "frequency_penalty",
+    "presence_penalty",
+    "n",
+    "stream",
+    "stream_options",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "response_format",
+    "metadata",
+    "user",
+    "reasoning_effort",
+    "service_tier",
+    "store",
+    "prompt_cache_key",
+];
+const RESPONSES_FIELDS: &[&str] = &[
+    "model",
+    "input",
+    "instructions",
+    "max_output_tokens",
+    "temperature",
+    "top_p",
+    "stream",
+    "stream_options",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "text",
+    "reasoning",
+    "metadata",
+    "client_metadata",
+    "user",
+    "service_tier",
+    "store",
+    "include",
+    "prompt_cache_key",
+];
+const GEMINI_FIELDS: &[&str] = &[
+    "contents",
+    "systemInstruction",
+    "generationConfig",
+    "tools",
+    "toolConfig",
+    "safetySettings",
+];
+/// One level down: `[parent, allowed keys]`, checked when the parent is present.
+const NESTED_FIELDS: &[(&str, &[&str])] = &[
+    (
+        "stream_options",
+        &[
+            "include_usage",
+            "include_obfuscation",
+            "reasoning_summary_delivery",
+        ],
+    ),
+    ("reasoning", &["effort", "summary", "generate_summary"]),
+    ("thinking", &["type", "budget_tokens"]),
+    ("text", &["format", "verbosity"]),
+    (
+        "generationConfig",
+        &[
+            "temperature",
+            "topP",
+            "topK",
+            "maxOutputTokens",
+            "stopSequences",
+            "candidateCount",
+            "seed",
+            "presencePenalty",
+            "frequencyPenalty",
+            "responseMimeType",
+            "responseSchema",
+            "responseJsonSchema",
+            "thinkingConfig",
+        ],
+    ),
+];
+const THINKING_CONFIG_FIELDS: &[&str] = &["thinkingBudget", "includeThoughts", "thinkingLevel"];
+/// Gemini subtrees that hold caller data (call arguments, function results, JSON schemas), whose
+/// key names mean nothing to the provider: exempt from the camelCase rule.
+const GEMINI_OPAQUE: &[&str] = &[
+    "args",
+    "response",
+    "parameters",
+    "parametersJsonSchema",
+    "responseSchema",
+    "responseJsonSchema",
+];
+/// Input tokens added to the floor per inline image (third review, item 7). Chosen, not derived:
+/// the repo has no image-token table. An image costs tokens by pixel count, not body bytes, so a
+/// small base64 image can cost more tokens than bytes; 2,000 is above Anthropic's ~1,600-token
+/// cap for a resized image and OpenAI's high-detail tiles for common sizes.
+pub const IMAGE_INPUT_TOKENS: u64 = 2_000;
+
+/// Refuse a VK request this proxy cannot price or bound. `Err` names what was refused (400);
+/// `Ok` is the number of inline images, which [`floors`] surcharges. Allow-lists, so anything
+/// new is refused until reviewed; fails closed on a body it cannot read.
 ///
+/// - Third review: only the reviewed top-level fields per API ([`MESSAGES_FIELDS`] ...) and,
+///   one level down, [`NESTED_FIELDS`]; `n` / `candidateCount` other than 1, `store: true`,
+///   `include` other than encrypted reasoning, `service_tier` other than the standard one; for
+///   Gemini, any snake_case key outside opaque subtrees (the API also accepts proto field names,
+///   so `cached_content` / `file_data` would otherwise walk past the camelCase checks).
 /// - Finding 4: only client-executed tools. A server-side tool (web search, code execution,
 ///   hosted file search, MCP connectors, Gemini grounding...) is billed outside token usage.
-/// - Finding F: a `service_tier` other than the standard one; inputs that cost tokens without body
-///   bytes (stored responses, conversations, prompt templates, file ids, remote file / image URLs,
-///   Gemini `fileData`, `cachedContent`), since the floor counts body bytes; and prompt-cache TTLs
-///   other than 5 minutes (the price table models only the 5-minute write premium). Inline
-///   base64 media stays allowed: it is counted in body bytes.
+/// - Finding F and item 7: inputs that cost tokens without body bytes ([`by_reference`]).
 ///
 /// # Errors
 /// The first offending field, tool type or input.
-pub fn inspect(api: Api, body: &[u8]) -> Result<(), String> {
+pub fn inspect(api: Api, body: &[u8]) -> Result<u64, String> {
     use serde_json::Value;
     let v: Value =
         serde_json::from_slice(body).map_err(|_| "a body that is not valid JSON".to_owned())?;
     let Some(obj) = v.as_object() else {
         return Err("a body that is not a JSON object".to_owned());
     };
-    let refused: &[&str] = match api {
-        Api::Messages => &["mcp_servers", "container"],
-        Api::Chat => &["web_search_options"],
-        Api::Responses => &["previous_response_id", "conversation", "prompt"],
-        Api::Gemini => &["cachedContent"],
+    let fields = match api {
+        Api::Messages => MESSAGES_FIELDS,
+        Api::Chat => CHAT_FIELDS,
+        Api::Responses => RESPONSES_FIELDS,
+        Api::Gemini => GEMINI_FIELDS,
     };
-    if let Some(f) = refused
-        .iter()
-        .find(|f| obj.get(**f).is_some_and(|v| !v.is_null()))
-    {
-        return Err(format!("`{f}`"));
+    only(obj, fields, "")?;
+    for (parent, allowed) in NESTED_FIELDS {
+        if let Some(sub) = present(obj, parent) {
+            let sub = sub
+                .as_object()
+                .ok_or_else(|| format!("`{parent}` that is not an object"))?;
+            only(sub, allowed, parent)?;
+        }
     }
-    if let Some(t) = obj.get("service_tier").filter(|t| !t.is_null())
-        && !matches!(t.as_str(), Some("auto" | "default" | "standard_only"))
-    {
-        return Err(format!("service_tier {t}"));
+    let gen_cfg = present(obj, "generationConfig").and_then(Value::as_object);
+    if let Some(t) = gen_cfg.and_then(|g| present(g, "thinkingConfig")) {
+        let t = t
+            .as_object()
+            .ok_or_else(|| "`thinkingConfig` that is not an object".to_owned())?;
+        only(t, THINKING_CONFIG_FIELDS, "generationConfig.thinkingConfig")?;
     }
-    let tools = match obj.get("tools") {
-        None | Some(Value::Null) => &[][..],
+    for (name, n) in [
+        ("n", present(obj, "n")),
+        (
+            "generationConfig.candidateCount",
+            gen_cfg.and_then(|g| present(g, "candidateCount")),
+        ),
+    ] {
+        if n.is_some_and(|n| n.as_u64() != Some(1)) {
+            return Err(format!("`{name}` other than 1"));
+        }
+    }
+    if present(obj, "store").is_some_and(|s| s.as_bool() != Some(false)) {
+        return Err("`store` other than false".to_owned());
+    }
+    if let Some(inc) = present(obj, "include")
+        && !inc.as_array().is_some_and(|a| {
+            a.iter()
+                .all(|i| i.as_str() == Some("reasoning.encrypted_content"))
+        })
+    {
+        return Err(format!("`include` {inc}"));
+    }
+    let standard = if api == Api::Messages {
+        "standard_only"
+    } else {
+        "default"
+    };
+    if let Some(t) = present(obj, "service_tier")
+        && t.as_str() != Some(standard)
+    {
+        return Err(format!("`service_tier` {t}"));
+    }
+    let tools = match present(obj, "tools") {
+        None => &[][..],
         Some(Value::Array(a)) => a.as_slice(),
         Some(_) => return Err("`tools` that is not an array".to_owned()),
     };
@@ -884,21 +1050,81 @@ pub fn inspect(api: Api, body: &[u8]) -> Result<(), String> {
                 (_, Some(t)) => t,
                 (_, None) => "untyped tool",
             };
-            return Err(format!("server-side tool {name}"));
+            return Err(format!("server-side tool `{name}`"));
         }
     }
-    by_reference(&v)
+    if api == Api::Gemini {
+        camel_case_only(&v)?;
+    }
+    let mut images = 0;
+    by_reference(&v, &mut images)?;
+    Ok(images)
 }
 
-/// Finding F: by-reference inputs and unpriced cache TTLs anywhere in the body, except inside
-/// schemas and tool arguments (caller data whose key names mean nothing to the provider).
-fn by_reference(v: &serde_json::Value) -> Result<(), String> {
+/// `obj[key]`, treating JSON `null` as absent (as the providers do).
+fn present<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<&'a serde_json::Value> {
+    obj.get(key).filter(|v| !v.is_null())
+}
+
+/// The first non-null key of `obj` not in `allowed`, named with its `parent` path.
+fn only(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    allowed: &[&str],
+    parent: &str,
+) -> Result<(), String> {
+    match obj
+        .iter()
+        .find(|(k, v)| !v.is_null() && !allowed.contains(&k.as_str()))
+    {
+        Some((k, _)) if parent.is_empty() => Err(format!("`{k}`")),
+        Some((k, _)) => Err(format!("`{parent}.{k}`")),
+        None => Ok(()),
+    }
+}
+
+/// Must-fix 2: a Gemini body spelled only in camelCase. The API also accepts proto (snake_case)
+/// field names, so `cached_content`, `file_data.file_uri` or `generation_config` would carry the
+/// same meaning past every camelCase check. Opaque subtrees ([`GEMINI_OPAQUE`]) are exempt.
+fn camel_case_only(v: &serde_json::Value) -> Result<(), String> {
+    use serde_json::Value;
+    match v {
+        Value::Array(a) => a.iter().try_for_each(camel_case_only),
+        Value::Object(o) => o.iter().try_for_each(|(k, x)| {
+            if k.contains('_') {
+                Err(format!("`{k}` (a snake_case Gemini field name)"))
+            } else if GEMINI_OPAQUE.contains(&k.as_str()) {
+                Ok(())
+            } else {
+                camel_case_only(x)
+            }
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// Finding F and item 7: inputs that cost tokens without (enough) body bytes, anywhere in the
+/// body except inside schemas and tool arguments (caller data whose key names mean nothing to
+/// the provider). Refused: by-reference inputs (file ids, remote URLs, Responses
+/// `item_reference`), unpriced cache TTLs, inline audio and video. Inline images are counted into
+/// `images` for the floor's per-image surcharge.
+fn by_reference(v: &serde_json::Value, images: &mut u64) -> Result<(), String> {
     use serde_json::Value;
     let s = |v: &Value| v.as_str().map(str::to_owned);
     match v {
-        Value::Array(a) => a.iter().try_for_each(by_reference),
+        Value::Array(a) => a.iter().try_for_each(|x| by_reference(x, images)),
         Value::Object(o) => {
-            let tool_use = o.get("type").and_then(Value::as_str) == Some("tool_use");
+            let ty = o.get("type").and_then(Value::as_str);
+            match ty {
+                Some("image" | "image_url" | "input_image") => *images += 1,
+                Some(
+                    t @ ("input_audio" | "audio" | "input_video" | "video" | "video_url"
+                    | "item_reference"),
+                ) => return Err(format!("input type `{t}`")),
+                _ => {}
+            }
             for (k, x) in o {
                 match k.as_str() {
                     "input_schema"
@@ -909,7 +1135,7 @@ fn by_reference(v: &serde_json::Value) -> Result<(), String> {
                     | "responseJsonSchema"
                     | "arguments"
                     | "args" => {}
-                    "input" if tool_use => {}
+                    "input" if ty == Some("tool_use") => {}
                     "file_id" | "file_url" | "fileData" | "fileUri" => {
                         return Err(format!("by-reference input `{k}`"));
                     }
@@ -931,7 +1157,15 @@ fn by_reference(v: &serde_json::Value) -> Result<(), String> {
                     "cache_control" if x.get("ttl").is_some_and(|t| t.as_str() != Some("5m")) => {
                         return Err("a prompt-cache ttl other than 5m".to_owned());
                     }
-                    _ => by_reference(x)?,
+                    "inlineData" => {
+                        let mime = x.get("mimeType").and_then(Value::as_str).unwrap_or("");
+                        if mime.starts_with("image/") {
+                            *images += 1;
+                        } else if !(mime == "application/pdf" || mime.starts_with("text/")) {
+                            return Err(format!("inline `{mime}` data"));
+                        }
+                    }
+                    _ => by_reference(x, images)?,
                 }
             }
             Ok(())
@@ -1076,7 +1310,12 @@ pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 32_768;
 /// (finding 2c): every body byte counted as an input token (text tokenizes at well under one token
 /// per byte) plus the request's output cap (`max_tokens` / `max_completion_tokens` /
 /// `max_output_tokens` / `generationConfig.maxOutputTokens`, the largest present, else
-/// [`DEFAULT_MAX_OUTPUT_TOKENS`]) at the output rate.
+/// [`DEFAULT_MAX_OUTPUT_TOKENS`]) at the output rate, plus [`IMAGE_INPUT_TOKENS`] per inline
+/// image (`images`, from [`inspect`]). A thinking budget: Anthropic's `thinking.budget_tokens`
+/// is billed inside `max_tokens` (the larger of the two is used, covering interleaved thinking
+/// where the budget may exceed it); Gemini's `thinkingConfig.thinkingBudget` is added on top
+/// (`-1`, dynamic, adds [`DEFAULT_MAX_OUTPUT_TOKENS`]), since the repo cannot show that Gemini
+/// counts thoughts inside `maxOutputTokens`.
 ///
 /// # Errors
 /// Fails closed (finding B), naming the reason: an output cap that is not a non-negative integer,
@@ -1086,33 +1325,55 @@ pub fn floors<'a>(
     prices: &firstpass_core::cost::PriceTable,
     models: impl Iterator<Item = &'a str>,
     body: &[u8],
+    images: u64,
 ) -> Result<HashMap<String, f64>, String> {
     #[derive(serde::Deserialize)]
     struct Caps {
         max_tokens: Option<u64>,
         max_completion_tokens: Option<u64>,
         max_output_tokens: Option<u64>,
+        thinking: Option<Thinking>,
         #[serde(rename = "generationConfig")]
         generation_config: Option<GenCfg>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Thinking {
+        budget_tokens: Option<u64>,
     }
     #[derive(serde::Deserialize)]
     struct GenCfg {
         #[serde(rename = "maxOutputTokens")]
         max_output_tokens: Option<u64>,
+        #[serde(rename = "thinkingConfig")]
+        thinking_config: Option<ThinkingCfg>,
+    }
+    #[derive(serde::Deserialize)]
+    struct ThinkingCfg {
+        #[serde(rename = "thinkingBudget")]
+        thinking_budget: Option<i64>,
     }
     let c: Caps = serde_json::from_slice(body)
-        .map_err(|_| "the output token cap must be a non-negative integer".to_owned())?;
+        .map_err(|_| "an output or thinking token cap that is not an integer".to_owned())?;
+    let gemini_cfg = c.generation_config.as_ref();
     let out = [
         c.max_tokens,
         c.max_completion_tokens,
         c.max_output_tokens,
-        c.generation_config.and_then(|g| g.max_output_tokens),
+        gemini_cfg.and_then(|g| g.max_output_tokens),
     ]
     .into_iter()
     .flatten()
     .max()
     .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
-    let input = u64::try_from(body.len()).unwrap_or(u64::MAX);
+    let out = out.max(c.thinking.and_then(|t| t.budget_tokens).unwrap_or(0));
+    let gemini_thinking = gemini_cfg
+        .and_then(|g| g.thinking_config.as_ref())
+        .and_then(|t| t.thinking_budget)
+        .map_or(0, |b| u64::try_from(b).unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS));
+    let out = out.saturating_add(gemini_thinking);
+    let input = u64::try_from(body.len())
+        .unwrap_or(u64::MAX)
+        .saturating_add(images.saturating_mul(IMAGE_INPUT_TOKENS));
     Ok(models
         .filter_map(|m| prices.get(m).map(|p| (m.to_owned(), p.cost(input, out))))
         .collect())
@@ -1506,7 +1767,7 @@ impl Meter {
     pub(crate) fn dispatch(&self) -> Result<(), ProxyError> {
         match self {
             Meter::Vk(grant) if !grant.dispatch(None) => Err(ProxyError::BadRequest(
-                "not available with a virtual key: this model has no price".to_owned(),
+                "this model has no price: not available with virtual keys".to_owned(),
             )),
             _ => Ok(()),
         }
@@ -3294,11 +3555,11 @@ mod serving_tests {
             .with_rates("b/y", 3.0, 10.0, None);
         let body = br#"{"max_tokens":10,"max_completion_tokens":1000}"#;
         let n = body.len() as f64;
-        let f = floors(&prices, ["a/x", "b/y", "z/unpriced"].into_iter(), body).unwrap();
+        let f = floors(&prices, ["a/x", "b/y", "z/unpriced"].into_iter(), body, 0).unwrap();
         assert_eq!(f.len(), 2);
         assert!((f["a/x"] - (n + 2000.0) / 1e6).abs() < 1e-15);
         assert!((f["b/y"] - (n * 3.0 + 10_000.0) / 1e6).abs() < 1e-15);
-        let f = floors(&prices, ["a/x"].into_iter(), b"{}").unwrap();
+        let f = floors(&prices, ["a/x"].into_iter(), b"{}", 0).unwrap();
         assert!((f["a/x"] - (2.0 + DEFAULT_MAX_OUTPUT_TOKENS as f64 * 2.0) / 1e6).abs() < 1e-15);
         for bad in [
             &br#"{"max_tokens":1.5}"#[..],
@@ -3306,8 +3567,43 @@ mod serving_tests {
             b"[1]",
             b"{",
         ] {
-            assert!(floors(&prices, ["a/x"].into_iter(), bad).is_err());
+            assert!(floors(&prices, ["a/x"].into_iter(), bad, 0).is_err());
         }
+    }
+
+    /// Item 7 and must-fix 1: each inline image adds [`IMAGE_INPUT_TOKENS`] of input; Anthropic's
+    /// thinking budget raises the output cap to itself (billed inside `max_tokens`); Gemini's is
+    /// added on top, and dynamic (`-1`) adds the default cap.
+    #[test]
+    fn floors_count_images_and_thinking_budgets() {
+        let prices = firstpass_core::cost::PriceTable::new().with_rates("a/x", 1.0, 2.0, None);
+        let floor = |body: &[u8], images| {
+            floors(&prices, ["a/x"].into_iter(), body, images).unwrap()["a/x"]
+        };
+        let close = |got: f64, input: f64, out: f64| {
+            assert!(
+                (got - (input + out * 2.0) / 1e6).abs() < 1e-15,
+                "{got} vs {input}+{out}"
+            );
+        };
+        let b = br#"{"max_tokens":10}"#;
+        close(
+            floor(b, 3),
+            b.len() as f64 + 3.0 * IMAGE_INPUT_TOKENS as f64,
+            10.0,
+        );
+        let b = br#"{"max_tokens":10,"thinking":{"type":"enabled","budget_tokens":4000}}"#;
+        close(floor(b, 0), b.len() as f64, 4000.0);
+        let b = br#"{"max_tokens":9000,"thinking":{"type":"enabled","budget_tokens":4000}}"#;
+        close(floor(b, 0), b.len() as f64, 9000.0);
+        let b = br#"{"generationConfig":{"maxOutputTokens":100,"thinkingConfig":{"thinkingBudget":500}}}"#;
+        close(floor(b, 0), b.len() as f64, 600.0);
+        let b = br#"{"generationConfig":{"maxOutputTokens":100,"thinkingConfig":{"thinkingBudget":-1}}}"#;
+        close(
+            floor(b, 0),
+            b.len() as f64,
+            100.0 + DEFAULT_MAX_OUTPUT_TOKENS as f64,
+        );
     }
 
     /// Finding 2d: with no spend history the first requests reserve the floor, so a concurrent
@@ -3489,7 +3785,7 @@ mod serving_tests {
                 .unwrap();
             let (status, out) = h.send(req).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {body}: {out}");
-            assert!(out.contains("not available with a virtual key"), "{out}");
+            assert!(out.contains("not available with virtual keys"), "{out}");
         }
         assert!(mock.hits().is_empty(), "{:?}", mock.hits());
         let allowed = [
@@ -4088,7 +4384,7 @@ mod serving_tests {
                 r#"[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]"#,
             ),
             msg(r#"[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]"#),
-            r#"{"model":"claude-haiku-4-5","max_tokens":16,"service_tier":"auto","messages":[{"role":"user","content":"hi"}],"tools":[{"name":"f","input_schema":{"type":"object","properties":{"file_id":{"type":"string"}}}}]}"#.to_owned(),
+            r#"{"model":"claude-haiku-4-5","max_tokens":16,"service_tier":"standard_only","messages":[{"role":"user","content":"hi"}],"tools":[{"name":"f","input_schema":{"type":"object","properties":{"file_id":{"type":"string"}}}}]}"#.to_owned(),
         ];
         for body in &allowed {
             let req = post("/v1/messages")
@@ -5010,5 +5306,501 @@ mod serving_tests {
         ] {
             assert_eq!(route_class(smuggled), RouteClass::Unmetered, "{smuggled}");
         }
+    }
+
+    // ── Third review: allow-lists, Gemini aliases, media, batch, MCP ────────────────────
+
+    async fn send_vk(h: &Harness, vk: &str, uri: &str, body: &str) -> (StatusCode, String) {
+        h.send(
+            post(uri)
+                .header("x-firstpass-key", vk)
+                .body(Body::from(body.to_owned()))
+                .unwrap(),
+        )
+        .await
+    }
+
+    const GEM: &str = "/v1beta/models/gemini-2.5-pro:generateContent";
+
+    fn chat_body(extra: &str) -> String {
+        format!(r#"{{"model":"gpt-4o-mini","messages":[{{"role":"user","content":"hi"}}]{extra}}}"#)
+    }
+
+    fn resp_body(extra: &str) -> String {
+        format!(r#"{{"model":"gpt-4o-mini","input":"hi"{extra}}}"#)
+    }
+
+    fn msg_body(extra: &str) -> String {
+        format!(
+            r#"{{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{{"role":"user","content":"hi"}}]{extra}}}"#
+        )
+    }
+
+    fn gem_body(extra: &str) -> String {
+        format!(r#"{{"contents":[{{"role":"user","parts":[{{"text":"hi"}}]}}]{extra}}}"#)
+    }
+
+    /// Refused with 400 naming `field` and "not available with virtual keys"; nothing sent.
+    async fn assert_refused(h: &Harness, mock: &Mock, vk: &str, cases: &[(&str, String, &str)]) {
+        for (uri, body, field) in cases {
+            let (status, out) = send_vk(h, vk, uri, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {body}: {out}");
+            assert!(out.contains(field), "{uri} {body}: wanted {field}: {out}");
+            assert!(out.contains("not available with virtual keys"), "{out}");
+        }
+        assert!(mock.hits().is_empty(), "{:?}", mock.hits());
+    }
+
+    async fn vk_harness_all() -> (Harness, Mock, CreatedKey) {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(
+            &db,
+            &upstream,
+            Some(PRICES.to_owned()),
+            &["anthropic", "openai", "gemini"],
+            &[],
+        ))
+        .await;
+        let spec = KeySpec {
+            rps: Some(10_000),
+            ..KeySpec::default()
+        };
+        let k = mk_key(&db, 100.0, &spec);
+        (h, mock, k)
+    }
+
+    /// Must-fix 1 and 3: an unreviewed top-level or nested field, `n` / `candidateCount` other than
+    /// 1, `store: true`, a non-standard tier or `include` is refused per API, naming the field;
+    /// the traffic real clients send (Codex-, Claude Code- and Gemini CLI-shaped) passes.
+    #[tokio::test]
+    async fn allow_lists_refuse_unreviewed_fields_and_pass_client_traffic() {
+        let (h, mock, k) = vk_harness_all().await;
+        let (c, r, m, g) = ("/v1/chat/completions", "/v1/responses", "/v1/messages", GEM);
+        let refused = [
+            (c, chat_body(r#","n":2"#), "`n` other than 1"),
+            (c, chat_body(r#","n":"1""#), "`n` other than 1"),
+            (
+                g,
+                gem_body(r#","generationConfig":{"candidateCount":2}"#),
+                "candidateCount",
+            ),
+            (c, chat_body(r#","plugins":[{"id":"web"}]"#), "`plugins`"),
+            (c, chat_body(r#","models":["a/b"]"#), "`models`"),
+            (c, chat_body(r#","provider":{"order":["x"]}"#), "`provider`"),
+            (c, chat_body(r#","service_tier":"auto""#), "`service_tier`"),
+            (
+                r,
+                resp_body(r#","service_tier":"priority""#),
+                "`service_tier`",
+            ),
+            (m, msg_body(r#","service_tier":"auto""#), "`service_tier`"),
+            (c, chat_body(r#","store":true"#), "`store` other than false"),
+            (r, resp_body(r#","store":true"#), "`store` other than false"),
+            (r, resp_body(r#","background":true"#), "`background`"),
+            (
+                r,
+                resp_body(r#","previous_response_id":"x""#),
+                "`previous_response_id`",
+            ),
+            (r, resp_body(r#","conversation":"c""#), "`conversation`"),
+            (r, resp_body(r#","prompt":{"id":"p"}"#), "`prompt`"),
+            (
+                r,
+                r#"{"model":"gpt-4o-mini","input":[{"type":"item_reference","id":"msg_1"}]}"#
+                    .to_owned(),
+                "`item_reference`",
+            ),
+            (
+                r,
+                resp_body(r#","include":["file_search_call.results"]"#),
+                "`include`",
+            ),
+            (g, gem_body(r#","cachedContent":"c""#), "`cachedContent`"),
+            (m, msg_body(r#","mcp_servers":[]"#), "`mcp_servers`"),
+            (m, msg_body(r#","container":"c""#), "`container`"),
+            (
+                m,
+                msg_body(r#","context_management":{}"#),
+                "`context_management`",
+            ),
+            (
+                c,
+                chat_body(r#","web_search_options":{}"#),
+                "`web_search_options`",
+            ),
+            (
+                c,
+                chat_body(r#","modalities":["text","audio"]"#),
+                "`modalities`",
+            ),
+            (
+                c,
+                chat_body(r#","audio":{"voice":"x","format":"wav"}"#),
+                "`audio`",
+            ),
+            (
+                g,
+                gem_body(r#","generationConfig":{"responseModalities":["AUDIO"]}"#),
+                "`generationConfig.responseModalities`",
+            ),
+            (
+                g,
+                gem_body(r#","generationConfig":{"thinkingConfig":{"x":1}}"#),
+                "`generationConfig.thinkingConfig.x`",
+            ),
+            (
+                r,
+                resp_body(r#","reasoning":{"effort":"low","x":1}"#),
+                "`reasoning.x`",
+            ),
+            (r, resp_body(r#","text":{"x":1}"#), "`text.x`"),
+            (
+                c,
+                chat_body(r#","stream_options":{"x":1}"#),
+                "`stream_options.x`",
+            ),
+            (
+                m,
+                msg_body(r#","thinking":{"type":"enabled","budget_tokens":1024,"x":1}"#),
+                "`thinking.x`",
+            ),
+            (
+                m,
+                msg_body(r#","thinking":true"#),
+                "`thinking` that is not an object",
+            ),
+        ];
+        assert_refused(&h, &mock, k.plaintext(), &refused).await;
+        let fun = r#"{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}"#;
+        let allowed = [
+            (
+                c,
+                chat_body(&format!(
+                    r#","n":1,"seed":7,"stop":["x"],"temperature":0.2,"top_p":0.9,
+                    "frequency_penalty":0,"presence_penalty":0,"max_completion_tokens":64,
+                    "stream_options":null,"service_tier":"default","store":false,"user":"u",
+                    "metadata":{{"a":"b"}},"response_format":{{"type":"json_object"}},
+                    "reasoning_effort":"low","prompt_cache_key":"p","tools":[{fun}],
+                    "tool_choice":"auto","parallel_tool_calls":true"#
+                )),
+            ),
+            (
+                r,
+                resp_body(
+                    r#","instructions":"be brief","max_output_tokens":64,
+                    "tools":[{"type":"function","name":"f","parameters":{"type":"object"}}],
+                    "tool_choice":"auto","parallel_tool_calls":false,
+                    "reasoning":{"effort":"medium","summary":"auto"},"store":false,
+                    "include":["reasoning.encrypted_content"],"prompt_cache_key":"t",
+                    "text":{"verbosity":"low"},"client_metadata":{"x":"y"}"#,
+                ),
+            ),
+            (r, resp_body(r#","reasoning":null,"service_tier":null"#)),
+            (
+                m,
+                msg_body(
+                    r#","system":"s","temperature":1,"top_k":5,"stop_sequences":["x"],
+                    "metadata":{"user_id":"u"},"thinking":{"type":"enabled","budget_tokens":1024},
+                    "service_tier":"standard_only","tool_choice":{"type":"auto"},
+                    "tools":[{"name":"f","input_schema":{"type":"object"}}]"#,
+                ),
+            ),
+            (
+                g,
+                gem_body(
+                    r#","systemInstruction":{"parts":[{"text":"s"}]},
+                    "generationConfig":{"temperature":0.1,"topP":0.9,"maxOutputTokens":64,
+                    "candidateCount":1,"responseMimeType":"application/json",
+                    "thinkingConfig":{"thinkingBudget":128,"includeThoughts":true}},
+                    "safetySettings":[{"category":"HARM_CATEGORY_HATE_SPEECH","threshold":"BLOCK_NONE"}],
+                    "toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}"#,
+                ),
+            ),
+        ];
+        for (uri, body) in &allowed {
+            let (status, out) = send_vk(&h, k.plaintext(), uri, body).await;
+            assert_eq!(status, StatusCode::OK, "{uri} {body}: {out}");
+        }
+        assert_eq!(mock.hits().len(), allowed.len());
+    }
+
+    /// Must-fix 2: Gemini accepts proto (snake_case) names for the same fields, so a VK Gemini
+    /// request with any snake_case key outside opaque subtrees is refused; snake_case schema
+    /// properties, call arguments and function results pass.
+    #[tokio::test]
+    async fn gemini_snake_case_aliases_are_refused() {
+        let (h, mock, k) = vk_harness_all().await;
+        let part = |p: &str| format!(r#"{{"contents":[{{"role":"user","parts":[{p}]}}]}}"#);
+        let refused = [
+            (GEM, gem_body(r#","cached_content":"c""#), "`cached_content`"),
+            (GEM, part(r#"{"file_data":{"file_uri":"gs://b/o"}}"#), "`file_data`"),
+            (
+                GEM,
+                part(r#"{"inline_data":{"mime_type":"audio/wav","data":"AAAA"}}"#),
+                "`inline_data`",
+            ),
+            (
+                GEM,
+                gem_body(r#","generation_config":{"max_output_tokens":999999}"#),
+                "`generation_config`",
+            ),
+            (
+                GEM,
+                gem_body(r#","generationConfig":{"max_output_tokens":999999}"#),
+                "`generationConfig.max_output_tokens`",
+            ),
+            (
+                GEM,
+                gem_body(r#","generationConfig":{"candidate_count":4}"#),
+                "`generationConfig.candidate_count`",
+            ),
+            (
+                GEM,
+                r#"{"system_instruction":{"parts":[{"text":"s"}]},"contents":[]}"#.to_owned(),
+                "`system_instruction`",
+            ),
+            (
+                GEM,
+                r#"{"systemInstruction":{"parts":[{"file_data":{"file_uri":"gs://b/o"}}]},"contents":[]}"#
+                    .to_owned(),
+                "`file_data`",
+            ),
+        ];
+        assert_refused(&h, &mock, k.plaintext(), &refused).await;
+        let ok = r#"{"contents":[
+            {"role":"user","parts":[{"text":"read it"}]},
+            {"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"file_path":"a"}}}]},
+            {"role":"user","parts":[{"functionResponse":{"name":"read_file","response":{"exit_code":0}}}]}],
+            "tools":[{"functionDeclarations":[{"name":"read_file","parameters":{"type":"object",
+            "properties":{"file_path":{"type":"string"}},"required":["file_path"]}}]}]}"#;
+        let (status, out) = send_vk(&h, k.plaintext(), GEM, ok).await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+    }
+
+    /// Item 7: inline audio / video is refused on every dialect; inline images are counted for
+    /// the floor surcharge on all of them (one per image part, wherever it sits).
+    #[test]
+    fn inline_media_is_refused_or_counted() {
+        let img = "data:image/png;base64,AAAA";
+        let counted = [
+            (
+                Api::Messages,
+                r#"{"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}},{"type":"tool_result","tool_use_id":"t","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]}]}]}"#.to_owned(),
+                2,
+            ),
+            (
+                Api::Chat,
+                format!(r#"{{"messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"{img}"}}}},{{"type":"text","text":"hi"}}]}}]}}"#),
+                1,
+            ),
+            (
+                Api::Responses,
+                format!(r#"{{"input":[{{"role":"user","content":[{{"type":"input_image","image_url":"{img}"}},{{"type":"input_image","image_url":"{img}"}}]}}]}}"#),
+                2,
+            ),
+            (
+                Api::Gemini,
+                r#"{"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"image/jpeg","data":"AAAA"}},{"inlineData":{"mimeType":"application/pdf","data":"AAAA"}}]}]}"#.to_owned(),
+                1,
+            ),
+            (Api::Chat, chat_body(""), 0),
+        ];
+        for (api, body, n) in &counted {
+            assert_eq!(inspect(*api, body.as_bytes()), Ok(*n), "{body}");
+        }
+        let refused = [
+            (
+                Api::Chat,
+                r#"{"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AAAA","format":"wav"}}]}]}"#,
+                "input_audio",
+            ),
+            (
+                Api::Chat,
+                r#"{"messages":[{"role":"user","content":[{"type":"video_url","video_url":{"url":"data:video/mp4;base64,AAAA"}}]}]}"#,
+                "video_url",
+            ),
+            (
+                Api::Responses,
+                r#"{"input":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AAAA"}}]}]}"#,
+                "input_audio",
+            ),
+            (
+                Api::Messages,
+                r#"{"messages":[{"role":"user","content":[{"type":"video","source":{"type":"base64","data":"AAAA"}}]}]}"#,
+                "video",
+            ),
+            (
+                Api::Gemini,
+                r#"{"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"audio/wav","data":"AAAA"}}]}]}"#,
+                "audio/wav",
+            ),
+            (
+                Api::Gemini,
+                r#"{"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"video/mp4","data":"AAAA"}}]}]}"#,
+                "video/mp4",
+            ),
+        ];
+        for (api, body, what) in refused {
+            let err = inspect(api, body.as_bytes()).unwrap_err();
+            assert!(err.contains(what), "{body}: {err}");
+        }
+    }
+
+    /// Item 7 wiring: the request path passes the image count to the floor. A key whose daily
+    /// cap fits the text floor but not text + one image surcharge refuses the image (402) and
+    /// still admits the same request without it.
+    #[tokio::test]
+    async fn inline_image_surcharge_reaches_the_floor() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let content = |part: &str| {
+            format!(
+                r#"{{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{{"role":"user","content":[{part}]}}]}}"#
+            )
+        };
+        let image = content(
+            r#"{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}"#,
+        );
+        // Same length, so only the surcharge differs: haiku input is $1/Mtok.
+        let text = content(&format!(
+            r#"{{"type":"text","text":"{}"}}"#,
+            "x".repeat(image.len() - content(r#"{"type":"text","text":""}"#).len())
+        ));
+        assert_eq!(text.len(), image.len());
+        let text_floor = (text.len() as f64 + 16.0 * 5.0) / 1e6;
+        let daily = text_floor + IMAGE_INPUT_TOKENS as f64 / 2.0 / 1e6;
+        let k = mk_key(
+            &db,
+            100.0,
+            &KeySpec {
+                daily,
+                ..KeySpec::default()
+            },
+        );
+        let (status, out) = send_vk(&h, k.plaintext(), "/v1/messages", &image).await;
+        assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{out}");
+        assert!(mock.hits().is_empty());
+        let (status, out) = send_vk(&h, k.plaintext(), "/v1/messages", &text).await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+    }
+
+    /// An Anthropic Batch API stand-in: the submit answers `submit` (200 with id `b1`, or that
+    /// status), polling `b1` answers 404. Counts every hit.
+    async fn spawn_batch_upstream(submit: u16) -> (String, Arc<AtomicU32>) {
+        use axum::routing::{get, post as post_route};
+        let hits = Arc::new(AtomicU32::new(0));
+        let (h1, h2) = (Arc::clone(&hits), Arc::clone(&hits));
+        let app = axum::Router::new()
+            .route(
+                "/v1/messages/batches",
+                post_route(move || {
+                    h1.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if submit == 200 {
+                            axum::Json(json!({"id": "b1"})).into_response()
+                        } else {
+                            let s = StatusCode::from_u16(submit).unwrap();
+                            (s, axum::Json(json!({"type": "error"}))).into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/messages/batches/b1",
+                get(move || {
+                    h2.fetch_add(1, Ordering::SeqCst);
+                    async { (StatusCode::NOT_FOUND, axum::Json(json!({"type": "error"}))) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    /// Item 4: on an `@batch` rung only a refused SUBMIT is free. A 4xx while polling comes after
+    /// the provider accepted the batch (it may run and bill), so the call's floor is kept.
+    #[tokio::test]
+    async fn batch_poll_4xx_keeps_the_floor_submit_4xx_is_free() {
+        for (submit, calls, charged) in [(200u16, 2, true), (400, 1, false)] {
+            let (url, hits) = spawn_batch_upstream(submit).await;
+            let db = temp_db();
+            let toml = enforce_toml(r#"["anthropic/claude-haiku-4-5@batch"]"#, "");
+            let mut h = harness(vk_config(&db, &url, Some(toml), &["anthropic"], &[])).await;
+            let k = mk_key(&db, 100.0, &KeySpec::default());
+            let mut req = msg_req(k.plaintext());
+            req.headers_mut()
+                .insert("x-firstpass-latency", "24h".parse().unwrap());
+            let (status, out) = h.send(req).await;
+            assert!(!status.is_success(), "{submit}: {status} {out}");
+            h.trace().await;
+            assert_eq!(hits.load(Ordering::SeqCst), calls, "{submit}");
+            let (spent, _, _) = h.grants().key_usage(&k.key_id);
+            if charged {
+                assert!(spent > 0.0, "poll 4xx must keep the floor, spent {spent}");
+            } else {
+                assert!(spent == 0.0, "submit 4xx is free, spent {spent}");
+            }
+        }
+    }
+
+    /// Item 5: with the MCP gateway enabled, a virtual key on `/mcp/*` is refused with the same
+    /// opaque 401 a legacy key gets on a model route, before verification (a valid and an unknown
+    /// `vk_` value look the same) and before the gateway or its upstream is reached. A request
+    /// with no key still reaches the tenant-key path (its own 401 here), not a 404.
+    #[tokio::test]
+    async fn virtual_keys_are_refused_on_the_mcp_gateway() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let toml = format!(
+            "{PRICES}[[mcp_server]]\nid = \"gh\"\nurl = \"{upstream}/mcp\"\n\
+             tenants = [\"acme\"]\nallow_private_network = true\n"
+        );
+        let mut h = harness(vk_config(&db, &upstream, Some(toml), &["anthropic"], &[])).await;
+        let (tx, _rx) = mpsc::channel(16);
+        let lookup: crate::mcp_gateway::Lookup = Arc::new(|_| {
+            Box::pin(async { Ok(vec![]) })
+                as std::pin::Pin<
+                    Box<
+                        dyn std::future::Future<Output = std::io::Result<Vec<std::net::IpAddr>>>
+                            + Send,
+                    >,
+                >
+        });
+        h.state.mcp_gateway = crate::mcp_gateway::McpGateway::build_with(
+            &h.state.config,
+            &|_| None,
+            crate::mcp_gateway::ReceiptSink::new(tx),
+            lookup,
+        )
+        .unwrap();
+        assert!(h.state.mcp_gateway.is_some(), "gateway enabled");
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let unknown = format!("{KEY_PREFIX}{}", "0".repeat(40));
+        let rpc = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+        for (header, value) in [
+            ("x-firstpass-key", k.plaintext().to_owned()),
+            ("authorization", format!("Bearer {}", k.plaintext())),
+            ("x-firstpass-key", unknown),
+        ] {
+            let req = post("/mcp/gh")
+                .header("accept", "application/json, text/event-stream")
+                .header(header, value)
+                .body(Body::from(rpc))
+                .unwrap();
+            let (status, out) = h.send(req).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{header}: {out}");
+        }
+        assert!(mock.hits().is_empty(), "{:?}", mock.hits());
+        let req = post("/mcp/gh").body(Body::from(rpc)).unwrap();
+        assert_eq!(h.send(req).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(route_class("/mcp/gh"), RouteClass::Mcp);
     }
 }
