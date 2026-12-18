@@ -399,6 +399,42 @@ action   = "demote"         # demote | alarm</code></pre></div>
 <div class="note warn"><span class="nt">Sizing min_n for your real failure rate</span> That floor only guarantees a <em>zero-failure</em> window can't breach. The guardrail judges on <b>every</b> resolved outcome, so what governs sensitivity is the bound at <code>min_n</code> — where the slack is widest — not at the full window. A route genuinely running at rate <code>r</code> below your target stays under only once <code>n &gt; ln(1/delta) / (2·(alpha−r)²)</code>. At <code>alpha=0.10, delta=0.05</code> a route sitting at <b>5%</b> needs <b>n &gt; 600</b>, well above the 150 floor — set <code>min_n</code> too low and a perfectly acceptable route trips the moment judging begins.</div>
 <div class="recap"><b>shadow → ramp → guard.</b> Measure on your own traffic, enforce a slice, and let the bound you published defend itself. All three off by default.</div>
 
+<h2 id="mcp-gateway">[[mcp_server]] — MCP gateway (experimental)<a class="anchor" href="#mcp-gateway" aria-label="Link to this section">#</a></h2>
+<div class="tldr">Each <code>[[mcp_server]]</code> block names one upstream MCP server that <code>POST /mcp/{server_id}</code> may forward to. The route exists only when <code>FIRSTPASS_MCP_GATEWAY=1</code> <b>and</b> at least one block is configured; otherwise it is 404. Off by default.</div>
+<div class="note warn"><span class="nt">Status</span> Experimental and <b>default-off</b> behind <code>FIRSTPASS_MCP_GATEWAY=1</code>. It is pending external security review and is not yet recommended for production use with untrusted tenants.</div>
+<div class="tblwrap"><table>
+  <thead><tr><th>Key</th><th>Type</th><th>Default</th><th>Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><code>id</code></td><td>string</td><td>required</td><td><code>^[a-z0-9_-]{1,64}$</code>, no duplicates. The <code>{server_id}</code> in <code>POST /mcp/{server_id}</code>.</td></tr>
+    <tr><td><code>url</code></td><td>string</td><td>required</td><td>Absolute upstream URL. <code>https</code> unless the host is loopback. Link-local literals are always rejected; private and loopback hosts need <code>allow_private_network</code>. Comes from config only, never from a request.</td></tr>
+    <tr><td><code>tenants</code></td><td>list</td><td>required</td><td>Tenants admitted to this server; must be non-empty. <code>[&quot;*&quot;]</code> admits every tenant, and they then share the one upstream credential.</td></tr>
+    <tr><td><code>auth_env</code></td><td>string</td><td>none</td><td>Name of the env var holding the upstream credential (never the value). Absent means no upstream auth. If set and the variable is unset or empty, startup is refused.</td></tr>
+    <tr><td><code>auth_header</code></td><td>string</td><td><code>authorization</code></td><td>Header that carries the credential. <code>authorization</code> is sent as <code>Bearer &lt;value&gt;</code>; any other name gets the raw value.</td></tr>
+    <tr><td><code>allow_tools</code></td><td>list</td><td>all tools</td><td>Exact names or a trailing-<code>*</code> prefix. <code>*</code> is allowed only as the last character.</td></tr>
+    <tr><td><code>deny_tools</code></td><td>list</td><td><code>[]</code></td><td>Same pattern syntax; deny wins over allow.</td></tr>
+    <tr><td><code>on_tool_change</code></td><td><code>warn</code> | <code>deny</code></td><td><code>warn</code></td><td>When a tool's definition differs from the definition seen earliest in this process. <code>warn</code> updates the cache, logs and counts it; <code>deny</code> filters the tool from lists and denies calls until restart.</td></tr>
+    <tr><td><code>on_unsupported_schema</code></td><td><code>allow</code> | <code>deny</code></td><td><code>allow</code></td><td>A schema using keywords the validator does not enforce: <code>allow</code> forwards and records <code>schema_check: &quot;partial&quot;</code>; <code>deny</code> refuses the call.</td></tr>
+    <tr><td><code>input_requests</code></td><td>list of <code>elicitation</code> | <code>sampling</code> | <code>roots</code></td><td><code>[]</code></td><td>Server-to-client request kinds an upstream result may carry. Empty blocks all of them.</td></tr>
+    <tr><td><code>allow_private_network</code></td><td>bool</td><td><code>false</code></td><td>Permit a loopback or private upstream host.</td></tr>
+    <tr><td><code>max_request_bytes</code></td><td>int</td><td><code>1048576</code></td><td>Largest accepted request body, <code>1</code> to <code>16777216</code>.</td></tr>
+    <tr><td><code>max_response_bytes</code></td><td>int</td><td><code>8388608</code></td><td>Largest accepted upstream JSON body or SSE event, at least <code>1</code>.</td></tr>
+    <tr><td><code>response_timeout_secs</code></td><td>int</td><td><code>60</code></td><td>Wait for upstream response headers, <code>1</code> to <code>600</code>.</td></tr>
+    <tr><td><code>idle_timeout_secs</code></td><td>int</td><td><code>300</code></td><td>Longest tolerated gap between SSE bytes, <code>1</code> to <code>86400</code>.</td></tr>
+    <tr><td><code>max_streams_per_tenant</code></td><td>int</td><td><code>4</code></td><td>In-flight upstream exchanges per tenant and server, at least <code>1</code>. Over it: HTTP 429.</td></tr>
+  </tbody>
+</table></div>
+<div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code><span class="tk-c"># Needs FIRSTPASS_MCP_GATEWAY=1 in the environment, or /mcp/* stays 404.</span>
+[[mcp_server]]
+id          = &quot;github&quot;
+url         = &quot;https://mcp.example.com/mcp&quot;
+tenants     = [&quot;acme&quot;]
+auth_env    = &quot;GITHUB_MCP_TOKEN&quot;
+allow_tools = [&quot;search_*&quot;, &quot;get_issue&quot;]
+deny_tools  = [&quot;delete_*&quot;]</code></pre></div>
+<p>The caller's credential is not forwarded. The gateway sends only the operator credential named by <code>auth_env</code>, read once at startup, and only to that server's <code>url</code>. Upstream addresses are checked when the connection is made, and redirects are not followed. With <code>FIRSTPASS_MCP_GATEWAY=1</code>, <code>FIRSTPASS_REQUIRE_AUTH</code> off and a non-loopback <code>FIRSTPASS_BIND</code>, startup is refused, since the route would be an open relay for your MCP tokens. <code>firstpass doctor</code> reports the same problems (<a href="cli.html#mcp-gateway-checks">checks</a>). Route, status codes and metrics: <a href="api.html#mcp-gateway">API</a>. Tool-call receipts: <a href="receipts.html#tool-receipts">Receipts</a>.</p>
+<div class="note warn"><span class="nt">Limits</span> HTTP transport only: there are no stdio upstreams. Each upstream gets one shared operator credential, so there is no per-user OAuth. Tool results are not scanned. Argument validation covers a subset of JSON Schema, and a call checked only in part is marked <code>schema_check: &quot;partial&quot;</code> on its receipt. Session bindings, tool pins and caches are per-process, so multi-replica deployments are not supported yet. A tool that silently drops out of later listings stays callable under its last admitted definition until a list-changed notification or re-listing. SSE streams have an idle timeout only. <code>firstpass verify --file</code> does not cover tool receipts.</div>
+<div class="recap">Declare upstreams with <code>[[mcp_server]]</code>, set <code>FIRSTPASS_MCP_GATEWAY=1</code>, and treat it as experimental: one shared operator credential per upstream, no per-user OAuth, per-process state.</div>
+
 <h2 id="env">Environment variables<a class="anchor" href="#env" aria-label="Link to this section">#</a></h2>
 <div class="tldr">Seven variables control listen address, config file, and operating mode. <b>Start with <code>FIRSTPASS_MODE=observe</code></b> — it records receipts and passes every request through unchanged. <code>FIRSTPASS_CONFIG</code> has <b>no default path</b> — leave it unset and Firstpass runs with no routing config at all, even if a <code>firstpass.toml</code> sits right next to the binary.</div>
 <div class="tblwrap"><table>
@@ -425,7 +461,7 @@ action   = "demote"         # demote | alarm</code></pre></div>
 
 <nav class="pager" aria-label="Pagination"><a class="prev" href="providers.html"><span class="dir">← Previous</span><span class="t">Providers</span></a><a class="next" href="cli.html"><span class="dir">Next →</span><span class="t">CLI reference</span></a></nav>
 </main>
-<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#shape" class="">Config shape</a><a href="#route" class="">[[route]]</a><a href="#gate" class="">Gates</a><a href="#guard" class="">[guard]</a><a href="#escalation" class="">[escalation]</a><a href="#budget" class="">[budget]</a><a href="#provider" class="">[[provider]]</a><a href="#modes" class="">Routing modes</a><a href="#progressive" class="">Progressive delivery</a><a href="#env" class="">Environment variables</a><a href="#tenancy" class="">Multi-tenant</a></nav>
+<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#shape" class="">Config shape</a><a href="#route" class="">[[route]]</a><a href="#gate" class="">Gates</a><a href="#guard" class="">[guard]</a><a href="#escalation" class="">[escalation]</a><a href="#budget" class="">[budget]</a><a href="#provider" class="">[[provider]]</a><a href="#modes" class="">Routing modes</a><a href="#progressive" class="">Progressive delivery</a><a href="#mcp-gateway" class="">[[mcp_server]]</a><a href="#env" class="">Environment variables</a><a href="#tenancy" class="">Multi-tenant</a></nav>
 </div>
 <footer class="foot"><div class="wrap">
   <div class="cols">

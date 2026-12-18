@@ -29,7 +29,7 @@ USAGE:
         [--mode observe|enforce]  answer non-interactively (an agent piping input never blocks)
         [--yes] [--no-config]     take the defaults / skip config generation entirely
     firstpass launch <agent> [-- args…]
-                                  start a coding agent already pointed here (claude, codex, or
+                                  start a coding agent already pointed here (claude, codex, gemini, or
                                   openai -- <cmd>). Refuses if no proxy is listening, so a down
                                   proxy does not surface as the agent looking broken.
     firstpass offboard            undo it: strip the rc line, stop the proxy, print the unset

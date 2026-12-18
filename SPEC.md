@@ -190,7 +190,8 @@ Feedback API is what no predictive router has.
 
 - **Anthropic-compatible** `/v1/messages` and **OpenAI-compatible** `/v1/chat/completions`
   endpoints, plus `/v1/responses` (OpenAI Responses) and
-  `/v1beta/models/{model}:generateContent` (Gemini). A harness adopts Firstpass by changing one base URL
+  `/v1beta/models/{model}:generateContent` (Gemini). An experimental, default-off `POST /mcp/{server_id}`
+  (§6.5) forwards MCP tool calls; it is not a model endpoint. A harness adopts Firstpass by changing one base URL
   (`ANTHROPIC_BASE_URL=https://localhost:4130` or the hosted equivalent) — the same
   insertion pattern proven by compression/caching proxies.
 - Transparent pass-through of everything the policy doesn't touch: tool definitions,
@@ -226,6 +227,75 @@ Feedback API is what no predictive router has.
 - `firstpass bench` — the tier-clearance benchmark (§10) against your own repo/tasks.
 - `firstpass traces` / `firstpass why <trace_id>` — local trace inspection.
 - `firstpass gate test <gate_id>` — run a gate against a fixture.
+
+### 6.5 The MCP gateway (experimental, default-off)
+
+**Status.** Experimental and default-off behind `FIRSTPASS_MCP_GATEWAY=1`, pending external security
+review. It is not yet recommended for production use with untrusted tenants. Design record:
+`docs/adr/0018-mcp-gateway.md`.
+
+**Endpoint.** `POST /mcp/{server_id}` carries MCP over Streamable HTTP. The route exists only when
+`FIRSTPASS_MCP_GATEWAY=1` and at least one `[[mcp_server]]` is configured; otherwise it is 404.
+`GET` and `DELETE` on the path are 405. A request is one JSON-RPC 2.0 object (no batches). The
+methods forwarded are `tools/list`, `tools/call`, `subscriptions/listen`, `server/discover`,
+`ping`, `initialize` and `notifications/initialized`; any other method is 404 with JSON-RPC code
+`-32601`. A request with an `Origin` header is 403, because the gateway serves no browser clients.
+
+**Auth.** The route sits behind the same tenant authentication as the model endpoints. The caller's
+credential is not forwarded. The gateway sends one operator credential per upstream, read at startup
+from the env var named by `auth_env` and placed in `auth_header`. Upstream requests carry only an
+allow-list of headers (`content-type`, `accept`, `mcp-protocol-version`, `mcp-method`, `mcp-name`,
+`mcp-param-*`, `mcp-session-id`), and the URL is the configured `url`, never anything from the
+request. Redirects are not followed. The upstream's `WWW-Authenticate` is not relayed; an upstream
+401 or 403 becomes 502 with `-32012`. Upstream addresses are checked when the connection is made,
+not only when the config is parsed.
+
+**Startup refusal.** With the gateway on, `FIRSTPASS_REQUIRE_AUTH` off and a non-loopback bind, the
+process refuses to start (an open relay for the operator's MCP tokens). A server whose `auth_env` is
+unset or empty, or whose `auth_header` is not a legal header name, also refuses startup.
+
+**Policy for `tools/call`, first match decides.**
+1. Tool not seen in a `tools/list` that passed through the gateway: denied `unknown_tool`.
+2. Matches `deny_tools`: denied `deny_list`. 3. `allow_tools` set and no match: denied `not_allowed`.
+4. Definition changed under `on_tool_change = "deny"`: denied `tool_changed`.
+5. Arguments checked against the tool's `inputSchema`. A violation is a 200 result with
+   `isError: true` and the call is not forwarded (receipt reason `schema_violation`). A schema using
+   keywords the validator does not enforce is marked partial; with
+   `on_unsupported_schema = "deny"` the call is denied `unsupported_schema`.
+6. A receipt slot is reserved before the decision. With none free the call is denied
+   `audit_backlog` (`-32013`) and nothing is forwarded.
+
+Denials other than the schema case are HTTP 200 with JSON-RPC error `-32010` and
+`data: {server_id, reason, rule}`. A result asking the client for input (`inputRequests`) is blocked
+with `-32014` unless the method is listed in `input_requests`. Upstream failures are 502 `-32011`
+(504 on a header timeout). A tool call is not retried.
+
+**Receipt chain.** Tool calls are recorded in their own global hash chain, separate from the trace
+chain (§9). One record per call that is forwarded or denied by policy. A receipt slot is reserved before the decision, so with none
+free nothing is forwarded; the record is written when the outcome is known (at once for a denial; a
+caller that disconnects first is recorded as `client_disconnected`). A call refused for capacity
+(`audit_backlog`, `receipt_share`, `stream_limit`) is neither forwarded nor recorded. Serde field
+names are the wire contract; unknown fields are rejected on read. Fields: `receipt_id`, `prev_hash`,
+`tenant_id`, `key_id`, `session_id`, `ts`, `server_id`, `protocol_version`, `tool`, `args_hash`,
+`args_bytes`, `tool_def_hash`, `schema_check` (`full`, `partial`, `skipped`), `decision`
+(`forwarded`, `denied`), `deny_reason`, `deny_rule`, `upstream_status`, `outcome`, `is_error`,
+`latency_ms`. Optional fields are omitted when absent. Arguments are never stored: `args_hash` is a
+SHA-256 over a per-tenant salt and the canonical JSON of the arguments, and `args_bytes` is its size.
+Append failure is fail-closed: every later `tools/call` is `audit_backlog` until restart.
+`firstpass verify` re-derives this chain from the store and reports it on its own line (and as
+`tool_receipts` in `--json`) only when tool receipts exist; `verify --file` covers the trace export
+only.
+
+**Config reference.** `[[mcp_server]]` keys are in `docs/guide/configuration.html#mcp-gateway`;
+the metrics are in `docs/guide/api.html#mcp-gateway`.
+
+**Limits.** HTTP transport only (no stdio upstreams). One shared operator credential per upstream,
+so no per-user OAuth. Tool results are not scanned. Argument validation covers a subset of JSON
+Schema and marks partial validation on the receipt. Session bindings, tool pins and caches are
+per-process, so multi-replica deployments are not supported yet. A tool that silently drops out of
+later listings stays callable under its last admitted definition until a list-changed notification
+or re-listing. SSE streams have an idle timeout only. `firstpass verify --file` does not cover tool
+receipts.
 
 ---
 

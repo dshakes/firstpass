@@ -3,6 +3,24 @@
 ## [Unreleased]
 
 ### Added
+- MCP gateway (experimental, **default-off**): `POST /mcp/{server_id}` forwards MCP tool calls over
+  Streamable HTTP to the upstream servers declared as `[[mcp_server]]`. It exists only when
+  `FIRSTPASS_MCP_GATEWAY=1` and at least one server is configured; otherwise the path is 404. It is
+  pending external security review and is not yet recommended for production use with untrusted
+  tenants. The caller's credential is not forwarded (the gateway sends one operator credential per
+  upstream, from `auth_env`), upstream addresses are checked at connect time, and every tool call
+  that is forwarded or denied by policy gets a receipt in a second hash chain (a receipt slot is
+  reserved before anything is forwarded; a call refused for capacity, with no slot free or the
+  stream limit reached, is not forwarded and not receipted); arguments are stored as a hash and a size only. Per-server policy: `tenants`, `allow_tools` /
+  `deny_tools`, `on_tool_change`, `on_unsupported_schema`, `input_requests`. `firstpass verify`
+  reports the tool-receipt chain when it has records, and `firstpass doctor` checks the gateway
+  settings. Limits: HTTP upstreams only (no stdio); one shared operator credential per upstream, no
+  per-user OAuth; tool results are not scanned; argument validation covers a subset of JSON Schema
+  and marks `schema_check: "partial"` on the receipt; session bindings, tool pins and caches are
+  per process, so multiple replicas are not supported; a tool that silently drops out of later
+  listings stays callable under its last admitted definition until a list-changed notification or
+  re-listing; SSE streams have an idle timeout only; `firstpass verify --file` does not cover tool
+  receipts (#293, #296, ADR 0018).
 - Output guard gates: built-in `no-secrets`, `no-pii` and `injection-markers` scan the response text
   and every string in tool-call arguments with deterministic, precision-first patterns (credential
   formats, email addresses and Luhn-valid card numbers, a short literal phrase list). Not withheld by
