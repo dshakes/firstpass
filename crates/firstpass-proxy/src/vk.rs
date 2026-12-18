@@ -1278,6 +1278,19 @@ pub struct Grant {
     meter: Arc<SpendMeter>,
 }
 
+/// The ledger charged `surcharge` USD of floors above the receipt's `receipt`: the daily ledger
+/// now exceeds the sum of receipts by this much. The metric is the reconciliation.
+fn surcharged(key_id: &str, receipt: f64, surcharge: f64) {
+    // A USD total, as `firstpass_gate_cost_usd_total`: counters are integers.
+    metrics::gauge!("firstpass_vk_floor_surcharge_usd_total").increment(surcharge);
+    tracing::warn!(
+        key_id,
+        receipt_usd = receipt,
+        surcharge_usd = surcharge,
+        "virtual key charged a floor surcharge above its receipt (usage unknown)"
+    );
+}
+
 fn load(a: &AtomicU64) -> f64 {
     f64::from_bits(a.load(Ordering::Acquire))
 }
@@ -1335,25 +1348,39 @@ impl Grant {
     /// price (finding F), or the grant's state is poisoned.
     #[must_use]
     pub fn dispatch(&self, model: Option<&str>) -> bool {
-        let Ok(f) = self.floors.lock() else {
+        let Some(floor) = self.floor_of(model) else {
             return false;
         };
+        self.dispatched.lock().map(|mut d| d.push(floor)).is_ok()
+    }
+
+    /// The floor a call to `model` is recorded at (see [`Grant::dispatch`]); `None` for an
+    /// unpriced observe model or poisoned state.
+    fn floor_of(&self, model: Option<&str>) -> Option<f64> {
+        let f = self.floors.lock().ok()?;
         let floor = match model {
             Some(m) => f
                 .by_model
                 .get(m)
                 .copied()
                 .unwrap_or_else(|| f.by_model.values().copied().fold(0.0, f64::max)),
-            None => match f.inbound.as_ref().and_then(|m| f.by_model.get(m)) {
-                Some(x) => *x,
-                None => return false,
-            },
+            None => *f.inbound.as_ref().and_then(|m| f.by_model.get(m))?,
         };
-        drop(f);
-        self.dispatched
-            .lock()
-            .map(|mut d| d.push(billable(floor)))
-            .is_ok()
+        Some(billable(floor))
+    }
+
+    /// A dispatched call to `model` got a complete HTTP 4xx answer: the provider rejected it and
+    /// does not bill it, so it is proven at $0 and its floor is no longer charged. 5xx is not
+    /// (generation may have run).
+    pub fn rejected(&self, model: Option<&str>) {
+        let Some(floor) = self.floor_of(model) else {
+            return;
+        };
+        if let Ok(mut d) = self.dispatched.lock()
+            && let Some(i) = d.iter().position(|x| x.to_bits() == floor.to_bits())
+        {
+            d.swap_remove(i);
+        }
     }
 
     /// The response ended without usable final usage: [`Grant::debit`] charges the floor.
@@ -1390,7 +1417,12 @@ impl Grant {
     /// was taken today: finding J). The day is the trace's UTC day (monotonic roll).
     pub fn debit(&self, trace: &mut Trace) {
         trace.key_id = Some(self.key_id.clone());
-        let cost = billable(trace.final_.total_cost_usd) + self.unproven(Some(trace));
+        let receipt = billable(trace.final_.total_cost_usd);
+        let surcharge = self.unproven(Some(trace));
+        if surcharge > 0.0 {
+            surcharged(&self.key_id, receipt, surcharge);
+        }
+        let cost = receipt + surcharge;
         let Ok(mut g) = self.meter.inner.lock() else {
             return;
         };
@@ -1413,6 +1445,9 @@ impl Drop for Grant {
         } else {
             self.unproven(None)
         };
+        if unproven > 0.0 {
+            surcharged(&self.key_id, 0.0, unproven);
+        }
         let Ok(mut g) = self.meter.inner.lock() else {
             return;
         };
@@ -1453,6 +1488,16 @@ impl Meter {
             Meter::Vk(grant) => grant.debit(trace),
         }
     }
+
+    /// The observe call's upstream answered `status` (a VK only): a complete 4xx proves it free.
+    pub(crate) fn upstream_status(&self, status: axum::http::StatusCode) {
+        if let Meter::Vk(grant) = self
+            && status.is_client_error()
+        {
+            grant.rejected(None);
+        }
+    }
+
     /// Record the observe upstream call just before it is sent (a VK only).
     ///
     /// # Errors
@@ -2099,6 +2144,8 @@ mod serving_tests {
         no_usage: bool,
         /// Answer every request with `307` to this URL.
         redirect_to: Option<String>,
+        /// Answer every request with this status and a complete JSON error body.
+        status: Option<u16>,
     }
 
     impl Mock {
@@ -2201,6 +2248,14 @@ mod serving_tests {
         m.max.fetch_max(cur, Ordering::SeqCst);
         tokio::time::sleep(std::time::Duration::from_millis(m.delay_ms)).await;
         m.now.fetch_sub(1, Ordering::SeqCst);
+        if let Some(code) = m.status {
+            let code = StatusCode::from_u16(code).unwrap();
+            return (
+                code,
+                axum::Json(json!({ "type": "error", "error": { "type": "x" } })),
+            )
+                .into_response();
+        }
         if let Some(to) = &m.redirect_to {
             return (
                 StatusCode::TEMPORARY_REDIRECT,
@@ -3780,6 +3835,97 @@ mod serving_tests {
         assert!(mock.hits().is_empty());
         assert_eq!(h.grants().key_usage(&k.key_id), (0.0, 0.0, 0));
         assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+    }
+
+    /// Current value of the floor-surcharge USD gauge in the process-wide scrape (0 if unset).
+    fn surcharge_gauge() -> f64 {
+        crate::metrics::install()
+            .unwrap()
+            .render()
+            .lines()
+            .find(|l| l.starts_with("firstpass_vk_floor_surcharge_usd_total "))
+            .and_then(|l| l.rsplit(' ').next()?.parse().ok())
+            .unwrap_or(0.0)
+    }
+
+    /// A complete upstream 4xx is proven free (observe non-stream, observe stream, enforce rung);
+    /// a 5xx keeps the floor (generation may have run) and the surcharge is published.
+    #[tokio::test]
+    async fn upstream_4xx_is_free_and_5xx_is_floored() {
+        let stream = r#"{"model":"claude-haiku-4-5","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+        for code in [429_u16, 400, 500] {
+            for (toml, body) in [
+                (None, MSG),
+                (None, stream),
+                (
+                    Some(enforce_toml(r#"["anthropic/claude-haiku-4-5"]"#, "")),
+                    MSG,
+                ),
+            ] {
+                let mock = Mock {
+                    status: Some(code),
+                    ..Mock::default()
+                };
+                let upstream = spawn_mock(mock).await;
+                let db = temp_db();
+                let enforce = toml.is_some();
+                let mut h = harness(vk_config(&db, &upstream, toml, &["anthropic"], &[])).await;
+                let k = mk_key(&db, 100.0, &KeySpec::default());
+                let before = surcharge_gauge();
+                let req = post("/v1/messages")
+                    .header("x-api-key", k.plaintext())
+                    .body(Body::from(body))
+                    .unwrap();
+                let _ = h.send(req).await;
+                let t = h.trace().await;
+                let (spent, reserved, inflight) = h.grants().key_usage(&k.key_id);
+                assert_eq!((reserved, inflight), (0.0, 0));
+                let case = format!("{code} enforce={enforce} stream={}", body == stream);
+                assert_eq!(t.final_.total_cost_usd, 0.0, "{case}");
+                if code < 500 {
+                    assert_eq!(spent, 0.0, "{case}");
+                } else {
+                    let floor = (body.len() as f64 + 16.0 * 5.0) / 1e6;
+                    assert!(spent >= floor - 1e-12, "{case}: {spent} < {floor}");
+                    assert!(surcharge_gauge() - before >= floor - 1e-12, "{case}: gauge");
+                }
+            }
+        }
+    }
+
+    /// An enforce rung rejected with 429 is debited $0. A 4xx is not failover-eligible
+    /// (`ProviderError::is_failover_eligible`), so the request ends there (502) and rung 2 is
+    /// never called: "rung 1 = 429, rung 2 served" cannot occur in this engine.
+    #[tokio::test]
+    async fn rejected_enforce_rung_costs_nothing() {
+        let limited = spawn_mock(Mock {
+            status: Some(429),
+            ..Mock::default()
+        })
+        .await;
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let toml = enforce_toml(
+            r#"["anthropic/claude-haiku-4-5", "openai/gpt-4o-mini"]"#,
+            "",
+        );
+        let mut h = harness(vk_config(
+            &db,
+            &upstream,
+            Some(toml),
+            &["anthropic", "openai"],
+            &[("FIRSTPASS_UPSTREAM_ANTHROPIC", limited.as_str())],
+        ))
+        .await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        assert_eq!(
+            h.send(msg_req(k.plaintext())).await.0,
+            StatusCode::BAD_GATEWAY
+        );
+        h.trace().await;
+        assert!(mock.hits().is_empty(), "rung 2 not called");
+        assert_eq!(h.grants().key_usage(&k.key_id), (0.0, 0.0, 0));
     }
 
     /// Finding B: the detector on its own: nested and escaped duplicates, trailing bytes and

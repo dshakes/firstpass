@@ -547,3 +547,10 @@ a cut stream proves none. "Unknown" is never $0.
   Beyond these assumptions the overshoot is at most `max_inflight` × the excess per request (per
   team: summed over its keys). A restart re-seeds from receipts, so floor surcharges are
   forgotten across restarts.
+- **4xx and surcharge visibility.** A complete upstream 4xx answer, on observe (stream or not) or
+  on an enforce rung, proves that call free, so its floor is dropped (`Grant::rejected`). 5xx,
+  transport errors, timeouts and cut streams keep the floor. A 4xx is not failover-eligible, so
+  an enforce request ends at the rejected rung. The daily ledger can exceed the sum of receipts
+  by the floor surcharges. `firstpass_vk_floor_surcharge_usd_total` (a USD gauge, no labels) and
+  a `warn!` naming the key id, receipt cost and surcharge are the reconciliation, and a restart
+  re-seeds from receipts only.

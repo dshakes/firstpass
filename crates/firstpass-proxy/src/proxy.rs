@@ -4361,6 +4361,7 @@ async fn observe_passthrough(
 
     match result {
         Ok((status, resp_headers, resp_body)) => {
+            key.upstream_status(status); // a complete 4xx is proven free
             // Non-2xx: record an error trace; we still relay the upstream response unchanged.
             // 2xx: record token usage from the body.
             // Build + record on a detached task so JSON parsing doesn't touch the response path
@@ -4427,6 +4428,7 @@ async fn observe_stream(
 
     match result {
         Ok((status, resp_headers, response)) => {
+            key.upstream_status(status); // a complete 4xx is proven free
             let on_done = stream_trace_callback(
                 &state,
                 body,
@@ -6113,6 +6115,7 @@ async fn observe_passthrough_openai_path(
     let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     match result {
         Ok((status, resp_headers, resp_body)) => {
+            key.upstream_status(status); // a complete 4xx is proven free
             let for_trace = status.is_success().then_some(resp_body.clone());
             spawn_trace(
                 &state,
@@ -6202,6 +6205,7 @@ async fn observe_stream_openai_path(
     let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     match result {
         Ok((status, resp_headers, response)) => {
+            key.upstream_status(status); // a complete 4xx is proven free
             let on_done = stream_trace_callback(
                 &state,
                 body,
@@ -7116,6 +7120,7 @@ async fn observe_passthrough_gemini(
         let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         match result {
             Ok((status, resp_headers, response)) => {
+                key.upstream_status(status); // a complete 4xx is proven free
                 let on_done = stream_trace_callback(
                     &state,
                     body,
@@ -7166,6 +7171,7 @@ async fn observe_passthrough_gemini(
     let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     match result {
         Ok((status, resp_headers, resp_body)) => {
+            key.upstream_status(status); // a complete 4xx is proven free
             let for_trace = status.is_success().then_some(resp_body.clone());
             spawn_trace(
                 &state,
