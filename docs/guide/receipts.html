@@ -250,7 +250,7 @@ firstpass verify --file receipts.jsonl</code></pre></div>
 <div class="recap">Export to JSONL, hand the file to any auditor with <code>firstpass verify</code>, and the math alone delivers the verdict — no proxy, no database required.</div>
 
 <h2 id="tool-receipts">MCP tool-call receipts (experimental)<a class="anchor" href="#tool-receipts" aria-label="Link to this section">#</a></h2>
-<div class="tldr">When the experimental <a href="configuration.html#mcp-gateway">MCP gateway</a> is on, every <code>tools/call</code> it handles, denials included, gets a record in a <b>second hash chain</b>, separate from the trace chain above. Traces and <code>firstpass verify</code> output are unchanged for anyone who never enables the gateway.</div>
+<div class="tldr">When the experimental <a href="configuration.html#mcp-gateway">MCP gateway</a> is on, every <code>tools/call</code> it forwards or denies by policy gets a record in a <b>second hash chain</b>, separate from the trace chain above. Traces and <code>firstpass verify</code> output are unchanged for anyone who never enables the gateway.</div>
 <div class="note warn"><span class="nt">Status</span> Experimental and <b>default-off</b> behind <code>FIRSTPASS_MCP_GATEWAY=1</code>. It is pending external security review and is not yet recommended for production use with untrusted tenants.</div>
 <p>A receipt slot is reserved before the decision, so with none free (<code>audit_backlog</code>) nothing is forwarded. The record is written once the outcome is known: at once for a denial, and a caller that disconnects first is recorded as <code>client_disconnected</code>. A failed append is fail-closed: every later <code>tools/call</code> is <code>audit_backlog</code> until restart.</p>
 <div class="defs">

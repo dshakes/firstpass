@@ -271,9 +271,10 @@ with `-32014` unless the method is listed in `input_requests`. Upstream failures
 (504 on a header timeout). A tool call is not retried.
 
 **Receipt chain.** Tool calls are recorded in their own global hash chain, separate from the trace
-chain (§9). One record per call, denials included. A receipt slot is reserved before the decision, so with none
+chain (§9). One record per call that is forwarded or denied by policy. A receipt slot is reserved before the decision, so with none
 free nothing is forwarded; the record is written when the outcome is known (at once for a denial; a
-caller that disconnects first is recorded as `client_disconnected`). Serde field
+caller that disconnects first is recorded as `client_disconnected`). A call refused for capacity
+(`audit_backlog`, `receipt_share`, `stream_limit`) is neither forwarded nor recorded. Serde field
 names are the wire contract; unknown fields are rejected on read. Fields: `receipt_id`, `prev_hash`,
 `tenant_id`, `key_id`, `session_id`, `ts`, `server_id`, `protocol_version`, `tool`, `args_hash`,
 `args_bytes`, `tool_def_hash`, `schema_check` (`full`, `partial`, `skipped`), `decision`

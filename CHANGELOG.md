@@ -8,9 +8,10 @@
   `FIRSTPASS_MCP_GATEWAY=1` and at least one server is configured; otherwise the path is 404. It is
   pending external security review and is not yet recommended for production use with untrusted
   tenants. The caller's credential is not forwarded (the gateway sends one operator credential per
-  upstream, from `auth_env`), upstream addresses are checked at connect time, and every tool call,
-  denials included, gets a receipt in a second hash chain (a receipt slot is reserved before
-  anything is forwarded, and with none free the call is not forwarded); arguments are stored as a hash and a size only. Per-server policy: `tenants`, `allow_tools` /
+  upstream, from `auth_env`), upstream addresses are checked at connect time, and every tool call
+  that is forwarded or denied by policy gets a receipt in a second hash chain (a receipt slot is
+  reserved before anything is forwarded; a call refused for capacity, with no slot free or the
+  stream limit reached, is not forwarded and not receipted); arguments are stored as a hash and a size only. Per-server policy: `tenants`, `allow_tools` /
   `deny_tools`, `on_tool_change`, `on_unsupported_schema`, `input_requests`. `firstpass verify`
   reports the tool-receipt chain when it has records, and `firstpass doctor` checks the gateway
   settings. Limits: HTTP upstreams only (no stdio); one shared operator credential per upstream, no
