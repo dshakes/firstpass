@@ -314,7 +314,7 @@ Limits: HTTP upstreams only (no stdio); one shared operator credential per upstr
 
 ### Virtual keys (experimental)
 
-**Experimental and default-off.** It is pending external security review. With `FIRSTPASS_VIRTUAL_KEYS=1`, an operator can hand a team or tool a key (`vk_<16 hex>.<64 hex>`) that works with an unmodified SDK, spends the operator's provider keys from the server environment, and cannot pass a daily dollar cap per key and per team. Nothing new is stored except a hash of the key.
+**Experimental and default-off.** It is pending external security review. With `FIRSTPASS_VIRTUAL_KEYS=1`, an operator can hand a team or tool a key (`vk_<16 hex>.<64 hex>`) that works with an unmodified SDK, spends the operator's provider keys from the server environment, and is held to a daily dollar cap per key and per team (within the limits listed below). Nothing new is stored except a hash of the key.
 
 ```bash
 firstpass key team-budget platform 50

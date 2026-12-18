@@ -5,7 +5,7 @@
 ### Added
 - Virtual keys (experimental, **default-off**): `FIRSTPASS_VIRTUAL_KEYS=1` lets an operator hand a
   team or tool a key (`vk_<16 hex>.<64 hex>`) that works with an unmodified SDK, spends the operator's
-  provider keys from the server environment, and cannot pass a daily dollar cap per key and per team.
+  provider keys from the server environment, and is held to a daily dollar cap per key and per team (within the limits listed below).
   Only a SHA-256 hash of each key is stored. It is pending external security review. Manage keys with
   `firstpass key team-budget | create | revoke | list`; receipts gain an optional `key_id`. This is a
   strict, hard-cap mode that gives up compatibility: requests are checked against allow-lists and

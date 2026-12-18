@@ -1,6 +1,8 @@
 # ADR 0017 — Virtual keys: per-key, per-team budgeted access to the operator's provider keys
 
-- **Status:** Proposed (2026-12-15)
+- **Status:** Accepted (2026-12-15). Implemented in #294 and #297 as an experimental, default-off
+  feature; the implementation notes at the end record what was built and override this text where
+  they differ.
 - **Amends:** ADR 0004 §D1 (a second key kind on the same middleware) and §D5 (stated: nothing new is
   stored). **Relates:** ADR 0004 §D2/§D3/§D4/§D6/§D7, ADR 0006 (dialect-scoped credentials), ADR 0014
   (challenger ladders).
@@ -72,7 +74,7 @@ CREATE TABLE IF NOT EXISTS virtual_keys (
   tenant        TEXT NOT NULL,             -- the team
   secret_hash   TEXT NOT NULL,             -- see OQ1
   daily_usd     REAL NOT NULL CHECK (daily_usd > 0),
-  rps           INTEGER,                   -- NULL = no per-key limit (tenant limiter still applies)
+  rps           INTEGER,                   -- NULL = the serving default (20 rps; see implementation notes)
   max_inflight  INTEGER NOT NULL DEFAULT 8 CHECK (max_inflight > 0),
   allowed_models TEXT NOT NULL DEFAULT '[]', -- JSON array; [] = any
   label         TEXT,
@@ -443,7 +445,7 @@ Deviations and choices made while building the serving half. Each is fail-closed
 - **T3's compare counter** is thread-local and the middleware verifies in `spawn_blocking`, so
   the test calls `VkState::verify` on the test thread for the count and checks the HTTP bodies
   separately.
-- **Not built here (PR 3):** `doctor` checks, `key list` spend, `key_id` in the `/v1/receipts`
+- **Not built here (PR 3):** `doctor` checks, `key_id` in the `/v1/receipts`
   projection, docs. Failed-lookup rate limiting is still not implemented (D8).
 
 ### Security-review fixes (PR 2, second pass)
