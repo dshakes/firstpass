@@ -297,6 +297,133 @@ later listings stays callable under its last admitted definition until a list-ch
 or re-listing. SSE streams have an idle timeout only. `firstpass verify --file` does not cover tool
 receipts.
 
+### 6.6 Virtual keys (experimental, default-off)
+
+**Status.** Experimental and default-off behind `FIRSTPASS_VIRTUAL_KEYS` (`1`, `true`, `yes` or `on`),
+pending external security review. Design record: `docs/adr/0017-virtual-keys.md`.
+
+**Purpose and trade-off.** A virtual key (VK) lets an operator give a team or tool a key that works
+with an unmodified SDK, spends the operator's provider keys from the server environment, and cannot
+pass a daily dollar cap per key and per team. Nothing new is stored except a hash of the key. It is a
+strict, hard-cap mode: it gives up compatibility to get the cap. Traffic the proxy has not reviewed
+is refused, not metered. A softer metering-only mode (admit everything, charge receipts, accept
+overshoot) is not built.
+
+**Key format.** `vk_<16 lowercase hex>.<64 lowercase hex>`: a 64-bit id (not secret) and a 256-bit
+secret from the OS random source. The store keeps a SHA-256 of the secret, compared in constant time.
+The plaintext is printed once by `firstpass key create` and never stored or logged. The key is read
+from `x-firstpass-key`, `Authorization: Bearer`, `x-api-key`, `x-goog-api-key`, then `?key=`:
+the value starting with `vk_`, checked in that order. Two different `vk_` values in one request are a 401.
+
+**Auth middleware, in order.** Find the key; verify it (the row is read on every request, so
+revocation and expiry apply on the next request; unknown id, wrong secret, revoked, expired and any
+store error are the same opaque 401); per-key rate limit (`rps`, default 20 when unset); strip
+every caller credential (`authorization`, `x-api-key`, `x-goog-api-key`, `x-firstpass-key`, and on
+model routes every query parameter except `alt`); inject the operator key for the inbound path
+(`ANTHROPIC_API_KEY` for `/v1/messages*`, `OPENAI_API_KEY` for `/v1/chat/completions` and
+`/v1/responses`, `GEMINI_API_KEY` for `/v1beta/models/*`); filter `anthropic-beta` to the allow-list;
+admit against the key and team budgets. The tenant comes only from the key's stored row. With VKs on,
+model routes accept only VKs: a legacy tenant key gets 401 there and keeps working on the other
+routes. `/v1/messages/count_tokens` and Gemini `:countTokens` accept a VK and are not budgeted. A
+virtual key on `/mcp/*` gets the same opaque 401, before verification.
+
+**Budgets and settlement.** Every key has a `daily_usd` cap, and its team (tenant) has a mandatory
+team cap set with `key team-budget`; a team with no budget row cannot get keys and its keys are
+refused. Days are UTC. Admission reserves `max(this key's last cost, sum of floors)` on both ledgers
+and refuses with 402 when it does not fit what is left, even with nothing spent. A request whose
+worst case exceeds the whole cap can never be admitted. At most `max_inflight` (default 8) requests
+per key run at once.
+
+*The floor* of one upstream call is the body size in bytes counted as input tokens, plus the output
+cap (`max_tokens`, `max_completion_tokens`, `max_output_tokens` or `generationConfig.maxOutputTokens`,
+else 32,768) at the output rate, plus 2,000 input tokens per inline image; thinking budgets are
+included. The floor is summed over the inbound model and every rung the request can reach. Text is
+about 4 bytes per token, so the floor over-reserves input about 4 times.
+
+*Settlement.* Each upstream call is recorded on the grant just before it is sent. Settlement charges
+the receipt plus the largest floors of dispatches that reported usage does not prove; a cut stream
+proves none, and "unknown" is never $0. A complete upstream 4xx proves that call free. 5xx, transport
+errors, timeouts and cut streams keep the floor; on a batch rung only a refused submit is free. A
+cache hit is charged what its receipt says. The receipt keeps the measured cost; only the ledger
+uses the floor, so the daily ledger can exceed the sum of receipts. The gauge
+`firstpass_vk_floor_surcharge_usd_total` and a `warn!` naming the key id reconcile it.
+
+*Worked example (from the price table, not a measurement).* A 500 KB body with `max_tokens` 65,536 on
+a ladder of haiku-4-5 ($1/$5 per Mtok), sonnet-5 ($3/$15), opus-4-8 ($15/$75) reserves about $16
+(0.84 + 2.52 + 12.60). Running every rung would cost at most about $8.70. Against a $20 daily cap
+that leaves no room for a second such request in flight. Size caps for the worst-case request, have
+callers send a smaller output cap, and keep the most expensive model out of ladders used with small
+caps.
+
+**Model allow-list.** `--models` holds `provider/model` ids, each optionally ending in `*`; empty
+means any model. The checked set is the inbound model, the matched route's ladder and its challenger
+ladder (`@effort` and `@batch` suffixes dropped). A miss is 403 `model_not_allowed`. The operator's
+own gate, prior and judge models are not checked. A restricted key with an unparseable body is 403.
+
+**Refusals (400).** Fail closed, naming the field with "not available with virtual keys":
+- A body that is not one JSON object with no duplicate key at any depth.
+- Top-level and nested fields outside the reviewed per-API allow-lists (Messages, Chat, Responses,
+  Gemini); `n` or `candidateCount` other than 1; `store` other than false; Gemini snake_case keys.
+- Server-side tools (hosted web search, code execution, file search, MCP connectors, Gemini
+  grounding and URL context), `mcp_servers`, `container`, `web_search_options`. Only client-executed
+  tools pass.
+- A `service_tier` other than the standard one (`default`; `standard_only` on Messages; `auto` is
+  refused because it may select priority).
+- `anthropic-beta` flags outside the allow-list are dropped, which disables the feature; the upstream
+  then refuses a body that needs it.
+- Responses `previous_response_id`, `conversation`, `prompt`, `item_reference`; Gemini
+  `cachedContent`; any `file_id`, `file_url`, `fileData`, `fileUri`, `url`/`file` source, or non-`data:`
+  `image_url`; a `cache_control.ttl` other than `5m`.
+- Inline audio and video on every dialect, and Gemini `inlineData` other than images, PDF and text.
+- A model the price table cannot price (a dated snapshot needs its own `[[price]]`).
+- Gemini actions other than generate and countTokens.
+- A malformed Gemini path (anything but `<model>:<action>` of `[A-Za-z0-9._-]`); this applies with
+  VKs off too.
+
+**Status codes.** 400 refusals above; 401 opaque (unknown, wrong, revoked, expired, conflicting or
+absent key on a model route, VK on `/mcp/*`); 402 `budget_exceeded` (key or team cap, in-flight
+bound, or a worst case that does not fit; one message, no figures); 403 `model_not_allowed`; 429
+`rate_limited` (per-key `rps`, or more than 64 verifications in flight after a 50 ms wait); 503
+`upstream_credential_unavailable` (the inbound path's operator key is unset, or a rung has no
+credential). Body: `{"error":{"type":...,"message":...}}`.
+
+**Receipt.** `Trace.key_id` is the optional string `vk_<16 hex>` of the key that made the request;
+see the schema in section 9.1. It is not added to the `/v1/receipts` projection.
+
+**Startup rules (fail closed).** `FIRSTPASS_REQUIRE_AUTH` on; `FIRSTPASS_RECEIPTS=durable`; no
+`FIRSTPASS_TENANT_KEYS` tenant id starting with `vk_`; no store team sharing a name with a
+`FIRSTPASS_TENANT_KEYS` tenant; every `[[provider]]` with `auth = api_key` sets `api_key_env`; every
+rung of every route resolves to a present credential. At boot, today's spend is re-seeded from
+receipts. A warning states that budgets are per process.
+
+**CLI.** `firstpass key team-budget <tenant> <usd>`; `firstpass key create --tenant T --daily-usd X
+[--rps N] [--max-inflight N] [--models a,b*] [--expires 30d|12h] [--label S]`;
+`firstpass key revoke <key_id>`; `firstpass key list [--tenant T] [--json]`. Operator-only: access
+to the file named by `FIRSTPASS_DB` is the authorisation.
+
+**Provider clients.** With VKs off or on, provider HTTP clients follow no redirects, and streaming
+Responses receipts are priced from the final `response.completed` / `response.incomplete` usage.
+
+**Known limits.**
+- Budgets are per process: N replicas allow up to N times each cap.
+- A restart re-seeds from receipts and forgets floor surcharges and in-flight reservations.
+- A process abort (release builds abort on panic) and shutdown lose dispatched-but-unreceipted calls.
+- Input-tier pricing above 200k prompt tokens is priced flat. The 32,768-token default output cap can
+  be exceeded by models whose default is higher. Gemini dynamic thinking with no `thinkingConfig` is
+  not added. Provider-side client tools add a hidden system prompt that body bytes do not show.
+- Judge and consistency gate calls, and a body that tokenizes above one token per byte, are not
+  covered by the floor.
+- No rate limit on failed key lookups beyond the verification queue.
+- Shadow, probe and paired-challenger evaluations are skipped for VK requests.
+- VKs are refused on the MCP gateway route.
+- Keys in one team are not isolated from each other: they share the team's receipts and feedback.
+- Ordinary agent traffic is refused: default turns of a coding agent that always sends a hosted
+  web-search tool or a priority service tier; turns of another with web search or fields and beta
+  flags outside the allow-lists; turns of a third with search grounding or URL context.
+
+**Config reference.** `docs/guide/configuration.html#virtual-keys`; routes, errors and metrics in
+`docs/guide/api.html#virtual-keys`; CLI in `docs/guide/cli.html#virtual-keys`.
+
 ---
 
 ## 7. Architecture (v0)
@@ -624,6 +751,7 @@ a wrong promotion costs money, never correctness — and the probe bounds even t
   "prev_hash": "sha256(...)",             // hash chain → tamper-evident audit log
   "tenant_id": "t_...",
   "session_id": "s_...",                  // groups an agent session
+  "key_id": "vk_<16 hex>",                // virtual key that made the request (§6.6); omitted otherwise
   "ts": "2026-07-07T18:04:11Z",
   "mode": "enforce",
   "policy": { "id": "static@sha256:ab12…", "explore": false },
