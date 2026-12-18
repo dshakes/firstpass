@@ -926,11 +926,26 @@ async fn call_rung(
     req: &ModelRequest,
     auth: &Auth,
 ) -> Result<ModelResponse, ProviderError> {
-    if firstpass_core::cost::split_rung(&req.model).2 {
-        provider.complete_batch(req, auth).await
-    } else {
-        provider.complete(req, auth).await
+    // A VK records the call, and so its floor, before it is sent (ADR 0017, second review).
+    if let Some(grant) = &auth.grant
+        && !grant.dispatch(Some(&req.model))
+    {
+        return Err(ProviderError::Transport(
+            "virtual-key state unavailable; not sent".to_owned(),
+        ));
     }
+    if firstpass_core::cost::split_rung(&req.model).2 {
+        // Frees the floor itself, and only on a refused submit (a later 4xx may follow billing).
+        return provider.complete_batch(req, auth).await;
+    }
+    let out = provider.complete(req, auth).await;
+    // A complete 4xx answer is proven free: the provider rejected the call and does not bill it.
+    if let (Some(grant), Err(e)) = (&auth.grant, &out)
+        && e.is_rejection()
+    {
+        grant.rejected(Some(&req.model));
+    }
+    out
 }
 
 fn elapsed_ms(start: Instant) -> u64 {

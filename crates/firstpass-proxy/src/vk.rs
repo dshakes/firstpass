@@ -1,8 +1,10 @@
-//! Virtual keys: storage, generation and verification (ADR 0017 D1/D6).
+//! Virtual keys: storage, generation, verification (ADR 0017 D1/D6) and serving (D2-D5).
 //!
-//! **Inert in this phase.** Nothing on the request path reads this module; it backs the
-//! `firstpass key` operator CLI only. Serving (middleware, credential rewrite, admission) comes
-//! in a later change.
+//! **EXPERIMENTAL / default-off** (`FIRSTPASS_VIRTUAL_KEYS=1`; ADR 0004 §D7 review pending). With
+//! the flag unset `AppState.vk` is `None` and nothing on the request path reads this module.
+//! Serving: [`route_class`] / [`presented_key`] / [`rewrite_credentials`] run in
+//! `tenant_auth::auth_middleware`; [`SpendMeter`] admits (reserving) and [`Grant`] debits on the
+//! receipt; [`validate_config`] and [`VkState::open`] are the startup checks and the boot re-seed.
 //!
 //! A key is `vk_<16 lowercase hex id>.<64 lowercase hex secret>`. The id is public. The secret is
 //! 256 bits from the OS RNG, shown once at creation, and stored only as `hex(SHA-256(secret))`
@@ -10,7 +12,11 @@
 //! constant-time `Output` equality from the already-vendored `password-hash` crate, reached
 //! through `argon2::password_hash` -- no new dependency.
 
+use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use argon2::password_hash::Output;
 use argon2::password_hash::rand_core::{OsRng, RngCore};
@@ -19,10 +25,23 @@ use rusqlite::{Connection, OptionalExtension as _};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use axum::extract::Request;
+use axum::http::{HeaderMap, HeaderValue, Uri, header};
+use firstpass_core::config::{AuthScheme, BUILTIN_OPENAI_COMPATIBLE, ProviderDef};
+use firstpass_core::{Dialect, Trace};
+
+use crate::byok::{Tally, billable};
+use crate::config::{ConfigError, OperatorKeys, ProxyConfig, ReceiptsMode};
+use crate::error::ProxyError;
 use crate::store::{self, StoreError};
 
 /// Prefix of every virtual key and key id.
 pub const KEY_PREFIX: &str = "vk_";
+/// Requests/sec for a key stored without `rps` (finding 7). Every key is rate limited, on every
+/// route it can call (model and count-tokens alike); 20/s leaves room for an agent's parallel
+/// tool turns and token counting while bounding a leaked key. No schema change: `NULL` means this.
+pub const DEFAULT_RPS: u32 = 20;
+
 /// Default `max_inflight` (ADR 0017 OQ4).
 pub const DEFAULT_MAX_INFLIGHT: u32 = 8;
 
@@ -55,6 +74,15 @@ pub enum VkError {
     /// The database failed.
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// A lock was poisoned by a panicking holder (callers must treat this as a denial).
+    #[error("virtual-key state lock poisoned")]
+    Poisoned,
+    /// A VK team has the name of a legacy `FIRSTPASS_TENANT_KEYS` tenant (finding 6): the two
+    /// would share one tenant id in receipts and budgets.
+    #[error(
+        "team {0:?} is also a tenant in FIRSTPASS_TENANT_KEYS; a virtual-key team needs its own name"
+    )]
+    TenantCollision(String),
 }
 
 impl From<rusqlite::Error> for VkError {
@@ -70,7 +98,7 @@ pub struct NewKey {
     pub tenant: String,
     /// Per-key daily USD cap. Must be finite and > 0.
     pub daily_usd: f64,
-    /// Per-key requests/sec limit; `None` = no per-key limit.
+    /// Per-key requests/sec limit; `None` = [`DEFAULT_RPS`].
     pub rps: Option<u32>,
     /// Concurrent in-flight request bound.
     pub max_inflight: u32,
@@ -115,7 +143,7 @@ pub struct KeyRecord {
     pub tenant: String,
     /// Per-key daily USD cap.
     pub daily_usd: f64,
-    /// Per-key requests/sec limit.
+    /// Per-key requests/sec limit; `None` (or 0) = [`DEFAULT_RPS`].
     pub rps: Option<u32>,
     /// In-flight bound.
     pub max_inflight: u32,
@@ -254,6 +282,18 @@ impl VkStore {
             rusqlite::params![tenant, usd],
         )?;
         Ok(())
+    }
+
+    /// Every team the store knows: those with a budget and those with keys.
+    ///
+    /// # Errors
+    /// [`VkError::Store`] on a database error.
+    pub fn team_names(&self) -> Result<Vec<String>, VkError> {
+        let mut st = self.conn.prepare(
+            "SELECT tenant FROM virtual_key_teams UNION SELECT tenant FROM virtual_keys",
+        )?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// A team's daily USD cap, if one is set.
@@ -473,6 +513,1444 @@ fn is_expired(expires_at: Option<&str>, now: Timestamp) -> bool {
 #[must_use]
 pub fn utc_day(ts: Timestamp) -> String {
     ts.strftime("%Y-%m-%d").to_string()
+}
+
+// ── Serving (ADR 0017 PR 2) ──────────────────────────────────────────────────────────────────
+
+/// Every header that can carry a caller credential. Stripped from every VK request (D2).
+pub const CREDENTIAL_HEADERS: [&str; 4] = [
+    "authorization",
+    "x-api-key",
+    "x-goog-api-key",
+    "x-firstpass-key",
+];
+
+/// What a path is, for VK purposes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteClass {
+    /// A model call: operator key injected, allow-list checked, budget admitted.
+    Model(Dialect),
+    /// A $0 model-route call (count tokens): operator key injected; not checked or budgeted (D3).
+    Free(Dialect),
+    /// A Gemini action other than generate / countTokens. It would be relayed with no receipt,
+    /// so its spend could not be metered: refused for VK requests (fail closed).
+    Unmetered,
+    /// The MCP gateway (`/mcp/*`): a virtual key is a model-spend credential only, so it is
+    /// refused here with the opaque 401 a legacy key gets on a model route (third review).
+    Mcp,
+    /// Not a model route (`/v1/receipts`, `/v1/feedback`, ...): nothing injected.
+    Other,
+}
+
+/// Classify a request path (the raw path, as routed). OQ2's model-call routes.
+#[must_use]
+pub fn route_class(path: &str) -> RouteClass {
+    match path {
+        "/v1/messages" => RouteClass::Model(Dialect::Anthropic),
+        "/v1/messages/count_tokens" => RouteClass::Free(Dialect::Anthropic),
+        "/v1/chat/completions" | "/v1/responses" => RouteClass::Model(Dialect::Openai),
+        p if p == "/mcp" || p.starts_with("/mcp/") => RouteClass::Mcp,
+        p => match p.strip_prefix("/v1beta/models/") {
+            // Classified on the DECODED segment, through the same validator the handler routes
+            // and forwards with, so the raw and decoded readings cannot disagree.
+            Some(rest) => {
+                match crate::gemini::split_model_action(&crate::proxy::percent_decode_ascii(rest))
+                    .map(|(_, a)| a)
+                {
+                    Some("generateContent" | "streamGenerateContent") => {
+                        RouteClass::Model(Dialect::Gemini)
+                    }
+                    Some("countTokens") => RouteClass::Free(Dialect::Gemini),
+                    _ => RouteClass::Unmetered,
+                }
+            }
+            None => RouteClass::Other,
+        },
+    }
+}
+
+/// The virtual key a request presents (D1).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Presented {
+    /// No `vk_` value anywhere.
+    None,
+    /// Exactly one distinct `vk_` value.
+    One(String),
+    /// Two different `vk_` values: refused (401).
+    Conflict,
+}
+
+/// Find the VK in `x-firstpass-key`, `Authorization: Bearer`, `x-api-key`, `x-goog-api-key`, then
+/// `?key=`: the first value starting with `vk_`. Every value is inspected, so two different VKs
+/// in one request are a [`Presented::Conflict`].
+#[must_use]
+pub fn presented_key(headers: &HeaderMap, query: Option<&str>) -> Presented {
+    let from_headers = [
+        "x-firstpass-key",
+        "authorization",
+        "x-api-key",
+        "x-goog-api-key",
+    ]
+    .into_iter()
+    .flat_map(|h| headers.get_all(h).iter())
+    .filter_map(|v| v.to_str().ok())
+    .map(|v| {
+        let v = v.trim();
+        match v.split_once(char::is_whitespace) {
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("bearer") => rest.trim(),
+            _ => v,
+        }
+    });
+    let from_query = query
+        .unwrap_or_default()
+        .split('&')
+        .filter_map(|pair| pair.strip_prefix("key="));
+    let mut found: Option<&str> = None;
+    for v in from_headers.chain(from_query) {
+        if !v.starts_with(KEY_PREFIX) {
+            continue;
+        }
+        match found {
+            None => found = Some(v),
+            Some(f) if f == v => {}
+            Some(_) => return Presented::Conflict,
+        }
+    }
+    found.map_or(Presented::None, |v| Presented::One(v.to_owned()))
+}
+
+/// The query a VK request may keep. On model routes only `alt` survives (Gemini streaming needs
+/// `alt=sse`; nothing else is forwarded), so no spelling of `key=` (or `access_token=`) can carry
+/// a caller credential upstream. Elsewhere only `key` is removed.
+fn scrub_query(q: &str, model_route: bool) -> String {
+    q.split('&')
+        .filter(|pair| {
+            let name = pair.split_once('=').map_or(*pair, |(n, _)| n);
+            if model_route {
+                name == "alt"
+            } else {
+                !pair.is_empty() && name != "key"
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// D2: strip every caller credential (all [`CREDENTIAL_HEADERS`] and the `key` query parameter),
+/// then inject the operator key for this inbound path only.
+///
+/// # Errors
+/// [`ProxyError::CredentialUnavailable`] when the path needs an operator key that is not set
+/// (the request must not be forwarded); [`ProxyError::BadRequest`] if the URI cannot be rebuilt.
+pub fn rewrite_credentials(req: &mut Request, keys: &OperatorKeys) -> Result<(), ProxyError> {
+    let class = route_class(req.uri().path());
+    for h in CREDENTIAL_HEADERS {
+        req.headers_mut().remove(h);
+    }
+    if let Some(q) = req.uri().query() {
+        let q = scrub_query(q, class != RouteClass::Other);
+        let path = req.uri().path();
+        let pq = if q.is_empty() {
+            path.to_owned()
+        } else {
+            format!("{path}?{q}")
+        };
+        let mut parts = req.uri().clone().into_parts();
+        parts.path_and_query = Some(
+            pq.parse()
+                .map_err(|_| ProxyError::BadRequest("malformed request uri".to_owned()))?,
+        );
+        *req.uri_mut() = Uri::from_parts(parts)
+            .map_err(|_| ProxyError::BadRequest("malformed request uri".to_owned()))?;
+    }
+    let dialect = match class {
+        RouteClass::Model(d) | RouteClass::Free(d) => d,
+        RouteClass::Unmetered | RouteClass::Mcp | RouteClass::Other => return Ok(()),
+    };
+    let (name, value) = match dialect {
+        Dialect::Anthropic => (
+            header::HeaderName::from_static("x-api-key"),
+            keys.anthropic.clone(),
+        ),
+        Dialect::Openai => (
+            header::AUTHORIZATION,
+            keys.openai.as_ref().map(|k| format!("Bearer {k}")),
+        ),
+        Dialect::Gemini => (
+            header::HeaderName::from_static("x-goog-api-key"),
+            keys.gemini.clone(),
+        ),
+    };
+    let mut value = value
+        .and_then(|v| HeaderValue::from_str(&v).ok())
+        .ok_or(ProxyError::CredentialUnavailable)?;
+    value.set_sensitive(true);
+    req.headers_mut().insert(name, value);
+    Ok(())
+}
+
+/// The inbound model API of a VK request, for the per-API checks in the handlers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Api {
+    /// `POST /v1/messages`.
+    Messages,
+    /// `POST /v1/chat/completions`.
+    Chat,
+    /// `POST /v1/responses`.
+    Responses,
+    /// `POST /v1beta/models/{model}:generateContent` / `streamGenerateContent`.
+    Gemini,
+}
+
+impl Api {
+    /// The allow-list provider prefix of the inbound model.
+    #[must_use]
+    pub fn provider(self) -> &'static str {
+        match self {
+            Api::Messages => "anthropic",
+            Api::Chat | Api::Responses => "openai",
+            Api::Gemini => "gemini",
+        }
+    }
+
+    /// The price-table provider prefix of the inbound model.
+    #[must_use]
+    pub fn price_prefix(self) -> &'static str {
+        match self {
+            Api::Gemini => "google",
+            other => other.provider(),
+        }
+    }
+}
+
+/// `anthropic-beta` flags a VK request may send (finding 4). Each only changes wire format,
+/// identification, or token accounting the receipt already prices; none enables a server-side
+/// tool or a price tier the table lacks (excluded, e.g.: `context-1m-*`, `code-execution-*`,
+/// `mcp-client-*`, `web-fetch-*`, `files-api-*`, `computer-use-*`).
+pub const ALLOWED_ANTHROPIC_BETAS: &[&str] = &[
+    "claude-code-20250219",
+    "interleaved-thinking-2025-05-14",
+    "fine-grained-tool-streaming-2025-05-14",
+    "token-efficient-tools-2025-02-19",
+    "prompt-caching-2024-07-31",
+    "output-128k-2025-02-19",
+];
+
+/// Finding 4: keep only [`ALLOWED_ANTHROPIC_BETAS`] in `anthropic-beta`; drop the header when
+/// none remain. A dropped flag disables a feature; the upstream refuses a body that needs it.
+pub fn filter_anthropic_beta(headers: &mut HeaderMap) {
+    let kept: Vec<&str> = headers
+        .get_all("anthropic-beta")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .filter(|b| ALLOWED_ANTHROPIC_BETAS.contains(b))
+        .collect();
+    let value = (!kept.is_empty())
+        .then(|| HeaderValue::from_str(&kept.join(",")).ok())
+        .flatten();
+    headers.remove("anthropic-beta");
+    if let Some(v) = value {
+        headers.insert("anthropic-beta", v);
+    }
+}
+
+/// Finding B: a VK model request body must be ONE unambiguous JSON object. `Err` (400) for
+/// invalid JSON, a non-object, or a duplicate key at any depth: serde keeps the last duplicate
+/// while a typed parse fails on it, so the proxy and the upstream could read different bodies.
+/// Keys are compared after unescaping (`"to\u006fls"` is `"tools"`).
+///
+/// # Errors
+/// The reason, for the 400 body.
+pub fn unambiguous_object(body: &[u8]) -> Result<(), &'static str> {
+    use serde::de::{self, MapAccess, SeqAccess, Visitor};
+    struct NoDup;
+    impl<'de> serde::Deserialize<'de> for NoDup {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(NoDupVisitor)
+        }
+    }
+    struct NoDupVisitor;
+    impl<'de> Visitor<'de> for NoDupVisitor {
+        type Value = NoDup;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("JSON")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<NoDup, A::Error> {
+            let mut seen = std::collections::HashSet::new();
+            while let Some(k) = map.next_key::<String>()? {
+                if !seen.insert(k) {
+                    return Err(de::Error::custom("duplicate key"));
+                }
+                map.next_value::<NoDup>()?;
+            }
+            Ok(NoDup)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<NoDup, A::Error> {
+            while seq.next_element::<NoDup>()?.is_some() {}
+            Ok(NoDup)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<NoDup, E> {
+            Ok(NoDup)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<NoDup, E> {
+            Ok(NoDup)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<NoDup, E> {
+            Ok(NoDup)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<NoDup, E> {
+            Ok(NoDup)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<NoDup, E> {
+            Ok(NoDup)
+        }
+        fn visit_unit<E>(self) -> Result<NoDup, E> {
+            Ok(NoDup)
+        }
+    }
+    if !body.trim_ascii_start().starts_with(b"{") {
+        return Err("the request body must be a JSON object");
+    }
+    let mut de = serde_json::Deserializer::from_slice(body);
+    serde::Deserialize::deserialize(&mut de)
+        .and_then(|NoDup| de.end())
+        .map_err(|_| "the request body must be valid JSON with no duplicate keys")?;
+    Ok(())
+}
+
+/// Top-level fields a VK request may carry, per API (third review, must-fix 1). An allow-list:
+/// an upstream field this proxy has not reviewed (a new hosted feature, a by-reference input, an
+/// output modality) is refused until it is, because the raw body is carried to the provider
+/// (`openai_wire_body`, `anthropic_wire_body`) and the floor bounds only what it can see.
+const MESSAGES_FIELDS: &[&str] = &[
+    "model",
+    "messages",
+    "system",
+    "max_tokens",
+    "temperature",
+    "top_p",
+    "top_k",
+    "stop_sequences",
+    "stream",
+    "tools",
+    "tool_choice",
+    "metadata",
+    "thinking",
+    "service_tier",
+];
+const CHAT_FIELDS: &[&str] = &[
+    "model",
+    "messages",
+    "max_tokens",
+    "max_completion_tokens",
+    "temperature",
+    "top_p",
+    "stop",
+    "seed",
+    "frequency_penalty",
+    "presence_penalty",
+    "n",
+    "stream",
+    "stream_options",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "response_format",
+    "metadata",
+    "user",
+    "reasoning_effort",
+    "service_tier",
+    "store",
+    "prompt_cache_key",
+];
+const RESPONSES_FIELDS: &[&str] = &[
+    "model",
+    "input",
+    "instructions",
+    "max_output_tokens",
+    "temperature",
+    "top_p",
+    "stream",
+    "stream_options",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "text",
+    "reasoning",
+    "metadata",
+    "client_metadata",
+    "user",
+    "service_tier",
+    "store",
+    "include",
+    "prompt_cache_key",
+];
+const GEMINI_FIELDS: &[&str] = &[
+    "contents",
+    "systemInstruction",
+    "generationConfig",
+    "tools",
+    "toolConfig",
+    "safetySettings",
+];
+/// One level down: `[parent, allowed keys]`, checked when the parent is present.
+const NESTED_FIELDS: &[(&str, &[&str])] = &[
+    (
+        "stream_options",
+        &[
+            "include_usage",
+            "include_obfuscation",
+            "reasoning_summary_delivery",
+        ],
+    ),
+    ("reasoning", &["effort", "summary", "generate_summary"]),
+    ("thinking", &["type", "budget_tokens"]),
+    ("text", &["format", "verbosity"]),
+    (
+        "generationConfig",
+        &[
+            "temperature",
+            "topP",
+            "topK",
+            "maxOutputTokens",
+            "stopSequences",
+            "candidateCount",
+            "seed",
+            "presencePenalty",
+            "frequencyPenalty",
+            "responseMimeType",
+            "responseSchema",
+            "responseJsonSchema",
+            "thinkingConfig",
+        ],
+    ),
+];
+const THINKING_CONFIG_FIELDS: &[&str] = &["thinkingBudget", "includeThoughts", "thinkingLevel"];
+/// Gemini subtrees that hold caller data (call arguments, function results, JSON schemas), whose
+/// key names mean nothing to the provider: exempt from the camelCase rule.
+const GEMINI_OPAQUE: &[&str] = &[
+    "args",
+    "response",
+    "parameters",
+    "parametersJsonSchema",
+    "responseSchema",
+    "responseJsonSchema",
+];
+/// Input tokens added to the floor per inline image (third review, item 7). Chosen, not derived:
+/// the repo has no image-token table. An image costs tokens by pixel count, not body bytes, so a
+/// small base64 image can cost more tokens than bytes; 2,000 is above Anthropic's ~1,600-token
+/// cap for a resized image and OpenAI's high-detail tiles for common sizes.
+pub const IMAGE_INPUT_TOKENS: u64 = 2_000;
+
+/// Refuse a VK request this proxy cannot price or bound. `Err` names what was refused (400);
+/// `Ok` is the number of inline images, which [`floors`] surcharges. Allow-lists, so anything
+/// new is refused until reviewed; fails closed on a body it cannot read.
+///
+/// - Third review: only the reviewed top-level fields per API ([`MESSAGES_FIELDS`] ...) and,
+///   one level down, [`NESTED_FIELDS`]; `n` / `candidateCount` other than 1, `store: true`,
+///   `include` other than encrypted reasoning, `service_tier` other than the standard one; for
+///   Gemini, any snake_case key outside opaque subtrees (the API also accepts proto field names,
+///   so `cached_content` / `file_data` would otherwise walk past the camelCase checks).
+/// - Finding 4: only client-executed tools. A server-side tool (web search, code execution,
+///   hosted file search, MCP connectors, Gemini grounding...) is billed outside token usage.
+/// - Finding F and item 7: inputs that cost tokens without body bytes ([`by_reference`]).
+///
+/// # Errors
+/// The first offending field, tool type or input.
+pub fn inspect(api: Api, body: &[u8]) -> Result<u64, String> {
+    use serde_json::Value;
+    let v: Value =
+        serde_json::from_slice(body).map_err(|_| "a body that is not valid JSON".to_owned())?;
+    let Some(obj) = v.as_object() else {
+        return Err("a body that is not a JSON object".to_owned());
+    };
+    let fields = match api {
+        Api::Messages => MESSAGES_FIELDS,
+        Api::Chat => CHAT_FIELDS,
+        Api::Responses => RESPONSES_FIELDS,
+        Api::Gemini => GEMINI_FIELDS,
+    };
+    only(obj, fields, "")?;
+    for (parent, allowed) in NESTED_FIELDS {
+        if let Some(sub) = present(obj, parent) {
+            let sub = sub
+                .as_object()
+                .ok_or_else(|| format!("`{parent}` that is not an object"))?;
+            only(sub, allowed, parent)?;
+        }
+    }
+    let gen_cfg = present(obj, "generationConfig").and_then(Value::as_object);
+    if let Some(t) = gen_cfg.and_then(|g| present(g, "thinkingConfig")) {
+        let t = t
+            .as_object()
+            .ok_or_else(|| "`thinkingConfig` that is not an object".to_owned())?;
+        only(t, THINKING_CONFIG_FIELDS, "generationConfig.thinkingConfig")?;
+    }
+    for (name, n) in [
+        ("n", present(obj, "n")),
+        (
+            "generationConfig.candidateCount",
+            gen_cfg.and_then(|g| present(g, "candidateCount")),
+        ),
+    ] {
+        if n.is_some_and(|n| n.as_u64() != Some(1)) {
+            return Err(format!("`{name}` other than 1"));
+        }
+    }
+    if present(obj, "store").is_some_and(|s| s.as_bool() != Some(false)) {
+        return Err("`store` other than false".to_owned());
+    }
+    if let Some(inc) = present(obj, "include")
+        && !inc.as_array().is_some_and(|a| {
+            a.iter()
+                .all(|i| i.as_str() == Some("reasoning.encrypted_content"))
+        })
+    {
+        return Err(format!("`include` {inc}"));
+    }
+    let standard = if api == Api::Messages {
+        "standard_only"
+    } else {
+        "default"
+    };
+    if let Some(t) = present(obj, "service_tier")
+        && t.as_str() != Some(standard)
+    {
+        return Err(format!("`service_tier` {t}"));
+    }
+    let tools = match present(obj, "tools") {
+        None => &[][..],
+        Some(Value::Array(a)) => a.as_slice(),
+        Some(_) => return Err("`tools` that is not an array".to_owned()),
+    };
+    for tool in tools {
+        let ty = tool.get("type").and_then(Value::as_str);
+        let ok = match api {
+            Api::Messages => match ty {
+                None | Some("custom") => true,
+                Some(t) => t.starts_with("bash_") || t.starts_with("text_editor_"),
+            },
+            Api::Chat => matches!(ty, Some("function" | "custom")),
+            Api::Responses => matches!(
+                ty,
+                Some("function" | "custom" | "local_shell" | "shell" | "apply_patch")
+            ),
+            Api::Gemini => tool
+                .as_object()
+                .is_some_and(|o| o.keys().all(|k| k == "functionDeclarations")),
+        };
+        if !ok {
+            let gemini_key = tool
+                .as_object()
+                .and_then(|o| o.keys().find(|k| *k != "functionDeclarations"));
+            let name = match (api, ty) {
+                (Api::Gemini, _) => gemini_key.map_or("tools", String::as_str),
+                (_, Some(t)) => t,
+                (_, None) => "untyped tool",
+            };
+            return Err(format!("server-side tool `{name}`"));
+        }
+    }
+    if api == Api::Gemini {
+        camel_case_only(&v)?;
+    }
+    let mut images = 0;
+    by_reference(&v, &mut images)?;
+    Ok(images)
+}
+
+/// `obj[key]`, treating JSON `null` as absent (as the providers do).
+fn present<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<&'a serde_json::Value> {
+    obj.get(key).filter(|v| !v.is_null())
+}
+
+/// The first non-null key of `obj` not in `allowed`, named with its `parent` path.
+fn only(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    allowed: &[&str],
+    parent: &str,
+) -> Result<(), String> {
+    match obj
+        .iter()
+        .find(|(k, v)| !v.is_null() && !allowed.contains(&k.as_str()))
+    {
+        Some((k, _)) if parent.is_empty() => Err(format!("`{k}`")),
+        Some((k, _)) => Err(format!("`{parent}.{k}`")),
+        None => Ok(()),
+    }
+}
+
+/// Must-fix 2: a Gemini body spelled only in camelCase. The API also accepts proto (snake_case)
+/// field names, so `cached_content`, `file_data.file_uri` or `generation_config` would carry the
+/// same meaning past every camelCase check. Opaque subtrees ([`GEMINI_OPAQUE`]) are exempt.
+fn camel_case_only(v: &serde_json::Value) -> Result<(), String> {
+    use serde_json::Value;
+    match v {
+        Value::Array(a) => a.iter().try_for_each(camel_case_only),
+        Value::Object(o) => o.iter().try_for_each(|(k, x)| {
+            if k.contains('_') {
+                Err(format!("`{k}` (a snake_case Gemini field name)"))
+            } else if GEMINI_OPAQUE.contains(&k.as_str()) {
+                Ok(())
+            } else {
+                camel_case_only(x)
+            }
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// Finding F and item 7: inputs that cost tokens without (enough) body bytes, anywhere in the
+/// body except inside schemas and tool arguments (caller data whose key names mean nothing to
+/// the provider). Refused: by-reference inputs (file ids, remote URLs, Responses
+/// `item_reference`), unpriced cache TTLs, inline audio and video. Inline images are counted into
+/// `images` for the floor's per-image surcharge.
+fn by_reference(v: &serde_json::Value, images: &mut u64) -> Result<(), String> {
+    use serde_json::Value;
+    let s = |v: &Value| v.as_str().map(str::to_owned);
+    match v {
+        Value::Array(a) => a.iter().try_for_each(|x| by_reference(x, images)),
+        Value::Object(o) => {
+            let ty = o.get("type").and_then(Value::as_str);
+            match ty {
+                Some("image" | "image_url" | "input_image") => *images += 1,
+                Some(
+                    t @ ("input_audio" | "audio" | "input_video" | "video" | "video_url"
+                    | "item_reference"),
+                ) => return Err(format!("input type `{t}`")),
+                _ => {}
+            }
+            for (k, x) in o {
+                match k.as_str() {
+                    "input_schema"
+                    | "parameters"
+                    | "functionDeclarations"
+                    | "response_format"
+                    | "responseSchema"
+                    | "responseJsonSchema"
+                    | "arguments"
+                    | "args" => {}
+                    "input" if ty == Some("tool_use") => {}
+                    "file_id" | "file_url" | "fileData" | "fileUri" => {
+                        return Err(format!("by-reference input `{k}`"));
+                    }
+                    "source"
+                        if matches!(
+                            x.get("type").and_then(Value::as_str),
+                            Some("url" | "file")
+                        ) =>
+                    {
+                        return Err("by-reference `source`".to_owned());
+                    }
+                    "image_url"
+                        if s(x)
+                            .or_else(|| x.get("url").and_then(s))
+                            .is_some_and(|u| !u.starts_with("data:")) =>
+                    {
+                        return Err("a remote `image_url`".to_owned());
+                    }
+                    "cache_control" if x.get("ttl").is_some_and(|t| t.as_str() != Some("5m")) => {
+                        return Err("a prompt-cache ttl other than 5m".to_owned());
+                    }
+                    "inlineData" => {
+                        let mime = x.get("mimeType").and_then(Value::as_str).unwrap_or("");
+                        if mime.starts_with("image/") {
+                            *images += 1;
+                        } else if !(mime == "application/pdf" || mime.starts_with("text/")) {
+                            return Err(format!("inline `{mime}` data"));
+                        }
+                    }
+                    _ => by_reference(x, images)?,
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// D3: is `model` covered by `allowed`? Both sides drop `@effort`/`@batch`; a pattern ending in
+/// `*` is a prefix glob. An empty list allows everything.
+#[must_use]
+pub fn model_allowed(allowed: &[String], model: &str) -> bool {
+    let (m, _, _) = firstpass_core::cost::split_rung(model);
+    allowed.is_empty()
+        || allowed.iter().any(|p| {
+            let (p, _, _) = firstpass_core::cost::split_rung(p);
+            p.strip_suffix('*')
+                .map_or(m == p, |prefix| m.starts_with(prefix))
+        })
+}
+
+/// Where a rung's credential comes from in VK mode.
+enum Cred<'a> {
+    /// The operator key of this dialect (`config.operator_keys`).
+    Injected(Dialect),
+    /// The provider's own env var.
+    Env(&'a str),
+    /// Not an API key at all (Bedrock SigV4, Vertex OAuth).
+    OwnChain,
+    /// Nothing: an `api_key` provider without `api_key_env`, or an unknown provider id.
+    Missing,
+}
+
+fn rung_cred<'a>(rung: &str, providers: &'a [ProviderDef]) -> Cred<'a> {
+    let pid = rung.split('/').next().unwrap_or_default();
+    if let Some(def) = providers.iter().find(|p| p.id == pid) {
+        return match (def.auth, def.api_key_env.as_deref()) {
+            (AuthScheme::ApiKey, Some(env)) => Cred::Env(env),
+            (AuthScheme::ApiKey, None) => Cred::Missing,
+            (AuthScheme::AwsSigv4 | AuthScheme::GcpOauth, _) => Cred::OwnChain,
+        };
+    }
+    match pid {
+        "anthropic" => Cred::Injected(Dialect::Anthropic),
+        "openai" => Cred::Injected(Dialect::Openai),
+        _ => BUILTIN_OPENAI_COMPATIBLE
+            .iter()
+            .find(|(id, _, _)| *id == pid)
+            .map_or(Cred::Missing, |(_, _, env)| Cred::Env(env)),
+    }
+}
+
+/// D2 (c): the first rung of `route` (or its challenger) that would reach its upstream with no
+/// credential in VK mode, if any. THE one predicate: startup ([`validate_config`]) and every
+/// enforce request ([`crate::proxy`]'s `enforce_auth`) call it, so they cannot disagree. A
+/// built-in `anthropic`/`openai` rung uses the operator key of ITS dialect on every inbound path
+/// (the enforce `Auth` carries all of them; each provider client reads only its own field).
+#[must_use]
+pub fn uncredentialed_rung<'r>(
+    route: &'r firstpass_core::config::Route,
+    providers: &[ProviderDef],
+    keys: &OperatorKeys,
+    env: impl Fn(&str) -> Option<String>,
+) -> Option<&'r str> {
+    route
+        .ladder
+        .iter()
+        .chain(route.challenger.iter().flat_map(|c| c.ladder.iter()))
+        .map(String::as_str)
+        .find(|rung| !match rung_cred(rung, providers) {
+            Cred::Injected(Dialect::Anthropic) => keys.anthropic.is_some(),
+            Cred::Injected(Dialect::Openai) => keys.openai.is_some(),
+            Cred::Injected(Dialect::Gemini) => keys.gemini.is_some(),
+            Cred::Env(e) => env(e).is_some_and(|v| !v.trim().is_empty()),
+            Cred::OwnChain => true,
+            Cred::Missing => false,
+        })
+}
+
+/// Startup rules for VK mode (D1, D2 (a)-(c), OQ3). Fail closed: any violation refuses to start.
+/// `env` reads the env vars named by `api_key_env` (a seam so tests never touch process env).
+///
+/// # Errors
+/// [`ConfigError::VirtualKeys`] naming the first violated rule.
+pub fn validate_config(
+    config: &ProxyConfig,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<(), ConfigError> {
+    let fail = |m: String| Err(ConfigError::VirtualKeys(m));
+    if !config.require_auth {
+        return fail("FIRSTPASS_VIRTUAL_KEYS requires FIRSTPASS_REQUIRE_AUTH=1".to_owned());
+    }
+    if config.receipts_mode != ReceiptsMode::Durable {
+        return fail(
+            "FIRSTPASS_VIRTUAL_KEYS requires FIRSTPASS_RECEIPTS=durable (a dropped receipt is \
+             spend a restart forgets)"
+                .to_owned(),
+        );
+    }
+    if let Some(t) = config
+        .tenant_keys
+        .tenant_ids()
+        .find(|t| t.starts_with(KEY_PREFIX))
+    {
+        return fail(format!(
+            "tenant id {t:?} in FIRSTPASS_TENANT_KEYS starts with {KEY_PREFIX:?}, which is reserved \
+             for virtual keys"
+        ));
+    }
+    let Some(routing) = config.routing.as_ref() else {
+        return Ok(());
+    };
+    if let Some(p) = routing
+        .providers
+        .iter()
+        .find(|p| p.auth == AuthScheme::ApiKey && p.api_key_env.is_none())
+    {
+        return fail(format!(
+            "[[provider]] {:?} has no api_key_env: with virtual keys it would be sent the \
+             operator's injected key. Set api_key_env",
+            p.id
+        ));
+    }
+    for (i, route) in routing.routes.iter().enumerate() {
+        if let Some(rung) =
+            uncredentialed_rung(route, &routing.providers, &config.operator_keys, &env)
+        {
+            return fail(format!(
+                "route[{i}] rung {rung:?} has no credential: set its provider's API key env var"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Output tokens assumed for a VK request that names no output cap (finding 2c). Fixed rather than
+/// per model: there is no model-limit table, and an operator who needs a different bound can have
+/// callers send `max_tokens`.
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 32_768;
+
+/// The conservative worst-case USD cost of ONE call to each of `models` for this request
+/// (finding 2c): every body byte counted as an input token (text tokenizes at well under one token
+/// per byte) plus the request's output cap (`max_tokens` / `max_completion_tokens` /
+/// `max_output_tokens` / `generationConfig.maxOutputTokens`, the largest present, else
+/// [`DEFAULT_MAX_OUTPUT_TOKENS`]) at the output rate, plus [`IMAGE_INPUT_TOKENS`] per inline
+/// image (`images`, from [`inspect`]). A thinking budget: Anthropic's `thinking.budget_tokens`
+/// is billed inside `max_tokens` (the larger of the two is used, covering interleaved thinking
+/// where the budget may exceed it); Gemini's `thinkingConfig.thinkingBudget` is added on top
+/// (`-1`, dynamic, adds [`DEFAULT_MAX_OUTPUT_TOKENS`]), since the repo cannot show that Gemini
+/// counts thoughts inside `maxOutputTokens`.
+///
+/// # Errors
+/// Fails closed (finding B), naming the reason: an output cap that is not a non-negative integer,
+/// or a body that is not a JSON object. A model with no price gets no entry; calling it is refused
+/// at [`Grant::dispatch`] (finding F: an unpriced call would be recorded at $0).
+pub fn floors<'a>(
+    prices: &firstpass_core::cost::PriceTable,
+    models: impl Iterator<Item = &'a str>,
+    body: &[u8],
+    images: u64,
+) -> Result<HashMap<String, f64>, String> {
+    #[derive(serde::Deserialize)]
+    struct Caps {
+        max_tokens: Option<u64>,
+        max_completion_tokens: Option<u64>,
+        max_output_tokens: Option<u64>,
+        thinking: Option<Thinking>,
+        #[serde(rename = "generationConfig")]
+        generation_config: Option<GenCfg>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Thinking {
+        budget_tokens: Option<u64>,
+    }
+    #[derive(serde::Deserialize)]
+    struct GenCfg {
+        #[serde(rename = "maxOutputTokens")]
+        max_output_tokens: Option<u64>,
+        #[serde(rename = "thinkingConfig")]
+        thinking_config: Option<ThinkingCfg>,
+    }
+    #[derive(serde::Deserialize)]
+    struct ThinkingCfg {
+        #[serde(rename = "thinkingBudget")]
+        thinking_budget: Option<i64>,
+    }
+    let c: Caps = serde_json::from_slice(body)
+        .map_err(|_| "an output or thinking token cap that is not an integer".to_owned())?;
+    let gemini_cfg = c.generation_config.as_ref();
+    let out = [
+        c.max_tokens,
+        c.max_completion_tokens,
+        c.max_output_tokens,
+        gemini_cfg.and_then(|g| g.max_output_tokens),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
+    let out = out.max(c.thinking.and_then(|t| t.budget_tokens).unwrap_or(0));
+    let gemini_thinking = gemini_cfg
+        .and_then(|g| g.thinking_config.as_ref())
+        .and_then(|t| t.thinking_budget)
+        .map_or(0, |b| u64::try_from(b).unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS));
+    let out = out.saturating_add(gemini_thinking);
+    let input = u64::try_from(body.len())
+        .unwrap_or(u64::MAX)
+        .saturating_add(images.saturating_mul(IMAGE_INPUT_TOKENS));
+    Ok(models
+        .filter_map(|m| prices.get(m).map(|p| (m.to_owned(), p.cost(input, out))))
+        .collect())
+}
+
+/// Per-key and per-team spend for the current UTC day, plus per-key in-flight counts (D4).
+/// One lock covers both ledgers, so admission checks and reserves them atomically.
+#[derive(Debug, Default)]
+pub struct SpendMeter {
+    inner: Mutex<Ledger>,
+}
+
+#[derive(Debug, Default)]
+struct Ledger {
+    day: i64,
+    keys: HashMap<String, Tally>,
+    teams: HashMap<String, Tally>,
+    // Not day-scoped: a request admitted before 00:00 UTC is still in flight after it.
+    inflight: HashMap<String, u32>,
+}
+
+impl Ledger {
+    /// Monotonic, as byok: a late trace from yesterday never rolls the ledger back.
+    fn roll(&mut self, today: i64) {
+        if today > self.day {
+            self.day = today;
+            self.keys.clear();
+            self.teams.clear();
+        }
+    }
+
+    fn settle(&mut self, key_id: &str, tenant: &str, reserved: f64, cost: f64) {
+        self.keys
+            .entry(key_id.to_owned())
+            .or_default()
+            .settle(reserved, cost);
+        self.teams
+            .entry(tenant.to_owned())
+            .or_default()
+            .settle(reserved, cost);
+    }
+}
+
+impl SpendMeter {
+    /// Admit one request on `key`, reserving an estimate on the key AND the team under one lock.
+    /// `None` (refuse) when either cap is reached or the estimate does not fit, the key is at
+    /// `max_inflight`, the team has no budget row (`team_cap` is `None`: fail closed), or the lock
+    /// is poisoned. The estimate is this key's last cost (0 with no history); the handler then
+    /// tops the reservation up to the request's worst case through [`Grant::reserve_floor`] once
+    /// it has the body (findings 2d, C).
+    #[must_use]
+    pub fn admit(
+        self: &Arc<Self>,
+        key: &KeyRecord,
+        team_cap: Option<f64>,
+        now: Timestamp,
+    ) -> Option<Grant> {
+        let team_cap = team_cap?;
+        let mut g = self.inner.lock().ok()?;
+        let day = crate::shadow::day_of(now);
+        g.roll(day);
+        if g.inflight.get(&key.key_id).copied().unwrap_or(0) >= key.max_inflight {
+            return None;
+        }
+        let k = g.keys.get(&key.key_id).copied().unwrap_or_default();
+        let t = g.teams.get(&key.tenant).copied().unwrap_or_default();
+        // Per key (finding C): another key's or team's history says nothing about this request.
+        let est = k.last_cost;
+        if overdraws(&k, key.daily_usd, est) || overdraws(&t, team_cap, est) {
+            return None;
+        }
+        g.keys.entry(key.key_id.clone()).or_default().reserved += est;
+        g.teams.entry(key.tenant.clone()).or_default().reserved += est;
+        *g.inflight.entry(key.key_id.clone()).or_insert(0) += 1;
+        Some(Grant {
+            key_id: key.key_id.clone(),
+            tenant: key.tenant.clone(),
+            allowed_models: key.allowed_models.clone(),
+            key_cap: key.daily_usd,
+            team_cap,
+            day,
+            reserved: AtomicU64::new(est.to_bits()),
+            floors: Mutex::default(),
+            dispatched: Mutex::default(),
+            partial: AtomicBool::new(false),
+            settled: AtomicBool::new(false),
+            meter: Arc::clone(self),
+        })
+    }
+
+    /// Boot re-seed: add `usd` already spent today by `key_id` (and so by `tenant`). Spend only:
+    /// a day's total is not a per-request cost, so it never becomes an admission estimate.
+    pub fn seed(&self, key_id: &str, tenant: &str, usd: f64, now: Timestamp) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.roll(crate::shadow::day_of(now));
+            let usd = billable(usd);
+            g.keys.entry(key_id.to_owned()).or_default().spent += usd;
+            g.teams.entry(tenant.to_owned()).or_default().spent += usd;
+        }
+    }
+
+    /// `(spent, reserved, in_flight)` for a key today; for tests and diagnostics.
+    #[must_use]
+    pub fn key_usage(&self, key_id: &str) -> (f64, f64, u32) {
+        self.inner.lock().map_or((0.0, 0.0, 0), |g| {
+            let t = g.keys.get(key_id).copied().unwrap_or_default();
+            (
+                t.spent,
+                t.reserved,
+                g.inflight.get(key_id).copied().unwrap_or(0),
+            )
+        })
+    }
+
+    /// `(spent, reserved)` for a team today.
+    #[must_use]
+    pub fn team_usage(&self, tenant: &str) -> (f64, f64) {
+        self.inner.lock().map_or((0.0, 0.0), |g| {
+            let t = g.teams.get(tenant).copied().unwrap_or_default();
+            (t.spent, t.reserved)
+        })
+    }
+}
+
+/// The VK admission rule (finding D): refuse when the cap is reached or `add` would overdraw it,
+/// INCLUDING with nothing committed (unlike BYOK's [`Tally::refuses`]): a request whose worst case
+/// exceeds the whole daily cap is never admitted.
+fn overdraws(t: &Tally, cap: f64, add: f64) -> bool {
+    let committed = t.spent + t.reserved;
+    committed >= cap || committed + add > cap
+}
+
+/// Per-model worst cases of one request, set by the handler ([`Grant::reserve_floor`]).
+#[derive(Debug, Default)]
+struct Floors {
+    by_model: HashMap<String, f64>,
+    inbound: Option<String>,
+}
+
+/// An admitted VK request. Holds its reservation and one in-flight slot until the last `Arc` is
+/// dropped; [`Grant::debit`] converts the reservation into the charge.
+///
+/// One rule (ADR 0017 notes, second review): every upstream call is recorded as it is sent
+/// ([`Grant::dispatch`]) with its model's floor, and a call that real usage does not prove is
+/// charged that floor. "Unknown" is never $0.
+#[derive(Debug)]
+pub struct Grant {
+    key_id: String,
+    tenant: String,
+    allowed_models: Vec<String>,
+    key_cap: f64,
+    team_cap: f64,
+    /// The UTC day the reservation was taken on (finding J).
+    day: i64,
+    /// f64 bits; written only under the ledger lock.
+    reserved: AtomicU64,
+    floors: Mutex<Floors>,
+    /// The floor of every upstream call sent so far; drained by the first debit.
+    dispatched: Mutex<Vec<f64>>,
+    /// A stream ended without final usage (dropped, cut short, or never reported).
+    partial: AtomicBool,
+    settled: AtomicBool,
+    meter: Arc<SpendMeter>,
+}
+
+/// The ledger charged `surcharge` USD of floors above the receipt's `receipt`: the daily ledger
+/// now exceeds the sum of receipts by this much. The metric is the reconciliation.
+fn surcharged(key_id: &str, receipt: f64, surcharge: f64) {
+    // A USD total, as `firstpass_gate_cost_usd_total`: counters are integers.
+    metrics::gauge!("firstpass_vk_floor_surcharge_usd_total").increment(surcharge);
+    tracing::warn!(
+        key_id,
+        receipt_usd = receipt,
+        surcharge_usd = surcharge,
+        "virtual key charged a floor surcharge above its receipt (usage unknown)"
+    );
+}
+
+fn load(a: &AtomicU64) -> f64 {
+    f64::from_bits(a.load(Ordering::Acquire))
+}
+
+impl Grant {
+    /// The key this request spends for.
+    #[must_use]
+    pub fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    /// Does the key's allow-list cover every model in `models`? (`true` for an empty list.)
+    #[must_use]
+    pub fn allows<'a>(&self, mut models: impl Iterator<Item = &'a str>) -> bool {
+        self.allowed_models.is_empty() || models.all(|m| model_allowed(&self.allowed_models, m))
+    }
+
+    /// Whether the allow-list is empty (any model).
+    #[must_use]
+    pub fn any_model(&self) -> bool {
+        self.allowed_models.is_empty()
+    }
+
+    /// Record this request's per-model worst cases (`model -> floor`, `inbound` naming the
+    /// observe model) and top the reservation up to `max(admission estimate, Σ floors)` against
+    /// both caps (findings C, D). `false`: it does not fit, refuse with 402.
+    #[must_use]
+    pub fn reserve_floor(&self, by_model: HashMap<String, f64>, inbound: Option<String>) -> bool {
+        let total: f64 = by_model.values().copied().map(billable).sum();
+        let Ok(mut g) = self.meter.inner.lock() else {
+            return false;
+        };
+        if let Ok(mut f) = self.floors.lock() {
+            *f = Floors { by_model, inbound };
+        } else {
+            return false;
+        }
+        let add = (total - load(&self.reserved)).max(0.0);
+        let k = g.keys.get(&self.key_id).copied().unwrap_or_default();
+        let t = g.teams.get(&self.tenant).copied().unwrap_or_default();
+        if overdraws(&k, self.key_cap, add) || overdraws(&t, self.team_cap, add) {
+            return false;
+        }
+        g.keys.entry(self.key_id.clone()).or_default().reserved += add;
+        g.teams.entry(self.tenant.clone()).or_default().reserved += add;
+        self.reserved
+            .store((load(&self.reserved) + add).to_bits(), Ordering::Release);
+        true
+    }
+
+    /// Record an upstream call to `model` (a ladder rung, or `None` for the observe call to the
+    /// inbound model) just before it is sent. Its floor is charged unless the receipt proves its
+    /// usage. A rung missing from the floors is charged the largest floor this request has.
+    /// `false` (nothing recorded; the caller must not send): the observe call's model has no
+    /// price (finding F), or the grant's state is poisoned.
+    #[must_use]
+    pub fn dispatch(&self, model: Option<&str>) -> bool {
+        let Some(floor) = self.floor_of(model) else {
+            return false;
+        };
+        self.dispatched.lock().map(|mut d| d.push(floor)).is_ok()
+    }
+
+    /// The floor a call to `model` is recorded at (see [`Grant::dispatch`]); `None` for an
+    /// unpriced observe model or poisoned state.
+    fn floor_of(&self, model: Option<&str>) -> Option<f64> {
+        let f = self.floors.lock().ok()?;
+        let floor = match model {
+            Some(m) => f
+                .by_model
+                .get(m)
+                .copied()
+                .unwrap_or_else(|| f.by_model.values().copied().fold(0.0, f64::max)),
+            None => *f.inbound.as_ref().and_then(|m| f.by_model.get(m))?,
+        };
+        Some(billable(floor))
+    }
+
+    /// A dispatched call to `model` got a complete HTTP 4xx answer: the provider rejected it and
+    /// does not bill it, so it is proven at $0 and its floor is no longer charged. 5xx is not
+    /// (generation may have run).
+    pub fn rejected(&self, model: Option<&str>) {
+        let Some(floor) = self.floor_of(model) else {
+            return;
+        };
+        if let Ok(mut d) = self.dispatched.lock()
+            && let Some(i) = d.iter().position(|x| x.to_bits() == floor.to_bits())
+        {
+            d.swap_remove(i);
+        }
+    }
+
+    /// The response ended without usable final usage: [`Grant::debit`] charges the floor.
+    pub fn mark_partial(&self) {
+        self.partial.store(true, Ordering::Release);
+    }
+
+    /// The floors of dispatched calls the receipt does not prove: as many as there are dispatches
+    /// beyond the attempts that report usage (none, if the stream was cut), largest first.
+    fn unproven(&self, trace: Option<&Trace>) -> f64 {
+        let mut d = self
+            .dispatched
+            .lock()
+            .map(|mut d| std::mem::take(&mut *d))
+            .unwrap_or_default();
+        let proven = match trace {
+            Some(t) if !self.partial.load(Ordering::Acquire) => t
+                .attempts
+                .iter()
+                .filter(|a| {
+                    a.in_tokens + a.out_tokens + a.cache_read_tokens + a.cache_write_tokens > 0
+                })
+                .count(),
+            _ => 0,
+        };
+        // Which dispatch a proven attempt belongs to is not tracked, so the proven ones are
+        // assumed to be the cheapest: the unproven charged are the largest floors.
+        d.sort_by(|a, b| b.total_cmp(a));
+        d.iter().take(d.len().saturating_sub(proven)).sum()
+    }
+
+    /// D4/D7: stamp `trace.key_id` and debit the receipt's cost plus the floor of every
+    /// dispatched call it does not prove, releasing the reservation the first time (only if it
+    /// was taken today: finding J). The day is the trace's UTC day (monotonic roll).
+    pub fn debit(&self, trace: &mut Trace) {
+        trace.key_id = Some(self.key_id.clone());
+        let receipt = billable(trace.final_.total_cost_usd);
+        let surcharge = self.unproven(Some(trace));
+        if surcharge > 0.0 {
+            surcharged(&self.key_id, receipt, surcharge);
+        }
+        let cost = receipt + surcharge;
+        let Ok(mut g) = self.meter.inner.lock() else {
+            return;
+        };
+        g.roll(crate::shadow::day_of(trace.ts));
+        let reserved = if self.settled.swap(true, Ordering::AcqRel) || g.day != self.day {
+            0.0
+        } else {
+            load(&self.reserved)
+        };
+        g.settle(&self.key_id, &self.tenant, reserved, cost);
+    }
+}
+
+impl Drop for Grant {
+    /// Never debited (no receipt was written): every dispatched call is charged its floor, and a
+    /// grant that never dispatched releases at $0.
+    fn drop(&mut self) {
+        let unproven = if *self.settled.get_mut() {
+            0.0
+        } else {
+            self.unproven(None)
+        };
+        if unproven > 0.0 {
+            surcharged(&self.key_id, 0.0, unproven);
+        }
+        let Ok(mut g) = self.meter.inner.lock() else {
+            return;
+        };
+        if !*self.settled.get_mut() {
+            let reserved = if g.day == self.day {
+                f64::from_bits(*self.reserved.get_mut())
+            } else {
+                0.0
+            };
+            g.settle(&self.key_id, &self.tenant, reserved, unproven);
+        }
+        if let Some(n) = g.inflight.get_mut(&self.key_id) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                g.inflight.remove(&self.key_id);
+            }
+        }
+    }
+}
+
+/// How a request's spend is metered when its trace is emitted (D4).
+#[derive(Debug, Clone)]
+pub enum Meter {
+    /// Not metered.
+    None,
+    /// Observe-mode BYOK key (#284).
+    Byok(crate::byok::Admit),
+    /// A virtual key.
+    Vk(Arc<Grant>),
+}
+
+impl Meter {
+    /// Debit `trace` to whatever this request is metered against (stamping `key_id` for a VK).
+    pub(crate) fn record(&self, byok: &crate::byok::ByokMeter, trace: &mut Trace) {
+        match self {
+            Meter::None => {}
+            Meter::Byok(admit) => crate::byok::meter(byok, admit, trace),
+            Meter::Vk(grant) => grant.debit(trace),
+        }
+    }
+
+    /// The observe call's upstream answered `status` (a VK only): a complete 4xx proves it free.
+    pub(crate) fn upstream_status(&self, status: axum::http::StatusCode) {
+        if let Meter::Vk(grant) = self
+            && status.is_client_error()
+        {
+            grant.rejected(None);
+        }
+    }
+
+    /// Record the observe upstream call just before it is sent (a VK only).
+    ///
+    /// # Errors
+    /// [`ProxyError::BadRequest`] for a VK whose inbound model has no price (finding F): the
+    /// call must not be sent.
+    pub(crate) fn dispatch(&self) -> Result<(), ProxyError> {
+        match self {
+            Meter::Vk(grant) if !grant.dispatch(None) => Err(ProxyError::BadRequest(
+                "this model has no price: not available with virtual keys".to_owned(),
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+type Limiter = governor::DefaultDirectRateLimiter;
+
+/// Pooled SQLite connections for key verification (finding 5).
+const VERIFY_CONNECTIONS: usize = 4;
+
+/// Concurrent key verifications allowed before the middleware answers 429 (finding 5).
+pub const MAX_CONCURRENT_VERIFICATIONS: usize = 64;
+
+/// How long a request waits for a verification slot before 429 (finding H).
+pub const VERIFY_SLOT_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The serving-time VK state hung off `AppState.vk`.
+pub struct VkState {
+    /// A small connection pool (finding 5): a slow query on one connection never serialises
+    /// every other verification behind a single mutex.
+    stores: Vec<Mutex<VkStore>>,
+    next: std::sync::atomic::AtomicUsize,
+    /// Bounds concurrent verifications (and so blocking threads) under a flood of bad keys.
+    verify_slots: Arc<tokio::sync::Semaphore>,
+    meter: Arc<SpendMeter>,
+    limiters: Mutex<HashMap<String, (u32, Arc<Limiter>)>>,
+}
+
+impl std::fmt::Debug for VkState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VkState").finish_non_exhaustive()
+    }
+}
+
+impl VkState {
+    /// Open the key store and re-seed today's spend (D4) from stored receipts plus any spilled,
+    /// not-yet-drained ones. Call before the trace writer starts draining the spill file, so a
+    /// spilled receipt is counted exactly once.
+    ///
+    /// # Errors
+    /// [`VkError::Store`] if the store or the spill file cannot be read.
+    pub fn open(db_path: &str, now: Timestamp) -> Result<Self, VkError> {
+        let store = VkStore::open(db_path)?;
+        let meter = Arc::new(SpendMeter::default());
+        for (key_id, tenant, usd) in store.spend_since(&utc_day(now))? {
+            meter.seed(&key_id, &tenant, usd, now);
+        }
+        let spill = store::spill_path(Path::new(db_path));
+        let lines = match std::fs::read_to_string(&spill) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(VkError::Store(e.into())),
+        };
+        let today = crate::shadow::day_of(now);
+        for t in lines
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Trace>(l).ok())
+            .filter(|t| crate::shadow::day_of(t.ts) == today)
+        {
+            if let Some(k) = &t.key_id {
+                meter.seed(k, &t.tenant_id, t.final_.total_cost_usd, now);
+            }
+        }
+        let mut stores = vec![Mutex::new(store)];
+        for _ in 1..VERIFY_CONNECTIONS {
+            stores.push(Mutex::new(VkStore::open(db_path)?));
+        }
+        Ok(Self {
+            stores,
+            next: std::sync::atomic::AtomicUsize::new(0),
+            verify_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_VERIFICATIONS)),
+            meter,
+            limiters: Mutex::default(),
+        })
+    }
+
+    /// The spend ledger.
+    #[must_use]
+    pub fn meter(&self) -> &Arc<SpendMeter> {
+        &self.meter
+    }
+
+    /// A verification slot, waiting up to [`VERIFY_SLOT_WAIT`] for one (finding H: a burst of fake
+    /// keys delays real ones briefly instead of failing them at once), else `None` (the caller
+    /// answers 429: excess load, not a statement about the key). Owned, so it moves into
+    /// the blocking task and is held until the query ends even if the request is cancelled.
+    #[must_use]
+    pub async fn verify_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let slot = Arc::clone(&self.verify_slots).acquire_owned();
+        tokio::time::timeout(VERIFY_SLOT_WAIT, slot)
+            .await
+            .ok()?
+            .ok()
+    }
+
+    /// Verify a presented key and read its team's cap. Blocking (SQLite): call it from
+    /// `spawn_blocking`, holding a [`VkState::verify_slot`]. Uses the first free pooled
+    /// connection (waiting on one only when all are busy). No caching: a revocation is seen by
+    /// the next request. Every store error is returned, and callers deny on it (correction 5).
+    ///
+    /// # Errors
+    /// [`VkError::Store`] / [`VkError::Poisoned`].
+    pub fn verify(
+        &self,
+        presented: &str,
+        now: Timestamp,
+    ) -> Result<Option<(KeyRecord, Option<f64>)>, VkError> {
+        let n = self.stores.len();
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % n;
+        let free = (0..n).find_map(|i| self.stores[(start + i) % n].try_lock().ok());
+        let store = match free {
+            Some(g) => g,
+            None => self.stores[start].lock().map_err(|_| VkError::Poisoned)?,
+        };
+        match store.verify(presented, now)? {
+            Verification::Valid(rec) => {
+                let cap = store.team_budget(&rec.tenant)?;
+                Ok(Some((rec, cap)))
+            }
+            Verification::Invalid => Ok(None),
+        }
+    }
+
+    /// D5: the key's own requests/sec limit, [`DEFAULT_RPS`] when it has none (`true` =
+    /// allowed). The limiter is rebuilt when the row's `rps` changes; a poisoned lock refuses.
+    #[must_use]
+    pub fn rate_ok(&self, key: &KeyRecord) -> bool {
+        let rps = key
+            .rps
+            .and_then(NonZeroU32::new)
+            .or(NonZeroU32::new(DEFAULT_RPS));
+        let Some(rps) = rps else {
+            return false;
+        };
+        let Ok(mut m) = self.limiters.lock() else {
+            return false;
+        };
+        let lim = match m.get(&key.key_id) {
+            Some((r, l)) if *r == rps.get() => Arc::clone(l),
+            _ => {
+                let l = Arc::new(governor::RateLimiter::direct(governor::Quota::per_second(
+                    rps,
+                )));
+                m.insert(key.key_id.clone(), (rps.get(), Arc::clone(&l)));
+                l
+            }
+        };
+        drop(m);
+        lim.check().is_ok()
+    }
+}
+
+/// Build `AppState.vk` exactly as `run::serve` does: `None` with the flag off; otherwise the
+/// startup validations, then the store and the re-seed. `env` reads `api_key_env` vars.
+///
+/// # Errors
+/// A [`ConfigError::VirtualKeys`] violation or a store error.
+pub fn build(
+    config: &ProxyConfig,
+    env: impl Fn(&str) -> Option<String>,
+    now: Timestamp,
+) -> Result<Option<Arc<VkState>>, Box<dyn std::error::Error + Send + Sync>> {
+    if !config.virtual_keys {
+        return Ok(None);
+    }
+    validate_config(config, env)?;
+    let state = VkState::open(&config.db_path, now)?;
+    let teams = state
+        .stores
+        .first()
+        .ok_or(VkError::Poisoned)?
+        .lock()
+        .map_err(|_| VkError::Poisoned)?
+        .team_names()?;
+    if let Some(t) = config
+        .tenant_keys
+        .tenant_ids()
+        .find(|t| teams.iter().any(|x| x == t))
+    {
+        return Err(Box::new(VkError::TenantCollision(t.to_owned())));
+    }
+    Ok(Some(Arc::new(state)))
 }
 
 #[cfg(test)]
@@ -866,5 +2344,3463 @@ mod tests {
         assert!(s.lookup(&k.key_id).is_err());
         assert!(s.verify(&k.plaintext, ts(NOW)).is_err());
         assert!(s.list(None).is_err());
+    }
+}
+/// ADR 0017 serving tests (T1-T13, T16-T18), driven through `app(state)` against in-process mock
+/// upstreams. `AppState.vk` is built by [`build`], the function `run::serve` uses.
+#[cfg(test)]
+mod serving_tests {
+    use std::sync::atomic::AtomicU32;
+
+    use axum::body::{Body, Bytes};
+    use axum::http::StatusCode;
+    use axum::response::{IntoResponse, Response};
+    use serde_json::{Value, json};
+    use tokio::sync::mpsc;
+    use tower::ServiceExt as _;
+
+    use super::*;
+    use crate::proxy::{AppState, app};
+
+    /// An operator credential, built at runtime (no key-shaped literal in source).
+    fn op(provider: &str) -> String {
+        format!("operator-{provider}-{}", "fixture")
+    }
+
+    /// The value the custom `op` provider reads through `api_key_env = "PATH"`: an env var every
+    /// test environment has and that is not a credential, so no real key is ever read.
+    fn path_env() -> String {
+        std::env::var("PATH").unwrap_or_default()
+    }
+
+    const DECOY: &str = "caller-decoy";
+
+    /// Every credential-bearing header, spelled out here rather than read from
+    /// [`CREDENTIAL_HEADERS`], so shrinking that list cannot shrink what the tests send.
+    const CALLER_CRED_HEADERS: [&str; 4] = [
+        "authorization",
+        "x-api-key",
+        "x-goog-api-key",
+        "x-firstpass-key",
+    ];
+
+    #[derive(Debug, Clone)]
+    struct Hit {
+        path: String,
+        /// `(header, value)` for every credential header the upstream received.
+        creds: Vec<(String, String)>,
+        /// Request line + all headers, for "no decoy anywhere" assertions.
+        dump: String,
+    }
+
+    #[derive(Clone, Default)]
+    struct Mock {
+        hits: Arc<Mutex<Vec<Hit>>>,
+        delay_ms: u64,
+        now: Arc<AtomicU32>,
+        max: Arc<AtomicU32>,
+        /// When set, a stream holds after its first event until notified.
+        hold: Option<Arc<tokio::sync::Notify>>,
+        /// Streams never report usage (as an upstream that ignores `include_usage`).
+        no_usage: bool,
+        /// Answer every request with `307` to this URL.
+        redirect_to: Option<String>,
+        /// Answer every request with this status and a complete JSON error body.
+        status: Option<u16>,
+    }
+
+    impl Mock {
+        fn hits(&self) -> Vec<Hit> {
+            self.hits.lock().unwrap().clone()
+        }
+    }
+
+    /// A body stream fed by a channel (no extra dependency).
+    struct ChanBody(mpsc::Receiver<Bytes>);
+    impl futures_core::Stream for ChanBody {
+        type Item = Result<Bytes, std::convert::Infallible>;
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            self.0.poll_recv(cx).map(|o| o.map(Ok))
+        }
+    }
+
+    fn sse(event: &str, data: &Value) -> Bytes {
+        Bytes::from(format!("event: {event}\ndata: {data}\n\n"))
+    }
+
+    fn data(d: &Value) -> Bytes {
+        Bytes::from(format!("data: {d}\n\n"))
+    }
+
+    /// The OpenAI chat / Responses / Gemini stream events: `(first, rest)`. Usage (1000 in, 500
+    /// out) only where that API reports it: chat only when `include_usage` was asked for; Gemini
+    /// with a partial running count in the first chunk.
+    fn other_stream(path: &str, v: &Value, no_usage: bool) -> (Bytes, Vec<Bytes>) {
+        let model = v["model"].as_str().unwrap_or("gpt-4o-mini");
+        let usage = !no_usage;
+        if path == "/v1/chat/completions" {
+            let chunk = |delta: Value, fr: Value| {
+                data(
+                    &json!({ "id": "c1", "object": "chat.completion.chunk", "model": model,
+                              "choices": [{ "index": 0, "delta": delta, "finish_reason": fr }] }),
+                )
+            };
+            let mut rest = vec![chunk(json!({}), json!("stop"))];
+            if usage && v["stream_options"]["include_usage"] == true {
+                rest.push(data(
+                    &json!({ "id": "c1", "object": "chat.completion.chunk",
+                    "model": model, "choices": [],
+                    "usage": { "prompt_tokens": 1000, "completion_tokens": 500 } }),
+                ));
+            }
+            rest.push(Bytes::from_static(b"data: [DONE]\n\n"));
+            (chunk(json!({ "content": "hello" }), Value::Null), rest)
+        } else if path == "/v1/responses" {
+            let created = json!({ "type": "response.created",
+                                  "response": { "id": "r1", "model": model } });
+            let mut resp = json!({ "id": "r1", "model": model, "status": "completed" });
+            if usage {
+                resp["usage"] = json!({ "input_tokens": 1000, "output_tokens": 500 });
+            }
+            let done = json!({ "type": "response.completed", "response": resp });
+            (
+                sse("response.created", &created),
+                vec![sse("response.completed", &done)],
+            )
+        } else {
+            let part =
+                |t: &str| json!([{ "content": { "role": "model", "parts": [{ "text": t }] } }]);
+            let mut first = json!({ "candidates": part("hel") });
+            let mut last = json!({ "candidates": part("lo") });
+            last["candidates"][0]["finishReason"] = json!("STOP");
+            if usage {
+                first["usageMetadata"] =
+                    json!({ "promptTokenCount": 1000, "candidatesTokenCount": 10 });
+                last["usageMetadata"] =
+                    json!({ "promptTokenCount": 1000, "candidatesTokenCount": 500 });
+            }
+            (data(&first), vec![data(&last)])
+        }
+    }
+
+    async fn mock_handler(
+        axum::extract::State(m): axum::extract::State<Mock>,
+        req: Request,
+    ) -> Response {
+        let (parts, body) = req.into_parts();
+        let body = axum::body::to_bytes(body, 1 << 20)
+            .await
+            .unwrap_or_default();
+        let creds = CALLER_CRED_HEADERS
+            .iter()
+            .flat_map(|h| parts.headers.get_all(*h).iter().map(move |v| (h, v)))
+            .map(|(h, v)| ((*h).to_owned(), v.to_str().unwrap_or("").to_owned()))
+            .collect();
+        let path = parts.uri.path().to_owned();
+        m.hits.lock().unwrap().push(Hit {
+            path: path.clone(),
+            creds,
+            dump: format!("{} {:?}", parts.uri, parts.headers),
+        });
+        let cur = m.now.fetch_add(1, Ordering::SeqCst) + 1;
+        m.max.fetch_max(cur, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(m.delay_ms)).await;
+        m.now.fetch_sub(1, Ordering::SeqCst);
+        if let Some(code) = m.status {
+            let code = StatusCode::from_u16(code).unwrap();
+            return (
+                code,
+                axum::Json(json!({ "type": "error", "error": { "type": "x" } })),
+            )
+                .into_response();
+        }
+        if let Some(to) = &m.redirect_to {
+            return (
+                StatusCode::TEMPORARY_REDIRECT,
+                [(axum::http::header::LOCATION, to.clone())],
+            )
+                .into_response();
+        }
+        let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let usage_a = json!({ "input_tokens": 1000, "output_tokens": 500 });
+        let streams = v["stream"] == true || path.ends_with(":streamGenerateContent");
+        if streams && path != "/v1/messages" {
+            let (first, rest) = other_stream(&path, &v, m.no_usage);
+            let (tx, rx) = mpsc::channel(8);
+            let hold = m.hold.clone();
+            tokio::spawn(async move {
+                let _ = tx.send(first).await;
+                if let Some(h) = hold {
+                    h.notified().await;
+                }
+                for b in rest {
+                    let _ = tx.send(b).await;
+                }
+            });
+            return (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(ChanBody(rx)),
+            )
+                .into_response();
+        }
+        if path == "/v1/messages" && v["stream"] == true {
+            let (tx, rx) = mpsc::channel(4);
+            let hold = m.hold.clone();
+            tokio::spawn(async move {
+                let start = json!({ "type": "message_start", "message": {
+                    "id": "m1", "type": "message", "role": "assistant",
+                    "model": "claude-haiku-4-5", "content": [],
+                    "usage": { "input_tokens": 1000, "output_tokens": 1 } } });
+                let _ = tx.send(sse("message_start", &start)).await;
+                if let Some(h) = hold {
+                    h.notified().await;
+                }
+                let delta = json!({ "type": "message_delta",
+                    "delta": { "stop_reason": "end_turn" }, "usage": { "output_tokens": 500 } });
+                let _ = tx.send(sse("message_delta", &delta)).await;
+                let _ = tx
+                    .send(sse("message_stop", &json!({ "type": "message_stop" })))
+                    .await;
+            });
+            return (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(ChanBody(rx)),
+            )
+                .into_response();
+        }
+        let out = if path.starts_with("/v1/messages") {
+            json!({ "id": "m1", "type": "message", "role": "assistant",
+                    "model": "claude-haiku-4-5", "input_tokens": 3,
+                    "content": [{ "type": "text", "text": "hello there" }],
+                    "stop_reason": "end_turn", "usage": usage_a })
+        } else if path == "/v1/chat/completions" {
+            json!({ "id": "c1", "object": "chat.completion", "created": 1,
+                    "model": v["model"].as_str().unwrap_or("gpt-4o-mini"),
+                    "choices": [{ "index": 0, "finish_reason": "stop",
+                                  "message": { "role": "assistant", "content": "hello there" } }],
+                    "usage": { "prompt_tokens": 1000, "completion_tokens": 500,
+                               "total_tokens": 1500 } })
+        } else if path == "/v1/responses" {
+            json!({ "id": "r1", "object": "response", "created_at": 1, "status": "completed",
+                    "model": v["model"].as_str().unwrap_or("gpt-4o-mini"),
+                    "output": [{ "type": "message", "id": "o1", "status": "completed",
+                                 "role": "assistant",
+                                 "content": [{ "type": "output_text", "text": "hello there",
+                                               "annotations": [] }] }],
+                    "usage": { "input_tokens": 1000, "output_tokens": 500,
+                               "total_tokens": 1500 } })
+        } else {
+            json!({ "candidates": [{ "content": { "role": "model",
+                                                   "parts": [{ "text": "hello there" }] },
+                                     "finishReason": "STOP" }],
+                    "usageMetadata": { "promptTokenCount": 1000,
+                                       "candidatesTokenCount": 500, "totalTokens": 1500 } })
+        };
+        axum::Json(out).into_response()
+    }
+
+    async fn spawn_mock(m: Mock) -> String {
+        let app = axum::Router::new().fallback(mock_handler).with_state(m);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn temp_db() -> String {
+        std::env::temp_dir()
+            .join(format!("firstpass-vk-serve-{}.db", uuid::Uuid::now_v7()))
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Prices for the OpenAI-side test models (the Anthropic one is built in).
+    const PRICES: &str = "[[price]]\nmodel = \"anthropic/claude-opus-4-5\"\n\
+        input_per_mtok = 5.0\noutput_per_mtok = 25.0\n[[price]]\n\
+        model = \"anthropic/claude-sonnet-4-5\"\ninput_per_mtok = 3.0\noutput_per_mtok = 15.0\n\
+        [[price]]\nmodel = \"openai/gpt-4o-mini\"\ninput_per_mtok = 0.15\n\
+        output_per_mtok = 0.6\n[[price]]\nmodel = \"op/m1\"\ninput_per_mtok = 0.15\n\
+        output_per_mtok = 0.6\n[[price]]\nmodel = \"gemini/gemini-2.0-flash\"\n\
+        input_per_mtok = 0.1\noutput_per_mtok = 0.4\n[[price]]\n\
+        model = \"google/gemini-2.0-flash\"\ninput_per_mtok = 0.1\noutput_per_mtok = 0.4\n";
+
+    /// One enforce route matching everything with `ladder`, plus extra TOML.
+    fn enforce_toml(ladder: &str, extra: &str) -> String {
+        format!(
+            "{PRICES}[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = {ladder}\n\
+             gates = [\"non-empty\"]\n{extra}"
+        )
+    }
+
+    /// Config for a VK-mode proxy. `ops` names which operator keys are set.
+    fn vk_config(
+        db: &str,
+        upstream: &str,
+        toml: Option<String>,
+        ops: &[&str],
+        extra: &[(&str, &str)],
+    ) -> ProxyConfig {
+        let ops: Vec<String> = ops.iter().map(|s| (*s).to_owned()).collect();
+        let extra: Vec<(String, String)> = extra
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        ProxyConfig::from_lookup(|k| {
+            if let Some((_, v)) = extra.iter().find(|(e, _)| e == k) {
+                return Some(v.clone());
+            }
+            match k {
+                "FIRSTPASS_VIRTUAL_KEYS" | "FIRSTPASS_REQUIRE_AUTH" => Some("1".to_owned()),
+                "FIRSTPASS_RECEIPTS" => Some("durable".to_owned()),
+                "FIRSTPASS_DB" => Some(db.to_owned()),
+                "FIRSTPASS_UPSTREAM_ANTHROPIC"
+                | "FIRSTPASS_UPSTREAM_OPENAI"
+                | "FIRSTPASS_UPSTREAM_GEMINI" => Some(upstream.to_owned()),
+                "FIRSTPASS_CONFIG_TOML" => toml.clone(),
+                "ANTHROPIC_API_KEY" if ops.iter().any(|o| o == "anthropic") => {
+                    Some(op("anthropic"))
+                }
+                "OPENAI_API_KEY" if ops.iter().any(|o| o == "openai") => Some(op("openai")),
+                "GEMINI_API_KEY" if ops.iter().any(|o| o == "gemini") => Some(op("gemini")),
+                _ => None,
+            }
+        })
+        .unwrap()
+    }
+
+    /// The `api_key_env` lookup seam: only `PATH` exists.
+    fn env_seam(k: &str) -> Option<String> {
+        (k == "PATH").then(path_env)
+    }
+
+    struct Harness {
+        state: AppState,
+        rx: mpsc::Receiver<Trace>,
+    }
+
+    impl Harness {
+        async fn send(&self, req: axum::http::Request<Body>) -> (StatusCode, String) {
+            let resp = app(self.state.clone()).unwrap().oneshot(req).await.unwrap();
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+
+        fn grants(&self) -> &Arc<SpendMeter> {
+            self.state.vk.as_ref().unwrap().meter()
+        }
+
+        async fn trace(&mut self) -> Trace {
+            tokio::time::timeout(std::time::Duration::from_secs(5), self.rx.recv())
+                .await
+                .expect("a trace")
+                .expect("channel open")
+        }
+    }
+
+    async fn harness(config: ProxyConfig) -> Harness {
+        let vk = build(&config, env_seam, Timestamp::now()).unwrap();
+        assert!(vk.is_some());
+        let defs = config
+            .routing
+            .as_ref()
+            .map(|r| r.providers.clone())
+            .unwrap_or_default();
+        let providers = crate::provider::ProviderRegistry::from_config(
+            &defs,
+            &config.upstream_anthropic,
+            &config.upstream_openai,
+        );
+        let verified_cache = crate::proxy::build_verified_cache(&config).await.unwrap();
+        let (traces, rx) = mpsc::channel(256);
+        let state = AppState {
+            config: Arc::new(config),
+            http: reqwest::Client::new(),
+            providers,
+            gate_health: Arc::new(crate::gate::GateHealthRegistry::new()),
+            shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
+            byok: Default::default(),
+            paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
+            experiments: Arc::default(),
+            guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
+            traces,
+            adaptive: None,
+            eprocess: None,
+            bandit: None,
+            promoter: None,
+            verified_cache,
+            predictor: None,
+            prior: None,
+            tenant_rate_limiter: None,
+            spill: None,
+            vk,
+            mcp_gateway: None,
+        };
+        Harness { state, rx }
+    }
+
+    struct KeySpec<'a> {
+        tenant: &'a str,
+        daily: f64,
+        inflight: u32,
+        models: &'a [&'a str],
+        rps: Option<u32>,
+    }
+
+    impl Default for KeySpec<'_> {
+        fn default() -> Self {
+            Self {
+                tenant: "acme",
+                daily: 100.0,
+                inflight: 8,
+                models: &[],
+                rps: None,
+            }
+        }
+    }
+
+    fn mk_key(db: &str, team_usd: f64, spec: &KeySpec<'_>) -> CreatedKey {
+        let s = VkStore::open(db).unwrap();
+        s.set_team_budget(spec.tenant, team_usd).unwrap();
+        s.create(
+            &NewKey {
+                tenant: spec.tenant.to_owned(),
+                daily_usd: spec.daily,
+                rps: spec.rps,
+                max_inflight: spec.inflight,
+                models: spec.models.iter().map(|m| (*m).to_owned()).collect(),
+                label: None,
+                expires_at: None,
+            },
+            Timestamp::now(),
+        )
+        .unwrap()
+    }
+
+    const MSG: &str = r#"{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
+
+    fn post(uri: &str) -> axum::http::request::Builder {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+    }
+
+    fn msg_req(vk: &str) -> axum::http::Request<Body> {
+        post("/v1/messages")
+            .header("x-api-key", vk)
+            .body(Body::from(MSG))
+            .unwrap()
+    }
+
+    // ── T1: credentials ────────────────────────────────────────────────────────────────────
+
+    /// The request one T1 case sends: the VK in `x-firstpass-key`, a caller decoy in every other
+    /// credential header and in `?key=` (plus encoded / alternate spellings for Gemini).
+    fn decoyed(uri: &str, body: &str, vk: &str, observe: bool) -> axum::http::Request<Body> {
+        let sep = if uri.contains('?') { '&' } else { '?' };
+        let uri = format!("{uri}{sep}key={DECOY}-q&%6Bey={DECOY}-enc&access_token={DECOY}-tok");
+        let mut b = post(&uri)
+            .header("x-firstpass-key", vk)
+            .header("authorization", format!("Bearer {DECOY}-auth"))
+            .header("x-api-key", format!("{DECOY}-xapi"))
+            .header("x-goog-api-key", format!("{DECOY}-goog"));
+        if observe {
+            b = b.header("x-firstpass-mode", "observe");
+        }
+        b.body(Body::from(body.to_owned())).unwrap()
+    }
+
+    fn assert_clean(hits: &[Hit], case: &str) {
+        assert!(!hits.is_empty(), "{case}: nothing reached the upstream");
+        for h in hits {
+            assert!(
+                !h.dump.contains(DECOY),
+                "{case}: caller credential leaked: {}",
+                h.dump
+            );
+            assert!(
+                !h.dump.contains(KEY_PREFIX),
+                "{case}: the virtual key leaked: {}",
+                h.dump
+            );
+            let want: &[(&str, String)] = if h.path.starts_with("/v1/messages") {
+                &[("x-api-key", op("anthropic"))]
+            } else if h.path.starts_with("/v1beta/") {
+                &[("x-goog-api-key", op("gemini"))]
+            } else {
+                &[]
+            };
+            if want.is_empty() {
+                // OpenAI-wire: the injected OpenAI key, or the custom provider's own env key.
+                assert_eq!(h.creds.len(), 1, "{case}: {:?}", h.creds);
+                assert_eq!(h.creds[0].0, "authorization", "{case}");
+                assert!(
+                    h.creds[0].1 == format!("Bearer {}", op("openai"))
+                        || h.creds[0].1 == format!("Bearer {}", path_env()),
+                    "{case}: unexpected credential"
+                );
+            } else {
+                let got: Vec<(&str, &str)> = h
+                    .creds
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                let want: Vec<(&str, &str)> = want.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                assert_eq!(got, want, "{case}: credentials at the upstream");
+            }
+        }
+    }
+
+    /// T1 (correction 1, 4): on every model route, observe and enforce, the upstream sees only
+    /// the operator key for that path, never a caller credential from any header or `?key=`.
+    #[tokio::test]
+    async fn t1_upstream_sees_only_the_operator_key_on_every_route() {
+        let chat = r#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}"#;
+        let chat_s =
+            r#"{"model":"gpt-4o-mini","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+        let resp = r#"{"model":"gpt-4o-mini","input":"hi"}"#;
+        let resp_s = r#"{"model":"gpt-4o-mini","input":"hi","stream":true}"#;
+        let msg_s = r#"{"model":"claude-haiku-4-5","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+        let gem = r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
+        let g = "/v1beta/models/gemini-2.0-flash";
+        let gen_ = format!("{g}:generateContent");
+        let stream = format!("{g}:streamGenerateContent?alt=sse");
+        let count = format!("{g}:countTokens");
+        let provider = "[[provider]]\nid = \"op\"\ndialect = \"openai\"\nbase_url = \"{U}\"\n\
+                        api_key_env = \"PATH\"\n";
+        // (ladder for the enforce state, [(uri, body, observe?)]).
+        type Case<'a> = (&'a str, &'a str, bool);
+        let cases: Vec<(&str, Vec<Case<'_>>)> = vec![
+            (
+                r#"["anthropic/claude-haiku-4-5"]"#,
+                vec![
+                    ("/v1/messages", MSG, false),
+                    ("/v1/messages", msg_s, false),
+                    ("/v1/messages", MSG, true),
+                    ("/v1/messages", msg_s, true),
+                    ("/v1/messages/count_tokens", MSG, false),
+                ],
+            ),
+            (
+                r#"["openai/gpt-4o-mini"]"#,
+                vec![
+                    ("/v1/chat/completions", chat, false),
+                    ("/v1/chat/completions", chat_s, false),
+                    ("/v1/chat/completions", chat, true),
+                    ("/v1/chat/completions", chat_s, true),
+                    ("/v1/responses", resp, false),
+                    ("/v1/responses", resp_s, false),
+                    ("/v1/responses", resp, true),
+                    ("/v1/responses", resp_s, true),
+                ],
+            ),
+            (
+                r#"["op/m1"]"#,
+                vec![
+                    (gen_.as_str(), gem, false),
+                    (stream.as_str(), gem, false),
+                    (gen_.as_str(), gem, true),
+                    (stream.as_str(), gem, true),
+                    (count.as_str(), gem, false),
+                ],
+            ),
+        ];
+        for (ladder, reqs) in cases {
+            for (uri, body, observe) in reqs {
+                let mock = Mock::default();
+                let upstream = spawn_mock(mock.clone()).await;
+                let db = temp_db();
+                let extra = provider.replace("{U}", &upstream);
+                let toml = enforce_toml(ladder, &extra);
+                let mut h = harness(vk_config(
+                    &db,
+                    &upstream,
+                    Some(toml),
+                    &["anthropic", "openai", "gemini"],
+                    &[],
+                ))
+                .await;
+                let k = mk_key(&db, 100.0, &KeySpec::default());
+                let case = format!("{uri} observe={observe} ladder={ladder}");
+                let (status, out) = h.send(decoyed(uri, body, k.plaintext(), observe)).await;
+                assert_eq!(status, StatusCode::OK, "{case}: {out}");
+                assert_clean(&mock.hits(), &case);
+                // Count-tokens writes no receipt; every other case must have taken the path it
+                // claims (an enforce case silently served by observe would test nothing).
+                if !uri.contains("count") {
+                    let t = h.trace().await;
+                    let want = if observe {
+                        firstpass_core::Mode::Observe
+                    } else {
+                        firstpass_core::Mode::Enforce
+                    };
+                    assert_eq!(t.mode, want, "{case}");
+                    assert_eq!(t.key_id.as_deref(), Some(k.key_id.as_str()), "{case}");
+                }
+            }
+        }
+    }
+
+    /// T1, unit half: `rewrite_credentials` itself leaves no caller credential in any header or
+    /// the URI, on every route class. This catches a header dropped from the strip list even
+    /// where the injected header would mask it at the upstream.
+    #[test]
+    fn t1_rewrite_strips_every_credential_header_and_the_key_param() {
+        let keys = OperatorKeys {
+            anthropic: Some(op("anthropic")),
+            openai: Some(op("openai")),
+            gemini: Some(op("gemini")),
+        };
+        for path in [
+            "/v1/messages",
+            "/v1/messages/count_tokens",
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1beta/models/m:generateContent",
+            "/v1beta/models/m:streamGenerateContent",
+            "/v1beta/models/m:countTokens",
+            "/v1/receipts",
+            "/v1/feedback",
+        ] {
+            let mut req = axum::http::Request::builder()
+                .uri(format!("{path}?alt=sse&key={DECOY}&%6Bey={DECOY}&limit=5"))
+                .body(Body::empty())
+                .unwrap();
+            for h in CALLER_CRED_HEADERS {
+                req.headers_mut()
+                    .append(h, format!("Bearer {DECOY}-{h}").parse().unwrap());
+            }
+            rewrite_credentials(&mut req, &keys).unwrap();
+            let dump = format!("{:?}", req.headers());
+            assert!(!dump.contains(DECOY), "{path}: {dump}");
+            if route_class(path) == RouteClass::Other {
+                // Not forwarded anywhere; only the `key` parameter itself is removed.
+                assert_eq!(
+                    req.uri().query(),
+                    Some("alt=sse&%6Bey=caller-decoy&limit=5")
+                );
+                assert!(req.headers().is_empty(), "{path}: nothing injected");
+            } else {
+                assert_eq!(req.uri().query(), Some("alt=sse"), "{path}");
+                assert_eq!(req.headers().len(), 1, "{path}: exactly the injected key");
+            }
+        }
+    }
+
+    /// C1: a mixed built-in ladder escalates across dialects, and each upstream sees only ITS
+    /// dialect's operator key (never the caller's, never the other dialect's), on both inbound
+    /// paths. `json-valid` fails every rung, so both rungs are called.
+    #[tokio::test]
+    async fn c1_mixed_builtin_ladder_uses_each_dialects_own_operator_key() {
+        let ladders = [
+            (
+                r#"["openai/gpt-4o-mini", "anthropic/claude-haiku-4-5"]"#,
+                "/v1/messages",
+                MSG,
+            ),
+            (
+                r#"["anthropic/claude-haiku-4-5", "openai/gpt-4o-mini"]"#,
+                "/v1/chat/completions",
+                r#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+        ];
+        for (ladder, uri, body) in ladders {
+            let mock = Mock::default();
+            let upstream = spawn_mock(mock.clone()).await;
+            let db = temp_db();
+            let toml = format!(
+                "{PRICES}[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = {ladder}\n\
+                 gates = [\"json-valid\"]\n"
+            );
+            let mut h = harness(vk_config(
+                &db,
+                &upstream,
+                Some(toml),
+                &["anthropic", "openai"],
+                &[],
+            ))
+            .await;
+            let k = mk_key(&db, 100.0, &KeySpec::default());
+            let (status, out) = h.send(decoyed(uri, body, k.plaintext(), false)).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {out}");
+            let t = h.trace().await;
+            assert_eq!(t.attempts.len(), 2, "{uri}: escalated");
+            let hits = mock.hits();
+            assert_eq!(hits.len(), 2, "{uri}");
+            for hit in hits {
+                let want = if hit.path == "/v1/messages" {
+                    ("x-api-key".to_owned(), op("anthropic"))
+                } else {
+                    assert_eq!(hit.path, "/v1/chat/completions");
+                    (
+                        "authorization".to_owned(),
+                        format!("Bearer {}", op("openai")),
+                    )
+                };
+                assert_eq!(hit.creds, vec![want], "{uri} -> {}", hit.path);
+                assert!(!hit.dump.contains(DECOY), "{uri} -> {}", hit.path);
+            }
+        }
+    }
+
+    /// D2 defence in depth: should a rung lose its credential after startup (simulated by
+    /// clearing the operator key in the live config), the enforce request is refused with 503
+    /// before any upstream call, never sent keyless.
+    #[tokio::test]
+    async fn c1_request_time_guard_refuses_a_rung_without_credential() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let toml = enforce_toml(
+            r#"["openai/gpt-4o-mini", "anthropic/claude-haiku-4-5"]"#,
+            "",
+        );
+        let mut h = harness(vk_config(
+            &db,
+            &upstream,
+            Some(toml),
+            &["anthropic", "openai"],
+            &[],
+        ))
+        .await;
+        Arc::make_mut(&mut h.state.config).operator_keys.openai = None;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let (status, body) = h.send(msg_req(k.plaintext())).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(mock.hits().is_empty(), "{:?}", mock.hits());
+    }
+
+    /// C1: startup and request time cannot disagree. For every (ladder, operator keys) pair,
+    /// startup accepts iff every inbound path's enforce request reaches an upstream (no 503).
+    #[tokio::test]
+    async fn c1_startup_and_request_time_agree_on_credentials() {
+        let anth = r#"{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
+        let chat = r#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}"#;
+        for ladder in [
+            r#"["anthropic/claude-haiku-4-5"]"#,
+            r#"["openai/gpt-4o-mini"]"#,
+            r#"["openai/gpt-4o-mini", "anthropic/claude-haiku-4-5"]"#,
+        ] {
+            for ops in [&["anthropic", "openai"][..], &["anthropic"], &["openai"]] {
+                let mock = Mock::default();
+                let upstream = spawn_mock(mock.clone()).await;
+                let db = temp_db();
+                let cfg = vk_config(&db, &upstream, Some(enforce_toml(ladder, "")), ops, &[]);
+                let starts = build(&cfg, env_seam, Timestamp::now()).is_ok();
+                let needs_all = ["anthropic", "openai"]
+                    .iter()
+                    .filter(|p| ladder.contains(&format!("\"{p}/")))
+                    .all(|p| ops.contains(p));
+                assert_eq!(starts, needs_all, "{ladder} {ops:?}");
+                if !starts {
+                    continue;
+                }
+                let h = harness(cfg).await;
+                let k = mk_key(&db, 100.0, &KeySpec::default());
+                for (uri, body, p) in [
+                    ("/v1/messages", anth, "anthropic"),
+                    ("/v1/chat/completions", chat, "openai"),
+                ] {
+                    if !ops.contains(&p) {
+                        continue; // that inbound path has no key to inject: T2's 503.
+                    }
+                    let (status, out) = h.send(decoyed(uri, body, k.plaintext(), false)).await;
+                    assert_eq!(status, StatusCode::OK, "{ladder} {ops:?} {uri}: {out}");
+                }
+            }
+        }
+    }
+
+    // ── T2 ─────────────────────────────────────────────────────────────────────────────────
+
+    /// T2: no operator key for the path -> 503, the upstream receives nothing.
+    #[tokio::test]
+    async fn t2_missing_operator_key_is_503_and_nothing_is_forwarded() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        for (uri, body) in [
+            (
+                "/v1/chat/completions",
+                r#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            (
+                "/v1beta/models/gemini-2.0-flash:generateContent",
+                r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+            ),
+        ] {
+            let req = post(uri)
+                .header("authorization", format!("Bearer {}", k.plaintext()))
+                .body(Body::from(body))
+                .unwrap();
+            let (status, out) = h.send(req).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}: {out}");
+            let v: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["error"]["type"], "upstream_credential_unavailable");
+        }
+        assert!(mock.hits().is_empty());
+        assert_eq!(
+            h.grants().key_usage(&k.key_id),
+            (0.0, 0.0, 0),
+            "no admission"
+        );
+    }
+
+    // ── T3 / T4: opaque 401, revocation ────────────────────────────────────────────────────
+
+    /// T3 (+ corrections 5, 7): unknown id, wrong secret, revoked, expired, malformed, two
+    /// different VKs, and a corrupt stored row all get the identical 401; nothing is forwarded.
+    /// Exactly one constant-time compare happens on each verify path.
+    #[tokio::test]
+    async fn t3_every_bad_key_is_the_same_401_with_one_compare() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let good = mk_key(&db, 100.0, &KeySpec::default());
+        let s = VkStore::open(&db).unwrap();
+        let revoked = mk_key(&db, 100.0, &KeySpec::default());
+        s.revoke(&revoked.key_id, Timestamp::now()).unwrap();
+        let mut exp = NewKey {
+            tenant: "acme".to_owned(),
+            daily_usd: 1.0,
+            rps: None,
+            max_inflight: 1,
+            models: vec![],
+            label: None,
+            expires_at: Some(Timestamp::now() - jiff::SignedDuration::from_secs(60)),
+        };
+        let expired = s.create(&exp, Timestamp::now()).unwrap();
+        exp.expires_at = None;
+        let corrupt = s.create(&exp, Timestamp::now()).unwrap();
+        s.conn
+            .execute(
+                "UPDATE virtual_keys SET allowed_models = 'not json' WHERE key_id = ?1",
+                [&corrupt.key_id],
+            )
+            .unwrap();
+        let (id, secret) = good.plaintext().split_once('.').unwrap();
+        let cases = [
+            ("wrong secret", format!("{id}.{}", "0".repeat(64))),
+            ("unknown id", format!("vk_{}.{secret}", "f".repeat(16))),
+            ("revoked", revoked.plaintext().to_owned()),
+            ("expired", expired.plaintext().to_owned()),
+            ("malformed", "vk_zz.nope".to_owned()),
+            ("corrupt row", corrupt.plaintext().to_owned()),
+        ];
+        let mut bodies = std::collections::HashSet::new();
+        for (name, key) in &cases {
+            let (status, body) = h.send(msg_req(key)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{name}");
+            bodies.insert(body);
+            // The same verify the middleware runs, on this thread so the compare counter is
+            // visible: exactly one compare (the corrupt row errors before comparing, and denies).
+            COMPARES.with(|c| c.set(0));
+            let got = h.state.vk.as_ref().unwrap().verify(key, Timestamp::now());
+            if *name == "corrupt row" {
+                assert!(
+                    got.is_err(),
+                    "a corrupt row is an error (denied), never Valid"
+                );
+            } else {
+                assert!(matches!(got, Ok(None)), "{name}");
+                assert_eq!(COMPARES.with(std::cell::Cell::get), 1, "{name}: compares");
+            }
+        }
+        // Two different VKs in one request.
+        let req = post("/v1/messages")
+            .header("x-api-key", good.plaintext())
+            .header("authorization", format!("Bearer {}", revoked.plaintext()))
+            .body(Body::from(MSG))
+            .unwrap();
+        let (status, body) = h.send(req).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        bodies.insert(body);
+        assert_eq!(
+            bodies.len(),
+            1,
+            "every failure has the same body: {bodies:?}"
+        );
+        assert!(mock.hits().is_empty(), "nothing forwarded");
+        let (status, _) = h.send(msg_req(good.plaintext())).await;
+        assert_eq!(status, StatusCode::OK, "the good key still works");
+    }
+
+    /// T4: revoking a key takes effect on the very next request.
+    #[tokio::test]
+    async fn t4_revocation_applies_to_the_next_request() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+        VkStore::open(&db)
+            .unwrap()
+            .revoke(&k.key_id, Timestamp::now())
+            .unwrap();
+        assert_eq!(
+            h.send(msg_req(k.plaintext())).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(mock.hits().len(), 1);
+    }
+
+    // ── T5-T9: budgets ─────────────────────────────────────────────────────────────────────
+
+    /// T5: a key at its cap gets 402 and nothing is forwarded; the body names no key, team or
+    /// figure.
+    #[tokio::test]
+    async fn t5_key_at_cap_is_402_and_not_forwarded() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let mut h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let k = mk_key(
+            &db,
+            100.0,
+            &KeySpec {
+                // Fits one request's floor (finding D: a floor above the cap is never admitted)
+                // but not its real cost (the mock reports $0.0035).
+                daily: 0.002,
+                ..KeySpec::default()
+            },
+        );
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+        let t = h.trace().await;
+        assert!(t.final_.total_cost_usd > 0.002);
+        let (status, body) = h.send(msg_req(k.plaintext())).await;
+        assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["error"]["type"], "budget_exceeded");
+        assert!(
+            !body.contains(&k.key_id) && !body.contains("acme"),
+            "{body}"
+        );
+        assert!(!body.contains("1e-9") && !body.contains("0.0"), "{body}");
+        assert_eq!(
+            mock.hits().len(),
+            1,
+            "the refused request was not forwarded"
+        );
+    }
+
+    /// T5 under concurrency (correction 6): with the key's last cost `c` already spent and a cap
+    /// of `2.5c`, a burst of 8 concurrent requests admits exactly one: each admission reserves
+    /// its estimate before the upstream call, so the burst cannot all pass one unpaid check.
+    #[tokio::test]
+    async fn t5_concurrent_burst_cannot_overshoot_the_key_cap() {
+        let mock = Mock {
+            delay_ms: 200,
+            ..Mock::default()
+        };
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let mut h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let probe = mk_key(&db, 100.0, &KeySpec::default());
+        assert_eq!(h.send(msg_req(probe.plaintext())).await.0, StatusCode::OK);
+        let c = h.trace().await.final_.total_cost_usd;
+        let k = mk_key(
+            &db,
+            100.0,
+            &KeySpec {
+                daily: 2.5 * c,
+                ..KeySpec::default()
+            },
+        );
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+        h.trace().await;
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let router = app(h.state.clone()).unwrap();
+                let req = msg_req(k.plaintext());
+                tokio::spawn(async move { router.oneshot(req).await.unwrap().status() })
+            })
+            .collect();
+        let mut ok = 0;
+        for t in tasks {
+            match t.await.unwrap() {
+                StatusCode::OK => ok += 1,
+                s => assert_eq!(s, StatusCode::PAYMENT_REQUIRED),
+            }
+        }
+        assert_eq!(
+            ok, 1,
+            "only the request that fits under the cap is admitted"
+        );
+        h.trace().await;
+        let (spent, reserved, inflight) = h.grants().key_usage(&k.key_id);
+        assert!(spent <= 2.5 * c + 1e-12, "spent {spent} > cap {}", 2.5 * c);
+        assert_eq!((reserved, inflight), (0.0, 0));
+    }
+
+    /// Correction 6: the reservation and in-flight slot are released on every exit path: an
+    /// upstream transport error, a client that drops a stream mid-way, and an enforce request
+    /// rejected before any trace (bad body).
+    #[tokio::test]
+    async fn reservation_is_released_on_error_disconnect_and_rejection() {
+        // (a) Upstream unreachable: an error receipt ($0) is still written and the slot freed.
+        let db = temp_db();
+        let mut h = harness(vk_config(
+            &db,
+            "http://127.0.0.1:1",
+            None,
+            &["anthropic"],
+            &[],
+        ))
+        .await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let (status, _) = h.send(msg_req(k.plaintext())).await;
+        assert!(status.is_server_error(), "{status}");
+        let t = h.trace().await;
+        assert_eq!(t.key_id.as_deref(), Some(k.key_id.as_str()));
+        // Dispatched with no usage back: "unknown" is charged the floor, never $0 (second
+        // review), and the slot and reservation are freed.
+        let floor = (MSG.len() as f64 + 16.0 * 5.0) / 1e6;
+        let (spent, reserved, inflight) = h.grants().key_usage(&k.key_id);
+        assert!((spent - floor).abs() < 1e-12, "{spent} {floor}");
+        assert_eq!((reserved, inflight), (0.0, 0));
+
+        // (b) Client disconnects mid-stream.
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let mock = Mock {
+            hold: Some(Arc::clone(&hold)),
+            ..Mock::default()
+        };
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let mut h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let body = r#"{"model":"claude-haiku-4-5","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+        let req = post("/v1/messages")
+            .header("x-api-key", k.plaintext())
+            .body(Body::from(body))
+            .unwrap();
+        let resp = app(h.state.clone()).unwrap().oneshot(req).await.unwrap();
+        assert_eq!(h.grants().key_usage(&k.key_id).2, 1);
+        read_first_chunk_then_drop(resp).await;
+        let t = h.trace().await;
+        assert_eq!(t.key_id.as_deref(), Some(k.key_id.as_str()));
+        let (spent, reserved, inflight) = h.grants().key_usage(&k.key_id);
+        assert_eq!((reserved, inflight), (0.0, 0));
+        // Finding 3: dropped before `message_delta`, so the output is unreported; the key is
+        // charged the output-inclusive floor (haiku $1/$5: body bytes in + max_tokens 16 out),
+        // not the input-only receipt.
+        let floor = (body.len() as f64 * 1.0 + 16.0 * 5.0) / 1e6;
+        assert!(t.final_.total_cost_usd > 0.0, "message_start input parsed");
+        assert!(
+            spent >= floor - 1e-12 && spent >= t.final_.total_cost_usd + 16.0 * 5.0 / 1e6 - 1e-12,
+            "partial stream debited {spent}, floor {floor}, receipt {}",
+            t.final_.total_cost_usd
+        );
+        hold.notify_one();
+
+        // (c) Enforce rejects the body before any trace.
+        let db = temp_db();
+        let toml = enforce_toml(r#"["anthropic/claude-haiku-4-5"]"#, "");
+        let mut h = harness(vk_config(&db, &upstream, Some(toml), &["anthropic"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        // Warm up first, so the rejected request holds a non-zero reservation to release.
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+        let spent = h.trace().await.final_.total_cost_usd;
+        let req = post("/v1/messages")
+            .header("x-api-key", k.plaintext())
+            .body(Body::from(r#"{"model":"claude-haiku-4-5"}"#))
+            .unwrap();
+        let (status, _) = h.send(req).await;
+        assert!(status.is_client_error(), "{status}");
+        assert_eq!(h.grants().key_usage(&k.key_id), (spent, 0.0, 0));
+    }
+
+    /// Read the first body chunk (so the SSE tap parses the first event, as a real client
+    /// would), then disconnect.
+    async fn read_first_chunk_then_drop(resp: Response) {
+        use futures_core::Stream as _;
+        let mut s = resp.into_body().into_data_stream();
+        let first = std::future::poll_fn(|cx| std::pin::Pin::new(&mut s).poll_next(cx)).await;
+        assert!(matches!(first, Some(Ok(_))), "first chunk");
+    }
+
+    // ── Findings 2/3: streams are never metered at $0 ────────────────────────────────────
+
+    const CHAT_STREAM: &str = r#"{"model":"gpt-4o-mini","stream":true,"max_tokens":100,"messages":[{"role":"user","content":"hi"}]}"#;
+    const RESP_STREAM: &str =
+        r#"{"model":"gpt-4o-mini","stream":true,"max_output_tokens":100,"input":"hi"}"#;
+    const GEM_STREAM: &str = r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":100}}"#;
+    const GEM_STREAM_URI: &str = "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse";
+
+    /// One observe stream on a fresh key: `(spent, receipt)`. With `drop_early` the client
+    /// disconnects after the first event (the mock holds there).
+    async fn stream_spend(
+        uri: &str,
+        body: &'static str,
+        no_usage: bool,
+        drop_early: bool,
+    ) -> (f64, Trace) {
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let mock = Mock {
+            hold: drop_early.then(|| Arc::clone(&hold)),
+            no_usage,
+            ..Mock::default()
+        };
+        let upstream = spawn_mock(mock).await;
+        let db = temp_db();
+        let mut h = harness(vk_config(
+            &db,
+            &upstream,
+            Some(PRICES.to_owned()),
+            &["openai", "gemini"],
+            &[],
+        ))
+        .await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let req = post(uri)
+            .header("x-firstpass-key", k.plaintext())
+            .body(Body::from(body))
+            .unwrap();
+        let resp = app(h.state.clone()).unwrap().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        if drop_early {
+            read_first_chunk_then_drop(resp).await;
+        } else {
+            axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+        }
+        let t = h.trace().await;
+        let (spent, reserved, inflight) = h.grants().key_usage(&k.key_id);
+        assert_eq!((reserved, inflight), (0.0, 0), "{uri}");
+        hold.notify_one();
+        (spent, t)
+    }
+
+    /// Finding 2b: a VK chat stream that did not ask for usage is sent `include_usage` and is
+    /// debited its true cost (gpt-4o-mini $0.15/$0.6: 1000 in + 500 out = $0.00045), not $0 and
+    /// not the floor.
+    #[tokio::test]
+    async fn chat_stream_without_include_usage_is_debited_true_cost() {
+        let (spent, t) = stream_spend("/v1/chat/completions", CHAT_STREAM, false, false).await;
+        assert!((spent - 0.00045).abs() < 1e-12, "spent {spent}");
+        assert!((t.final_.total_cost_usd - 0.00045).abs() < 1e-12);
+    }
+
+    /// Finding 2a: a Responses stream is priced from `response.completed`'s usage, receipt and
+    /// debit alike.
+    #[tokio::test]
+    async fn responses_stream_is_debited_from_response_completed() {
+        let (spent, t) = stream_spend("/v1/responses", RESP_STREAM, false, false).await;
+        assert!((t.final_.total_cost_usd - 0.00045).abs() < 1e-12, "{t:?}");
+        assert!((spent - 0.00045).abs() < 1e-12, "spent {spent}");
+    }
+
+    /// Finding 2c: a stream that completes but never reports usage is debited the floor: body
+    /// bytes in + `max_tokens` (100) out at the model's rates. Each API's stream.
+    #[tokio::test]
+    async fn stream_without_usage_is_debited_the_fallback() {
+        for (uri, body, i, o) in [
+            ("/v1/chat/completions", CHAT_STREAM, 0.15, 0.6),
+            ("/v1/responses", RESP_STREAM, 0.15, 0.6),
+            (GEM_STREAM_URI, GEM_STREAM, 1.25, 10.0),
+        ] {
+            let (spent, t) = stream_spend(uri, body, true, false).await;
+            let floor = (body.len() as f64 * i + 100.0 * o) / 1e6;
+            assert_eq!(t.final_.total_cost_usd, 0.0, "{uri}");
+            assert!(
+                (spent - floor).abs() < 1e-12,
+                "{uri}: spent {spent}, floor {floor}"
+            );
+        }
+    }
+
+    /// Finding 3: a client that disconnects before the final usage is debited at least the
+    /// output-inclusive floor on the OpenAI chat, Responses and Gemini streams. Gemini has
+    /// already reported a partial running count, so its receipt is > $0 (and so not caught by
+    /// the "$0 answer" rule) but below the floor.
+    #[tokio::test]
+    async fn dropped_streams_are_debited_the_fallback() {
+        for (uri, body, i, o) in [
+            ("/v1/chat/completions", CHAT_STREAM, 0.15, 0.6),
+            ("/v1/responses", RESP_STREAM, 0.15, 0.6),
+            (GEM_STREAM_URI, GEM_STREAM, 1.25, 10.0),
+        ] {
+            let (spent, t) = stream_spend(uri, body, false, true).await;
+            let floor = (body.len() as f64 * i + 100.0 * o) / 1e6;
+            if uri == GEM_STREAM_URI {
+                assert!(t.final_.total_cost_usd > 0.0, "partial Gemini usage parsed");
+            }
+            assert!(
+                spent >= floor - 1e-12,
+                "{uri}: spent {spent}, floor {floor}"
+            );
+            assert!(spent > t.final_.total_cost_usd, "{uri}");
+        }
+    }
+
+    /// Each model's floor is one call's worst case (body bytes in, the largest output cap out);
+    /// an unpriced model gets no floor (refused at dispatch); a non-integer cap fails closed.
+    #[test]
+    fn floors_price_each_model_and_fail_closed() {
+        let prices = firstpass_core::cost::PriceTable::new()
+            .with_rates("a/x", 1.0, 2.0, None)
+            .with_rates("b/y", 3.0, 10.0, None);
+        let body = br#"{"max_tokens":10,"max_completion_tokens":1000}"#;
+        let n = body.len() as f64;
+        let f = floors(&prices, ["a/x", "b/y", "z/unpriced"].into_iter(), body, 0).unwrap();
+        assert_eq!(f.len(), 2);
+        assert!((f["a/x"] - (n + 2000.0) / 1e6).abs() < 1e-15);
+        assert!((f["b/y"] - (n * 3.0 + 10_000.0) / 1e6).abs() < 1e-15);
+        let f = floors(&prices, ["a/x"].into_iter(), b"{}", 0).unwrap();
+        assert!((f["a/x"] - (2.0 + DEFAULT_MAX_OUTPUT_TOKENS as f64 * 2.0) / 1e6).abs() < 1e-15);
+        for bad in [
+            &br#"{"max_tokens":1.5}"#[..],
+            br#"{"max_tokens":"9"}"#,
+            b"[1]",
+            b"{",
+        ] {
+            assert!(floors(&prices, ["a/x"].into_iter(), bad, 0).is_err());
+        }
+    }
+
+    /// Item 7 and must-fix 1: each inline image adds [`IMAGE_INPUT_TOKENS`] of input; Anthropic's
+    /// thinking budget raises the output cap to itself (billed inside `max_tokens`); Gemini's is
+    /// added on top, and dynamic (`-1`) adds the default cap.
+    #[test]
+    fn floors_count_images_and_thinking_budgets() {
+        let prices = firstpass_core::cost::PriceTable::new().with_rates("a/x", 1.0, 2.0, None);
+        let floor = |body: &[u8], images| {
+            floors(&prices, ["a/x"].into_iter(), body, images).unwrap()["a/x"]
+        };
+        let close = |got: f64, input: f64, out: f64| {
+            assert!(
+                (got - (input + out * 2.0) / 1e6).abs() < 1e-15,
+                "{got} vs {input}+{out}"
+            );
+        };
+        let b = br#"{"max_tokens":10}"#;
+        close(
+            floor(b, 3),
+            b.len() as f64 + 3.0 * IMAGE_INPUT_TOKENS as f64,
+            10.0,
+        );
+        let b = br#"{"max_tokens":10,"thinking":{"type":"enabled","budget_tokens":4000}}"#;
+        close(floor(b, 0), b.len() as f64, 4000.0);
+        let b = br#"{"max_tokens":9000,"thinking":{"type":"enabled","budget_tokens":4000}}"#;
+        close(floor(b, 0), b.len() as f64, 9000.0);
+        let b = br#"{"generationConfig":{"maxOutputTokens":100,"thinkingConfig":{"thinkingBudget":500}}}"#;
+        close(floor(b, 0), b.len() as f64, 600.0);
+        let b = br#"{"generationConfig":{"maxOutputTokens":100,"thinkingConfig":{"thinkingBudget":-1}}}"#;
+        close(
+            floor(b, 0),
+            b.len() as f64,
+            100.0 + DEFAULT_MAX_OUTPUT_TOKENS as f64,
+        );
+    }
+
+    /// Finding 2d: with no spend history the first requests reserve the floor, so a concurrent
+    /// first burst on a fresh key is bounded by the cap: cap = 2.5 floors admits exactly 2.
+    #[tokio::test]
+    async fn first_request_burst_is_bounded_by_the_floor() {
+        let mock = Mock {
+            delay_ms: 300,
+            ..Mock::default()
+        };
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(
+            &db,
+            &upstream,
+            Some(PRICES.to_owned()),
+            &["openai"],
+            &[],
+        ))
+        .await;
+        let body = r#"{"model":"gpt-4o-mini","max_tokens":1000,"messages":[{"role":"user","content":"hi"}]}"#;
+        let floor = (body.len() as f64 * 0.15 + 1000.0 * 0.6) / 1e6;
+        let k = mk_key(
+            &db,
+            100.0,
+            &KeySpec {
+                daily: 2.5 * floor,
+                inflight: 16,
+                ..KeySpec::default()
+            },
+        );
+        let tasks: Vec<_> = (0..6)
+            .map(|_| {
+                let router = app(h.state.clone()).unwrap();
+                let req = post("/v1/chat/completions")
+                    .header("x-firstpass-key", k.plaintext())
+                    .body(Body::from(body))
+                    .unwrap();
+                tokio::spawn(async move { router.oneshot(req).await.unwrap().status() })
+            })
+            .collect();
+        let mut codes = Vec::new();
+        for t in tasks {
+            codes.push(t.await.unwrap());
+        }
+        let ok = codes.iter().filter(|c| **c == StatusCode::OK).count();
+        let refused = codes
+            .iter()
+            .filter(|c| **c == StatusCode::PAYMENT_REQUIRED)
+            .count();
+        assert_eq!((ok, refused), (2, 4), "{codes:?}");
+        // Finding D: a floor above the whole daily cap is refused even with nothing committed.
+        let hits = mock.hits().len();
+        let tiny = mk_key(
+            &db,
+            100.0,
+            &KeySpec {
+                daily: 0.5 * floor,
+                ..KeySpec::default()
+            },
+        );
+        let req = post("/v1/chat/completions")
+            .header("x-firstpass-key", tiny.plaintext())
+            .body(Body::from(body))
+            .unwrap();
+        assert_eq!(h.send(req).await.0, StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(mock.hits().len(), hits, "nothing forwarded");
+        assert_eq!(h.grants().key_usage(&tiny.key_id), (0.0, 0.0, 0));
+    }
+
+    /// Finding 2e: `x-firstpass-mode: observe` is honoured for a VK on an enforce route, and the
+    /// observe stream it takes is debited like any other (haiku: 1000 in + 500 out = $0.0035).
+    #[tokio::test]
+    async fn observe_header_on_enforce_route_is_debited() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let toml = enforce_toml(r#"["anthropic/claude-haiku-4-5"]"#, "");
+        let mut h = harness(vk_config(&db, &upstream, Some(toml), &["anthropic"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let body = r#"{"model":"claude-haiku-4-5","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+        let req = post("/v1/messages")
+            .header("x-api-key", k.plaintext())
+            .header("x-firstpass-mode", "observe")
+            .body(Body::from(body))
+            .unwrap();
+        assert_eq!(h.send(req).await.0, StatusCode::OK);
+        let t = h.trace().await;
+        assert_eq!(t.mode, firstpass_core::Mode::Observe);
+        assert_eq!(t.key_id.as_deref(), Some(k.key_id.as_str()));
+        let (spent, _, _) = h.grants().key_usage(&k.key_id);
+        assert!((spent - 0.0035).abs() < 1e-12, "spent {spent}");
+    }
+
+    // ── Finding 4: server-side tools and betas ──────────────────────────────────────────
+
+    /// Finding 4: a VK request declaring a server-side tool (or field) is refused with 400 on
+    /// each API and nothing reaches the upstream; client-executed tools pass.
+    #[tokio::test]
+    async fn server_side_tools_are_refused_client_tools_pass() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(
+            &db,
+            &upstream,
+            Some(PRICES.to_owned()),
+            &["anthropic", "openai", "gemini"],
+            &[],
+        ))
+        .await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let msg = |extra: &str| {
+            format!(
+                r#"{{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{{"role":"user","content":"hi"}}]{extra}}}"#
+            )
+        };
+        let chat = |extra: &str| {
+            format!(
+                r#"{{"model":"gpt-4o-mini","messages":[{{"role":"user","content":"hi"}}]{extra}}}"#
+            )
+        };
+        let resp = |extra: &str| format!(r#"{{"model":"gpt-4o-mini","input":"hi"{extra}}}"#);
+        let gem = |extra: &str| {
+            format!(r#"{{"contents":[{{"role":"user","parts":[{{"text":"hi"}}]}}]{extra}}}"#)
+        };
+        let gem_uri = "/v1beta/models/gemini-2.5-pro:generateContent";
+        let fun = r#"{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}"#;
+        let refused = [
+            (
+                "/v1/messages",
+                msg(r#","tools":[{"type":"web_search_20250305","name":"web_search"}]"#),
+            ),
+            (
+                "/v1/messages",
+                msg(r#","tools":[{"type":"code_execution_20250522","name":"code_execution"}]"#),
+            ),
+            (
+                "/v1/messages",
+                msg(r#","mcp_servers":[{"type":"url","url":"http://x","name":"x"}]"#),
+            ),
+            ("/v1/chat/completions", chat(r#","web_search_options":{}"#)),
+            (
+                "/v1/chat/completions",
+                chat(r#","tools":[{"type":"web_search"}]"#),
+            ),
+            ("/v1/responses", resp(r#","tools":[{"type":"web_search"}]"#)),
+            (
+                "/v1/responses",
+                resp(r#","tools":[{"type":"web_search_preview"}]"#),
+            ),
+            (
+                "/v1/responses",
+                resp(r#","tools":[{"type":"file_search","vector_store_ids":["v"]}]"#),
+            ),
+            (
+                "/v1/responses",
+                resp(r#","tools":[{"type":"code_interpreter","container":{"type":"auto"}}]"#),
+            ),
+            (
+                "/v1/responses",
+                resp(r#","tools":[{"type":"image_generation"}]"#),
+            ),
+            (
+                "/v1/responses",
+                resp(r#","tools":[{"type":"mcp","server_label":"x","server_url":"http://x"}]"#),
+            ),
+            (gem_uri, gem(r#","tools":[{"googleSearch":{}}]"#)),
+            (gem_uri, gem(r#","tools":[{"codeExecution":{}}]"#)),
+            (
+                gem_uri,
+                gem(r#","tools":[{"functionDeclarations":[],"urlContext":{}}]"#),
+            ),
+        ];
+        for (uri, body) in &refused {
+            let req = post(uri)
+                .header("x-firstpass-key", k.plaintext())
+                .body(Body::from(body.clone()))
+                .unwrap();
+            let (status, out) = h.send(req).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {body}: {out}");
+            assert!(out.contains("not available with virtual keys"), "{out}");
+        }
+        assert!(mock.hits().is_empty(), "{:?}", mock.hits());
+        let allowed = [
+            (
+                "/v1/messages",
+                msg(r#","tools":[{"name":"f","input_schema":{"type":"object"}}]"#),
+            ),
+            (
+                "/v1/messages",
+                msg(r#","tools":[{"type":"bash_20250124","name":"bash"}]"#),
+            ),
+            (
+                "/v1/chat/completions",
+                chat(&format!(r#","tools":[{fun}]"#)),
+            ),
+            (
+                "/v1/responses",
+                resp(r#","tools":[{"type":"function","name":"f","parameters":{"type":"object"}}]"#),
+            ),
+            (
+                gem_uri,
+                gem(r#","tools":[{"functionDeclarations":[{"name":"f"}]}]"#),
+            ),
+        ];
+        for (uri, body) in &allowed {
+            let req = post(uri)
+                .header("x-firstpass-key", k.plaintext())
+                .body(Body::from(body.clone()))
+                .unwrap();
+            let (status, out) = h.send(req).await;
+            assert_eq!(status, StatusCode::OK, "{uri} {body}: {out}");
+        }
+        assert_eq!(mock.hits().len(), allowed.len());
+    }
+
+    /// Finding 4: `anthropic-beta` reaches the upstream holding only allow-listed flags (observe
+    /// and enforce), and is dropped when none are allowed.
+    #[tokio::test]
+    async fn anthropic_beta_is_filtered_to_the_allow_list() {
+        for toml in [
+            None,
+            Some(enforce_toml(r#"["anthropic/claude-haiku-4-5"]"#, "")),
+        ] {
+            let mock = Mock::default();
+            let upstream = spawn_mock(mock.clone()).await;
+            let db = temp_db();
+            let h = harness(vk_config(&db, &upstream, toml.clone(), &["anthropic"], &[])).await;
+            let k = mk_key(&db, 100.0, &KeySpec::default());
+            for beta in [
+                "claude-code-20250219, mcp-client-2025-04-04,context-1m-2025-08-07",
+                "code-execution-2025-05-22",
+            ] {
+                let req = post("/v1/messages")
+                    .header("x-api-key", k.plaintext())
+                    .header("anthropic-beta", beta)
+                    .body(Body::from(MSG))
+                    .unwrap();
+                assert_eq!(h.send(req).await.0, StatusCode::OK);
+            }
+            let hits = mock.hits();
+            assert_eq!(hits.len(), 2);
+            let enforce = toml.is_some();
+            assert!(
+                hits[0].dump.contains("claude-code-20250219"),
+                "{enforce}: {}",
+                hits[0].dump
+            );
+            for hit in &hits {
+                for bad in ["mcp-client", "context-1m", "code-execution"] {
+                    assert!(!hit.dump.contains(bad), "{enforce} {bad}: {}", hit.dump);
+                }
+            }
+            assert!(
+                !hits[1].dump.contains("anthropic-beta"),
+                "{enforce}: {}",
+                hits[1].dump
+            );
+        }
+    }
+
+    // ── Finding 5: verification under load ──────────────────────────────────────────────
+
+    /// Finding 5: one busy (locked) store connection does not block verification: another pooled
+    /// connection serves it.
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the held connection IS the busy one under test; verify runs on blocking threads"
+    )]
+    async fn verification_is_not_serialised_on_one_connection() {
+        let db = temp_db();
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let vk = Arc::new(VkState::open(&db, Timestamp::now()).unwrap());
+        let held = vk.stores[0].lock().unwrap();
+        for _ in 0..VERIFY_CONNECTIONS {
+            let (v, p) = (Arc::clone(&vk), k.plaintext().to_owned());
+            let r = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                tokio::task::spawn_blocking(move || v.verify(&p, Timestamp::now())),
+            )
+            .await
+            .expect("verified while connection 0 is busy")
+            .unwrap()
+            .unwrap();
+            assert!(r.is_some());
+        }
+        drop(held);
+    }
+
+    /// Finding 5: with every verification slot taken, a request is shed with 429 before any
+    /// store read or upstream call; a freed slot serves again.
+    #[tokio::test]
+    async fn verification_flood_is_shed_with_429() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let vk = h.state.vk.clone().unwrap();
+        let all = u32::try_from(MAX_CONCURRENT_VERIFICATIONS).unwrap();
+        let taken = Arc::clone(&vk.verify_slots)
+            .try_acquire_many_owned(all)
+            .unwrap();
+        let (status, body) = h.send(msg_req(k.plaintext())).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        assert!(mock.hits().is_empty());
+        drop(taken);
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+    }
+
+    /// Finding 6: startup refuses when a store team (with a budget, or only with keys) has the
+    /// name of a legacy `FIRSTPASS_TENANT_KEYS` tenant; a distinct legacy tenant is fine.
+    #[test]
+    fn team_named_like_a_legacy_tenant_refuses_startup() {
+        let hash =
+            crate::tenant_auth::TenantKeys::hash_key(&format!("legacy-{}", "secret")).unwrap();
+        for (legacy, refused) in [("acme", true), ("other", false)] {
+            let db = temp_db();
+            mk_key(&db, 100.0, &KeySpec::default()); // team "acme"
+            let roster = json!({ legacy: hash }).to_string();
+            let cfg = vk_config(
+                &db,
+                "http://127.0.0.1:1",
+                None,
+                &["anthropic"],
+                &[("FIRSTPASS_TENANT_KEYS_JSON", &roster)],
+            );
+            let r = build(&cfg, env_seam, Timestamp::now());
+            assert_eq!(r.is_err(), refused, "{legacy}");
+            if let Err(e) = r {
+                assert!(e.to_string().contains("\"acme\""), "{e}");
+            }
+        }
+        // A team that has keys but no budget row is still a team.
+        let db = temp_db();
+        let s = VkStore::open(&db).unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO virtual_keys (key_id, tenant, secret_hash, daily_usd, max_inflight, \
+                 allowed_models, created_at) VALUES ('vk_0000000000000000', 'orphan', 'x', 1.0, 1, \
+                 '[]', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(s.team_names().unwrap(), vec!["orphan".to_owned()]);
+    }
+
+    // ── Second review: one settlement rule, fail-closed inspection ──────────────────────
+
+    /// Haiku ($1/$5) floor of one call with `MSG`: its bytes in, `max_tokens` 16 out.
+    fn msg_floor() -> f64 {
+        (MSG.len() as f64 + 16.0 * 5.0) / 1e6
+    }
+
+    /// Send `req`, then drop the client future after `after_ms` (mid-flight).
+    async fn send_and_abandon(h: &Harness, req: axum::http::Request<Body>, after_ms: u64) {
+        let router = app(h.state.clone()).unwrap();
+        let task = tokio::spawn(async move { router.oneshot(req).await });
+        tokio::time::sleep(std::time::Duration::from_millis(after_ms)).await;
+        task.abort();
+        let _ = task.await;
+    }
+
+    /// Finding A: a non-streaming request whose caller disconnects mid-flight still completes
+    /// upstream, writes its receipt and is debited (observe and enforce): never released at $0.
+    #[tokio::test]
+    async fn cancelled_non_stream_request_is_still_receipted_and_debited() {
+        for toml in [
+            None,
+            Some(enforce_toml(r#"["anthropic/claude-haiku-4-5"]"#, "")),
+        ] {
+            let mock = Mock {
+                delay_ms: 300,
+                ..Mock::default()
+            };
+            let upstream = spawn_mock(mock.clone()).await;
+            let db = temp_db();
+            let mut h = harness(vk_config(&db, &upstream, toml.clone(), &["anthropic"], &[])).await;
+            let k = mk_key(&db, 100.0, &KeySpec::default());
+            send_and_abandon(&h, msg_req(k.plaintext()), 100).await;
+            let t = h.trace().await;
+            assert_eq!(t.key_id.as_deref(), Some(k.key_id.as_str()));
+            let (spent, reserved, inflight) = h.grants().key_usage(&k.key_id);
+            assert!(
+                spent >= msg_floor() && spent >= t.final_.total_cost_usd - 1e-12,
+                "{spent}"
+            );
+            assert_eq!((reserved, inflight), (0.0, 0), "enforce={}", toml.is_some());
+        }
+    }
+
+    /// Finding A (backstop): a grant dropped with no receipt is charged the floor of every call
+    /// it dispatched; one that never dispatched (refused before sending) releases at $0.
+    #[test]
+    fn unreceipted_grant_is_charged_its_dispatched_floors() {
+        let m = Arc::new(SpendMeter::default());
+        let now = Timestamp::now();
+        let rec = test_key_record(10.0);
+        let floors: HashMap<String, f64> =
+            [("a/x".to_owned(), 0.25), ("b/y".to_owned(), 0.5)].into();
+        let g = m.admit(&rec, Some(10.0), now).unwrap();
+        assert!(g.reserve_floor(floors.clone(), None));
+        drop(g);
+        assert_eq!(m.key_usage(&rec.key_id), (0.0, 0.0, 0), "never dispatched");
+        let g = m.admit(&rec, Some(10.0), now).unwrap();
+        assert!(g.reserve_floor(floors, Some("a/x".to_owned())));
+        assert!(g.dispatch(None) && g.dispatch(Some("b/y")));
+        drop(g);
+        assert_eq!(m.key_usage(&rec.key_id), (0.75, 0.0, 0));
+    }
+
+    fn test_key_record(daily: f64) -> KeyRecord {
+        KeyRecord {
+            key_id: "vk_00000000000000aa".to_owned(),
+            tenant: "acme".to_owned(),
+            daily_usd: daily,
+            rps: None,
+            max_inflight: 8,
+            allowed_models: vec![],
+            label: None,
+            created_at: String::new(),
+            expires_at: None,
+            revoked_at: None,
+        }
+    }
+
+    /// Finding A: an enforce rung that errored after dispatch (transport failure: the same path
+    /// as a timeout) is charged its floor on top of the real cost of the rung that served.
+    #[tokio::test]
+    async fn errored_rung_is_charged_its_floor() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let toml = enforce_toml(
+            r#"["anthropic/claude-haiku-4-5", "openai/gpt-4o-mini"]"#,
+            "",
+        );
+        let mut h = harness(vk_config(
+            &db,
+            &upstream,
+            Some(toml),
+            &["anthropic", "openai"],
+            &[("FIRSTPASS_UPSTREAM_ANTHROPIC", "http://127.0.0.1:1")],
+        ))
+        .await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+        let t = h.trace().await;
+        assert!((t.final_.total_cost_usd - 0.00045).abs() < 1e-12, "{t:?}");
+        let spent = h.grants().key_usage(&k.key_id).0;
+        let want = 0.00045 + msg_floor();
+        assert!((spent - want).abs() < 1e-12, "spent {spent}, want {want}");
+    }
+
+    /// A request refused before any dispatch (400 / 403 / 402) is charged nothing.
+    #[tokio::test]
+    async fn refusal_before_dispatch_costs_nothing() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let k = mk_key(
+            &db,
+            100.0,
+            &KeySpec {
+                models: &["anthropic/claude-haiku*"],
+                ..KeySpec::default()
+            },
+        );
+        let bodies = [
+            (
+                r#"{"model":"claude-haiku-4-5","max_tokens":16,"messages":[],"tools":[{"type":"web_search_20250305","name":"w"}]}"#,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                r#"{"model":"claude-opus-4-8","max_tokens":16,"messages":[]}"#,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                r#"{"model":"claude-haiku-4-5","max_tokens":100000000,"messages":[]}"#,
+                StatusCode::PAYMENT_REQUIRED,
+            ),
+        ];
+        for (body, want) in bodies {
+            let req = post("/v1/messages")
+                .header("x-api-key", k.plaintext())
+                .body(Body::from(body))
+                .unwrap();
+            assert_eq!(h.send(req).await.0, want, "{body}");
+        }
+        assert!(mock.hits().is_empty());
+        assert_eq!(h.grants().key_usage(&k.key_id), (0.0, 0.0, 0));
+    }
+
+    /// Finding B: an ambiguous body (duplicate key at any depth, also after unescaping),
+    /// invalid JSON or a non-object is refused before anything inspects it.
+    #[tokio::test]
+    async fn ambiguous_bodies_are_refused() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let m = r#""model":"claude-haiku-4-5","messages":[{"role":"user","content":"hi"}]"#;
+        for body in [
+            format!(
+                r#"{{{m},"max_tokens":16,"tools":[{{"name":"f","input_schema":{{}}}}],"tools":[{{"type":"web_search_20250305","name":"w"}}]}}"#
+            ),
+            format!(r#"{{{m},"max_tokens":16,"max_tokens":100000}}"#),
+            format!(r#"{{{m},"max_tokens":16,"tools":[],"tools":[]}}"#),
+            format!(r#"{{{m},"max_tokens":16,"metadata":{{"user_id":"a","user_id":"b"}}}}"#),
+            r#"[{"model":"claude-haiku-4-5"}]"#.to_owned(),
+            "not json".to_owned(),
+            format!(r#"{{{m},"max_tokens":16}} trailing"#),
+        ] {
+            let req = post("/v1/messages")
+                .header("x-api-key", k.plaintext())
+                .body(Body::from(body.clone()))
+                .unwrap();
+            let (status, out) = h.send(req).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {out}");
+        }
+        assert!(mock.hits().is_empty());
+        assert_eq!(h.grants().key_usage(&k.key_id), (0.0, 0.0, 0));
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+    }
+
+    /// Current value of the floor-surcharge USD gauge in the process-wide scrape (0 if unset).
+    fn surcharge_gauge() -> f64 {
+        crate::metrics::install()
+            .unwrap()
+            .render()
+            .lines()
+            .find(|l| l.starts_with("firstpass_vk_floor_surcharge_usd_total "))
+            .and_then(|l| l.rsplit(' ').next()?.parse().ok())
+            .unwrap_or(0.0)
+    }
+
+    /// A complete upstream 4xx is proven free (observe non-stream, observe stream, enforce rung);
+    /// a 5xx keeps the floor (generation may have run) and the surcharge is published.
+    #[tokio::test]
+    async fn upstream_4xx_is_free_and_5xx_is_floored() {
+        let stream = r#"{"model":"claude-haiku-4-5","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+        for code in [429_u16, 400, 500] {
+            for (toml, body) in [
+                (None, MSG),
+                (None, stream),
+                (
+                    Some(enforce_toml(r#"["anthropic/claude-haiku-4-5"]"#, "")),
+                    MSG,
+                ),
+            ] {
+                let mock = Mock {
+                    status: Some(code),
+                    ..Mock::default()
+                };
+                let upstream = spawn_mock(mock).await;
+                let db = temp_db();
+                let enforce = toml.is_some();
+                let mut h = harness(vk_config(&db, &upstream, toml, &["anthropic"], &[])).await;
+                let k = mk_key(&db, 100.0, &KeySpec::default());
+                let before = surcharge_gauge();
+                let req = post("/v1/messages")
+                    .header("x-api-key", k.plaintext())
+                    .body(Body::from(body))
+                    .unwrap();
+                let _ = h.send(req).await;
+                let t = h.trace().await;
+                let (spent, reserved, inflight) = h.grants().key_usage(&k.key_id);
+                assert_eq!((reserved, inflight), (0.0, 0));
+                let case = format!("{code} enforce={enforce} stream={}", body == stream);
+                assert_eq!(t.final_.total_cost_usd, 0.0, "{case}");
+                if code < 500 {
+                    assert_eq!(spent, 0.0, "{case}");
+                } else {
+                    let floor = (body.len() as f64 + 16.0 * 5.0) / 1e6;
+                    assert!(spent >= floor - 1e-12, "{case}: {spent} < {floor}");
+                    assert!(surcharge_gauge() - before >= floor - 1e-12, "{case}: gauge");
+                }
+            }
+        }
+    }
+
+    /// An enforce rung rejected with 429 is debited $0. A 4xx is not failover-eligible
+    /// (`ProviderError::is_failover_eligible`), so the request ends there (502) and rung 2 is
+    /// never called: "rung 1 = 429, rung 2 served" cannot occur in this engine.
+    #[tokio::test]
+    async fn rejected_enforce_rung_costs_nothing() {
+        let limited = spawn_mock(Mock {
+            status: Some(429),
+            ..Mock::default()
+        })
+        .await;
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let toml = enforce_toml(
+            r#"["anthropic/claude-haiku-4-5", "openai/gpt-4o-mini"]"#,
+            "",
+        );
+        let mut h = harness(vk_config(
+            &db,
+            &upstream,
+            Some(toml),
+            &["anthropic", "openai"],
+            &[("FIRSTPASS_UPSTREAM_ANTHROPIC", limited.as_str())],
+        ))
+        .await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        assert_eq!(
+            h.send(msg_req(k.plaintext())).await.0,
+            StatusCode::BAD_GATEWAY
+        );
+        h.trace().await;
+        assert!(mock.hits().is_empty(), "rung 2 not called");
+        assert_eq!(h.grants().key_usage(&k.key_id), (0.0, 0.0, 0));
+    }
+
+    /// Finding B: the detector on its own: nested and escaped duplicates, trailing bytes and
+    /// non-objects fail; distinct keys in sibling objects pass.
+    #[test]
+    fn unambiguous_object_detects_duplicates_anywhere() {
+        assert!(unambiguous_object(br#"{"a":{"b":1},"c":[{"b":2},{"b":3}]}"#).is_ok());
+        for bad in [
+            &br#"{"a":1,"a":2}"#[..],
+            br#"{"a":{"b":1,"b":2}}"#,
+            br#"{"a":[{"b":1,"b":2}]}"#,
+            br#"{"a":1} {"b":2}"#,
+            br#"[]"#,
+            br#""s""#,
+            br#"{"a":"#,
+        ] {
+            assert!(
+                unambiguous_object(bad).is_err(),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    /// Finding C: spend history does not skip the floor. After one cheap request, a request
+    /// whose worst case does not fit what is left is refused.
+    #[tokio::test]
+    async fn floor_is_reserved_with_spend_history() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let mut h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let k = mk_key(
+            &db,
+            100.0,
+            &KeySpec {
+                daily: 0.05,
+                ..KeySpec::default()
+            },
+        );
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+        h.trace().await;
+        // haiku: 20 000 output tokens at $5/M = $0.10 > the $0.0465 left.
+        let big = r#"{"model":"claude-haiku-4-5","max_tokens":20000,"messages":[{"role":"user","content":"hi"}]}"#;
+        let req = post("/v1/messages")
+            .header("x-api-key", k.plaintext())
+            .body(Body::from(big))
+            .unwrap();
+        assert_eq!(h.send(req).await.0, StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(mock.hits().len(), 1);
+    }
+
+    /// Finding E: a VK request never triggers the shadow probe's extra model calls.
+    #[tokio::test]
+    async fn probe_is_skipped_for_virtual_keys() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let toml = enforce_toml(
+            r#"["anthropic/claude-haiku-4-5"]"#,
+            "[escalation.probe]\nk = 3\nsample_rate = 1.0\n",
+        );
+        let mut h = harness(vk_config(&db, &upstream, Some(toml), &["anthropic"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+        let t = h.trace().await;
+        assert!(t.probe.is_none());
+        assert_eq!(mock.hits().len(), 1);
+    }
+
+    /// Finding E: no shadow evaluation (rollout control arm) and no paired challenger is spawned
+    /// for a VK request: only the served call reaches the upstream.
+    #[tokio::test]
+    async fn shadow_and_paired_challenger_are_skipped_for_virtual_keys() {
+        for extra in [
+            "[route.rollout]\npercent = 0.0\nkey = \"request\"\n\
+             [route.shadow]\nsample_rate = 1.0\nmax_usd_per_day = 5.0\n",
+            "[route.challenger]\nladder = [\"openai/gpt-4o-mini\"]\nmode = \"paired\"\n\
+             max_usd_per_day = 1.0\n",
+        ] {
+            let mock = Mock::default();
+            let upstream = spawn_mock(mock.clone()).await;
+            let db = temp_db();
+            // Paired mode needs a real gate; `json-valid` fails the mock's text, which is fine.
+            let toml = format!(
+                "{PRICES}[[route]]\nmatch = {{}}\nmode = \"enforce\"\n\
+                 ladder = [\"anthropic/claude-haiku-4-5\"]\ngates = [\"json-valid\"]\n{extra}"
+            );
+            let mut h = harness(vk_config(
+                &db,
+                &upstream,
+                Some(toml),
+                &["anthropic", "openai"],
+                &[],
+            ))
+            .await;
+            let k = mk_key(&db, 100.0, &KeySpec::default());
+            assert_eq!(
+                h.send(msg_req(k.plaintext())).await.0,
+                StatusCode::OK,
+                "{extra}"
+            );
+            h.trace().await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(mock.hits().len(), 1, "{extra}: {:?}", mock.hits());
+        }
+    }
+
+    /// Finding F: inputs the floor cannot bound, unpriced tiers and models are refused; inline
+    /// media and schema keys that merely look like references pass.
+    #[tokio::test]
+    async fn unpriceable_inputs_are_refused() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(
+            &db,
+            &upstream,
+            Some(PRICES.to_owned()),
+            &["anthropic", "openai", "gemini"],
+            &[],
+        ))
+        .await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let msg = |c: &str| {
+            format!(
+                r#"{{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{{"role":"user","content":{c}}}]}}"#
+            )
+        };
+        let chat = |extra: &str| {
+            format!(
+                r#"{{"model":"gpt-4o-mini","messages":[{{"role":"user","content":"hi"}}]{extra}}}"#
+            )
+        };
+        let gem = "/v1beta/models/gemini-2.0-flash:generateContent";
+        let refused = [
+            ("/v1/chat/completions", chat(r#","service_tier":"priority""#)),
+            ("/v1/responses", r#"{"model":"gpt-4o-mini","input":"hi","previous_response_id":"r"}"#.to_owned()),
+            ("/v1/responses", r#"{"model":"gpt-4o-mini","input":"hi","conversation":"c"}"#.to_owned()),
+            ("/v1/responses", r#"{"model":"gpt-4o-mini","input":"hi","prompt":{"id":"p"}}"#.to_owned()),
+            ("/v1/responses", r#"{"model":"gpt-4o-mini","input":[{"role":"user","content":[{"type":"input_file","file_id":"f"}]}]}"#.to_owned()),
+            ("/v1/chat/completions", chat(r#","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://x/y.png"}}]}]"#).replacen(r#""messages":[{"role":"user","content":"hi"}],"#, "", 1)),
+            ("/v1/messages", msg(r#"[{"type":"image","source":{"type":"url","url":"https://x/y.png"}}]"#)),
+            ("/v1/messages", msg(r#"[{"type":"text","text":"hi","cache_control":{"type":"ephemeral","ttl":"1h"}}]"#)),
+            (gem, r#"{"contents":[{"role":"user","parts":[{"fileData":{"fileUri":"gs://b/o"}}]}]}"#.to_owned()),
+            (gem, r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"cachedContent":"c"}"#.to_owned()),
+            ("/v1/chat/completions", r#"{"model":"gpt-unpriced","messages":[{"role":"user","content":"hi"}]}"#.to_owned()),
+        ];
+        for (uri, body) in &refused {
+            let req = post(uri)
+                .header("x-firstpass-key", k.plaintext())
+                .body(Body::from(body.clone()))
+                .unwrap();
+            let (status, out) = h.send(req).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {body}: {out}");
+        }
+        assert!(mock.hits().is_empty(), "{:?}", mock.hits());
+        let allowed = [
+            msg(
+                r#"[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]"#,
+            ),
+            msg(r#"[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]"#),
+            r#"{"model":"claude-haiku-4-5","max_tokens":16,"service_tier":"standard_only","messages":[{"role":"user","content":"hi"}],"tools":[{"name":"f","input_schema":{"type":"object","properties":{"file_id":{"type":"string"}}}}]}"#.to_owned(),
+        ];
+        for body in &allowed {
+            let req = post("/v1/messages")
+                .header("x-firstpass-key", k.plaintext())
+                .body(Body::from(body.clone()))
+                .unwrap();
+            let (status, out) = h.send(req).await;
+            assert_eq!(status, StatusCode::OK, "{body}: {out}");
+        }
+    }
+
+    /// Finding G: provider-facing clients never follow a redirect (observe relay and enforce
+    /// rungs), so `x-api-key` / `x-goog-api-key` cannot be carried to another host.
+    #[tokio::test]
+    async fn redirects_are_not_followed() {
+        let target = Mock::default();
+        let target_url = spawn_mock(target.clone()).await;
+        let redirector = Mock {
+            redirect_to: Some(format!("{target_url}/v1/messages")),
+            ..Mock::default()
+        };
+        let upstream = spawn_mock(redirector).await;
+        let client = crate::upstream::client_builder().build().unwrap();
+        let resp = client
+            .post(format!("{upstream}/v1/messages"))
+            .header("x-api-key", op("anthropic"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+        let db = temp_db();
+        let toml = enforce_toml(r#"["anthropic/claude-haiku-4-5"]"#, "");
+        let h = harness(vk_config(&db, &upstream, Some(toml), &["anthropic"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let _ = h.send(msg_req(k.plaintext())).await;
+        assert!(target.hits().is_empty(), "{:?}", target.hits());
+    }
+
+    /// Finding H: a request waits briefly for a verification slot instead of failing at once.
+    #[tokio::test]
+    async fn verification_waits_briefly_for_a_slot() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let vk = h.state.vk.clone().unwrap();
+        let all = u32::try_from(MAX_CONCURRENT_VERIFICATIONS).unwrap();
+        let taken = Arc::clone(&vk.verify_slots)
+            .try_acquire_many_owned(all)
+            .unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            drop(taken);
+        });
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+    }
+
+    /// Finding J: a reservation taken yesterday settles into today's ledger as its actual cost
+    /// only; it never releases a reservation today's ledger did not take.
+    #[tokio::test]
+    async fn yesterdays_reservation_settles_without_touching_todays() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let mut h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+        let mut t = h.trace().await; // a real receipt to debit with
+        let m = Arc::new(SpendMeter::default());
+        let rec = test_key_record(10.0);
+        let day1 = Timestamp::now();
+        let day2 = day1
+            .checked_add(jiff::SignedDuration::from_hours(24))
+            .unwrap();
+        let g1 = m.admit(&rec, Some(10.0), day1).unwrap();
+        assert!(g1.reserve_floor([("a/x".to_owned(), 0.5)].into(), None));
+        let g2 = m.admit(&rec, Some(10.0), day2).unwrap(); // rolls the ledger
+        assert!(g2.reserve_floor([("a/x".to_owned(), 0.3)].into(), None));
+        t.ts = day2;
+        t.final_.total_cost_usd = 0.1;
+        g1.debit(&mut t);
+        drop(g1);
+        let (spent, reserved, _) = m.key_usage(&rec.key_id);
+        assert!(
+            (spent - 0.1).abs() < 1e-12 && (reserved - 0.3).abs() < 1e-12,
+            "{spent} {reserved}"
+        );
+    }
+
+    /// T6: two keys of one team exhaust the team cap; a third key of the team gets 402 although
+    /// its own cap is untouched. Another team is unaffected.
+    #[tokio::test]
+    async fn t6_team_cap_binds_across_keys() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let mut h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let a = mk_key(&db, 100.0, &KeySpec::default());
+        let b = mk_key(&db, 100.0, &KeySpec::default());
+        let c = mk_key(&db, 100.0, &KeySpec::default());
+        let other = mk_key(
+            &db,
+            100.0,
+            &KeySpec {
+                tenant: "globex",
+                ..KeySpec::default()
+            },
+        );
+        assert_eq!(h.send(msg_req(a.plaintext())).await.0, StatusCode::OK);
+        let cost = h.trace().await.final_.total_cost_usd;
+        assert!(cost > 0.0);
+        // The team cap is read per request: lower it to 2 requests' worth plus half of one
+        // request's floor (haiku $1/$5: MSG's bytes in, max_tokens 16 out), so a third key's
+        // floor no longer fits.
+        let floor = (MSG.len() as f64 + 16.0 * 5.0) / 1e6;
+        VkStore::open(&db)
+            .unwrap()
+            .set_team_budget("acme", 2.0 * cost + floor / 2.0)
+            .unwrap();
+        assert_eq!(h.send(msg_req(b.plaintext())).await.0, StatusCode::OK);
+        h.trace().await;
+        let (status, body) = h.send(msg_req(c.plaintext())).await;
+        assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{body}");
+        assert!(!body.contains("acme"));
+        assert_eq!(h.send(msg_req(other.plaintext())).await.0, StatusCode::OK);
+        assert_eq!(mock.hits().len(), 3);
+        let (spent, _) = h.grants().team_usage("acme");
+        assert!((spent - 2.0 * cost).abs() < 1e-12);
+    }
+
+    /// T7: 32 concurrent requests on a key with `max_inflight = 4`: at most 4 are ever upstream
+    /// at once, and the rest are refused rather than queued.
+    #[tokio::test]
+    async fn t7_in_flight_bound_holds_under_concurrency() {
+        let mock = Mock {
+            delay_ms: 300,
+            ..Mock::default()
+        };
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let k = mk_key(
+            &db,
+            100.0,
+            &KeySpec {
+                inflight: 4,
+                rps: Some(1000), // isolate the in-flight bound from DEFAULT_RPS
+                ..KeySpec::default()
+            },
+        );
+        let tasks: Vec<_> = (0..32)
+            .map(|_| {
+                let router = app(h.state.clone()).unwrap();
+                let req = msg_req(k.plaintext());
+                tokio::spawn(async move { router.oneshot(req).await.unwrap().status() })
+            })
+            .collect();
+        let mut refused = 0;
+        for t in tasks {
+            match t.await.unwrap() {
+                StatusCode::OK => {}
+                s => {
+                    assert_eq!(s, StatusCode::PAYMENT_REQUIRED);
+                    refused += 1;
+                }
+            }
+        }
+        let max = mock.max.load(Ordering::SeqCst);
+        assert!(
+            (1..=4).contains(&max),
+            "max concurrent upstream calls {max}"
+        );
+        assert!(mock.hits().len() <= 32 - refused);
+        assert!(refused >= 28, "refused {refused}");
+        // Every grant was released.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(h.grants().key_usage(&k.key_id).2, 0);
+    }
+
+    /// T8: a restart re-seeds today's spend from stored receipts (and from the durable spill
+    /// file), so a key at its cap before the restart is still at its cap after it.
+    #[tokio::test]
+    async fn t8_restart_reseeds_spend_from_the_store_and_spill() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        for via_spill in [false, true] {
+            let db = temp_db();
+            let cfg = || vk_config(&db, &upstream, None, &["anthropic"], &[]);
+            let mut first = harness(cfg()).await;
+            let k = mk_key(
+                &db,
+                100.0,
+                &KeySpec {
+                    daily: 0.002, // one floor fits; one real cost ($0.0035) exhausts it
+                    ..KeySpec::default()
+                },
+            );
+            assert_eq!(first.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+            let t = first.trace().await;
+            assert_eq!(t.key_id.as_deref(), Some(k.key_id.as_str()));
+            if via_spill {
+                crate::store::append_to_spill(
+                    &Arc::new(Mutex::new(
+                        std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(store::spill_path(Path::new(&db)))
+                            .unwrap(),
+                    )),
+                    &t,
+                )
+                .unwrap();
+            } else {
+                let (tx, _, writer) =
+                    crate::store::open_with_receipts(&db, crate::config::ReceiptsMode::BestEffort)
+                        .unwrap();
+                tx.send(t).await.unwrap();
+                drop(tx);
+                writer.await.unwrap();
+            }
+            // "Restart": a fresh process state built the way run::serve builds it.
+            let second = harness(cfg()).await;
+            let (status, _) = second.send(msg_req(k.plaintext())).await;
+            assert_eq!(
+                status,
+                StatusCode::PAYMENT_REQUIRED,
+                "via_spill={via_spill}"
+            );
+        }
+    }
+
+    /// T9: an observe stream holds its reservation and in-flight slot until the stream ends,
+    /// then debits exactly the receipt's cost and stamps `key_id`.
+    #[tokio::test]
+    async fn t9_stream_holds_reservation_until_end_then_debits_trace_cost() {
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let mock = Mock {
+            hold: Some(Arc::clone(&hold)),
+            ..Mock::default()
+        };
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let mut h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        // Warm-up: gives the key a last cost, so the stream's reservation is non-zero.
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+        let warm = h.trace().await.final_.total_cost_usd;
+        let body = r#"{"model":"claude-haiku-4-5","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+        let req = post("/v1/messages")
+            .header("x-api-key", k.plaintext())
+            .body(Body::from(body))
+            .unwrap();
+        let resp = app(h.state.clone()).unwrap().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        // The handler has returned; the body is still streaming.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let (spent, reserved, inflight) = h.grants().key_usage(&k.key_id);
+        assert_eq!(inflight, 1, "the stream holds its in-flight slot");
+        assert!(
+            (reserved - warm).abs() < 1e-12,
+            "reservation held: {reserved}"
+        );
+        assert!((spent - warm).abs() < 1e-12);
+        hold.notify_one();
+        let _ = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let t = h.trace().await;
+        assert_eq!(t.key_id.as_deref(), Some(k.key_id.as_str()));
+        let (spent, reserved, inflight) = h.grants().key_usage(&k.key_id);
+        assert_eq!(inflight, 0);
+        assert!(reserved.abs() < 1e-12, "reservation released: {reserved}");
+        assert!(
+            (spent - warm - t.final_.total_cost_usd).abs() < 1e-12,
+            "debit equals the receipt's cost"
+        );
+        assert!(t.final_.total_cost_usd > 0.0);
+    }
+
+    // ── T10: cache hit ─────────────────────────────────────────────────────────────────────
+
+    /// T10: a verified-cache hit is admitted, debited its ($0) cost, and stamped with `key_id`.
+    #[tokio::test]
+    async fn t10_cache_hit_is_admitted_debited_zero_and_stamped() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let toml = enforce_toml(
+            r#"["anthropic/claude-haiku-4-5"]"#,
+            "[escalation.verified_cache]\nttl_secs = 300\n",
+        );
+        let mut h = harness(vk_config(&db, &upstream, Some(toml), &["anthropic"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+        let first = h.trace().await;
+        assert!(first.final_.cache_source.is_none());
+        let (spent_before, _, _) = h.grants().key_usage(&k.key_id);
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+        let hit = h.trace().await;
+        assert_eq!(hit.final_.served_from, firstpass_core::ServedFrom::Cache);
+        assert_eq!(hit.key_id.as_deref(), Some(k.key_id.as_str()));
+        let (spent, reserved, inflight) = h.grants().key_usage(&k.key_id);
+        assert!(
+            (spent - spent_before).abs() < 1e-12,
+            "a cache hit debits $0"
+        );
+        assert_eq!((reserved, inflight), (0.0, 0));
+        assert_eq!(mock.hits().len(), 1, "the hit never reached the upstream");
+    }
+
+    // ── T11: model allow-list ──────────────────────────────────────────────────────────────
+
+    /// T11: a restricted key is refused (403, nothing forwarded) for a disallowed inbound model,
+    /// for an allowed inbound whose ladder or challenger ladder has a disallowed rung, and for a
+    /// disallowed inbound forced to observe. Allowed everywhere: served.
+    #[tokio::test]
+    async fn t11_allow_list_covers_inbound_ladder_and_challenger() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let allowed: &[&str] = &["anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-4*"];
+        let opus = r#"{"model":"claude-opus-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
+        let challenger =
+            "[route.challenger]\nladder = [\"anthropic/claude-opus-4-5\"]\npercent = 10.0\n";
+        let cases: [(&str, Option<String>, &str, bool, StatusCode); 6] = [
+            (
+                "disallowed inbound, no routing",
+                None,
+                opus,
+                false,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "disallowed inbound, observe header",
+                Some(enforce_toml(r#"["anthropic/claude-haiku-4-5"]"#, "")),
+                opus,
+                true,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "allowed inbound, disallowed ladder rung",
+                Some(enforce_toml(
+                    r#"["anthropic/claude-haiku-4-5", "anthropic/claude-opus-4-5"]"#,
+                    "",
+                )),
+                MSG,
+                false,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "allowed inbound and ladder, disallowed challenger",
+                Some(enforce_toml(
+                    r#"["anthropic/claude-haiku-4-5"]"#,
+                    challenger,
+                )),
+                MSG,
+                false,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "allowed everywhere (glob + effort suffix)",
+                Some(enforce_toml(
+                    r#"["anthropic/claude-haiku-4-5@low", "anthropic/claude-sonnet-4-5"]"#,
+                    "",
+                )),
+                MSG,
+                false,
+                StatusCode::OK,
+            ),
+            (
+                "allowed inbound, no routing",
+                None,
+                MSG,
+                false,
+                StatusCode::OK,
+            ),
+        ];
+        for (name, toml, body, observe, want) in cases {
+            let db = temp_db();
+            let h = harness(vk_config(&db, &upstream, toml, &["anthropic"], &[])).await;
+            let k = mk_key(
+                &db,
+                100.0,
+                &KeySpec {
+                    models: allowed,
+                    ..KeySpec::default()
+                },
+            );
+            let before = mock.hits().len();
+            let mut b = post("/v1/messages").header("x-api-key", k.plaintext());
+            if observe {
+                b = b.header("x-firstpass-mode", "observe");
+            }
+            let (status, out) = h.send(b.body(Body::from(body.to_owned())).unwrap()).await;
+            assert_eq!(status, want, "{name}: {out}");
+            if want == StatusCode::FORBIDDEN {
+                assert!(out.contains("model_not_allowed"), "{name}");
+                assert!(
+                    !out.contains("haiku") && !out.contains("opus"),
+                    "{name}: {out}"
+                );
+                assert_eq!(mock.hits().len(), before, "{name}: forwarded");
+            }
+        }
+    }
+
+    // ── T12 / T13: isolation and the OQ2 route class ───────────────────────────────────────
+
+    /// T12: a team-A key cannot read team B's receipts or attach feedback to B's trace.
+    #[tokio::test]
+    async fn t12_team_isolation_for_receipts_and_feedback() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let mut h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let (tx, _, _writer) =
+            crate::store::open_with_receipts(&db, crate::config::ReceiptsMode::BestEffort).unwrap();
+        h.state.traces = tx;
+        let a = mk_key(&db, 100.0, &KeySpec::default());
+        let b = mk_key(
+            &db,
+            100.0,
+            &KeySpec {
+                tenant: "globex",
+                ..KeySpec::default()
+            },
+        );
+        assert_eq!(h.send(msg_req(b.plaintext())).await.0, StatusCode::OK);
+        let get = |vk: &str| {
+            axum::http::Request::builder()
+                .uri("/v1/receipts?limit=50")
+                .header("authorization", format!("Bearer {vk}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        // Wait for B's receipt to be written, seen through B's own key.
+        let mut b_trace = None;
+        for _ in 0..100 {
+            let (status, body) = h.send(get(b.plaintext())).await;
+            assert_eq!(status, StatusCode::OK);
+            let v: Value = serde_json::from_str(&body).unwrap();
+            if let Some(id) = v.pointer("/receipts/0/trace_id").and_then(Value::as_str) {
+                b_trace = Some(id.to_owned());
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let b_trace = b_trace.expect("B sees its own receipt");
+        let (status, body) = h.send(get(a.plaintext())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains(&b_trace), "A read B's receipt: {body}");
+        let fb = json!({ "trace_id": b_trace, "gate_id": "feedback:ci", "verdict": "fail",
+                     "reporter": "ci" })
+        .to_string();
+        let req = post("/v1/feedback")
+            .header("x-firstpass-key", a.plaintext())
+            .body(Body::from(fb.clone()))
+            .unwrap();
+        assert_eq!(
+            h.send(req).await.0,
+            StatusCode::NOT_FOUND,
+            "A attached feedback to B"
+        );
+        let req = post("/v1/feedback")
+            .header("x-firstpass-key", b.plaintext())
+            .body(Body::from(fb))
+            .unwrap();
+        assert_eq!(h.send(req).await.0, StatusCode::ACCEPTED, "B owns it");
+    }
+
+    /// T13 (OQ2): with VK mode on, a legacy tenant key is refused on model routes and still
+    /// works on the non-model routes.
+    #[tokio::test]
+    async fn t13_legacy_tenant_key_only_on_non_model_routes() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let secret = format!("legacy-{}", "secret");
+        let hash = crate::tenant_auth::TenantKeys::hash_key(&secret).unwrap();
+        let json = format!("{{\"acme\": {hash:?}}}");
+        let h = harness(vk_config(
+            &db,
+            &upstream,
+            None,
+            &["anthropic"],
+            &[("FIRSTPASS_TENANT_KEYS_JSON", json.as_str())],
+        ))
+        .await;
+        let legacy = format!("acme.{secret}");
+        // count_tokens too: it has no handler-level grant check behind the middleware.
+        for uri in ["/v1/messages", "/v1/messages/count_tokens"] {
+            let req = post(uri)
+                .header("x-firstpass-key", &legacy)
+                .body(Body::from(MSG))
+                .unwrap();
+            assert_eq!(h.send(req).await.0, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+        let req = axum::http::Request::builder()
+            .uri("/v1/receipts")
+            .header("x-firstpass-key", &legacy)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(h.send(req).await.0, StatusCode::OK);
+        assert!(mock.hits().is_empty());
+    }
+
+    // ── T16-T18 ────────────────────────────────────────────────────────────────────────────
+
+    /// T16: each startup rule refuses on its own.
+    #[test]
+    fn t16_startup_rules_each_refuse() {
+        let db = temp_db();
+        let up = "http://127.0.0.1:1";
+        let ok = vk_config(
+            &db,
+            up,
+            Some(enforce_toml(r#"["anthropic/claude-haiku-4-5"]"#, "")),
+            &["anthropic"],
+            &[],
+        );
+        assert!(validate_config(&ok, env_seam).is_ok());
+        let hash = crate::tenant_auth::TenantKeys::hash_key("x").unwrap();
+        let vk_tenant = format!("{{\"vk_team\": {hash:?}}}");
+        let custom = |env: &str| {
+            format!("[[provider]]\nid = \"op\"\ndialect = \"openai\"\nbase_url = \"{up}\"\n{env}")
+        };
+        let cases: Vec<(&str, ProxyConfig)> = vec![
+            (
+                "REQUIRE_AUTH",
+                vk_config(&db, up, None, &[], &[("FIRSTPASS_REQUIRE_AUTH", "0")]),
+            ),
+            (
+                "RECEIPTS=durable",
+                vk_config(&db, up, None, &[], &[("FIRSTPASS_RECEIPTS", "best_effort")]),
+            ),
+            (
+                "reserved",
+                vk_config(
+                    &db,
+                    up,
+                    None,
+                    &[],
+                    &[("FIRSTPASS_TENANT_KEYS_JSON", vk_tenant.as_str())],
+                ),
+            ),
+            (
+                "has no api_key_env",
+                vk_config(
+                    &db,
+                    up,
+                    Some(enforce_toml(r#"["op/m1"]"#, &custom(""))),
+                    &[],
+                    &[],
+                ),
+            ),
+            (
+                "has no credential",
+                vk_config(
+                    &db,
+                    up,
+                    Some(enforce_toml(r#"["anthropic/claude-haiku-4-5"]"#, "")),
+                    &["openai"],
+                    &[],
+                ),
+            ),
+            (
+                "has no credential",
+                vk_config(
+                    &db,
+                    up,
+                    Some(enforce_toml(
+                        r#"["op/m1"]"#,
+                        &custom("api_key_env = \"NOPE\"\n"),
+                    )),
+                    &[],
+                    &[],
+                ),
+            ),
+            (
+                "has no credential",
+                vk_config(
+                    &db,
+                    up,
+                    Some(enforce_toml(
+                        r#"["anthropic/claude-haiku-4-5"]"#,
+                        "[route.challenger]\nladder = [\"openai/gpt-4o-mini\"]\npercent = 10.0\n",
+                    )),
+                    &["anthropic"],
+                    &[],
+                ),
+            ),
+        ];
+        for (want, cfg) in cases {
+            let err = validate_config(&cfg, env_seam).unwrap_err().to_string();
+            assert!(err.contains(want), "want {want:?}, got {err}");
+        }
+    }
+
+    /// T17: VK traffic is metered by the VK ledger, not `byok_gate`: a tiny `[budget]
+    /// per_day_usd` (which would 402 the shared injected operator key) does not refuse it.
+    #[tokio::test]
+    async fn t17_byok_gate_does_not_meter_virtual_keys() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let toml = "[budget]\nper_day_usd = 0.000000001\n".to_owned();
+        let mut h = harness(vk_config(&db, &upstream, Some(toml), &["anthropic"], &[])).await;
+        let a = mk_key(&db, 100.0, &KeySpec::default());
+        let b = mk_key(&db, 100.0, &KeySpec::default());
+        for k in [&a, &a, &b] {
+            assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+            h.trace().await;
+        }
+        assert!(
+            h.grants().key_usage(&a.key_id).0 > 0.0,
+            "metered by the VK ledger"
+        );
+    }
+
+    /// T18: a key's own `rps` limit returns 429.
+    #[tokio::test]
+    async fn t18_per_key_rps_limit() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let k = mk_key(
+            &db,
+            100.0,
+            &KeySpec {
+                rps: Some(1),
+                ..KeySpec::default()
+            },
+        );
+        let other = mk_key(&db, 100.0, &KeySpec::default());
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+        assert_eq!(
+            h.send(msg_req(k.plaintext())).await.0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            h.send(msg_req(other.plaintext())).await.0,
+            StatusCode::OK,
+            "per key"
+        );
+    }
+
+    /// Finding 7: the per-key limit covers count-tokens (free, but it spends operator quota), and
+    /// a key stored without `rps` gets [`DEFAULT_RPS`], not unlimited.
+    #[tokio::test]
+    async fn rps_covers_count_tokens_and_defaults_when_unset() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let count = |k: &str| {
+            post("/v1/messages/count_tokens")
+                .header("x-api-key", k)
+                .body(Body::from(MSG))
+                .unwrap()
+        };
+        let one = mk_key(
+            &db,
+            100.0,
+            &KeySpec {
+                rps: Some(1),
+                ..KeySpec::default()
+            },
+        );
+        assert_eq!(h.send(count(one.plaintext())).await.0, StatusCode::OK);
+        assert_eq!(
+            h.send(count(one.plaintext())).await.0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let unset = mk_key(&db, 100.0, &KeySpec::default());
+        let mut codes = Vec::new();
+        for _ in 0..2 * DEFAULT_RPS {
+            codes.push(h.send(count(unset.plaintext())).await.0);
+        }
+        let first = usize::try_from(DEFAULT_RPS).unwrap();
+        assert!(
+            codes[..first].iter().all(|c| *c == StatusCode::OK),
+            "{codes:?}"
+        );
+        assert!(codes.contains(&StatusCode::TOO_MANY_REQUESTS), "{codes:?}");
+    }
+
+    /// A Gemini action that writes no receipt (anything but generate / countTokens) would spend
+    /// the operator's key unmetered: refused for a VK, nothing forwarded.
+    #[tokio::test]
+    async fn unmetered_gemini_action_is_refused_for_virtual_keys() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(&db, &upstream, None, &["gemini"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let req = post("/v1beta/models/gemini-2.0-flash:embedContent")
+            .header("x-goog-api-key", k.plaintext())
+            .body(Body::from("{}"))
+            .unwrap();
+        assert_eq!(h.send(req).await.0, StatusCode::BAD_REQUEST);
+        assert!(mock.hits().is_empty());
+    }
+
+    /// Finding 1: a percent-encoded `#`, `?` or `/..` in the Gemini `{model_action}` segment
+    /// cannot smuggle a generate call through the free countTokens class or past an allow-list.
+    /// Refused with 400 and nothing reaches the upstream, with VK mode on and (a general fix)
+    /// off. A normal countTokens and generateContent still reach the exact upstream path.
+    #[tokio::test]
+    async fn encoded_gemini_model_path_is_refused_on_and_off() {
+        let smuggled = [
+            "/v1beta/models/gemini-2.5-pro:generateContent%23:countTokens",
+            "/v1beta/models/gemini-2.5-pro:generateContent%3F:countTokens",
+            "/v1beta/models/gemini-2.5-pro%2F..%2Fgemini-3.6-flash:generateContent",
+            "/v1beta/models/gemini-2.5-pro%2F..%2Fgemini-3.6-flash:countTokens",
+            "/v1beta/models/gemini-2.5-pro",
+        ];
+        let gem = r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
+        for vk_on in [true, false] {
+            let mock = Mock::default();
+            let upstream = spawn_mock(mock.clone()).await;
+            let db = temp_db();
+            let (h, key) = if vk_on {
+                let h = harness(vk_config(&db, &upstream, None, &["gemini"], &[])).await;
+                let k = mk_key(
+                    &db,
+                    100.0,
+                    &KeySpec {
+                        models: &["gemini/gemini-2.5-pro*"],
+                        ..KeySpec::default()
+                    },
+                );
+                (h, k.plaintext().to_owned())
+            } else {
+                let mut cfg = vk_config(
+                    &db,
+                    &upstream,
+                    None,
+                    &[],
+                    &[("FIRSTPASS_REQUIRE_AUTH", "0")],
+                );
+                cfg.virtual_keys = false;
+                (harness_without_vk(cfg), format!("{DECOY}-own"))
+            };
+            for uri in smuggled {
+                let req = post(uri)
+                    .header("x-goog-api-key", &key)
+                    .body(Body::from(gem))
+                    .unwrap();
+                let (status, body) = h.send(req).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "vk={vk_on} {uri}: {body}");
+            }
+            assert!(mock.hits().is_empty(), "vk={vk_on}: {:?}", mock.hits());
+            for action in ["countTokens", "generateContent"] {
+                let uri = format!("/v1beta/models/gemini-2.5-pro:{action}");
+                let req = post(&uri)
+                    .header("x-goog-api-key", &key)
+                    .body(Body::from(gem))
+                    .unwrap();
+                assert_eq!(h.send(req).await.0, StatusCode::OK, "vk={vk_on} {action}");
+                assert_eq!(mock.hits().last().map(|h| h.path.clone()), Some(uri));
+            }
+        }
+    }
+
+    #[test]
+    fn gemini_url_appends_one_encoded_segment() {
+        let u = crate::upstream::gemini_url("http://h:1/base/", "m:generateContent", "alt=sse")
+            .unwrap();
+        assert_eq!(
+            u.as_str(),
+            "http://h:1/base/v1beta/models/m:generateContent?alt=sse"
+        );
+        let u = crate::upstream::gemini_url("http://h:1", "a/../b#:x?y", "").unwrap();
+        assert_eq!(u.path(), "/v1beta/models/a%2F..%2Fb%23:x%3Fy");
+        assert_eq!((u.query(), u.fragment()), (None, None));
+    }
+
+    /// With `FIRSTPASS_VIRTUAL_KEYS` unset nothing changes: the caller's own credentials reach
+    /// the upstream untouched (BYOK), a `vk_`-looking value is just a caller key, and the
+    /// receipt carries no `key_id`.
+    #[tokio::test]
+    async fn vk_unset_leaves_credentials_and_receipts_unchanged() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let mut cfg = vk_config(
+            &db,
+            &upstream,
+            None,
+            &["anthropic"],
+            &[("FIRSTPASS_REQUIRE_AUTH", "0")],
+        );
+        cfg.virtual_keys = false;
+        assert!(build(&cfg, env_seam, Timestamp::now()).unwrap().is_none());
+        let mut h = harness_without_vk(cfg);
+        let req = post("/v1/messages")
+            .header("x-api-key", "vk_caller.own")
+            .body(Body::from(MSG))
+            .unwrap();
+        assert_eq!(h.send(req).await.0, StatusCode::OK);
+        let hits = mock.hits();
+        assert_eq!(
+            hits[0].creds,
+            vec![("x-api-key".to_owned(), "vk_caller.own".to_owned())]
+        );
+        assert!(h.trace().await.key_id.is_none());
+    }
+
+    fn harness_without_vk(config: ProxyConfig) -> Harness {
+        let (traces, rx) = mpsc::channel(16);
+        let state = AppState {
+            providers: crate::provider::ProviderRegistry::from_config(
+                &[],
+                &config.upstream_anthropic,
+                &config.upstream_openai,
+            ),
+            config: Arc::new(config),
+            http: reqwest::Client::new(),
+            gate_health: Arc::new(crate::gate::GateHealthRegistry::new()),
+            shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
+            byok: Default::default(),
+            paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
+            experiments: Arc::default(),
+            guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
+            traces,
+            adaptive: None,
+            eprocess: None,
+            bandit: None,
+            promoter: None,
+            verified_cache: None,
+            predictor: None,
+            prior: None,
+            tenant_rate_limiter: None,
+            spill: None,
+            vk: None,
+            mcp_gateway: None,
+        };
+        Harness { state, rx }
+    }
+
+    /// Unit: the admission arithmetic, including the in-flight bound, refusal without a team
+    /// row, and release on drop.
+    #[test]
+    fn spend_meter_admit_reserve_settle_release() {
+        let m = Arc::new(SpendMeter::default());
+        let now = Timestamp::now();
+        let rec = KeyRecord {
+            key_id: "vk_0000000000000001".to_owned(),
+            tenant: "acme".to_owned(),
+            daily_usd: 1.0,
+            rps: None,
+            max_inflight: 2,
+            allowed_models: vec![],
+            label: None,
+            created_at: String::new(),
+            expires_at: None,
+            revoked_at: None,
+        };
+        assert!(
+            m.admit(&rec, None, now).is_none(),
+            "no team row: fail closed"
+        );
+        let g1 = m.admit(&rec, Some(10.0), now).unwrap();
+        let g2 = m.admit(&rec, Some(10.0), now).unwrap();
+        assert!(m.admit(&rec, Some(10.0), now).is_none(), "in-flight bound");
+        drop(g2);
+        assert_eq!(m.key_usage(&rec.key_id).2, 1);
+        drop(g1);
+        assert_eq!(m.key_usage(&rec.key_id), (0.0, 0.0, 0));
+        m.seed(&rec.key_id, "acme", 0.6, now);
+        let g = m.admit(&rec, Some(10.0), now).unwrap();
+        // last_cost is 0 after a seed, so the estimate is 0 and the request fits.
+        drop(g);
+        m.seed(&rec.key_id, "acme", 0.4, now);
+        assert!(m.admit(&rec, Some(10.0), now).is_none(), "key at cap");
+        assert!(model_allowed(
+            &["openai/gpt-5*".to_owned()],
+            "openai/gpt-5-mini@high"
+        ));
+        assert!(!model_allowed(
+            &["openai/gpt-5*".to_owned()],
+            "openai/gpt-4o"
+        ));
+        assert!(model_allowed(&[], "anything/x"));
+    }
+
+    #[test]
+    fn presented_key_order_and_conflict() {
+        let mut h = HeaderMap::new();
+        h.insert("x-api-key", "vk_a.1".parse().unwrap());
+        h.insert("authorization", "bearer vk_a.1".parse().unwrap());
+        assert_eq!(
+            presented_key(&h, Some("key=vk_a.1")),
+            Presented::One("vk_a.1".to_owned())
+        );
+        h.insert("x-goog-api-key", "vk_b.2".parse().unwrap());
+        assert_eq!(presented_key(&h, None), Presented::Conflict);
+        assert_eq!(
+            presented_key(&HeaderMap::new(), Some("key=vk_q.3")),
+            Presented::One("vk_q.3".to_owned())
+        );
+        let mut h = HeaderMap::new();
+        h.insert("x-api-key", "caller-own".parse().unwrap());
+        assert_eq!(presented_key(&h, None), Presented::None);
+        assert_eq!(
+            route_class("/v1beta/models/m:embedContent"),
+            RouteClass::Unmetered
+        );
+        // Classified on the decoded segment, as the handler sees it.
+        assert_eq!(
+            route_class("/v1beta/models/m%3AgenerateContent"),
+            RouteClass::Model(Dialect::Gemini)
+        );
+        for smuggled in [
+            "/v1beta/models/m:generateContent%23:countTokens",
+            "/v1beta/models/m:generateContent%3F:countTokens",
+            "/v1beta/models/a%2F..%2Fb:generateContent",
+        ] {
+            assert_eq!(route_class(smuggled), RouteClass::Unmetered, "{smuggled}");
+        }
+    }
+
+    // ── Third review: allow-lists, Gemini aliases, media, batch, MCP ────────────────────
+
+    async fn send_vk(h: &Harness, vk: &str, uri: &str, body: &str) -> (StatusCode, String) {
+        h.send(
+            post(uri)
+                .header("x-firstpass-key", vk)
+                .body(Body::from(body.to_owned()))
+                .unwrap(),
+        )
+        .await
+    }
+
+    const GEM: &str = "/v1beta/models/gemini-2.5-pro:generateContent";
+
+    fn chat_body(extra: &str) -> String {
+        format!(r#"{{"model":"gpt-4o-mini","messages":[{{"role":"user","content":"hi"}}]{extra}}}"#)
+    }
+
+    fn resp_body(extra: &str) -> String {
+        format!(r#"{{"model":"gpt-4o-mini","input":"hi"{extra}}}"#)
+    }
+
+    fn msg_body(extra: &str) -> String {
+        format!(
+            r#"{{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{{"role":"user","content":"hi"}}]{extra}}}"#
+        )
+    }
+
+    fn gem_body(extra: &str) -> String {
+        format!(r#"{{"contents":[{{"role":"user","parts":[{{"text":"hi"}}]}}]{extra}}}"#)
+    }
+
+    /// Refused with 400 naming `field` and "not available with virtual keys"; nothing sent.
+    async fn assert_refused(h: &Harness, mock: &Mock, vk: &str, cases: &[(&str, String, &str)]) {
+        for (uri, body, field) in cases {
+            let (status, out) = send_vk(h, vk, uri, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {body}: {out}");
+            assert!(out.contains(field), "{uri} {body}: wanted {field}: {out}");
+            assert!(out.contains("not available with virtual keys"), "{out}");
+        }
+        assert!(mock.hits().is_empty(), "{:?}", mock.hits());
+    }
+
+    async fn vk_harness_all() -> (Harness, Mock, CreatedKey) {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(
+            &db,
+            &upstream,
+            Some(PRICES.to_owned()),
+            &["anthropic", "openai", "gemini"],
+            &[],
+        ))
+        .await;
+        let spec = KeySpec {
+            rps: Some(10_000),
+            ..KeySpec::default()
+        };
+        let k = mk_key(&db, 100.0, &spec);
+        (h, mock, k)
+    }
+
+    /// Must-fix 1 and 3: an unreviewed top-level or nested field, `n` / `candidateCount` other than
+    /// 1, `store: true`, a non-standard tier or `include` is refused per API, naming the field;
+    /// the traffic real clients send (Codex-, Claude Code- and Gemini CLI-shaped) passes.
+    #[tokio::test]
+    async fn allow_lists_refuse_unreviewed_fields_and_pass_client_traffic() {
+        let (h, mock, k) = vk_harness_all().await;
+        let (c, r, m, g) = ("/v1/chat/completions", "/v1/responses", "/v1/messages", GEM);
+        let refused = [
+            (c, chat_body(r#","n":2"#), "`n` other than 1"),
+            (c, chat_body(r#","n":"1""#), "`n` other than 1"),
+            (
+                g,
+                gem_body(r#","generationConfig":{"candidateCount":2}"#),
+                "candidateCount",
+            ),
+            (c, chat_body(r#","plugins":[{"id":"web"}]"#), "`plugins`"),
+            (c, chat_body(r#","models":["a/b"]"#), "`models`"),
+            (c, chat_body(r#","provider":{"order":["x"]}"#), "`provider`"),
+            (c, chat_body(r#","service_tier":"auto""#), "`service_tier`"),
+            (
+                r,
+                resp_body(r#","service_tier":"priority""#),
+                "`service_tier`",
+            ),
+            (m, msg_body(r#","service_tier":"auto""#), "`service_tier`"),
+            (c, chat_body(r#","store":true"#), "`store` other than false"),
+            (r, resp_body(r#","store":true"#), "`store` other than false"),
+            (r, resp_body(r#","background":true"#), "`background`"),
+            (
+                r,
+                resp_body(r#","previous_response_id":"x""#),
+                "`previous_response_id`",
+            ),
+            (r, resp_body(r#","conversation":"c""#), "`conversation`"),
+            (r, resp_body(r#","prompt":{"id":"p"}"#), "`prompt`"),
+            (
+                r,
+                r#"{"model":"gpt-4o-mini","input":[{"type":"item_reference","id":"msg_1"}]}"#
+                    .to_owned(),
+                "`item_reference`",
+            ),
+            (
+                r,
+                resp_body(r#","include":["file_search_call.results"]"#),
+                "`include`",
+            ),
+            (g, gem_body(r#","cachedContent":"c""#), "`cachedContent`"),
+            (m, msg_body(r#","mcp_servers":[]"#), "`mcp_servers`"),
+            (m, msg_body(r#","container":"c""#), "`container`"),
+            (
+                m,
+                msg_body(r#","context_management":{}"#),
+                "`context_management`",
+            ),
+            (
+                c,
+                chat_body(r#","web_search_options":{}"#),
+                "`web_search_options`",
+            ),
+            (
+                c,
+                chat_body(r#","modalities":["text","audio"]"#),
+                "`modalities`",
+            ),
+            (
+                c,
+                chat_body(r#","audio":{"voice":"x","format":"wav"}"#),
+                "`audio`",
+            ),
+            (
+                g,
+                gem_body(r#","generationConfig":{"responseModalities":["AUDIO"]}"#),
+                "`generationConfig.responseModalities`",
+            ),
+            (
+                g,
+                gem_body(r#","generationConfig":{"thinkingConfig":{"x":1}}"#),
+                "`generationConfig.thinkingConfig.x`",
+            ),
+            (
+                r,
+                resp_body(r#","reasoning":{"effort":"low","x":1}"#),
+                "`reasoning.x`",
+            ),
+            (r, resp_body(r#","text":{"x":1}"#), "`text.x`"),
+            (
+                c,
+                chat_body(r#","stream_options":{"x":1}"#),
+                "`stream_options.x`",
+            ),
+            (
+                m,
+                msg_body(r#","thinking":{"type":"enabled","budget_tokens":1024,"x":1}"#),
+                "`thinking.x`",
+            ),
+            (
+                m,
+                msg_body(r#","thinking":true"#),
+                "`thinking` that is not an object",
+            ),
+        ];
+        assert_refused(&h, &mock, k.plaintext(), &refused).await;
+        let fun = r#"{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}"#;
+        let allowed = [
+            (
+                c,
+                chat_body(&format!(
+                    r#","n":1,"seed":7,"stop":["x"],"temperature":0.2,"top_p":0.9,
+                    "frequency_penalty":0,"presence_penalty":0,"max_completion_tokens":64,
+                    "stream_options":null,"service_tier":"default","store":false,"user":"u",
+                    "metadata":{{"a":"b"}},"response_format":{{"type":"json_object"}},
+                    "reasoning_effort":"low","prompt_cache_key":"p","tools":[{fun}],
+                    "tool_choice":"auto","parallel_tool_calls":true"#
+                )),
+            ),
+            (
+                r,
+                resp_body(
+                    r#","instructions":"be brief","max_output_tokens":64,
+                    "tools":[{"type":"function","name":"f","parameters":{"type":"object"}}],
+                    "tool_choice":"auto","parallel_tool_calls":false,
+                    "reasoning":{"effort":"medium","summary":"auto"},"store":false,
+                    "include":["reasoning.encrypted_content"],"prompt_cache_key":"t",
+                    "text":{"verbosity":"low"},"client_metadata":{"x":"y"}"#,
+                ),
+            ),
+            (r, resp_body(r#","reasoning":null,"service_tier":null"#)),
+            (
+                m,
+                msg_body(
+                    r#","system":"s","temperature":1,"top_k":5,"stop_sequences":["x"],
+                    "metadata":{"user_id":"u"},"thinking":{"type":"enabled","budget_tokens":1024},
+                    "service_tier":"standard_only","tool_choice":{"type":"auto"},
+                    "tools":[{"name":"f","input_schema":{"type":"object"}}]"#,
+                ),
+            ),
+            (
+                g,
+                gem_body(
+                    r#","systemInstruction":{"parts":[{"text":"s"}]},
+                    "generationConfig":{"temperature":0.1,"topP":0.9,"maxOutputTokens":64,
+                    "candidateCount":1,"responseMimeType":"application/json",
+                    "thinkingConfig":{"thinkingBudget":128,"includeThoughts":true}},
+                    "safetySettings":[{"category":"HARM_CATEGORY_HATE_SPEECH","threshold":"BLOCK_NONE"}],
+                    "toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}"#,
+                ),
+            ),
+        ];
+        for (uri, body) in &allowed {
+            let (status, out) = send_vk(&h, k.plaintext(), uri, body).await;
+            assert_eq!(status, StatusCode::OK, "{uri} {body}: {out}");
+        }
+        assert_eq!(mock.hits().len(), allowed.len());
+    }
+
+    /// Must-fix 2: Gemini accepts proto (snake_case) names for the same fields, so a VK Gemini
+    /// request with any snake_case key outside opaque subtrees is refused; snake_case schema
+    /// properties, call arguments and function results pass.
+    #[tokio::test]
+    async fn gemini_snake_case_aliases_are_refused() {
+        let (h, mock, k) = vk_harness_all().await;
+        let part = |p: &str| format!(r#"{{"contents":[{{"role":"user","parts":[{p}]}}]}}"#);
+        let refused = [
+            (GEM, gem_body(r#","cached_content":"c""#), "`cached_content`"),
+            (GEM, part(r#"{"file_data":{"file_uri":"gs://b/o"}}"#), "`file_data`"),
+            (
+                GEM,
+                part(r#"{"inline_data":{"mime_type":"audio/wav","data":"AAAA"}}"#),
+                "`inline_data`",
+            ),
+            (
+                GEM,
+                gem_body(r#","generation_config":{"max_output_tokens":999999}"#),
+                "`generation_config`",
+            ),
+            (
+                GEM,
+                gem_body(r#","generationConfig":{"max_output_tokens":999999}"#),
+                "`generationConfig.max_output_tokens`",
+            ),
+            (
+                GEM,
+                gem_body(r#","generationConfig":{"candidate_count":4}"#),
+                "`generationConfig.candidate_count`",
+            ),
+            (
+                GEM,
+                r#"{"system_instruction":{"parts":[{"text":"s"}]},"contents":[]}"#.to_owned(),
+                "`system_instruction`",
+            ),
+            (
+                GEM,
+                r#"{"systemInstruction":{"parts":[{"file_data":{"file_uri":"gs://b/o"}}]},"contents":[]}"#
+                    .to_owned(),
+                "`file_data`",
+            ),
+        ];
+        assert_refused(&h, &mock, k.plaintext(), &refused).await;
+        let ok = r#"{"contents":[
+            {"role":"user","parts":[{"text":"read it"}]},
+            {"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"file_path":"a"}}}]},
+            {"role":"user","parts":[{"functionResponse":{"name":"read_file","response":{"exit_code":0}}}]}],
+            "tools":[{"functionDeclarations":[{"name":"read_file","parameters":{"type":"object",
+            "properties":{"file_path":{"type":"string"}},"required":["file_path"]}}]}]}"#;
+        let (status, out) = send_vk(&h, k.plaintext(), GEM, ok).await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+    }
+
+    /// Item 7: inline audio / video is refused on every dialect; inline images are counted for
+    /// the floor surcharge on all of them (one per image part, wherever it sits).
+    #[test]
+    fn inline_media_is_refused_or_counted() {
+        let img = "data:image/png;base64,AAAA";
+        let counted = [
+            (
+                Api::Messages,
+                r#"{"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}},{"type":"tool_result","tool_use_id":"t","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]}]}]}"#.to_owned(),
+                2,
+            ),
+            (
+                Api::Chat,
+                format!(r#"{{"messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"{img}"}}}},{{"type":"text","text":"hi"}}]}}]}}"#),
+                1,
+            ),
+            (
+                Api::Responses,
+                format!(r#"{{"input":[{{"role":"user","content":[{{"type":"input_image","image_url":"{img}"}},{{"type":"input_image","image_url":"{img}"}}]}}]}}"#),
+                2,
+            ),
+            (
+                Api::Gemini,
+                r#"{"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"image/jpeg","data":"AAAA"}},{"inlineData":{"mimeType":"application/pdf","data":"AAAA"}}]}]}"#.to_owned(),
+                1,
+            ),
+            (Api::Chat, chat_body(""), 0),
+        ];
+        for (api, body, n) in &counted {
+            assert_eq!(inspect(*api, body.as_bytes()), Ok(*n), "{body}");
+        }
+        let refused = [
+            (
+                Api::Chat,
+                r#"{"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AAAA","format":"wav"}}]}]}"#,
+                "input_audio",
+            ),
+            (
+                Api::Chat,
+                r#"{"messages":[{"role":"user","content":[{"type":"video_url","video_url":{"url":"data:video/mp4;base64,AAAA"}}]}]}"#,
+                "video_url",
+            ),
+            (
+                Api::Responses,
+                r#"{"input":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AAAA"}}]}]}"#,
+                "input_audio",
+            ),
+            (
+                Api::Messages,
+                r#"{"messages":[{"role":"user","content":[{"type":"video","source":{"type":"base64","data":"AAAA"}}]}]}"#,
+                "video",
+            ),
+            (
+                Api::Gemini,
+                r#"{"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"audio/wav","data":"AAAA"}}]}]}"#,
+                "audio/wav",
+            ),
+            (
+                Api::Gemini,
+                r#"{"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"video/mp4","data":"AAAA"}}]}]}"#,
+                "video/mp4",
+            ),
+        ];
+        for (api, body, what) in refused {
+            let err = inspect(api, body.as_bytes()).unwrap_err();
+            assert!(err.contains(what), "{body}: {err}");
+        }
+    }
+
+    /// Item 7 wiring: the request path passes the image count to the floor. A key whose daily
+    /// cap fits the text floor but not text + one image surcharge refuses the image (402) and
+    /// still admits the same request without it.
+    #[tokio::test]
+    async fn inline_image_surcharge_reaches_the_floor() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(&db, &upstream, None, &["anthropic"], &[])).await;
+        let content = |part: &str| {
+            format!(
+                r#"{{"model":"claude-haiku-4-5","max_tokens":16,"messages":[{{"role":"user","content":[{part}]}}]}}"#
+            )
+        };
+        let image = content(
+            r#"{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}"#,
+        );
+        // Same length, so only the surcharge differs: haiku input is $1/Mtok.
+        let text = content(&format!(
+            r#"{{"type":"text","text":"{}"}}"#,
+            "x".repeat(image.len() - content(r#"{"type":"text","text":""}"#).len())
+        ));
+        assert_eq!(text.len(), image.len());
+        let text_floor = (text.len() as f64 + 16.0 * 5.0) / 1e6;
+        let daily = text_floor + IMAGE_INPUT_TOKENS as f64 / 2.0 / 1e6;
+        let k = mk_key(
+            &db,
+            100.0,
+            &KeySpec {
+                daily,
+                ..KeySpec::default()
+            },
+        );
+        let (status, out) = send_vk(&h, k.plaintext(), "/v1/messages", &image).await;
+        assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{out}");
+        assert!(mock.hits().is_empty());
+        let (status, out) = send_vk(&h, k.plaintext(), "/v1/messages", &text).await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+    }
+
+    /// An Anthropic Batch API stand-in: the submit answers `submit` (200 with id `b1`, or that
+    /// status), polling `b1` answers 404. Counts every hit.
+    async fn spawn_batch_upstream(submit: u16) -> (String, Arc<AtomicU32>) {
+        use axum::routing::{get, post as post_route};
+        let hits = Arc::new(AtomicU32::new(0));
+        let (h1, h2) = (Arc::clone(&hits), Arc::clone(&hits));
+        let app = axum::Router::new()
+            .route(
+                "/v1/messages/batches",
+                post_route(move || {
+                    h1.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if submit == 200 {
+                            axum::Json(json!({"id": "b1"})).into_response()
+                        } else {
+                            let s = StatusCode::from_u16(submit).unwrap();
+                            (s, axum::Json(json!({"type": "error"}))).into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/messages/batches/b1",
+                get(move || {
+                    h2.fetch_add(1, Ordering::SeqCst);
+                    async { (StatusCode::NOT_FOUND, axum::Json(json!({"type": "error"}))) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    /// Item 4: on an `@batch` rung only a refused SUBMIT is free. A 4xx while polling comes after
+    /// the provider accepted the batch (it may run and bill), so the call's floor is kept.
+    #[tokio::test]
+    async fn batch_poll_4xx_keeps_the_floor_submit_4xx_is_free() {
+        for (submit, calls, charged) in [(200u16, 2, true), (400, 1, false)] {
+            let (url, hits) = spawn_batch_upstream(submit).await;
+            let db = temp_db();
+            let toml = enforce_toml(r#"["anthropic/claude-haiku-4-5@batch"]"#, "");
+            let mut h = harness(vk_config(&db, &url, Some(toml), &["anthropic"], &[])).await;
+            let k = mk_key(&db, 100.0, &KeySpec::default());
+            let mut req = msg_req(k.plaintext());
+            req.headers_mut()
+                .insert("x-firstpass-latency", "24h".parse().unwrap());
+            let (status, out) = h.send(req).await;
+            assert!(!status.is_success(), "{submit}: {status} {out}");
+            h.trace().await;
+            assert_eq!(hits.load(Ordering::SeqCst), calls, "{submit}");
+            let (spent, _, _) = h.grants().key_usage(&k.key_id);
+            if charged {
+                assert!(spent > 0.0, "poll 4xx must keep the floor, spent {spent}");
+            } else {
+                assert!(spent == 0.0, "submit 4xx is free, spent {spent}");
+            }
+        }
+    }
+
+    /// Item 5: with the MCP gateway enabled, a virtual key on `/mcp/*` is refused with the same
+    /// opaque 401 a legacy key gets on a model route, before verification (a valid and an unknown
+    /// `vk_` value look the same) and before the gateway or its upstream is reached. A request
+    /// with no key still reaches the tenant-key path (its own 401 here), not a 404.
+    #[tokio::test]
+    async fn virtual_keys_are_refused_on_the_mcp_gateway() {
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let toml = format!(
+            "{PRICES}[[mcp_server]]\nid = \"gh\"\nurl = \"{upstream}/mcp\"\n\
+             tenants = [\"acme\"]\nallow_private_network = true\n"
+        );
+        let mut h = harness(vk_config(&db, &upstream, Some(toml), &["anthropic"], &[])).await;
+        let (tx, _rx) = mpsc::channel(16);
+        let lookup: crate::mcp_gateway::Lookup = Arc::new(|_| {
+            Box::pin(async { Ok(vec![]) })
+                as std::pin::Pin<
+                    Box<
+                        dyn std::future::Future<Output = std::io::Result<Vec<std::net::IpAddr>>>
+                            + Send,
+                    >,
+                >
+        });
+        h.state.mcp_gateway = crate::mcp_gateway::McpGateway::build_with(
+            &h.state.config,
+            &|_| None,
+            crate::mcp_gateway::ReceiptSink::new(tx),
+            lookup,
+        )
+        .unwrap();
+        assert!(h.state.mcp_gateway.is_some(), "gateway enabled");
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let unknown = format!("{KEY_PREFIX}{}", "0".repeat(40));
+        let rpc = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+        for (header, value) in [
+            ("x-firstpass-key", k.plaintext().to_owned()),
+            ("authorization", format!("Bearer {}", k.plaintext())),
+            ("x-firstpass-key", unknown),
+        ] {
+            let req = post("/mcp/gh")
+                .header("accept", "application/json, text/event-stream")
+                .header(header, value)
+                .body(Body::from(rpc))
+                .unwrap();
+            let (status, out) = h.send(req).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{header}: {out}");
+        }
+        assert!(mock.hits().is_empty(), "{:?}", mock.hits());
+        let req = post("/mcp/gh").body(Body::from(rpc)).unwrap();
+        assert_eq!(h.send(req).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(route_class("/mcp/gh"), RouteClass::Mcp);
     }
 }

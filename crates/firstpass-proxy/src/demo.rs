@@ -210,6 +210,7 @@ pub(crate) async fn spawn_proxy(
         prior: None,
         tenant_rate_limiter: None,
         spill: None,
+        vk: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;

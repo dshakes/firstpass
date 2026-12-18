@@ -407,3 +407,226 @@ Run each mutation by hand once (repo habit 2) and note the result in the PR.
   in-flight bound. Its arithmetic is reused instead.
 - **An in-memory key snapshot refreshed on a timer.** Rejected: revocation would lag by up to one
   refresh period.
+
+## Implementation notes (PR 2)
+
+Deviations and choices made while building the serving half. Each is fail-closed.
+
+- **No ambient env keys in VK mode (design-review correction 4, overrides D2 "cross-dialect
+  rungs").** `Auth.no_ambient` switches off the Anthropic provider's `ANTHROPIC_API_KEY` fallback,
+  and `scoped_auth` drops the env-derived `openai_key` on Anthropic/Gemini inbound. Operator keys
+  reach a rung only as the key injected for the inbound path, or through a provider's own
+  `api_key_env` (incl. the built-in OpenAI-compatible hosts). A route with a built-in
+  `anthropic`/`openai` rung on the other dialect's inbound is refused with `503
+  upstream_credential_unavailable` before any upstream call (`enforce_auth`). Gemini-inbound
+  enforce therefore needs `[[provider]]` rungs with `api_key_env`. Shadow, paired challenger and
+  model-calling gates get the same scoped `Auth`: a cross-dialect one runs with no credential
+  (it fails/abstains; it never borrows an ambient key).
+- **Query scrub.** On model routes only `alt` survives (Gemini streaming needs `alt=sse`); every
+  other parameter, including encoded spellings of `key` and `access_token`, is dropped. Other
+  routes lose only `key`.
+- **Gemini actions other than generate / countTokens** are relayed with no receipt today, so
+  they would be unmetered spend: refused for VK requests with `400`.
+- **Handler-level fail-closed.** In VK mode a model handler without an admitted `Grant` returns
+  `401` (guards a path-classification drift between the middleware and the router).
+- **D3 inbound model** is the body's `model` (Anthropic, Chat, Responses) or the path model
+  (Gemini). A restricted key with an unparseable body is refused (`403`). `matched_route` is
+  `route_for`'s result regardless of its mode.
+- **D4.** The in-flight refusal shares the `402 budget_exceeded` body with both caps (one
+  message, no figures). The boot re-seed adds spend only; it never sets an admission estimate.
+  It also reads the durable spill file and runs before the trace writer starts draining it.
+  OQ3 is enforced: VK mode requires `FIRSTPASS_RECEIPTS=durable`. `run::serve` warns that budgets
+  are per process.
+- **Grant threading.** `Option<Arc<vk::Grant>>` is passed through the observe entry points and
+  every enforce pipeline; `vk::Meter` replaces the observe-side `Option<byok::Admit>`.
+  `rewrite_credentials(&mut Request, &OperatorKeys)` derives the path from the request.
+- **T3's compare counter** is thread-local and the middleware verifies in `spawn_blocking`, so
+  the test calls `VkState::verify` on the test thread for the count and checks the HTTP bodies
+  separately.
+- **Not built here (PR 3):** `doctor` checks, `key list` spend, `key_id` in the `/v1/receipts`
+  projection, docs. Failed-lookup rate limiting is still not implemented (D8).
+
+### Security-review fixes (PR 2, second pass)
+
+- **Gemini path (finding 1).** The middleware class, the handler and the upstream URL all use the
+  percent-DECODED `{model_action}`, through one validator (`gemini::split_model_action`): exactly
+  `<model>:<action>`, each `[A-Za-z0-9._-]+`, else `400`. The URL appends it as one encoded path
+  segment (`upstream::gemini_url`). This applies with VK mode off too.
+- **No $0 streams (findings 2, 3).** A Responses stream is priced from `response.completed` /
+  `response.incomplete` usage (also with VK mode off, where those receipts were $0). VK chat
+  streams are sent `stream_options.include_usage = true`. The extra final chunk (empty `choices`
+  plus `usage`) reaches the caller, because stripping it would break the byte-identical relay.
+  Each VK request records a floor: body bytes as input tokens, plus the output cap
+  (`max_tokens` / `max_completion_tokens` / `max_output_tokens` /
+  `generationConfig.maxOutputTokens`, else `DEFAULT_MAX_OUTPUT_TOKENS` = 32 768) at the output
+  rate. The floor is summed over the inbound model and every rung the request can reach; an
+  unpriced model uses the table's top rates.
+  - A served response without usable usage is debited `max(receipt + output-cap cost, floor,
+    reservation)`. That covers a drop or cut before the final usage, a terminal event with no
+    usage, and a $0 answer.
+  - Upstream error responses and cache hits are debited what the receipt says.
+  - The receipt keeps the measured cost; only the ledger uses the floor. A restart re-seeds from
+    receipts, so it forgets the surcharge.
+  - With no spend history the floor is reserved before forwarding, and a request it does not fit
+    gets `402`.
+  - `x-firstpass-mode: observe` stays honoured for VKs and is metered like any observe request.
+- **Mixed built-in ladders (C1).** The enforce `Auth` in VK mode carries each built-in
+  dialect's operator key from `config.operator_keys`, so the earlier "cross-dialect rung is a 503"
+  note above no longer holds. Each provider client reads only its own field. Observe still
+  forwards only the inbound dialect's injected key. Startup and request time share
+  `vk::uncredentialed_rung`. An inbound path whose own operator key is unset is still a `503`,
+  even if the ladder never calls that provider.
+- **Server-side tools (finding 4).** These are refused with `400` before admission spend, using
+  per-API allow-lists of client-executed tools (`vk::client_tools_only`). `mcp_servers`,
+  `container` and `web_search_options` are refused too. `anthropic-beta` keeps only
+  `vk::ALLOWED_ANTHROPIC_BETAS`.
+- **Verification (finding 5).** Four pooled SQLite connections (the first free one wins) replace
+  the single mutex. At most 64 verifications run at once; the excess gets `429` before any store
+  read. There is no cache, so revocation is still seen by the next request.
+- **Team names (finding 6).** Startup refuses a store team, whether it has a budget row or only
+  keys, that is also a `FIRSTPASS_TENANT_KEYS` tenant. `key team-budget` / `key create` refuse
+  such a name when the roster is readable from the same env vars.
+- **Rate limit (finding 7).** The per-key limiter already covered count-tokens. A key with
+  `rps` NULL now gets `DEFAULT_RPS` = 20, with no schema change.
+- **Not covered by the floor:** judge-gate cost on enforce routes, a body that tokenizes above
+  one token per byte, and shadow / paired-challenger evaluations. Those are budgeted per
+  deployment (`[shadow]` / `max_usd_per_day`) and not debited to the key.
+
+### Second review (PR 2, third pass)
+
+One settlement rule replaces the "partial" and "$0 answer" special cases. Each upstream call is
+recorded on the grant just before it is sent: `Meter::dispatch` at the observe forward sites,
+and `router::call_rung` through `Auth.grant`. The call carries its model's floor. Settlement
+charges the receipt plus the largest floors of dispatches that reported usage does not prove;
+a cut stream proves none. "Unknown" is never $0.
+
+- **Cancellation (A).** VK model handlers run on a spawned task (`tenant_auth::vk_auth`), so a
+  disconnect cannot cancel the upstream call. The call completes and its receipt is written. A
+  grant dropped without a receipt (a forgotten path) charges every floor it dispatched. A panic
+  does not: release builds set `panic = "abort"` (`Cargo.toml`), so a panic ends the process and
+  dispatched-but-unreceipted calls are forgotten when the ledger re-seeds from receipts
+  (corrected in the third review; only unwinding debug/test builds run the drop).
+  One that never dispatched (a 400/403/402 refusal) releases at $0, still without a receipt.
+- **Errors count.** A rung that errored or timed out after dispatch is charged its floor. This
+  includes a 4xx/5xx answer and a refused connection, because a provider may still bill a call
+  it received.
+- **Admission (C, D).** Each admission reserves `max(this key's last cost, Σ floors)`. The VK
+  ledger refuses a reservation that does not fit what is left, even with nothing committed
+  (`vk::overdraws`; BYOK's `Tally::refuses` is unchanged). A request whose worst case exceeds the
+  whole daily cap can never be admitted. The 402 body says to send a smaller `max_tokens` or
+  have the operator raise the cap.
+- **Day roll (J).** A reservation remembers its UTC day. If it settles after the roll, today's
+  ledger is charged the cost and keeps its own reservations.
+- **Bodies (B).** A VK model body must be one JSON object with no duplicate key at any depth,
+  also after unescaping, checked in the middleware before anything else. `vk::inspect` and
+  `vk::floors` fail closed on anything they cannot read.
+- **Off-path calls (E).** Skipped for VK requests: the probe, shadow evaluations and paired
+  challengers. `shadow.rs` `may_spend` is unchanged, so its race remains for non-VK traffic.
+- **Unpriceable (F).** Refused with 400:
+  - a model the table cannot price, checked when the call is made (an observe inbound model
+    included; a dated snapshot needs its own `[[price]]`);
+  - a `service_tier` other than `auto` / `default` / `standard_only`;
+  - Responses `previous_response_id`, `conversation` and `prompt`;
+  - Gemini `cachedContent`;
+  - any `file_id`, `file_url`, `fileData` or `fileUri`, a `url`/`file` `source`, or a non-`data:`
+    `image_url`;
+  - a `cache_control.ttl` other than `5m` (only the 5-minute write premium is priced).
+
+  Inline base64 media is allowed. Schemas and tool arguments are not inspected.
+- **Redirects (G).** `upstream::client_builder` (observe relay and enforce providers) follows no
+  redirects. This applies with VK mode off too.
+- **Verification (H).** A request waits up to `VERIFY_SLOT_WAIT` (50 ms) for one of the 64 slots
+  before 429. The slot covers only the blocking lookup. Per-IP limiting is out of scope.
+- **Team names (I).** The boot check runs on every start, against every store team.
+- **Overshoot.** Per key and per team, admitted spend plus reservations never exceeds the cap,
+  and a request costs at most its reservation, assuming:
+  - input tokens ≤ body bytes;
+  - output ≤ the declared cap, or `DEFAULT_MAX_OUTPUT_TOKENS` when none is sent (an OpenAI
+    model's own maximum can be higher);
+  - each model is called at most once per request;
+  - judge and consistency gate calls are excluded (their known cost is in the receipt; a failed
+    one is not floored).
+
+  Beyond these assumptions the overshoot is at most `max_inflight` × the excess per request (per
+  team: summed over its keys). A restart re-seeds from receipts, so floor surcharges are
+  forgotten across restarts.
+- **4xx and surcharge visibility.** A complete upstream 4xx answer, on observe (stream or not) or
+  on an enforce rung, proves that call free, so its floor is dropped (`Grant::rejected`). 5xx,
+  transport errors, timeouts and cut streams keep the floor. A 4xx is not failover-eligible, so
+  an enforce request ends at the rejected rung. The daily ledger can exceed the sum of receipts
+  by the floor surcharges. `firstpass_vk_floor_surcharge_usd_total` (a USD gauge, no labels) and
+  a `warn!` naming the key id, receipt cost and surcharge are the reconciliation, and a restart
+  re-seeds from receipts only.
+
+### Third review (PR 2, fourth pass)
+
+The request inspection is now allow-lists that fail closed (`vk::inspect`). This mode trades
+compatibility for a hard cap: traffic it has not reviewed is refused, not metered. A softer
+metering-only mode (admit everything, charge receipts, accept overshoot) is a possible follow-up
+and is not built.
+
+- **Top-level fields per inbound API.** Anything else is a 400 naming the field ("`x`: not
+  available with virtual keys"). JSON `null` counts as absent. This closes the raw-carry path to
+  OpenAI-compatible rungs (`provider::openai_wire_body` forwards the body as received).
+  - Messages: `model messages system max_tokens temperature top_p top_k stop_sequences stream
+    tools tool_choice metadata thinking service_tier`.
+  - Chat: `model messages max_tokens max_completion_tokens temperature top_p stop seed
+    frequency_penalty presence_penalty n stream stream_options tools tool_choice
+    parallel_tool_calls response_format metadata user reasoning_effort service_tier store
+    prompt_cache_key`.
+  - Responses: `model input instructions max_output_tokens temperature top_p stream
+    stream_options tools tool_choice parallel_tool_calls text reasoning metadata client_metadata
+    user service_tier store include prompt_cache_key`.
+  - Gemini: `contents systemInstruction generationConfig tools toolConfig safetySettings`.
+  - One level down: `stream_options` {`include_usage include_obfuscation
+    reasoning_summary_delivery`}, `reasoning` {`effort summary generate_summary`}, `thinking`
+    {`type budget_tokens`}, `text` {`format verbosity`}, `generationConfig` {`temperature topP
+    topK maxOutputTokens stopSequences candidateCount seed presencePenalty frequencyPenalty
+    responseMimeType responseSchema responseJsonSchema thinkingConfig`}, `thinkingConfig`
+    {`thinkingBudget includeThoughts thinkingLevel`}.
+  - Values: `n` and `candidateCount` absent or 1; `store` absent or false; `include` only
+    `reasoning.encrypted_content`; `service_tier` absent or `default` (Messages: `standard_only`,
+    Anthropic's name for the standard tier; `auto` is refused because it may select priority).
+    Responses `item_reference` input items are refused.
+- **Gemini snake_case.** The Gemini API also accepts proto field names (`cached_content`,
+  `file_data.file_uri`, `generation_config.max_output_tokens`, `candidate_count`). A VK Gemini
+  body with any snake_case key is refused, except inside opaque subtrees (`args`, `response`,
+  `parameters`, `parametersJsonSchema`, `responseSchema`, `responseJsonSchema`). The exemption is
+  by key name at any depth; a misplaced opaque key is not a Gemini field and the API rejects it.
+- **Thinking budgets in the floor.** Anthropic's `budget_tokens` is billed inside `max_tokens`;
+  the floor uses the larger of the two, which covers interleaved thinking. Gemini's
+  `thinkingBudget` is added to the output cap (`-1`, dynamic, adds 32,768), because nothing in the
+  repo shows that Gemini counts thoughts inside `maxOutputTokens`.
+- **Batch.** On an `@batch` rung only a refused submit is free. A 4xx while polling, fetching
+  results, or an `errored` result comes after the provider accepted the batch, so the floor is
+  kept (`AnthropicProvider::complete_batch`; `call_rung` no longer frees batch rejections).
+- **MCP gateway.** A virtual key on `/mcp/*` gets the opaque 401 that a legacy key gets on a model
+  route. It is refused before verification, so a valid and an unknown key look the same. Without
+  a VK the request takes the tenant-key path as before.
+- **Inline media.** Inline audio and video are refused on every dialect: part types `input_audio`,
+  `audio`, `input_video`, `video`, `video_url`, and Gemini `inlineData` other than `image/*`,
+  `application/pdf`, or `text/*`. Inline images stay. Each one adds 2,000 input tokens to the
+  floor (`vk::IMAGE_INPUT_TOKENS`). This value was chosen, not derived: the repo has no
+  image-token table. It is above Anthropic's ~1,600-token cap for a resized image.
+
+#### Known limits
+
+- Input-tier pricing above 200k prompt tokens is priced flat (the price table has one input rate
+  per model).
+- The 32,768-token default output cap, used when a request names none, can be exceeded by models
+  whose default output limit is higher. Gemini's dynamic thinking, with no `thinkingConfig`, is
+  not added.
+- Provider-side client tools (`bash_*`, `text_editor_*`, Responses `shell`/`apply_patch`) add a
+  hidden system prompt that the body bytes do not show.
+- At shutdown, spawned VK request tasks are dropped and their grants are not settled. Re-seed at
+  start uses receipts only, as with a panic.
+- The floor counts body bytes as input tokens. Text is ~4 bytes per token, so it over-reserves
+  input about 4x. Worked example: a 500 KB body with `max_tokens` 65,536 on a three-rung ladder
+  of haiku-4-5 ($1/$5) → sonnet-5 ($3/$15) → opus-4-8 ($15/$75) reserves about $16
+  (0.84 + 2.52 + 12.60). Running every rung would actually cost at most about $8.70. Against a $20
+  daily cap, that leaves room for no second such request in flight.
+- Ordinary agent traffic that is refused:
+  - Codex default turns (hosted `web_search` tool; `service_tier: "priority"`);
+  - Claude Code turns with web search, or with fields or beta flags outside the allow-lists
+    (e.g. `context_management`);
+  - Gemini CLI turns with Google Search grounding or URL context.

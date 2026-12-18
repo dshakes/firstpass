@@ -88,12 +88,12 @@ pub struct ProxyConfig {
     /// `routing_mode` and the per-request `x-firstpass-mode` header. Default `Balanced` is
     /// byte-identical to existing behaviour (no knob changes at all).
     pub default_routing_mode: RoutingMode,
-    /// Virtual-key mode (`FIRSTPASS_VIRTUAL_KEYS`, ADR 0017). Default `false`. Parsed here but NOT
-    /// yet served: [`crate::run::serve`] refuses to start with it set until the serving change
-    /// lands, so today it can only ever be off on a running proxy.
+    /// Virtual-key mode (`FIRSTPASS_VIRTUAL_KEYS`, ADR 0017). Default `false`. When set,
+    /// [`crate::run::serve`] validates the startup rules ([`crate::vk::validate_config`]) and the
+    /// model-call routes accept only virtual keys. **Experimental.**
     pub virtual_keys: bool,
     /// The operator's own provider credentials, read once from the environment (ADR 0017 D2).
-    /// Unused until virtual-key serving lands; `Debug` redacts them.
+    /// Read only in virtual-key mode, where the auth middleware injects them; `Debug` redacts them.
     pub operator_keys: OperatorKeys,
 }
 
@@ -152,15 +152,11 @@ pub enum ConfigError {
     #[error("tenant auth config error: {0}")]
     Auth(#[from] crate::tenant_auth::AuthConfigError),
 
-    /// `FIRSTPASS_VIRTUAL_KEYS` is set but virtual-key serving is not implemented yet (ADR 0017
-    /// phase 1 ships the data model and `firstpass key` only). Refusing to start is deliberate:
-    /// starting without enforcing the keys' budgets would be a silent fail-open.
-    #[error(
-        "FIRSTPASS_VIRTUAL_KEYS is set but virtual-key serving is not yet enabled in this build \
-         (ADR 0017: `firstpass key` can manage keys, but the proxy does not accept them yet); \
-         unset FIRSTPASS_VIRTUAL_KEYS"
-    )]
-    VirtualKeysNotEnabled,
+    /// `FIRSTPASS_VIRTUAL_KEYS` is set but a startup rule of ADR 0017 is violated (auth off,
+    /// receipts not durable, a `[[provider]]` without `api_key_env`, a rung with no credential, a
+    /// `vk_` tenant id). Refusing to start is deliberate: serving would be a silent fail-open.
+    #[error("virtual keys: {0}")]
+    VirtualKeys(String),
 }
 
 impl ProxyConfig {

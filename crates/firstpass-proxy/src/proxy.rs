@@ -110,6 +110,9 @@ pub struct AppState {
     /// (the default) — behavior is byte-identical to before. When `Some`, `offer_trace` appends
     /// to `<db_path>.spill.jsonl` on channel-full instead of dropping.
     pub spill: Option<store::SpillHandle>,
+    /// Virtual keys (ADR 0017, experimental). `None` (the default, `FIRSTPASS_VIRTUAL_KEYS`
+    /// unset) leaves every request path byte-identical. Built by [`crate::vk::build`].
+    pub vk: Option<Arc<crate::vk::VkState>>,
     /// Per-BYOK-key daily spend and receipt-chain heads for observe passthrough (#284).
     pub byok: Arc<crate::byok::ByokMeter>,
     /// MCP gateway (ADR 0018), `None` unless `FIRSTPASS_MCP_GATEWAY=1` and a `[[mcp_server]]`
@@ -488,6 +491,164 @@ fn offer_trace(traces: &store::TraceSender, spill: Option<&store::SpillHandle>, 
     }
 }
 
+/// [`offer_trace`] after metering: a BYOK debit, or a VK debit that also stamps `key_id`
+/// (ADR 0017 D4/D7). With [`crate::vk::Meter::None`] this is exactly `offer_trace`.
+fn emit_trace(
+    traces: &store::TraceSender,
+    spill: Option<&store::SpillHandle>,
+    byok: &crate::byok::ByokMeter,
+    meter: &crate::vk::Meter,
+    mut trace: Trace,
+) {
+    meter.record(byok, &mut trace);
+    offer_trace(traces, spill, trace);
+}
+
+/// How an observe passthrough is metered: the VK grant when there is one (VK requests skip
+/// `byok_gate`: the injected operator key is not a BYOK key), else the BYOK gate as before.
+fn observe_meter(
+    state: &AppState,
+    vk: Option<Arc<crate::vk::Grant>>,
+    headers: &HeaderMap,
+    creds: &[&str],
+) -> Result<crate::vk::Meter, Box<Response>> {
+    if let Some(grant) = vk {
+        return Ok(crate::vk::Meter::Vk(grant));
+    }
+    Ok(byok_gate(state, headers, creds)?.map_or(crate::vk::Meter::None, crate::vk::Meter::Byok))
+}
+
+/// ADR 0017 D3 + D4, checked once per request before any branch. With VK mode off: `Ok`,
+/// nothing parsed. With it on: a model handler without an admitted grant is refused (fail
+/// closed); a restricted key must cover `{inbound} ∪ matched route ladder ∪ its challenger
+/// ladder`; only client-executed tools may be declared (finding 4, 400); and the request's
+/// worst-case cost over those models is recorded on the grant (and reserved, when the key has no
+/// spend history) — 402 if it does not fit. `features` is the same feature extraction the
+/// handler routes on.
+fn vk_check(
+    state: &AppState,
+    grant: Option<&crate::vk::Grant>,
+    api: crate::vk::Api,
+    inbound: Option<&str>,
+    body: &[u8],
+    features: impl FnOnce() -> Option<Features>,
+) -> Result<(), ProxyError> {
+    if state.vk.is_none() {
+        return Ok(());
+    }
+    let Some(grant) = grant else {
+        return Err(ProxyError::Unauthorized);
+    };
+    let images = crate::vk::inspect(api, body).map_err(|what| {
+        ProxyError::BadRequest(format!("{what}: not available with virtual keys"))
+    })?;
+    let (provider, price_prefix) = (api.provider(), api.price_prefix());
+    let route = state
+        .config
+        .routing
+        .as_ref()
+        .and_then(|r| features().and_then(|f| r.route_for(&f)));
+    let rungs: Vec<&str> = route
+        .into_iter()
+        .flat_map(|r| {
+            r.ladder
+                .iter()
+                .chain(r.challenger.iter().flat_map(|c| c.ladder.iter()))
+        })
+        .map(String::as_str)
+        .collect();
+    if !grant.any_model() {
+        let Some(inbound) = inbound.map(|m| format!("{provider}/{m}")) else {
+            return Err(ProxyError::ModelNotAllowed);
+        };
+        if !grant.allows(std::iter::once(inbound.as_str()).chain(rungs.iter().copied())) {
+            return Err(ProxyError::ModelNotAllowed);
+        }
+    }
+    // An inbound model already written `provider/name` is priced as written, as traces do. It
+    // is only CALLED on an observe path; an unpriced one is refused there, at dispatch.
+    let priced = inbound.map(|m| {
+        if m.starts_with(&format!("{price_prefix}/")) {
+            m.to_owned()
+        } else {
+            format!("{price_prefix}/{m}")
+        }
+    });
+    let floors = crate::vk::floors(
+        &state.config.prices,
+        priced
+            .iter()
+            .map(String::as_str)
+            .chain(rungs.iter().copied()),
+        body,
+        images,
+    )
+    .map_err(|why| ProxyError::BadRequest(format!("{why}: not available with virtual keys")))?;
+    let inbound_key = priced.filter(|p| floors.contains_key(p));
+    if grant.reserve_floor(floors, inbound_key) {
+        Ok(())
+    } else {
+        metrics::counter!("firstpass_vk_over_budget_total").increment(1);
+        Err(ProxyError::BudgetExceeded)
+    }
+}
+
+/// The request body's top-level `model`, for [`vk_check`].
+fn body_model(body: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct M {
+        model: String,
+    }
+    serde_json::from_slice::<M>(body).ok().map(|m| m.model)
+}
+
+/// [`Auth::from_headers`], scoped for VK mode (ADR 0017, correction 4 + C1): no ambient env key
+/// ever fills a gap, and no caller header supplies a key. Each built-in dialect's operator key
+/// comes from `config.operator_keys` (typed, read once at startup), so a mixed built-in ladder
+/// resolves on any inbound path; each provider client reads only its own dialect's field
+/// (`anthropic_key` / `openai_key` / `gemini_key`), and a `[[provider]]` rung uses its own
+/// `api_key_env`. VK mode off: unchanged.
+fn scoped_auth(state: &AppState, headers: &HeaderMap, dialect: Dialect) -> Auth {
+    let mut auth = Auth::from_headers(headers, dialect);
+    if state.vk.is_some() {
+        let keys = &state.config.operator_keys;
+        auth.no_ambient = true;
+        auth.anthropic_key.clone_from(&keys.anthropic);
+        auth.anthropic_bearer = None;
+        auth.openai_key.clone_from(&keys.openai);
+        auth.gemini_key.clone_from(&keys.gemini);
+    }
+    auth
+}
+
+/// [`scoped_auth`] for an enforce pipeline. In VK mode, a route with a rung that has no credential
+/// is refused before any upstream call (D2: never reach an upstream with no credential), by the
+/// same predicate startup validated with.
+fn enforce_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+    dialect: Dialect,
+    route: &Route,
+    vk: Option<&Arc<crate::vk::Grant>>,
+) -> Result<Auth, ProxyError> {
+    if state.vk.is_some() {
+        let providers = state
+            .config
+            .routing
+            .as_ref()
+            .map_or(&[][..], |r| r.providers.as_slice());
+        let env = |k: &str| std::env::var(k).ok();
+        if crate::vk::uncredentialed_rung(route, providers, &state.config.operator_keys, env)
+            .is_some()
+        {
+            return Err(ProxyError::CredentialUnavailable);
+        }
+    }
+    let mut auth = scoped_auth(state, headers, dialect);
+    auth.grant = vk.cloned();
+    Ok(auth)
+}
+
 /// Record the real signals every trace carries: enforce-mode latency/escalations (observe mode
 /// forwards unchanged, so its wall-clock time isn't a routing-decision latency), and what got
 /// served — regardless of mode, since an upstream failure is worth counting either way.
@@ -649,7 +810,7 @@ fn record_trace_metrics(trace: &Trace) {
 /// Max accepted request body. Explicit (not axum's ~2 MB default) so it's an intentional ceiling:
 /// generous enough to pass through large multimodal/long-context requests, bounded so a single
 /// oversized body can't exhaust memory.
-const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 // ── Epsilon-greedy helpers ────────────────────────────────────────────────────
 
@@ -1991,9 +2152,21 @@ async fn count_tokens_passthrough(
 async fn messages(
     State(state): State<AppState>,
     Extension(TenantId(tenant)): Extension<TenantId>,
+    vk: Option<Extension<Arc<crate::vk::Grant>>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let vk = vk.map(|Extension(g)| g);
+    if let Err(denied) = vk_check(
+        &state,
+        vk.as_deref(),
+        crate::vk::Api::Messages,
+        body_model(&body).as_deref(),
+        &body,
+        || Some(extract_features(&headers, &body)),
+    ) {
+        return denied.into_response();
+    }
     // Header-only here: an observe-only deployment does zero on-path parsing.
     let mut session_header = header_session(&headers, &state.config.prompt_salt);
 
@@ -2024,7 +2197,15 @@ async fn messages(
             let routing_mode = resolve_mode(&headers, &route, &state.config);
             // Observe mode forces the observe passthrough path — no gating, no escalation.
             if routing_mode == RoutingMode::Observe {
-                return observe_passthrough(state, headers, body, session_header, tenant).await;
+                return observe_passthrough(
+                    state,
+                    headers,
+                    body,
+                    session_header,
+                    tenant,
+                    vk.clone(),
+                )
+                .await;
             }
             // Guardrail demotion (ADR 0009 D3). A route whose served-failure bound has breached
             // serves exactly as it would without Firstpass until the cooldown lapses. This is
@@ -2033,7 +2214,15 @@ async fn messages(
                 .guardrails
                 .is_demoted(&tenant, route_ix, jiff::Timestamp::now().as_second())
             {
-                return observe_passthrough(state, headers, body, session_header, tenant).await;
+                return observe_passthrough(
+                    state,
+                    headers,
+                    body,
+                    session_header,
+                    tenant,
+                    vk.clone(),
+                )
+                .await;
             }
             // Percentage rollout (ADR 0009 D1). Bucketing is a pure function of a STABLE key, so
             // a conversation stays in one arm for its whole life — a per-request draw would flip
@@ -2058,10 +2247,11 @@ async fn messages(
                     firstpass_core::rollout::decide(&state.config.prompt_salt, rollout, &key_value);
                 if !decision.enforced {
                     // The control arm. Served exactly as it would be without Firstpass.
-                    let shadow_ctx = route.shadow.map(|_| {
+                    // Finding E: no detached, undebited shadow calls for a VK request.
+                    let shadow_ctx = route.shadow.filter(|_| vk.is_none()).map(|_| {
                         (
                             body.clone(),
-                            Auth::from_headers(&headers, firstpass_core::Dialect::Anthropic),
+                            scoped_auth(&state, &headers, Dialect::Anthropic),
                             features.clone(),
                             tenant.clone(),
                             session_header
@@ -2069,9 +2259,15 @@ async fn messages(
                                 .unwrap_or_else(|| Uuid::now_v7().to_string()),
                         )
                     });
-                    let resp =
-                        observe_passthrough(state.clone(), headers, body, session_header, tenant)
-                            .await;
+                    let resp = observe_passthrough(
+                        state.clone(),
+                        headers,
+                        body,
+                        session_header,
+                        tenant,
+                        vk.clone(),
+                    )
+                    .await;
                     // Strictly after the response object exists: shadow cannot affect what was
                     // served, only what we later know about what we would have served.
                     if let Some((b, auth, feats, ten, sess)) = shadow_ctx {
@@ -2108,6 +2304,7 @@ async fn messages(
                     session_header,
                     tenant,
                     routing_mode,
+                    vk.clone(),
                 )
                 .await;
             }
@@ -2119,7 +2316,7 @@ async fn messages(
             );
         }
     }
-    observe_passthrough(state, headers, body, session_header, tenant).await
+    observe_passthrough(state, headers, body, session_header, tenant, vk.clone()).await
 }
 
 /// Whether the enforce path can faithfully handle this request.
@@ -2657,6 +2854,7 @@ async fn handle_enforce(
     session_header: Option<String>,
     tenant: String,
     routing_mode: RoutingMode,
+    vk: Option<Arc<crate::vk::Grant>>,
 ) -> Response {
     // A streaming client gets its SSE connection opened IMMEDIATELY: the routing pipeline
     // (model call + gates + possible escalation) runs in a spawned task while the response body
@@ -2680,6 +2878,7 @@ async fn handle_enforce(
                 session_header,
                 tenant,
                 routing_mode,
+                vk.clone(),
             )
             .await;
             let _ = tx.send(out);
@@ -2696,6 +2895,7 @@ async fn handle_enforce(
         session_header,
         tenant,
         routing_mode,
+        vk.clone(),
     )
     .await
     {
@@ -2724,6 +2924,7 @@ async fn enforce_pipeline_inner(
     // the incumbent ladder unrecorded; callers set it from request properties only, never from
     // the arm, so excluding a request cannot bias the comparison.
     allow_challenger: bool,
+    vk: Option<Arc<crate::vk::Grant>>,
 ) -> Result<ModelResponse, ProxyError> {
     let gate_defs = state
         .config
@@ -3201,6 +3402,10 @@ async fn enforce_pipeline_inner(
                 trace.final_.total_cost_usd,
             );
         }
+        // A verified-cache hit is admitted like any request and debits its (gate-only) cost.
+        if let Some(grant) = &vk {
+            grant.debit(&mut trace);
+        }
         offer_trace(&state.traces, state.spill.as_ref(), trace);
         return Ok(entry.response);
     }
@@ -3323,6 +3528,8 @@ async fn enforce_pipeline_inner(
         .routing
         .as_ref()
         .and_then(|c| c.escalation.probe)
+        // Finding E: a VK request never triggers the probe's k extra, undebited model calls.
+        && auth.grant.is_none()
         && u01(Uuid::now_v7().as_u128()) < probe_cfg.sample_rate
     {
         // Clamp start_rung to the ladder bounds (same as run_serial/run_speculative).
@@ -3472,6 +3679,8 @@ async fn enforce_pipeline_inner(
     // `paired_spawn_data` was cloned before EnforceCtx took ownership of the originals.
     if let Some((ch, rec)) = &experiment
         && ch.is_paired()
+        // Finding E: no detached, undebited challenger calls for a VK request.
+        && auth.grant.is_none()
     {
         let trace_id_str = trace.trace_id.to_string();
         if ch.paired_sampled(&state.config.prompt_salt, &trace_id_str)
@@ -3504,6 +3713,9 @@ async fn enforce_pipeline_inner(
     // 4xx rungs cost $0, so no spend is lost). `offer_trace` also drives the failure metric.
     let shape_fallback = matches!(&outcome, EngineOutcome::Failed(m) if m == crate::router::RESPONSES_SHAPE_UNSUPPORTED);
     if !shape_fallback {
+        if let Some(grant) = &vk {
+            grant.debit(&mut trace);
+        }
         offer_trace(&state.traces, state.spill.as_ref(), trace);
     }
 
@@ -3527,13 +3739,14 @@ async fn enforce_pipeline(
     session_header: Option<String>,
     tenant: String,
     routing_mode: RoutingMode,
+    vk: Option<Arc<crate::vk::Grant>>,
 ) -> Result<Value, ProxyError> {
     let Some(base_request) = parse_model_request(body) else {
         return Err(ProxyError::BadRequest(
             "request body is not a valid Anthropic Messages request".to_owned(),
         ));
     };
-    let auth = Auth::from_headers(headers, firstpass_core::Dialect::Anthropic);
+    let auth = enforce_auth(state, headers, Dialect::Anthropic, route, vk.as_ref())?;
     let resp = enforce_pipeline_inner(
         state,
         body,
@@ -3547,6 +3760,7 @@ async fn enforce_pipeline(
         routing_mode,
         route_ix,
         true,
+        vk.clone(),
     )
     .await?;
     Ok(anthropic_response_json(&resp))
@@ -3566,6 +3780,7 @@ async fn enforce_pipeline_openai(
     session_header: Option<String>,
     tenant: String,
     routing_mode: RoutingMode,
+    vk: Option<Arc<crate::vk::Grant>>,
 ) -> Result<Value, ProxyError> {
     enforce_pipeline_openai_as(
         state,
@@ -3579,6 +3794,7 @@ async fn enforce_pipeline_openai(
         session_header,
         tenant,
         routing_mode,
+        vk.clone(),
     )
     .await
 }
@@ -3604,6 +3820,7 @@ async fn enforce_pipeline_openai_as(
     session_header: Option<String>,
     tenant: String,
     routing_mode: RoutingMode,
+    vk: Option<Arc<crate::vk::Grant>>,
 ) -> Result<Value, ProxyError> {
     // Decide between verbatim raw-carry (all-OpenAI ladder) and translation (Anthropic ladder).
     let providers = &state.providers;
@@ -3629,7 +3846,7 @@ async fn enforce_pipeline_openai_as(
             "request body is not a valid OpenAI Chat Completions request".to_owned(),
         ));
     };
-    let auth = Auth::from_headers(headers, firstpass_core::Dialect::Openai);
+    let auth = enforce_auth(state, headers, Dialect::Openai, route, vk.as_ref())?;
     let resp = enforce_pipeline_inner(
         state,
         receipt_body,
@@ -3643,6 +3860,7 @@ async fn enforce_pipeline_openai_as(
         routing_mode,
         route_ix,
         allow_challenger,
+        vk.clone(),
     )
     .await?;
     Ok(openai_response_json(&resp))
@@ -4116,14 +4334,19 @@ async fn observe_passthrough(
     body: Bytes,
     session_header: Option<String>,
     tenant: String,
+    vk: Option<Arc<crate::vk::Grant>>,
 ) -> Response {
-    let key = match byok_gate(&state, &headers, crate::byok::ANTHROPIC_CREDS) {
+    let key = match observe_meter(&state, vk, &headers, crate::byok::ANTHROPIC_CREDS) {
         Ok(k) => k,
         Err(blocked) => return *blocked,
     };
     // Streaming requests are relayed chunk-by-chunk rather than buffered (SPEC §7.4).
     if is_stream_request(&body) {
         return observe_stream(state, headers, body, session_header, tenant, key).await;
+    }
+    // A VK records this call (and its floor) before it is sent.
+    if let Err(e) = key.dispatch() {
+        return e.into_response();
     }
     let start = Instant::now();
     let result = forward_anthropic(
@@ -4137,6 +4360,7 @@ async fn observe_passthrough(
 
     match result {
         Ok((status, resp_headers, resp_body)) => {
+            key.upstream_status(status); // a complete 4xx is proven free
             // Non-2xx: record an error trace; we still relay the upstream response unchanged.
             // 2xx: record token usage from the body.
             // Build + record on a detached task so JSON parsing doesn't touch the response path
@@ -4185,8 +4409,12 @@ async fn observe_stream(
     body: Bytes,
     session_header: Option<String>,
     tenant: String,
-    key: Option<crate::byok::Admit>,
+    key: crate::vk::Meter,
 ) -> Response {
+    // A VK records this call (and its floor) before it is sent.
+    if let Err(e) = key.dispatch() {
+        return e.into_response();
+    }
     let start = Instant::now();
     let result = forward_anthropic_streaming(
         &state.http,
@@ -4199,6 +4427,7 @@ async fn observe_stream(
 
     match result {
         Ok((status, resp_headers, response)) => {
+            key.upstream_status(status); // a complete 4xx is proven free
             let on_done = stream_trace_callback(
                 &state,
                 body,
@@ -4250,13 +4479,25 @@ fn stream_trace_callback(
     upstream_success: bool,
     api: &'static str,
     model_hint: Option<String>,
-    key: Option<crate::byok::Admit>,
+    key: crate::vk::Meter,
 ) -> impl FnOnce(SseUsage, SseEndReason) + Send + 'static {
     let config = state.config.clone();
     let traces = state.traces.clone();
     let spill = state.spill.clone();
     let byok = state.byok.clone();
     move |usage: SseUsage, reason: SseEndReason| {
+        // A VK is charged its floor when a 2xx stream ends without final usage (finding 2c/3):
+        // dropped or cut before the terminal event, or terminal with no usage reported.
+        if let crate::vk::Meter::Vk(grant) = &key {
+            let reported = usage.in_tokens
+                + usage.out_tokens
+                + usage.cache_read_tokens
+                + usage.cache_write_tokens
+                > 0;
+            if upstream_success && !(usage.completed && reported) {
+                grant.mark_partial();
+            }
+        }
         let mut trace = if !upstream_success {
             // Non-2xx HTTP status: the upstream returned an error response (e.g. 429, 500).
             // No model call usage to record.
@@ -4339,10 +4580,7 @@ fn stream_trace_callback(
         // Stamp the resolved tenant identity — never the config default nor anything
         // request-borne.
         trace.tenant_id = tenant;
-        if let Some(key) = key {
-            crate::byok::meter(&byok, &key, &trace);
-        }
-        offer_trace(&traces, spill.as_ref(), trace);
+        emit_trace(&traces, spill.as_ref(), &byok, &key, trace);
     }
 }
 
@@ -4538,6 +4776,24 @@ fn process_sse_line(line: &[u8], usage: &mut SseUsage) {
             }
         }
         Some("message_stop") => usage.completed = true,
+        // OpenAI Responses: the terminal event carries the whole response, usage included.
+        Some(t @ ("response.completed" | "response.incomplete")) => {
+            let u = |ptr: &str| json.pointer(ptr).and_then(Value::as_u64).unwrap_or(0);
+            let cached = u("/response/usage/input_tokens_details/cached_tokens");
+            usage.in_tokens = u("/response/usage/input_tokens").saturating_sub(cached);
+            usage.cache_read_tokens = cached;
+            usage.out_tokens = u("/response/usage/output_tokens");
+            if usage.model.is_none() {
+                usage.model = json
+                    .pointer("/response/model")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+            if t == "response.incomplete" {
+                usage.stop_reason = Some("length".to_owned());
+            }
+            usage.completed = true;
+        }
         _ => {
             // Gemini: each SSE chunk carries the cumulative `usageMetadata`. The last chunk
             // also sets `candidates[0].finishReason`. Model is in the URL path, not in the
@@ -4610,7 +4866,7 @@ fn spawn_trace(
     provider: &'static str,
     api: &'static str,
     model_hint: Option<String>,
-    key: Option<crate::byok::Admit>,
+    key: crate::vk::Meter,
 ) {
     let config = state.config.clone();
     let traces = state.traces.clone();
@@ -4639,10 +4895,7 @@ fn spawn_trace(
         };
         // Stamp the resolved tenant identity — never the config default nor anything request-borne.
         trace.tenant_id = tenant;
-        if let Some(key) = key {
-            crate::byok::meter(&byok, &key, &trace);
-        }
-        offer_trace(&traces, spill.as_ref(), trace);
+        emit_trace(&traces, spill.as_ref(), &byok, &key, trace);
     });
 }
 
@@ -5750,6 +6003,7 @@ async fn handle_enforce_openai(
     session_header: Option<String>,
     tenant: String,
     routing_mode: RoutingMode,
+    vk: Option<Arc<crate::vk::Grant>>,
 ) -> Response {
     if is_stream_request(body) {
         let include_usage = stream_options_include_usage(body);
@@ -5767,6 +6021,7 @@ async fn handle_enforce_openai(
                 session_header,
                 tenant,
                 routing_mode,
+                vk.clone(),
             )
             .await;
             let _ = tx.send(out);
@@ -5787,6 +6042,7 @@ async fn handle_enforce_openai(
         session_header,
         tenant,
         routing_mode,
+        vk.clone(),
     )
     .await
     {
@@ -5806,6 +6062,7 @@ async fn observe_passthrough_openai(
     body: Bytes,
     session_header: Option<String>,
     tenant: String,
+    vk: Option<Arc<crate::vk::Grant>>,
 ) -> Response {
     observe_passthrough_openai_path(
         state,
@@ -5814,6 +6071,7 @@ async fn observe_passthrough_openai(
         session_header,
         tenant,
         crate::upstream::OPENAI_CHAT_PATH,
+        vk.clone(),
     )
     .await
 }
@@ -5830,14 +6088,19 @@ async fn observe_passthrough_openai_path(
     session_header: Option<String>,
     tenant: String,
     path: &'static str,
+    vk: Option<Arc<crate::vk::Grant>>,
 ) -> Response {
-    let key = match byok_gate(&state, &headers, crate::byok::OPENAI_CREDS) {
+    let key = match observe_meter(&state, vk, &headers, crate::byok::OPENAI_CREDS) {
         Ok(k) => k,
         Err(blocked) => return *blocked,
     };
     if is_stream_request(&body) {
         return observe_stream_openai_path(state, headers, body, session_header, tenant, path, key)
             .await;
+    }
+    // A VK records this call (and its floor) before it is sent.
+    if let Err(e) = key.dispatch() {
+        return e.into_response();
     }
     let start = Instant::now();
     let result = crate::upstream::forward_openai_path(
@@ -5851,6 +6114,7 @@ async fn observe_passthrough_openai_path(
     let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     match result {
         Ok((status, resp_headers, resp_body)) => {
+            key.upstream_status(status); // a complete 4xx is proven free
             let for_trace = status.is_success().then_some(resp_body.clone());
             spawn_trace(
                 &state,
@@ -5884,6 +6148,25 @@ async fn observe_passthrough_openai_path(
     }
 }
 
+/// `body` with `stream_options.include_usage = true`, unchanged if already set or not a JSON
+/// object (the upstream rejects that anyway).
+fn with_include_usage(body: Bytes) -> Bytes {
+    let Ok(Value::Object(mut obj)) = serde_json::from_slice::<Value>(&body) else {
+        return body;
+    };
+    let opts = obj
+        .entry("stream_options")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    let Value::Object(opts) = opts else {
+        return body;
+    };
+    if opts.get("include_usage") == Some(&Value::Bool(true)) {
+        return body;
+    }
+    opts.insert("include_usage".to_owned(), Value::Bool(true));
+    serde_json::to_vec(&obj).map_or(body, Bytes::from)
+}
+
 /// Observe streaming for `POST /v1/chat/completions`.
 /// As [`observe_stream_openai`], relaying to an explicit upstream path — see
 /// [`observe_passthrough_openai_path`] for why the path has to be preserved.
@@ -5894,8 +6177,21 @@ async fn observe_stream_openai_path(
     session_header: Option<String>,
     tenant: String,
     path: &'static str,
-    key: Option<crate::byok::Admit>,
+    key: crate::vk::Meter,
 ) -> Response {
+    // A VK chat stream always asks for the final usage chunk (finding 2b): without it the
+    // stream reports no usage and is charged the fallback floor. The extra chunk (empty
+    // `choices`, a `usage` object) reaches the caller; the relay stays byte-identical.
+    let body =
+        if matches!(key, crate::vk::Meter::Vk(_)) && path == crate::upstream::OPENAI_CHAT_PATH {
+            with_include_usage(body)
+        } else {
+            body
+        };
+    // A VK records this call (and its floor) before it is sent.
+    if let Err(e) = key.dispatch() {
+        return e.into_response();
+    }
     let start = Instant::now();
     let result = crate::upstream::forward_openai_streaming_path(
         &state.http,
@@ -5908,6 +6204,7 @@ async fn observe_stream_openai_path(
     let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     match result {
         Ok((status, resp_headers, response)) => {
+            key.upstream_status(status); // a complete 4xx is proven free
             let on_done = stream_trace_callback(
                 &state,
                 body,
@@ -5949,9 +6246,21 @@ async fn observe_stream_openai_path(
 async fn chat_completions(
     State(state): State<AppState>,
     Extension(TenantId(tenant)): Extension<TenantId>,
+    vk: Option<Extension<Arc<crate::vk::Grant>>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let vk = vk.map(|Extension(g)| g);
+    if let Err(denied) = vk_check(
+        &state,
+        vk.as_deref(),
+        crate::vk::Api::Chat,
+        body_model(&body).as_deref(),
+        &body,
+        || Some(extract_openai_features(&headers, &body)),
+    ) {
+        return denied.into_response();
+    }
     let mut session_header = header_session(&headers, &state.config.prompt_salt);
 
     if let Some(routing) = state.config.routing.as_ref() {
@@ -5975,8 +6284,15 @@ async fn chat_completions(
             let routing_mode = resolve_mode(&headers, &route, &state.config);
             // Observe mode forces the observe passthrough path — no gating, no escalation.
             if routing_mode == RoutingMode::Observe {
-                return observe_passthrough_openai(state, headers, body, session_header, tenant)
-                    .await;
+                return observe_passthrough_openai(
+                    state,
+                    headers,
+                    body,
+                    session_header,
+                    tenant,
+                    vk.clone(),
+                )
+                .await;
             }
             if enforce_can_handle_route(
                 &features,
@@ -5996,6 +6312,7 @@ async fn chat_completions(
                     session_header,
                     tenant,
                     routing_mode,
+                    vk.clone(),
                 )
                 .await;
             }
@@ -6004,7 +6321,7 @@ async fn chat_completions(
             );
         }
     }
-    observe_passthrough_openai(state, headers, body, session_header, tenant).await
+    observe_passthrough_openai(state, headers, body, session_header, tenant, vk.clone()).await
 }
 
 /// `POST /v1/responses` — the OpenAI Responses API, served by translating to and from the Chat
@@ -6026,9 +6343,27 @@ async fn chat_completions(
 async fn responses(
     State(state): State<AppState>,
     Extension(TenantId(tenant)): Extension<TenantId>,
+    vk: Option<Extension<Arc<crate::vk::Grant>>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let vk = vk.map(|Extension(g)| g);
+    // Routed on the Chat translation, as below. A body that does not parse matches no route and
+    // is checked on its inbound model alone (which it lacks, so a restricted key is refused).
+    if let Err(denied) = vk_check(
+        &state,
+        vk.as_deref(),
+        crate::vk::Api::Responses,
+        body_model(&body).as_deref(),
+        &body,
+        || {
+            let parsed = serde_json::from_slice::<Value>(&body).ok()?;
+            let chat = Bytes::from(crate::responses::request_to_chat(&parsed).to_string());
+            Some(extract_openai_features(&headers, &chat))
+        },
+    ) {
+        return denied.into_response();
+    }
     let mut session_header = header_session(&headers, &state.config.prompt_salt);
 
     let Ok(parsed) = serde_json::from_slice::<Value>(&body) else {
@@ -6039,6 +6374,7 @@ async fn responses(
             session_header,
             tenant,
             crate::upstream::OPENAI_RESPONSES_PATH,
+            vk.clone(),
         )
         .await;
     };
@@ -6056,6 +6392,7 @@ async fn responses(
             session_header,
             tenant,
             crate::upstream::OPENAI_RESPONSES_PATH,
+            vk.clone(),
         )
         .await;
     }
@@ -6104,6 +6441,7 @@ async fn responses(
                         body.clone(),
                         session_header.clone(),
                         tenant.clone(),
+                        vk.clone(),
                     );
                     let run = async move {
                         enforce_pipeline_responses_native(
@@ -6119,6 +6457,7 @@ async fn responses(
                             session_header,
                             tenant,
                             routing_mode,
+                            vk.clone(),
                         )
                         .await
                     };
@@ -6142,7 +6481,7 @@ async fn responses(
                     return match run.await {
                         Ok(resp) => Json(resp).into_response(),
                         Err(e) if is_native_shape_failure(&e) => {
-                            let (state, headers, body, session, tenant) = fb;
+                            let (state, headers, body, session, tenant, vk) = fb;
                             observe_passthrough_openai_path(
                                 state,
                                 headers,
@@ -6150,6 +6489,7 @@ async fn responses(
                                 session,
                                 tenant,
                                 crate::upstream::OPENAI_RESPONSES_PATH,
+                                vk,
                             )
                             .await
                         }
@@ -6167,6 +6507,7 @@ async fn responses(
                         session_header,
                         tenant,
                         crate::upstream::OPENAI_RESPONSES_PATH,
+                        vk.clone(),
                     )
                     .await;
                 }
@@ -6185,6 +6526,7 @@ async fn responses(
                             session_header,
                             tenant,
                             routing_mode,
+                            vk.clone(),
                         )
                         .await;
                         let _ = tx.send(out);
@@ -6211,6 +6553,7 @@ async fn responses(
                     session_header,
                     tenant,
                     routing_mode,
+                    vk.clone(),
                 )
                 .await
                 {
@@ -6228,6 +6571,7 @@ async fn responses(
         session_header,
         tenant,
         crate::upstream::OPENAI_RESPONSES_PATH,
+        vk.clone(),
     )
     .await
 }
@@ -6241,8 +6585,16 @@ fn is_native_shape_failure(e: &ProxyError) -> bool {
 /// request through the observe passthrough (budget gate, metering and trace included) buffered,
 /// and hand the upstream's Responses object back to be re-emitted as events. An upstream error
 /// is what passthrough would have returned anyway.
+#[allow(clippy::type_complexity)]
 async fn native_fallback_value(
-    (state, headers, body, session, tenant): (AppState, HeaderMap, Bytes, Option<String>, String),
+    (state, headers, body, session, tenant, vk): (
+        AppState,
+        HeaderMap,
+        Bytes,
+        Option<String>,
+        String,
+        Option<Arc<crate::vk::Grant>>,
+    ),
 ) -> Result<Value, ProxyError> {
     let mut v: Value = serde_json::from_slice(&body)
         .map_err(|_| ProxyError::Engine("upstream http 400".to_owned()))?;
@@ -6257,6 +6609,7 @@ async fn native_fallback_value(
         session,
         tenant,
         crate::upstream::OPENAI_RESPONSES_PATH,
+        vk.clone(),
     )
     .await;
     let status = resp.status();
@@ -6308,6 +6661,7 @@ async fn enforce_pipeline_responses_native(
     session_header: Option<String>,
     tenant: String,
     routing_mode: RoutingMode,
+    vk: Option<Arc<crate::vk::Grant>>,
 ) -> Result<Value, ProxyError> {
     // A history with nothing translatable (compaction items only, say) still runs natively; it
     // just gives the judge/prior no text to read.
@@ -6324,7 +6678,7 @@ async fn enforce_pipeline_responses_native(
     });
     base_request.tools = crate::responses::native_gate_tools(&parsed);
     base_request.raw = parsed;
-    let auth = Auth::from_headers(headers, Dialect::Openai);
+    let auth = enforce_auth(state, headers, Dialect::Openai, route, vk.as_ref())?;
     let resp = enforce_pipeline_inner(
         state,
         body,
@@ -6338,6 +6692,7 @@ async fn enforce_pipeline_responses_native(
         routing_mode,
         route_ix,
         true,
+        vk.clone(),
     )
     .await?;
     // Served from a native rung: its object, untouched. Anything else (a condensed retry rebuilt
@@ -6401,7 +6756,7 @@ fn parse_gemini_query(raw: Option<&str>) -> (Option<String>, String) {
 /// Minimal percent-decoder for URL query parameter values. Handles `%HH` sequences; `+` is NOT
 /// decoded as a space (query param values, not form data). Non-UTF-8 sequences are replaced with
 /// the replacement character via `String::from_utf8_lossy`.
-fn percent_decode_ascii(s: &str) -> String {
+pub(crate) fn percent_decode_ascii(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -6444,9 +6799,11 @@ async fn gemini_generate_content(
     Extension(TenantId(tenant)): Extension<TenantId>,
     axum::extract::Path(model_action): axum::extract::Path<String>,
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+    vk: Option<Extension<Arc<crate::vk::Grant>>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let vk = vk.map(|Extension(g)| g);
     // Strip ?key= from the forwarded URL and inject it as x-goog-api-key header so
     // the key never appears in an upstream URL that could surface in server-side error logs.
     let (key_from_query, scrubbed_query) = parse_gemini_query(raw_query.as_deref());
@@ -6466,11 +6823,15 @@ async fn gemini_generate_content(
         headers
     };
 
-    // Split "gemini-2.0-flash:generateContent" → ("gemini-2.0-flash", "generateContent")
-    // Last colon: the action never contains one, a model name might.
-    let (model, action) = model_action
-        .rsplit_once(':')
-        .unwrap_or((model_action.as_str(), ""));
+    // Split "gemini-2.0-flash:generateContent" → ("gemini-2.0-flash", "generateContent").
+    // `model_action` is percent-DECODED by `Path`; anything but exactly `<model>:<action>` in a
+    // safe charset is refused, so the value classified here is the value forwarded upstream.
+    let Some((model, action)) = crate::gemini::split_model_action(&model_action) else {
+        return ProxyError::BadRequest(
+            "invalid Gemini model path: expected /v1beta/models/<model>:<action>".to_owned(),
+        )
+        .into_response();
+    };
     // Owned copy before any possible move of `model_action`; used as model_hint in observe traces.
     let model_owned = model.to_owned();
 
@@ -6478,15 +6839,11 @@ async fn gemini_generate_content(
     // other or missing action relay transparently and write NO receipt (same as
     // `/v1/messages/count_tokens`): exact Gemini endpoint semantics, no proxy-specific guess.
     if !matches!(action, "generateContent" | "streamGenerateContent") {
-        let path = if scrubbed_query.is_empty() {
-            format!("/v1beta/models/{model_action}")
-        } else {
-            format!("/v1beta/models/{model_action}?{scrubbed_query}")
-        };
         let result = crate::upstream::forward_gemini_path(
             &state.http,
             &state.config.upstream_gemini,
-            &path,
+            &model_action,
+            &scrubbed_query,
             &headers,
             body,
         )
@@ -6500,6 +6857,20 @@ async fn gemini_generate_content(
     }
 
     let is_streaming = action == "streamGenerateContent";
+    if let Err(denied) = vk_check(
+        &state,
+        vk.as_deref(),
+        crate::vk::Api::Gemini,
+        Some(model),
+        &body,
+        || {
+            let parsed = serde_json::from_slice::<Value>(&body).ok()?;
+            let chat = Bytes::from(crate::gemini::request_to_chat(&parsed, model).to_string());
+            Some(extract_openai_features(&headers, &chat))
+        },
+    ) {
+        return denied.into_response();
+    }
 
     let mut session_header = header_session(&headers, &state.config.prompt_salt);
 
@@ -6514,6 +6885,7 @@ async fn gemini_generate_content(
             is_streaming,
             scrubbed_query,
             Some(model_owned),
+            vk.clone(),
         )
         .await;
     };
@@ -6532,6 +6904,7 @@ async fn gemini_generate_content(
             is_streaming,
             scrubbed_query,
             Some(model_owned),
+            vk.clone(),
         )
         .await;
     }
@@ -6572,6 +6945,7 @@ async fn gemini_generate_content(
                     is_streaming,
                     scrubbed_query,
                     Some(model_owned.clone()),
+                    vk.clone(),
                 )
                 .await;
             }
@@ -6591,6 +6965,7 @@ async fn gemini_generate_content(
                     is_streaming,
                     scrubbed_query,
                     Some(model_owned.clone()),
+                    vk.clone(),
                 )
                 .await;
             }
@@ -6621,6 +6996,7 @@ async fn gemini_generate_content(
                         is_streaming,
                         scrubbed_query,
                         Some(model_owned.clone()),
+                        vk.clone(),
                     )
                     .await;
                 }
@@ -6648,6 +7024,7 @@ async fn gemini_generate_content(
                             session_header,
                             tenant,
                             routing_mode,
+                            vk.clone(),
                         )
                         .await;
                         let _ = tx.send(out);
@@ -6674,6 +7051,7 @@ async fn gemini_generate_content(
                     session_header,
                     tenant,
                     routing_mode,
+                    vk.clone(),
                 )
                 .await
                 {
@@ -6694,6 +7072,7 @@ async fn gemini_generate_content(
         is_streaming,
         scrubbed_query,
         Some(model_owned),
+        vk.clone(),
     )
     .await
 }
@@ -6716,22 +7095,23 @@ async fn observe_passthrough_gemini(
     is_streaming: bool,
     scrubbed_query: String,
     model_hint: Option<String>,
+    vk: Option<Arc<crate::vk::Grant>>,
 ) -> Response {
-    let key = match byok_gate(&state, &headers, crate::byok::GEMINI_CREDS) {
+    let key = match observe_meter(&state, vk, &headers, crate::byok::GEMINI_CREDS) {
         Ok(k) => k,
         Err(blocked) => return *blocked,
     };
-    let path = if scrubbed_query.is_empty() {
-        format!("/v1beta/models/{model_action}")
-    } else {
-        format!("/v1beta/models/{model_action}?{scrubbed_query}")
-    };
     if is_streaming {
+        // A VK records this call (and its floor) before it is sent.
+        if let Err(e) = key.dispatch() {
+            return e.into_response();
+        }
         let start = Instant::now();
         let result = crate::upstream::forward_gemini_streaming_path(
             &state.http,
             &state.config.upstream_gemini,
-            &path,
+            &model_action,
+            &scrubbed_query,
             &headers,
             body.clone(),
         )
@@ -6739,6 +7119,7 @@ async fn observe_passthrough_gemini(
         let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         match result {
             Ok((status, resp_headers, response)) => {
+                key.upstream_status(status); // a complete 4xx is proven free
                 let on_done = stream_trace_callback(
                     &state,
                     body,
@@ -6772,11 +7153,16 @@ async fn observe_passthrough_gemini(
             }
         }
     }
+    // A VK records this call (and its floor) before it is sent.
+    if let Err(e) = key.dispatch() {
+        return e.into_response();
+    }
     let start = Instant::now();
     let result = crate::upstream::forward_gemini_path(
         &state.http,
         &state.config.upstream_gemini,
-        &path,
+        &model_action,
+        &scrubbed_query,
         &headers,
         body.clone(),
     )
@@ -6784,6 +7170,7 @@ async fn observe_passthrough_gemini(
     let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     match result {
         Ok((status, resp_headers, resp_body)) => {
+            key.upstream_status(status); // a complete 4xx is proven free
             let for_trace = status.is_success().then_some(resp_body.clone());
             spawn_trace(
                 &state,
@@ -6836,6 +7223,7 @@ async fn enforce_pipeline_gemini_as(
     session_header: Option<String>,
     tenant: String,
     routing_mode: RoutingMode,
+    vk: Option<Arc<crate::vk::Grant>>,
 ) -> Result<Value, ProxyError> {
     let providers = &state.providers;
     let all_openai_of = |ladder: &[String]| {
@@ -6858,7 +7246,7 @@ async fn enforce_pipeline_gemini_as(
     };
     // Gemini-scoped auth: x-goog-api-key → Auth::gemini_key only; never populates openai_key
     // from the inbound Gemini header, never sends the Google key to Anthropic/OpenAI rungs.
-    let auth = Auth::from_headers(headers, Dialect::Gemini);
+    let auth = enforce_auth(state, headers, Dialect::Gemini, route, vk.as_ref())?;
     let resp = enforce_pipeline_inner(
         state,
         receipt_body,
@@ -6872,6 +7260,7 @@ async fn enforce_pipeline_gemini_as(
         routing_mode,
         route_ix,
         allow_challenger,
+        vk.clone(),
     )
     .await?;
     Ok(openai_response_json(&resp))
@@ -7094,6 +7483,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
         let body = Bytes::from_static(
             br#"{"model":"claude-haiku-4-5","tools":[{"name":"t"}],"messages":[{"role":"user","content":"hi"}]}"#,
@@ -7107,6 +7497,7 @@ mod tests {
             let _ = messages(
                 State(state.clone()),
                 Extension(TenantId("default".to_owned())),
+                None,
                 headers,
                 body.clone(),
             )
@@ -7867,6 +8258,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
         (state, rx)
     }
@@ -7899,6 +8291,7 @@ mod tests {
         let resp = messages(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             headers,
             user_body(),
         )
@@ -7926,6 +8319,7 @@ mod tests {
         let resp = messages(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             user_body(),
         )
@@ -7977,6 +8371,7 @@ mod tests {
         let resp = messages(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             body_with_tools,
         )
@@ -8005,6 +8400,7 @@ mod tests {
         let resp = messages(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             user_body(),
         )
@@ -8040,6 +8436,7 @@ mod tests {
         let resp = messages(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             user_body(),
         )
@@ -8066,6 +8463,7 @@ mod tests {
         let resp = messages(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             user_body(),
         )
@@ -8107,10 +8505,12 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
         let resp = messages(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             user_body(),
         )
@@ -8565,6 +8965,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
         let body = Bytes::from_static(
             br#"{"model":"m","tools":[{"name":"get_weather"}],"messages":[{"role":"user","content":"hi"}]}"#,
@@ -8572,6 +8973,7 @@ mod tests {
         let _ = messages(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             body,
         )
@@ -8626,6 +9028,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
 
         // Plain text enforces: the mock serves 200.
@@ -8634,6 +9037,7 @@ mod tests {
         let resp = messages(
             State(state.clone()),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             plain,
         )
@@ -8652,6 +9056,7 @@ mod tests {
         let resp = messages(
             State(state.clone()),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             tools.clone(),
         )
@@ -8679,6 +9084,7 @@ mod tests {
         let resp = messages(
             State(state_off),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             tools,
         )
@@ -8696,6 +9102,7 @@ mod tests {
         let resp = messages(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             toolres,
         )
@@ -8861,6 +9268,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
         (state, db, trace_id)
     }
@@ -9292,6 +9700,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter,
             spill: None,
+            vk: None,
         }
     }
 
@@ -9725,6 +10134,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
         let body = Bytes::from_static(
             br#"{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
@@ -9732,6 +10142,7 @@ mod tests {
         let resp = messages(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             body,
         )
@@ -10121,6 +10532,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter,
             spill: None,
+            vk: None,
         }
     }
 
@@ -10134,6 +10546,7 @@ mod tests {
         let resp = chat_completions(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             body,
         )
@@ -10164,6 +10577,7 @@ mod tests {
         let resp = chat_completions(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             body,
         )
@@ -10246,6 +10660,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
         (state, rx)
     }
@@ -10255,6 +10670,7 @@ mod tests {
         let resp = messages(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             user_body(),
         )
@@ -10321,6 +10737,7 @@ mod tests {
         let resp = messages(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             user_body(),
         )
@@ -10359,6 +10776,7 @@ mod tests {
         let resp = messages(
             State(state),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             user_body(),
         )
@@ -10396,6 +10814,7 @@ mod tests {
         let resp_off = messages(
             State(state_off),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             user_body(),
         )
@@ -10408,6 +10827,7 @@ mod tests {
         let resp_on = messages(
             State(state_on),
             Extension(TenantId("default".to_owned())),
+            None,
             HeaderMap::new(),
             user_body(),
         )
@@ -10529,6 +10949,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
         (state, rx)
     }
@@ -10626,6 +11047,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
         (state, rx)
     }
@@ -10649,6 +11071,7 @@ mod tests {
             let resp = messages(
                 State(state),
                 Extension(TenantId("default".to_owned())),
+                None,
                 headers,
                 user_body(),
             )
@@ -10683,6 +11106,7 @@ mod tests {
             let resp = messages(
                 State(state),
                 Extension(TenantId("default".to_owned())),
+                None,
                 headers,
                 user_body(),
             )
@@ -10734,6 +11158,7 @@ mod tests {
             let _ = messages(
                 State(state),
                 Extension(TenantId("default".to_owned())),
+                None,
                 headers,
                 user_body(),
             )
@@ -10818,6 +11243,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
         (state, rx)
     }
@@ -10832,6 +11258,7 @@ mod tests {
         let resp = messages(
             State(state.clone()),
             Extension(TenantId("default".to_owned())),
+            None,
             headers,
             user_body(),
         )
@@ -12646,6 +13073,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
         for body in [
             &br#"{"model":"claude-haiku-4-5","messages":[{"role":"user","content":"hi"}]}"#[..],
@@ -12657,6 +13085,7 @@ mod tests {
                 Bytes::from_static(body),
                 None,
                 "default".to_owned(),
+                None,
             )
             .await;
             assert_eq!(resp.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
@@ -12740,6 +13169,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
 
         let body = Bytes::from_static(
@@ -12751,7 +13181,7 @@ mod tests {
             body,
             None,
             "default".to_owned(),
-            None,
+            crate::vk::Meter::None,
         )
         .await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
@@ -13112,6 +13542,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
         (state, rx)
     }
@@ -13143,7 +13574,7 @@ mod tests {
             true,
             "anthropic.messages",
             None,
-            None,
+            crate::vk::Meter::None,
         );
         cb(usage, SseEndReason::UpstreamError);
 
@@ -13184,7 +13615,7 @@ mod tests {
             true,
             "anthropic.messages",
             None,
-            None,
+            crate::vk::Meter::None,
         );
         cb(usage, SseEndReason::Dropped);
         tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
@@ -13268,7 +13699,7 @@ mod tests {
                 true,
                 "anthropic.messages",
                 None,
-                None,
+                crate::vk::Meter::None,
             );
             cb(
                 SseUsage {
@@ -13421,6 +13852,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
 
         for body in [
@@ -13436,6 +13868,7 @@ mod tests {
                 None,
                 "default".to_owned(),
                 crate::upstream::OPENAI_CHAT_PATH,
+                None,
             )
             .await;
             assert_eq!(
@@ -14128,6 +14561,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
 
         let body = Bytes::from_static(br#"{"model":"claude-3-haiku-20240307","messages":[]}"#);
@@ -14403,6 +14837,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
         (state, rx)
     }
@@ -14422,6 +14857,7 @@ mod tests {
             let resp = responses(
                 State(state),
                 Extension(TenantId("default".to_owned())),
+                None,
                 HeaderMap::new(),
                 Bytes::from(turn.to_string()),
             )
@@ -14518,6 +14954,7 @@ mod tests {
             let resp = responses(
                 State(state),
                 Extension(TenantId("default".to_owned())),
+                None,
                 HeaderMap::new(),
                 Bytes::from(codex_turn(stream).to_string()),
             )
@@ -14573,6 +15010,7 @@ mod tests {
             let resp = responses(
                 State(state),
                 Extension(TenantId("default".to_owned())),
+                None,
                 HeaderMap::new(),
                 Bytes::from(turn.to_string()),
             )
@@ -14618,6 +15056,7 @@ mod tests {
             let resp = responses(
                 State(state),
                 Extension(TenantId("default".to_owned())),
+                None,
                 HeaderMap::new(),
                 Bytes::from(turn.to_string()),
             )
@@ -14780,6 +15219,7 @@ mod tests {
             prior: None,
             tenant_rate_limiter: None,
             spill: None,
+            vk: None,
         };
         (state, rx)
     }
@@ -14796,6 +15236,7 @@ mod tests {
             Bytes::from_static(BYOK_REQ),
             None,
             "default".to_owned(),
+            None,
         )
     }
 
@@ -14835,6 +15276,7 @@ mod tests {
             Bytes::from_static(BYOK_REQ),
             None,
             "default".to_owned(),
+            None,
         )
         .await;
         assert_eq!(anon.status(), StatusCode::OK);

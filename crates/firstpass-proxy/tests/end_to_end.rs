@@ -321,6 +321,7 @@ async fn spawn_proxy_gated(
         prior: None,
         tenant_rate_limiter: None,
         spill: None,
+        vk: None,
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1191,6 +1192,7 @@ async fn gemini_observe_non_streaming() {
         prior: None,
         tenant_rate_limiter: None,
         spill: None,
+        vk: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1271,6 +1273,7 @@ async fn gemini_observe_streaming() {
         prior: None,
         tenant_rate_limiter: None,
         spill: None,
+        vk: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1493,6 +1496,7 @@ async fn gemini_query_alt_sse_forwarded() {
         prior: None,
         tenant_rate_limiter: None,
         spill: None,
+        vk: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1577,6 +1581,7 @@ async fn gemini_query_key_not_in_receipt() {
         prior: None,
         tenant_rate_limiter: None,
         spill: None,
+        vk: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1677,6 +1682,7 @@ async fn gemini_count_tokens_writes_no_receipt() {
         prior: None,
         tenant_rate_limiter: None,
         spill: None,
+        vk: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1769,6 +1775,7 @@ async fn gemini_observe_receipt_has_correct_api_model_tokens() {
         prior: None,
         tenant_rate_limiter: None,
         spill: None,
+        vk: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1867,6 +1874,7 @@ async fn gemini_query_key_percent_decoded() {
         prior: None,
         tenant_rate_limiter: None,
         spill: None,
+        vk: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1966,6 +1974,7 @@ async fn gemini_enforce_different_tool_requests_get_different_sessions() {
         prior: None,
         tenant_rate_limiter: None,
         spill: None,
+        vk: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

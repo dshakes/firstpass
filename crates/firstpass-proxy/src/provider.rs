@@ -211,6 +211,12 @@ impl ProviderError {
             ProviderError::Decode(_) => false,
         }
     }
+
+    /// A complete HTTP 4xx answer: the provider refused the call and does not bill it.
+    #[must_use]
+    pub fn is_rejection(&self) -> bool {
+        matches!(self, ProviderError::Http { status, .. } if (400..500).contains(status))
+    }
 }
 
 /// BYOK credentials for one request, extracted from headers with env-var fallback.
@@ -247,6 +253,14 @@ pub struct Auth {
     /// ladder's `@batch` rungs eligible and bounds how long a batch call may poll; `None` (the
     /// default, header absent or unparsable) skips batch rungs entirely.
     pub latency: Option<std::time::Duration>,
+    /// Virtual-key mode (ADR 0017): never fall back to an ambient server env key. Operator keys
+    /// then reach a rung only as the credential the auth middleware injected for the inbound
+    /// path, or through a provider's own `api_key_env`. `false` (the default) is today's behavior.
+    pub no_ambient: bool,
+    /// The virtual-key grant this request spends against (ADR 0017), if any: every rung call is
+    /// recorded on it as it is sent (`router::call_rung`), and off-path evaluations (probe,
+    /// paired challenger) are skipped for it.
+    pub grant: Option<std::sync::Arc<crate::vk::Grant>>,
 }
 
 impl std::fmt::Debug for Auth {
@@ -262,6 +276,8 @@ impl std::fmt::Debug for Auth {
             .field("anthropic_version", &self.anthropic_version)
             .field("gemini_key", &self.gemini_key.as_ref().map(|_| "***"))
             .field("latency", &self.latency)
+            .field("no_ambient", &self.no_ambient)
+            .field("grant", &self.grant.as_ref().map(|g| g.key_id().to_owned()))
             .finish()
     }
 }
@@ -366,6 +382,8 @@ impl Auth {
             anthropic_version,
             gemini_key,
             latency,
+            no_ambient: false,
+            grant: None,
         }
     }
 }
@@ -691,9 +709,23 @@ impl Provider for AnthropicProvider {
         let submit = serde_json::json!({
             "requests": [{ "custom_id": "firstpass", "params": anthropic_wire_body(req) }]
         });
-        let batch = self
+        // Only a refused SUBMIT is free (ADR 0017, third review): once the batch is accepted it
+        // may run and bill, so a later 4xx (polling, results, an `errored` result) keeps the
+        // virtual key's floor. `call_rung` leaves batch rejections to this function.
+        let batch = match self
             .send(self.http.post(self.url("/batches")).json(&submit), auth)
-            .await?;
+            .await
+        {
+            Ok(b) => b,
+            Err(e) => {
+                if let Some(grant) = &auth.grant
+                    && e.is_rejection()
+                {
+                    grant.rejected(Some(&req.model));
+                }
+                return Err(e);
+            }
+        };
         let id = batch
             .get("id")
             .and_then(Value::as_str)
@@ -778,7 +810,9 @@ impl AnthropicProvider {
         match anthropic_credential(
             self.api_key_env.as_deref().map(|e| std::env::var(e).ok()),
             auth,
-            std::env::var("ANTHROPIC_API_KEY").ok(),
+            (!auth.no_ambient)
+                .then(|| std::env::var("ANTHROPIC_API_KEY").ok())
+                .flatten(),
         ) {
             Some(AnthropicCredential::ApiKey(key)) => builder = builder.header("x-api-key", key),
             Some(AnthropicCredential::Bearer(token)) => {
@@ -2047,8 +2081,7 @@ impl ProviderRegistry {
     /// Falls back to a default client if the builder fails (only on TLS backend init, which is
     /// fatal anyway).
     fn build_http_client() -> reqwest::Client {
-        reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
+        crate::upstream::client_builder()
             .timeout(std::time::Duration::from_secs(600))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
@@ -3218,6 +3251,8 @@ mod tests {
             anthropic_version: None,
             gemini_key: None,
             latency: None,
+            no_ambient: false,
+            grant: None,
         };
         let debug = format!("{auth:?}");
         assert!(!debug.contains("super-secret"));
@@ -3607,6 +3642,8 @@ mod tests {
             anthropic_version: Some("2024-01-01".to_owned()),
             gemini_key: None,
             latency: None,
+            no_ambient: false,
+            grant: None,
         };
         provider.complete(&req, &auth).await.expect("must succeed");
 
@@ -4021,6 +4058,8 @@ mod tests {
             anthropic_version: None,
             gemini_key: None,
             latency: None,
+            no_ambient: false,
+            grant: None,
         };
         provider.complete(&req, &auth).await.expect("must succeed");
 
@@ -4087,6 +4126,8 @@ mod tests {
             anthropic_version: None,
             gemini_key: None,
             latency: None,
+            no_ambient: false,
+            grant: None,
         };
         provider.complete(&req, &auth).await.expect("must succeed");
 
@@ -4117,6 +4158,8 @@ mod tests {
             anthropic_version: None,
             gemini_key: None,
             latency: None,
+            no_ambient: false,
+            grant: None,
         };
         // configured = Option<Option<String>>
         //   None           → api_key_env not set → use client creds + ambient
@@ -4218,6 +4261,8 @@ mod tests {
             anthropic_version: None,
             gemini_key: None,
             latency: None,
+            no_ambient: false,
+            grant: None,
         };
         provider.complete(&req, &auth).await.expect("must succeed");
 

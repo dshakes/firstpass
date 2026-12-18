@@ -72,6 +72,7 @@ async fn spawn_proxy(upstream: &str) -> (String, std::path::PathBuf) {
         prior: None,
         tenant_rate_limiter: None,
         spill: None,
+        vk: None,
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
