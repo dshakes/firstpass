@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-18
+
+Gateway features, each opt-in or default-off. Output guard gates, a canonical cache key with
+re-gated similarity lookup, and the provider-reported model on every attempt. Two experimental,
+default-off features pending external security review: an MCP gateway with its own receipt chain,
+and virtual keys with per-key and per-team daily budgets. Plus Codex `apply_patch` grammar
+checking, a native Responses enforce path, effort and batch-tier rungs, and security patches.
+
+### Changed (behaviour with every new feature off)
+- Provider HTTP clients no longer follow redirects (#297).
+- A Gemini model path that is not `<model>:<action>` of `[A-Za-z0-9._-]` is refused with 400
+  (#297).
+- Streaming `/v1/responses` receipts are priced from the final `response.completed` /
+  `response.incomplete` usage event; they were recorded at $0 (#297).
+
 ### Added
 - Virtual keys (experimental, **default-off**): `FIRSTPASS_VIRTUAL_KEYS=1` lets an operator hand a
   team or tool a key (`vk_<16 hex>.<64 hex>`) that works with an unmodified SDK, spends the operator's
