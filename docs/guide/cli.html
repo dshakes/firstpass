@@ -169,6 +169,36 @@ firstpass calibrate --method conformal --alpha 0.10 --delta 0.05</code></pre></d
 </table></div>
 <div class="recap">Full walkthrough in <a href="experiments.html">Choose your model by proof</a>; the same evidence is live in the panel's Experiments tab.</div>
 
+<h2 id="virtual-keys">Virtual keys (experimental)<a class="anchor" href="#virtual-keys" aria-label="Link to this section">#</a></h2>
+<div class="tldr"><b><code>firstpass key</code></b> manages <a href="configuration.html#virtual-keys">virtual keys</a>: a daily cap per team, then keys under it. It is operator-only: it opens the store named by <code>FIRSTPASS_DB</code> (default <code>firstpass.db</code>), and file access to that store is the authorisation. Nothing here is reachable over HTTP.</div>
+<div class="note warn"><span class="nt">Status</span> Experimental and <b>default-off</b>: the keys do nothing until the server runs with <code>FIRSTPASS_VIRTUAL_KEYS=1</code>. Pending external security review.</div>
+<div class="tblwrap"><table>
+  <thead><tr><th>Command</th><th>Does</th></tr></thead>
+  <tbody>
+    <tr><td><code>firstpass key team-budget &lt;tenant&gt; &lt;usd&gt;</code></td><td>Set (or change) the team's daily cap in USD. Required before any key can be created for that team.</td></tr>
+    <tr><td><code>firstpass key create --tenant T --daily-usd X [--rps N] [--max-inflight N] [--models a,b*] [--expires 30d|12h] [--label S]</code></td><td>Create a key and print it <b>once</b> on stdout, as <code>vk_&lt;16 hex&gt;.&lt;64 hex&gt;</code>. It is never stored or shown again; only its hash is kept. <code>--models</code> is a comma list of <code>provider/model</code>, each optionally ending in <code>*</code> (omit for any model). <code>--expires</code> takes a positive number of days or hours. Refused if the team has no budget.</td></tr>
+    <tr><td><code>firstpass key revoke &lt;key_id&gt;</code></td><td>Revoke a key. It takes effect on the next request. A request already admitted runs to completion and is charged.</td></tr>
+    <tr><td><code>firstpass key list [--tenant T] [--json]</code></td><td>Show id, tenant, status (<code>active</code>, <code>revoked</code> or <code>expired</code>), caps, today's spend, expiry and label. Never shows a hash. <code>--json</code> prints the same rows as JSON.</td></tr>
+  </tbody>
+</table></div>
+<div class="codeblock"><div class="cb-head"><span>bash</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>firstpass key team-budget platform 50
+# team platform: daily budget $50.00
+
+firstpass key create --tenant platform --daily-usd 10 --label ci
+# stdout: vk_&lt;16 hex&gt;.&lt;64 hex&gt;
+# stderr: created vk_&lt;16 hex&gt; for team platform. The key above is shown ONCE and is not stored; keep it now.
+
+firstpass key list --tenant platform
+KEY_ID               TENANT       STATUS   DAILY_USD  SPENT_TODAY  RPS  INFLIGHT  EXPIRES               LABEL
+vk_&lt;16 hex&gt;          platform     active       10.00       0.4213    -         8  never                 ci
+vk_&lt;16 hex&gt;          platform     revoked       5.00       0.0000    -         8  2027-01-17T12:00:00Z  old-ci
+
+firstpass key revoke vk_&lt;16 hex&gt;
+# revoked vk_&lt;16 hex&gt;</code></pre></div>
+<p>A usage error exits <code>2</code>; a store error (for example a team with no budget, or a non-positive <code>--daily-usd</code>) exits <code>1</code>. <code>team-budget</code> and <code>create</code> also refuse a team name that is a tenant in <code>FIRSTPASS_TENANT_KEYS</code> when the roster is readable from the same environment variables; startup checks it again.</p>
+<div class="note warn"><span class="nt">Keep the key out of logs</span> The key exists in plaintext only in the create output. Capture stdout into your secret store, not a terminal scrollback or CI log. Rotating means creating a replacement, switching the caller over, then revoking the old key; both are valid in between, and each key has its own cap, so the team cap is what bounds a rotation.</div>
+<div class="recap">Set a team cap, create keys under it, hand each key over once, revoke to rotate. The server enforces nothing until <code>FIRSTPASS_VIRTUAL_KEYS=1</code>.</div>
+
 <h2 id="mcp">MCP server<a class="anchor" href="#mcp" aria-label="Link to this section">#</a></h2>
 <div class="tldr"><b><code>firstpass mcp</code></b> starts a stdio MCP server exposing routing decisions, savings, evals, and receipts as tools. This is a <b>receipts-audit surface</b> — it runs alongside the proxy, not on the routed traffic path.</div>
 <p><code>firstpass mcp</code> starts a stdio MCP server so an agent can inspect routing, savings, evals, and receipts as tools. See <a href="api.html#mcp">API &amp; MCP</a> for the tool list.</p>
@@ -177,7 +207,7 @@ firstpass calibrate --method conformal --alpha 0.10 --delta 0.05</code></pre></d
 
 <nav class="pager" aria-label="Pagination"><a class="prev" href="configuration.html"><span class="dir">← Previous</span><span class="t">Configuration</span></a><a class="next" href="api.html"><span class="dir">Next →</span><span class="t">API & MCP</span></a></nav>
 </main>
-<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#install" class="">Install</a><a href="#lifecycle" class="">Lifecycle</a><a href="#inspect" class="">Inspect</a><a href="#audit" class="">Audit &amp; calibrate</a><a href="#rehearse" class="">Rehearse &amp; modes</a><a href="#experiment" class="">Experiments</a><a href="#mcp" class="">MCP server</a></nav>
+<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#install" class="">Install</a><a href="#lifecycle" class="">Lifecycle</a><a href="#inspect" class="">Inspect</a><a href="#audit" class="">Audit &amp; calibrate</a><a href="#rehearse" class="">Rehearse &amp; modes</a><a href="#experiment" class="">Experiments</a><a href="#virtual-keys" class="">Virtual keys</a><a href="#mcp" class="">MCP server</a></nav>
 </div>
 <footer class="foot"><div class="wrap">
   <div class="cols">

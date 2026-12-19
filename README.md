@@ -312,6 +312,19 @@ The caller's credential is not forwarded: the gateway sends the operator's one c
 
 Limits: HTTP upstreams only (no stdio); one shared operator credential per upstream, no per-user OAuth; tool results are not scanned; argument validation covers a subset of JSON Schema and marks partial validation on the receipt; session bindings, tool pins and caches are per process, so multiple replicas are not supported yet; a tool that silently drops out of later listings stays callable under its last admitted definition until a list-changed notification or re-listing; SSE streams have an idle timeout only; `firstpass verify --file` does not cover tool receipts. Reference: [Configuration](https://dshakes.github.io/firstpass/guide/configuration.html#mcp-gateway), [ADR 0018](docs/adr/0018-mcp-gateway.md).
 
+### Virtual keys (experimental)
+
+**Experimental and default-off.** It is pending external security review. With `FIRSTPASS_VIRTUAL_KEYS=1`, an operator can hand a team or tool a key (`vk_<16 hex>.<64 hex>`) that works with an unmodified SDK, spends the operator's provider keys from the server environment, and is held to a daily dollar cap per key and per team (within the limits listed below). Nothing new is stored except a hash of the key.
+
+```bash
+firstpass key team-budget platform 50
+firstpass key create --tenant platform --daily-usd 10 --label ci   # prints the key once
+```
+
+**This is a strict, hard-cap mode: it gives up compatibility to get the cap.** Requests are checked against allow-lists, and anything not reviewed is refused with a 400 instead of metered. Ordinary agent traffic breaks: default turns of a coding agent that always sends a hosted web-search tool or a priority service tier, turns of another that use web search or beta flags outside the allow-list, and turns of a third that use search grounding or URL context. Admission also reserves a worst-case "floor" for every request, so a large request on a ladder ending in the top-tier model can reserve most of a small cap. Size caps for the worst-case request.
+
+Limits: budgets are per process, so each replica enforces the cap separately; a restart re-seeds from receipts and forgets floor surcharges and in-flight reservations; a process abort loses dispatched-but-unreceipted calls; pricing tiers the table does not model are priced flat; failed key lookups have no rate limit beyond the verification queue; shadow, probe and paired-challenger evaluations are skipped for virtual-key requests; virtual keys are refused on the MCP gateway route; a softer metering-only mode is not built. Reference: [Configuration](https://dshakes.github.io/firstpass/guide/configuration.html#virtual-keys), [API](https://dshakes.github.io/firstpass/guide/api.html#virtual-keys), [ADR 0017](docs/adr/0017-virtual-keys.md).
+
 ### Modes
 
 `x-firstpass-mode` (or per route / env) selects a profile: `cost`, `balanced`, `quality`, `latency`, `max`. Same ladder, different serve threshold and escalation appetite.

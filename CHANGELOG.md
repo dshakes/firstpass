@@ -3,6 +3,31 @@
 ## [Unreleased]
 
 ### Added
+- Virtual keys (experimental, **default-off**): `FIRSTPASS_VIRTUAL_KEYS=1` lets an operator hand a
+  team or tool a key (`vk_<16 hex>.<64 hex>`) that works with an unmodified SDK, spends the operator's
+  provider keys from the server environment, and is held to a daily dollar cap per key and per team (within the limits listed below).
+  Only a SHA-256 hash of each key is stored. It is pending external security review. Manage keys with
+  `firstpass key team-budget | create | revoke | list`; receipts gain an optional `key_id`. This is a
+  strict, hard-cap mode that gives up compatibility: requests are checked against allow-lists and
+  anything not reviewed is refused with a 400 rather than metered, so ordinary agent turns fail:
+  default turns of a coding agent that always sends a hosted web-search tool or a priority service
+  tier, turns of another that use web search or beta flags outside the allow-list, and turns of a
+  third that use search grounding or URL context. Admission reserves a
+  worst-case floor (body bytes as input tokens plus the output cap, summed over every rung the request
+  can reach), so a large request on a ladder that ends in the top-tier model can reserve most of a
+  small daily cap; size caps for the worst-case request. Limits: budgets are per process (each replica
+  enforces the cap separately); a restart re-seeds from receipts and forgets floor surcharges and
+  in-flight reservations; a process abort loses dispatched-but-unreceipted calls; pricing tiers the
+  table does not model (input above 200k tokens is priced flat); no rate limit on failed key lookups
+  beyond the 64-slot verification queue; shadow, probe and paired-challenger evaluations are skipped
+  for virtual-key requests; virtual keys are refused on `/mcp/*`; a softer metering-only mode is not
+  built. The daily ledger can exceed the sum of receipts by the floor surcharges; the gauge
+  `firstpass_vk_floor_surcharge_usd_total` reconciles it. Metrics `firstpass_vk_over_budget_total` and
+  `firstpass_vk_verify_shed_total`. Three behaviour changes apply with the flag **off**: provider HTTP
+  clients no longer follow redirects; streaming Responses receipts are priced from the final
+  `response.completed` / `response.incomplete` usage event (they were recorded at $0); a malformed
+  Gemini model path (anything but `<model>:<action>` of `[A-Za-z0-9._-]`) is refused with 400 (#294,
+  #297, ADR 0017).
 - MCP gateway (experimental, **default-off**): `POST /mcp/{server_id}` forwards MCP tool calls over
   Streamable HTTP to the upstream servers declared as `[[mcp_server]]`. It exists only when
   `FIRSTPASS_MCP_GATEWAY=1` and at least one server is configured; otherwise the path is 404. It is

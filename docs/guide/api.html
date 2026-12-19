@@ -207,6 +207,54 @@ curl http://localhost:8080/healthz           # 200 when ready</code></pre></div>
 <div class="note warn"><span class="nt">Limits</span> HTTP transport only: there are no stdio upstreams. Each upstream gets one shared operator credential, so there is no per-user OAuth. Tool results are not scanned. Argument validation covers a subset of JSON Schema, and a call checked only in part is marked <code>schema_check: &quot;partial&quot;</code> on its receipt. Session bindings, tool pins and caches are per-process, so multi-replica deployments are not supported yet. A tool that silently drops out of later listings stays callable under its last admitted definition until a list-changed notification or re-listing. SSE streams have an idle timeout only. <code>firstpass verify --file</code> does not cover tool receipts.</div>
 <div class="recap">One experimental route, default-off. Denials are JSON-RPC errors in an HTTP 200; transport problems use 4xx and 5xx.</div>
 
+<h2 id="virtual-keys">Virtual keys (experimental)<a class="anchor" href="#virtual-keys" aria-label="Link to this section">#</a></h2>
+<div class="tldr">With <code>FIRSTPASS_VIRTUAL_KEYS=1</code> the model routes accept a virtual key (<code>vk_&lt;16 hex&gt;.&lt;64 hex&gt;</code>) as the caller's own <code>*_API_KEY</code>. The proxy verifies it, swaps in the operator's provider key, and refuses anything that could spend past the key's or the team's daily cap. Setup is in <a href="configuration.html#virtual-keys">Configuration</a>; the keys are managed with <a href="cli.html#virtual-keys">firstpass key</a>.</div>
+<div class="note warn"><span class="nt">Status</span> Experimental and <b>default-off</b>. It is pending external security review. It is a strict, hard-cap mode: it gives up compatibility to get the cap, so traffic the proxy has not reviewed is refused rather than metered.</div>
+<p class="subh">Which routes accept a virtual key</p>
+<div class="tblwrap"><table>
+  <thead><tr><th>Route</th><th>With the flag on</th></tr></thead>
+  <tbody>
+    <tr><td><code>/v1/messages</code>, <code>/v1/chat/completions</code>, <code>/v1/responses</code>, <code>/v1beta/models/{model}:generateContent</code> and <code>:streamGenerateContent</code></td><td>Virtual keys only, budgeted. A legacy tenant key or no key is <code>401</code>.</td></tr>
+    <tr><td><code>/v1/messages/count_tokens</code>, <code>/v1beta/models/{model}:countTokens</code></td><td>A virtual key is accepted and the operator key injected. Not budgeted, because it costs nothing.</td></tr>
+    <tr><td>Other <code>/v1beta/models/*</code> actions</td><td>Refused with <code>400</code>: they are relayed without a receipt, so their spend would be unmetered.</td></tr>
+    <tr><td><code>/mcp/*</code></td><td>Refused with the opaque <code>401</code> before verification, so a valid and an unknown key look the same.</td></tr>
+    <tr><td><code>/v1/feedback</code>, <code>/v1/receipts</code>, <code>/v1/experiments</code>, <code>/v1/capabilities</code>, <code>/v1/models</code></td><td>Legacy tenant keys keep working. A virtual key also authenticates, as its team.</td></tr>
+  </tbody>
+</table></div>
+<p>The key is the value starting with <code>vk_</code> found in <code>x-firstpass-key</code>, <code>Authorization: Bearer</code>, <code>x-api-key</code>, <code>x-goog-api-key</code> or <code>?key=</code>, checked in that order, so an unmodified SDK can use it as its API key. Every credential the caller sent is stripped, and on model routes every query parameter except <code>alt</code> is dropped. <code>anthropic-beta</code> keeps only <code>claude-code-20250219</code>, <code>interleaved-thinking-2025-05-14</code>, <code>fine-grained-tool-streaming-2025-05-14</code>, <code>token-efficient-tools-2025-02-19</code>, <code>prompt-caching-2024-07-31</code> and <code>output-128k-2025-02-19</code>. A dropped flag disables the feature, and the upstream then refuses a body that needs it.</p>
+<p class="subh">Status codes</p>
+<p>Errors have the usual shape, <code>{"error":{"type":"...","message":"..."}}</code>. Nothing is forwarded upstream for any of them.</p>
+<div class="tblwrap"><table>
+  <thead><tr><th>Status</th><th>When</th></tr></thead>
+  <tbody>
+    <tr><td><code>400</code></td><td>The request is outside what a virtual key allows (list below). The message names the field and says <q>not available with virtual keys</q>. Also a body that is not one JSON object, or has a duplicate key at any depth.</td></tr>
+    <tr><td><code>401</code> <code>unauthorized</code></td><td>One opaque answer for: no virtual key on a model route, an unknown id, a wrong secret, a revoked or expired key, a store error, two different <code>vk_</code> values in one request, and a virtual key on <code>/mcp/*</code>. It says nothing about which.</td></tr>
+    <tr><td><code>402</code> <code>budget_exceeded</code></td><td>The key or its team is at its daily cap, the key is at <code>max_inflight</code>, the team has no budget row, or this request's worst case does not fit what is left. One message for every cause, with no figures; it asks for a smaller <code>max_tokens</code> or a higher cap, and says budgets reset at 00:00 UTC.</td></tr>
+    <tr><td><code>403</code> <code>model_not_allowed</code></td><td>The key's <code>--models</code> list does not cover the model asked for or a rung of the matched route's ladder or challenger ladder. The body names no model. A restricted key with an unparseable body is also <code>403</code>.</td></tr>
+    <tr><td><code>429</code> <code>rate_limited</code></td><td>The key is over its <code>rps</code> (20 when unset), or more than 64 key verifications are in flight and none freed within 50 ms. Retryable.</td></tr>
+    <tr><td><code>503</code> <code>upstream_credential_unavailable</code></td><td>The operator key for this path (<code>ANTHROPIC_API_KEY</code>, <code>OPENAI_API_KEY</code> or <code>GEMINI_API_KEY</code>) is not set.</td></tr>
+  </tbody>
+</table></div>
+<p class="subh">What is refused with <code>400</code></p>
+<p>The check is an allow-list that fails closed. A field the proxy has not reviewed is refused even if the provider would accept it.</p>
+<ul>
+  <li><b>Fields.</b> Top-level fields outside a reviewed list per API, and a few nested ones (<code>stream_options</code>, <code>reasoning</code>, <code>thinking</code>, <code>text</code>, <code>generationConfig</code>, <code>thinkingConfig</code>). <code>n</code> or <code>candidateCount</code> other than 1, <code>store</code> other than false, <code>include</code> other than <code>reasoning.encrypted_content</code>. A Gemini body with a snake_case key outside the opaque subtrees.</li>
+  <li><b>Server-side tools</b> (billed outside token usage): hosted web search, code execution, hosted file search, MCP connectors, Gemini grounding and URL context, plus <code>mcp_servers</code>, <code>container</code> and <code>web_search_options</code>. Client-executed tools pass; schemas and tool arguments are not inspected.</li>
+  <li><b>Service tier.</b> Anything other than <code>default</code> (<code>standard_only</code> on Messages). <code>auto</code> is refused because it may select priority.</li>
+  <li><b>By-reference and uncounted inputs.</b> Responses <code>previous_response_id</code>, <code>conversation</code>, <code>prompt</code> and <code>item_reference</code>; Gemini <code>cachedContent</code>; any <code>file_id</code>, <code>file_url</code>, <code>fileData</code> or <code>fileUri</code>; a <code>url</code> or <code>file</code> source; a non-<code>data:</code> <code>image_url</code>; a <code>cache_control.ttl</code> other than <code>5m</code>. Inline audio and video on every dialect, and Gemini <code>inlineData</code> other than images, PDF and text. Inline images pass.</li>
+  <li><b>Unpriced models.</b> A model the price table cannot price, including a dated snapshot with no <code>[[price]]</code> of its own.</li>
+  <li><b>Malformed Gemini paths.</b> Anything but <code>&lt;model&gt;:&lt;action&gt;</code> built from <code>[A-Za-z0-9._-]</code>. This applies with virtual keys off too.</li>
+</ul>
+<div class="note warn"><span class="nt">Agent traffic that breaks</span> Default turns of a coding agent that always sends a hosted web-search tool or a priority service tier. Turns of another that use web search, or fields and beta flags outside the allow-lists. Turns of a third that use search grounding or URL context. The <a href="agents.html">agents page</a> lists the clients by name; whether a given version sends these fields is something to test before handing it a key.</div>
+<p class="subh">Metrics</p>
+<div class="defs">
+  <div class="row"><div class="k">firstpass_vk_over_budget_total</div><div class="v">Requests refused with <code>402</code> because of a virtual key's or team's budget or in-flight bound.</div></div>
+  <div class="row"><div class="k">firstpass_vk_verify_shed_total</div><div class="v">Requests answered <code>429</code> because the 64 verification slots stayed busy for 50 ms.</div></div>
+  <div class="row"><div class="k">firstpass_vk_floor_surcharge_usd_total</div><div class="v">Gauge, USD, no labels: how far the daily ledger exceeds the receipts because of floor surcharges. Reconciles ledger and receipts (<a href="receipts.html#key-id">details</a>).</div></div>
+</div>
+<div class="note warn"><span class="nt">Limits</span> Budgets are per process, so each replica enforces the cap separately. A restart forgets floor surcharges and in-flight reservations, and a process abort loses dispatched-but-unreceipted calls. Failed key lookups have no rate limit beyond the verification queue. Shadow, probe and paired-challenger evaluations are skipped for virtual-key requests. See <a href="configuration.html#virtual-keys">Configuration</a> for the full list.</div>
+<div class="recap">Virtual keys are an experimental, default-off, strict mode: refuse what is not reviewed, cap what is. The 402 is the budget, the 400 is the compatibility cost.</div>
+
 <h2 id="mcp">MCP server tools<a class="anchor" href="#mcp" aria-label="Link to this section">#</a></h2>
 <div class="tldr"><code>firstpass mcp</code> is a <b>stdio MCP server that reads the router's own trace store</b> — inspection, audit, explanation, and off-policy rehearsal as native agent tools. It is a <b>self-audit surface</b>, not an MCP proxy on the routed data plane. Your agent's MCP tool traffic passes through the HTTP inbound endpoints byte-for-byte; <code>firstpass mcp</code> is a separate server you wire up to <em>inspect</em> what the router did.</div>
 <p class="subh">Audit server, not data-plane proxy</p>
@@ -232,7 +280,7 @@ curl http://localhost:8080/healthz           # 200 when ready</code></pre></div>
 
 <nav class="pager" aria-label="Pagination"><a class="prev" href="cli.html"><span class="dir">← Previous</span><span class="t">CLI reference</span></a><a class="next" href="elastic-verification.html"><span class="dir">Next →</span><span class="t">Elastic verification</span></a></nav>
 </main>
-<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#endpoints" class="">HTTP endpoints</a><a href="#messages" class="">Chat &amp; messages</a><a href="#feedback" class="">Feedback</a><a href="#caps" class="">Capabilities &amp; health</a><a href="#metrics" class="">Metrics</a><a href="#headers" class="">Request headers</a><a href="#mcp-gateway" class="">MCP gateway</a><a href="#mcp" class="">MCP server tools</a></nav>
+<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#endpoints" class="">HTTP endpoints</a><a href="#messages" class="">Chat &amp; messages</a><a href="#feedback" class="">Feedback</a><a href="#caps" class="">Capabilities &amp; health</a><a href="#metrics" class="">Metrics</a><a href="#headers" class="">Request headers</a><a href="#mcp-gateway" class="">MCP gateway</a><a href="#virtual-keys" class="">Virtual keys</a><a href="#mcp" class="">MCP server tools</a></nav>
 </div>
 <footer class="foot"><div class="wrap">
   <div class="cols">
