@@ -25,6 +25,7 @@
 
 pub mod affinity;
 pub mod bandit;
+pub mod budget;
 pub mod byok;
 pub mod calibrate;
 pub mod cli;

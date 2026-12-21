@@ -278,6 +278,7 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
         gate_health: Arc::new(gate_health),
         shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
         byok: Default::default(),
+        sessions: Default::default(),
         mcp_gateway,
         paired_ledger,
         experiments,

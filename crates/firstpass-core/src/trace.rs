@@ -499,6 +499,30 @@ pub enum ServedFrom {
     Cache,
 }
 
+/// A `[budget]` spend cap, named as its config key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetCap {
+    /// `per_request_usd`.
+    PerRequestUsd,
+    /// `per_session_usd`.
+    PerSessionUsd,
+    /// `per_day_usd`.
+    PerDayUsd,
+}
+
+impl BudgetCap {
+    /// The config key, as serialized.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PerRequestUsd => "per_request_usd",
+            Self::PerSessionUsd => "per_session_usd",
+            Self::PerDayUsd => "per_day_usd",
+        }
+    }
+}
+
 /// The final outcome and economics of a decision.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FinalOutcome {
@@ -532,6 +556,12 @@ pub struct FinalOutcome {
     /// gates that were re-run for *this* request before the answer was served.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_similarity: Option<f64>,
+    /// The `[budget]` cap that stopped escalation or refused this request. `served_from` says
+    /// which: `best_attempt` means escalation stopped and the best attempt was served, `error`
+    /// means the request was refused. Absent when no cap intervened, so earlier receipts
+    /// re-derive the same hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_stop: Option<BudgetCap>,
     /// `counterfactual_baseline_usd - total_cost_usd` — the savings this decision proves.
     pub savings_usd: f64,
 }
@@ -646,6 +676,7 @@ mod tests {
                 savings_usd: 0.0,
                 cache_source: None,
                 cache_similarity: None,
+                budget_stop: None,
             },
             probe: None,
             rollout: None,

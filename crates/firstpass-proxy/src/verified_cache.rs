@@ -847,6 +847,7 @@ mod tests {
                 savings_usd: 0.04,
                 cache_source: None,
                 cache_similarity: None,
+                budget_stop: None,
             },
             deferred: vec![],
             predicted_pass: None,

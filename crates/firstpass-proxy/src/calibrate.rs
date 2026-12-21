@@ -436,6 +436,7 @@ mod tests {
                 savings_usd: 0.0,
                 cache_source: None,
                 cache_similarity: None,
+                budget_stop: None,
             },
             probe: None,
             rollout: None,

@@ -52,6 +52,10 @@ pub enum ProxyError {
     #[error("budget exceeded")]
     BudgetExceeded,
 
+    /// A `[budget]` cap refused the request.
+    #[error("budget exceeded: {}", .0.as_str())]
+    SpendCap(firstpass_core::BudgetCap),
+
     /// A virtual key's allow-list does not cover a model this request can be served by (ADR 0017
     /// D3). The body names no model, so the allow-list is not disclosed.
     #[error("model not allowed")]
@@ -73,7 +77,7 @@ impl ProxyError {
             ProxyError::Unauthorized => "unauthorized",
             ProxyError::Internal(_) => "internal_error",
             ProxyError::RateLimited => "rate_limited",
-            ProxyError::BudgetExceeded => "budget_exceeded",
+            ProxyError::BudgetExceeded | ProxyError::SpendCap(_) => "budget_exceeded",
             ProxyError::ModelNotAllowed => "model_not_allowed",
             ProxyError::CredentialUnavailable => "upstream_credential_unavailable",
         }
@@ -87,7 +91,7 @@ impl ProxyError {
             ProxyError::Unauthorized => StatusCode::UNAUTHORIZED,
             ProxyError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             ProxyError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
-            ProxyError::BudgetExceeded => StatusCode::PAYMENT_REQUIRED,
+            ProxyError::BudgetExceeded | ProxyError::SpendCap(_) => StatusCode::PAYMENT_REQUIRED,
             ProxyError::ModelNotAllowed => StatusCode::FORBIDDEN,
             ProxyError::CredentialUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         }
@@ -113,6 +117,11 @@ impl ProxyError {
                  00:00 UTC"
                     .to_owned()
             }
+            ProxyError::SpendCap(cap) => format!(
+                "[budget] {} is reached, or this request's worst case (body size plus max_tokens) \
+                 does not fit what it has left",
+                cap.as_str()
+            ),
             ProxyError::ModelNotAllowed => "this key is not allowed to use this model".to_owned(),
             ProxyError::CredentialUnavailable => {
                 "no upstream credential is configured for this endpoint".to_owned()
