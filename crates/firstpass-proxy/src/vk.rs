@@ -1738,6 +1738,8 @@ pub enum Meter {
     Byok(crate::byok::Admit),
     /// A virtual key.
     Vk(Arc<Grant>),
+    /// Any of the above, also capped by `[budget] per_session_usd`.
+    Session(Arc<crate::budget::Hold>, Box<Meter>),
 }
 
 impl Meter {
@@ -1747,12 +1749,25 @@ impl Meter {
             Meter::None => {}
             Meter::Byok(admit) => crate::byok::meter(byok, admit, trace),
             Meter::Vk(grant) => grant.debit(trace),
+            Meter::Session(hold, inner) => {
+                inner.record(byok, trace);
+                hold.settle(trace);
+            }
+        }
+    }
+
+    /// The virtual-key grant, if this request has one.
+    pub(crate) fn vk(&self) -> Option<&Arc<Grant>> {
+        match self {
+            Meter::Vk(grant) => Some(grant),
+            Meter::Session(_, inner) => inner.vk(),
+            Meter::None | Meter::Byok(_) => None,
         }
     }
 
     /// The observe call's upstream answered `status` (a VK only): a complete 4xx proves it free.
     pub(crate) fn upstream_status(&self, status: axum::http::StatusCode) {
-        if let Meter::Vk(grant) = self
+        if let Some(grant) = self.vk()
             && status.is_client_error()
         {
             grant.rejected(None);
@@ -1765,8 +1780,8 @@ impl Meter {
     /// [`ProxyError::BadRequest`] for a VK whose inbound model has no price (finding F): the
     /// call must not be sent.
     pub(crate) fn dispatch(&self) -> Result<(), ProxyError> {
-        match self {
-            Meter::Vk(grant) if !grant.dispatch(None) => Err(ProxyError::BadRequest(
+        match self.vk() {
+            Some(grant) if !grant.dispatch(None) => Err(ProxyError::BadRequest(
                 "this model has no price: not available with virtual keys".to_owned(),
             )),
             _ => Ok(()),
@@ -2734,6 +2749,7 @@ mod serving_tests {
             gate_health: Arc::new(crate::gate::GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            sessions: Default::default(),
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
             guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
@@ -5240,6 +5256,7 @@ mod serving_tests {
             gate_health: Arc::new(crate::gate::GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            sessions: Default::default(),
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
             guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),

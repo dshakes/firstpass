@@ -115,6 +115,8 @@ pub struct AppState {
     pub vk: Option<Arc<crate::vk::VkState>>,
     /// Per-BYOK-key daily spend and receipt-chain heads for observe passthrough (#284).
     pub byok: Arc<crate::byok::ByokMeter>,
+    /// Per-session spend for `[budget] per_session_usd`.
+    pub sessions: Arc<crate::budget::SessionMeter>,
     /// MCP gateway (ADR 0018), `None` unless `FIRSTPASS_MCP_GATEWAY=1` and a `[[mcp_server]]`
     /// is configured. `None` ⇒ `/mcp/*` is not routed (404).
     pub mcp_gateway: Option<Arc<crate::mcp_gateway::McpGateway>>,
@@ -201,6 +203,7 @@ fn cache_hit_trace(
             savings_usd: entry.original_cost_usd,
             cache_source: Some(entry.source),
             cache_similarity: None,
+            budget_stop: None,
         },
         deferred: Vec::new(),
         predicted_pass: None,
@@ -506,16 +509,88 @@ fn emit_trace(
 
 /// How an observe passthrough is metered: the VK grant when there is one (VK requests skip
 /// `byok_gate`: the injected operator key is not a BYOK key), else the BYOK gate as before.
+/// Either is then wrapped in the `per_session_usd` hold when that cap is set.
 fn observe_meter(
     state: &AppState,
     vk: Option<Arc<crate::vk::Grant>>,
     headers: &HeaderMap,
     creds: &[&str],
+    call: ObserveCall<'_>,
 ) -> Result<crate::vk::Meter, Box<Response>> {
-    if let Some(grant) = vk {
-        return Ok(crate::vk::Meter::Vk(grant));
+    let meter = match vk {
+        Some(grant) => crate::vk::Meter::Vk(grant),
+        None => {
+            byok_gate(state, headers, creds)?.map_or(crate::vk::Meter::None, crate::vk::Meter::Byok)
+        }
+    };
+    let Some(budget) = state
+        .config
+        .routing
+        .as_ref()
+        .map(|r| &r.budget)
+        .filter(|b| b.per_session_usd.is_some())
+    else {
+        return Ok(meter);
+    };
+    if call.session.is_none() {
+        *call.session = body_session_bytes(call.body, &state.config.prompt_salt);
     }
-    Ok(byok_gate(state, headers, creds)?.map_or(crate::vk::Meter::None, crate::vk::Meter::Byok))
+    let models: Vec<String> = call
+        .model
+        .map(|m| format!("{}/{m}", call.provider))
+        .into_iter()
+        .collect();
+    let hold = crate::budget::Hold::new(
+        budget,
+        &state.sessions,
+        &state.byok,
+        &state.config.prices,
+        crate::budget::HoldRequest {
+            tenant: call.tenant,
+            session: call.session.as_deref(),
+            day_key: None,
+            models: &models,
+            body: call.body,
+        },
+    );
+    let Some(hold) = hold else {
+        return Ok(meter);
+    };
+    let model = models.first().map_or("", String::as_str);
+    if let Err(cap) = hold.reserve(model, 0.0) {
+        crate::budget::count_stop(cap);
+        let mut trace = build_error_trace(
+            &state.config,
+            call.body,
+            0,
+            call.session.as_deref(),
+            call.provider,
+            call.api,
+        );
+        trace.tenant_id = call.tenant.to_owned();
+        trace.final_.budget_stop = Some(cap);
+        // Releases whatever `meter` reserved, at zero cost.
+        emit_trace(
+            &state.traces,
+            state.spill.as_ref(),
+            &state.byok,
+            &meter,
+            trace,
+        );
+        return Err(Box::new(ProxyError::SpendCap(cap).into_response()));
+    }
+    Ok(crate::vk::Meter::Session(Arc::new(hold), Box::new(meter)))
+}
+
+/// What [`observe_meter`] needs to know about the call it is about to forward.
+struct ObserveCall<'a> {
+    /// Filled from the body when `per_session_usd` needs a session and no header gave one.
+    session: &'a mut Option<String>,
+    tenant: &'a str,
+    body: &'a Bytes,
+    model: Option<String>,
+    provider: &'static str,
+    api: &'static str,
 }
 
 /// ADR 0017 D3 + D4, checked once per request before any branch. With VK mode off: `Ok`,
@@ -1723,6 +1798,8 @@ async fn evaluate_shadow(
         auth: &auth,
         prices: &state.config.prices,
         budget_per_request_usd: budget,
+        on_exhausted: Default::default(),
+        hold: None,
         max_rungs,
         rate_limit_retries,
         rate_limit_max_wait,
@@ -1926,6 +2003,8 @@ fn spawn_paired_challenger(
             auth: &auth,
             prices: &state.config.prices,
             budget_per_request_usd: budget,
+            on_exhausted: Default::default(),
+            hold: None,
             max_rungs,
             rate_limit_retries,
             rate_limit_max_wait,
@@ -2938,6 +3017,8 @@ async fn enforce_pipeline_inner(
     // the arm, so excluding a request cannot bias the comparison.
     allow_challenger: bool,
     vk: Option<Arc<crate::vk::Grant>>,
+    // The caller's headers and which of them this path forwards as credentials (`per_day_usd`).
+    (headers, creds): (&HeaderMap, &[&str]),
 ) -> Result<ModelResponse, ProxyError> {
     let gate_defs = state
         .config
@@ -2955,6 +3036,7 @@ async fn enforce_pipeline_inner(
         ),
         block_on_fail(state),
     );
+    let has_session = session_header.is_some();
     let session_id = session_header.unwrap_or_else(|| Uuid::now_v7().to_string());
 
     // Certified model selection (ADR 0014). A challenger route assigns each SESSION to an arm by a
@@ -3277,6 +3359,25 @@ async fn enforce_pipeline_inner(
         .map(|_| (features.clone(), tenant.clone(), session_id.clone()));
 
     let (rate_limit_retries, rate_limit_max_wait) = rate_limit_policy(state);
+    let hold = state.config.routing.as_ref().and_then(|cfg| {
+        // A virtual key has its own day caps, as on observe passthrough.
+        let day_key = (cfg.budget.per_day_usd.is_some() && vk.is_none()).then(|| {
+            crate::byok::key_hash(headers, creds).unwrap_or_else(|| format!("anon:{tenant}"))
+        });
+        crate::budget::Hold::new(
+            &cfg.budget,
+            &state.sessions,
+            &state.byok,
+            &state.config.prices,
+            crate::budget::HoldRequest {
+                tenant: &tenant,
+                session: has_session.then_some(session_id.as_str()),
+                day_key,
+                models: ladder,
+                body,
+            },
+        )
+    });
     let ctx = EnforceCtx {
         condense: routing_cfg_condense(state),
         ladder,
@@ -3287,6 +3388,13 @@ async fn enforce_pipeline_inner(
         auth: &auth,
         prices: &state.config.prices,
         budget_per_request_usd: budget,
+        on_exhausted: state
+            .config
+            .routing
+            .as_ref()
+            .map(|c| c.budget.on_exhausted)
+            .unwrap_or_default(),
+        hold: hold.as_ref(),
         max_rungs,
         rate_limit_retries,
         rate_limit_max_wait,
@@ -3370,6 +3478,8 @@ async fn enforce_pipeline_inner(
             };
             hit = Some((entry, None, kind));
         } else if let Some((frame, sh, cfg)) = &sim_frame
+            // Re-gating can cost money, so an exhausted cap skips it (exact hits are free).
+            && ctx.hold.is_none_or(|h| h.reserve("", 0.0).is_ok())
             && let Some((entry, j)) = cache
                 .find_similar(
                     frame,
@@ -3422,12 +3532,19 @@ async fn enforce_pipeline_inner(
         if let Some(grant) = &vk {
             grant.debit(&mut trace);
         }
+        if let Some(hold) = &hold {
+            hold.settle(&trace);
+        }
         offer_trace(&state.traces, state.spill.as_ref(), trace);
         return Ok(entry.response);
     }
 
     let (outcome, mut trace) = route_enforce(ctx).await;
     trace.request.cache_key = cache_key;
+    let budget_stop = trace.final_.budget_stop;
+    if let Some(cap) = budget_stop {
+        crate::budget::count_stop(cap);
+    }
 
     // One count per withheld attempt per gate: an attempt that failed a blocking gate was never
     // served. A later clean rung may still serve the request, so this is not a count of 502s.
@@ -3463,7 +3580,10 @@ async fn enforce_pipeline_inner(
     trace.risk = risk;
     // Certified selection: stamp the arm on EVERY request of a challenger route (the incumbent arm
     // is the control) and tally its cost.
-    if let Some((_, rec)) = &experiment {
+    if let Some((_, rec)) = &experiment
+        // A refusal before any call says nothing about the arm's cost or health.
+        && !(budget_stop.is_some() && trace.attempts.is_empty())
+    {
         state.experiments.observe_cost(
             &trace.tenant_id,
             route_ix,
@@ -3476,7 +3596,8 @@ async fn enforce_pipeline_inner(
             route_ix,
             &rec.fingerprint,
             rec.arm,
-            trace.final_.served_from == firstpass_core::ServedFrom::Error,
+            // A budget refusal is the operator's cap, not an arm failure.
+            trace.final_.served_from == firstpass_core::ServedFrom::Error && budget_stop.is_none(),
             crate::experiment::truncated_attempts(&trace),
         );
         trace.experiment = Some(rec.clone());
@@ -3546,6 +3667,7 @@ async fn enforce_pipeline_inner(
         .and_then(|c| c.escalation.probe)
         // Finding E: a VK request never triggers the probe's k extra, undebited model calls.
         && auth.grant.is_none()
+        && budget_stop.is_none()
         && u01(Uuid::now_v7().as_u128()) < probe_cfg.sample_rate
     {
         // Clamp start_rung to the ladder bounds (same as run_serial/run_speculative).
@@ -3697,6 +3819,7 @@ async fn enforce_pipeline_inner(
         && ch.is_paired()
         // Finding E: no detached, undebited challenger calls for a VK request.
         && auth.grant.is_none()
+        && budget_stop.is_none()
     {
         let trace_id_str = trace.trace_id.to_string();
         if ch.paired_sampled(&state.config.prompt_salt, &trace_id_str)
@@ -3728,10 +3851,13 @@ async fn enforce_pipeline_inner(
     // passthrough, which writes the one receipt, and nothing failed from the caller's view (the
     // 4xx rungs cost $0, so no spend is lost). `offer_trace` also drives the failure metric.
     let shape_fallback = matches!(&outcome, EngineOutcome::Failed(m) if m == crate::router::RESPONSES_SHAPE_UNSUPPORTED);
+    if !shape_fallback && let Some(grant) = &vk {
+        grant.debit(&mut trace);
+    }
+    if let Some(hold) = &hold {
+        hold.settle(&trace);
+    }
     if !shape_fallback {
-        if let Some(grant) = &vk {
-            grant.debit(&mut trace);
-        }
         offer_trace(&state.traces, state.spill.as_ref(), trace);
     }
 
@@ -3741,6 +3867,7 @@ async fn enforce_pipeline_inner(
             Err(ProxyError::UpstreamRateLimited(retry_after))
         }
         EngineOutcome::Failed(msg) => Err(ProxyError::Engine(msg)),
+        EngineOutcome::OverBudget(cap) => Err(ProxyError::SpendCap(cap)),
     }
 }
 
@@ -3794,6 +3921,7 @@ async fn enforce_pipeline(
         route_ix,
         true,
         vk.clone(),
+        (headers, crate::byok::ANTHROPIC_CREDS),
     )
     .await?;
     Ok(anthropic_response_json(&resp))
@@ -3894,6 +4022,7 @@ async fn enforce_pipeline_openai_as(
         route_ix,
         allow_challenger,
         vk.clone(),
+        (headers, crate::byok::OPENAI_CREDS),
     )
     .await?;
     Ok(openai_response_json(&resp))
@@ -4365,11 +4494,24 @@ async fn observe_passthrough(
     state: AppState,
     headers: HeaderMap,
     body: Bytes,
-    session_header: Option<String>,
+    mut session_header: Option<String>,
     tenant: String,
     vk: Option<Arc<crate::vk::Grant>>,
 ) -> Response {
-    let key = match observe_meter(&state, vk, &headers, crate::byok::ANTHROPIC_CREDS) {
+    let key = match observe_meter(
+        &state,
+        vk,
+        &headers,
+        crate::byok::ANTHROPIC_CREDS,
+        ObserveCall {
+            session: &mut session_header,
+            tenant: &tenant,
+            body: &body,
+            model: body_model(&body),
+            provider: "anthropic",
+            api: "anthropic.messages",
+        },
+    ) {
         Ok(k) => k,
         Err(blocked) => return *blocked,
     };
@@ -4521,7 +4663,7 @@ fn stream_trace_callback(
     move |usage: SseUsage, reason: SseEndReason| {
         // A VK is charged its floor when a 2xx stream ends without final usage (finding 2c/3):
         // dropped or cut before the terminal event, or terminal with no usage reported.
-        if let crate::vk::Meter::Vk(grant) = &key {
+        if let Some(grant) = key.vk() {
             let reported = usage.in_tokens
                 + usage.out_tokens
                 + usage.cache_read_tokens
@@ -5159,6 +5301,7 @@ fn build_trace(
         savings_usd: 0.0,
         cache_source: None,
         cache_similarity: None,
+        budget_stop: None,
     };
     trace.recompute_savings();
     trace
@@ -5309,6 +5452,7 @@ fn build_stream_trace_from_usage(
         savings_usd: 0.0,
         cache_source: None,
         cache_similarity: None,
+        budget_stop: None,
     };
     trace.recompute_savings();
     trace
@@ -5374,6 +5518,7 @@ fn build_error_trace(
         savings_usd: 0.0,
         cache_source: None,
         cache_similarity: None,
+        budget_stop: None,
     };
     trace.recompute_savings();
     trace
@@ -5424,6 +5569,7 @@ fn base_trace(
             savings_usd: 0.0,
             cache_source: None,
             cache_similarity: None,
+            budget_stop: None,
         },
         probe: None,
         rollout: None,
@@ -6120,12 +6266,25 @@ async fn observe_passthrough_openai_path(
     state: AppState,
     headers: HeaderMap,
     body: Bytes,
-    session_header: Option<String>,
+    mut session_header: Option<String>,
     tenant: String,
     path: &'static str,
     vk: Option<Arc<crate::vk::Grant>>,
 ) -> Response {
-    let key = match observe_meter(&state, vk, &headers, crate::byok::OPENAI_CREDS) {
+    let key = match observe_meter(
+        &state,
+        vk,
+        &headers,
+        crate::byok::OPENAI_CREDS,
+        ObserveCall {
+            session: &mut session_header,
+            tenant: &tenant,
+            body: &body,
+            model: body_model(&body),
+            provider: "openai",
+            api: "openai.chat_completions",
+        },
+    ) {
         Ok(k) => k,
         Err(blocked) => return *blocked,
     };
@@ -6728,6 +6887,7 @@ async fn enforce_pipeline_responses_native(
         route_ix,
         true,
         vk.clone(),
+        (headers, crate::byok::OPENAI_CREDS),
     )
     .await?;
     // Served from a native rung: its object, untouched. Anything else (a condensed retry rebuilt
@@ -7124,7 +7284,7 @@ async fn observe_passthrough_gemini(
     state: AppState,
     headers: HeaderMap,
     body: Bytes,
-    session_header: Option<String>,
+    mut session_header: Option<String>,
     tenant: String,
     model_action: String,
     is_streaming: bool,
@@ -7132,7 +7292,20 @@ async fn observe_passthrough_gemini(
     model_hint: Option<String>,
     vk: Option<Arc<crate::vk::Grant>>,
 ) -> Response {
-    let key = match observe_meter(&state, vk, &headers, crate::byok::GEMINI_CREDS) {
+    let key = match observe_meter(
+        &state,
+        vk,
+        &headers,
+        crate::byok::GEMINI_CREDS,
+        ObserveCall {
+            session: &mut session_header,
+            tenant: &tenant,
+            body: &body,
+            model: model_hint.clone(),
+            provider: "google",
+            api: "gemini.generate_content",
+        },
+    ) {
         Ok(k) => k,
         Err(blocked) => return *blocked,
     };
@@ -7296,6 +7469,7 @@ async fn enforce_pipeline_gemini_as(
         route_ix,
         allow_challenger,
         vk.clone(),
+        (headers, crate::byok::GEMINI_CREDS),
     )
     .await?;
     Ok(openai_response_json(&resp))
@@ -7504,6 +7678,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            sessions: Default::default(),
             mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
@@ -8279,6 +8454,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            sessions: Default::default(),
             mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
@@ -8526,6 +8702,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            sessions: Default::default(),
             mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
@@ -8986,6 +9163,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            sessions: Default::default(),
             mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
@@ -9049,6 +9227,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            sessions: Default::default(),
             mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
@@ -9290,6 +9469,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            sessions: Default::default(),
             mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
@@ -9722,6 +9902,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            sessions: Default::default(),
             mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
@@ -10156,6 +10337,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            sessions: Default::default(),
             mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
@@ -10554,6 +10736,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            sessions: Default::default(),
             mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
@@ -10682,6 +10865,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            sessions: Default::default(),
             mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
@@ -10971,6 +11155,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            sessions: Default::default(),
             mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
@@ -11069,6 +11254,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            sessions: Default::default(),
             mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
@@ -11265,6 +11451,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            sessions: Default::default(),
             mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments,
@@ -13095,6 +13282,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            sessions: Default::default(),
             mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
@@ -13191,6 +13379,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            sessions: Default::default(),
             mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
@@ -13564,6 +13753,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            sessions: Default::default(),
             mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
@@ -13874,6 +14064,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            sessions: Default::default(),
             mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
@@ -14583,6 +14774,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            sessions: Default::default(),
             mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
@@ -14859,6 +15051,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            sessions: Default::default(),
             mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
@@ -15208,6 +15401,13 @@ mod tests {
     /// A passthrough `AppState` whose Anthropic upstream answers [`BYOK_RESP`] after `delay`,
     /// with `[budget] per_day_usd = cap`.
     async fn byok_state(cap: f64, delay: std::time::Duration) -> (AppState, mpsc::Receiver<Trace>) {
+        budget_byok_state(format!("[budget]\nper_day_usd = {cap}\n"), delay).await
+    }
+
+    async fn budget_byok_state(
+        toml: String,
+        delay: std::time::Duration,
+    ) -> (AppState, mpsc::Receiver<Trace>) {
         let app = axum::Router::new().route(
             "/v1/messages",
             axum::routing::post(move || async move {
@@ -15226,7 +15426,6 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         let base_url = format!("http://{addr}");
-        let toml = format!("[budget]\nper_day_usd = {cap}\n");
         let config = ProxyConfig::from_lookup(|k| match k {
             "FIRSTPASS_UPSTREAM_ANTHROPIC" => Some(base_url.clone()),
             "FIRSTPASS_CONFIG_TOML" => Some(toml.clone()),
@@ -15241,6 +15440,7 @@ mod tests {
             gate_health: Arc::new(GateHealthRegistry::new()),
             shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             byok: Default::default(),
+            sessions: Default::default(),
             mcp_gateway: None,
             paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
             experiments: Arc::default(),
@@ -15274,6 +15474,181 @@ mod tests {
             "default".to_owned(),
             None,
         )
+    }
+
+    const BUDGET_HAIKU: &str = "anthropic/claude-haiku-4-5";
+    const BUDGET_SONNET: &str = "anthropic/claude-sonnet-5";
+
+    /// An enforce state where haiku always fails `json-valid` and sonnet passes, with `budget`
+    /// as the `[budget]` section's body.
+    fn budget_state(budget: &str) -> (AppState, mpsc::Receiver<Trace>) {
+        let (mut state, rx) = enforce_state(
+            &[BUDGET_HAIKU, BUDGET_SONNET],
+            &["json-valid"],
+            vec![
+                (BUDGET_HAIKU, Ok(model_resp(BUDGET_HAIKU, "not json"))),
+                (BUDGET_SONNET, Ok(model_resp(BUDGET_SONNET, "{}"))),
+            ],
+        );
+        let toml = format!(
+            "[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"{BUDGET_HAIKU}\", \
+             \"{BUDGET_SONNET}\"]\ngates = [\"json-valid\"]\n[budget]\n{budget}\n"
+        );
+        state.config = Arc::new(
+            ProxyConfig::from_lookup(|k| match k {
+                "FIRSTPASS_CONFIG_TOML" => Some(toml.clone()),
+                "FIRSTPASS_MODE" => Some("enforce".to_owned()),
+                _ => None,
+            })
+            .unwrap(),
+        );
+        (state, rx)
+    }
+
+    async fn budget_send(state: &AppState, header: &'static str, value: &str) -> Response {
+        let mut headers = HeaderMap::new();
+        headers.insert(header, value.parse().unwrap());
+        messages(
+            State(state.clone()),
+            Extension(TenantId("default".to_owned())),
+            None,
+            headers,
+            user_body(),
+        )
+        .await
+    }
+
+    /// What one uncapped request costs on each rung.
+    async fn budget_rung_costs() -> (f64, f64) {
+        let (state, mut rx) = budget_state("");
+        budget_send(&state, "x-api-key", "probe").await;
+        let trace = rx.try_recv().expect("trace");
+        (trace.attempts[0].cost_usd, trace.attempts[1].cost_usd)
+    }
+
+    /// One request fits in full, the second only its first rung, the third nothing. Run for a
+    /// session cap (keyed by `x-firstpass-session`) and a day cap (keyed by credential).
+    async fn assert_enforce_cap(cap: firstpass_core::BudgetCap, header: &'static str) {
+        use axum::http::StatusCode;
+        use firstpass_core::ServedFrom;
+        let (haiku, sonnet) = budget_rung_costs().await;
+        let usd = 2.0 * haiku + sonnet + 1e-9;
+        for on_exhausted in ["serve_best_attempt", "error"] {
+            let (state, mut rx) = budget_state(&format!(
+                "{} = {usd}\non_exhausted = \"{on_exhausted}\"",
+                cap.as_str()
+            ));
+
+            assert_eq!(
+                budget_send(&state, header, "one").await.status(),
+                StatusCode::OK
+            );
+            let first = rx.try_recv().expect("trace");
+            assert_eq!(first.final_.budget_stop, None);
+            assert_eq!(first.final_.served_rung, Some(1));
+
+            // Trips mid-request: haiku fails its gate and sonnet no longer fits.
+            let second = budget_send(&state, header, "one").await;
+            let trace = rx.try_recv().expect("receipt");
+            assert_eq!(trace.final_.budget_stop, Some(cap));
+            assert_eq!(trace.attempts.len(), 1);
+            if on_exhausted == "error" {
+                assert_eq!(second.status(), StatusCode::PAYMENT_REQUIRED);
+                let v = body_json(second).await;
+                assert_eq!(v["error"]["type"], "budget_exceeded");
+                assert!(
+                    v["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains(cap.as_str())
+                );
+                assert_eq!(trace.final_.served_from, ServedFrom::Error);
+            } else {
+                assert_eq!(second.status(), StatusCode::OK);
+                assert_eq!(body_json(second).await["content"][0]["text"], "not json");
+                assert_eq!(trace.final_.served_from, ServedFrom::BestAttempt);
+            }
+
+            // Spent: refused before any call, whatever `on_exhausted` says, and receipted.
+            let third = budget_send(&state, header, "one").await;
+            assert_eq!(third.status(), StatusCode::PAYMENT_REQUIRED);
+            let trace = rx.try_recv().expect("refusal receipt");
+            assert_eq!(trace.final_.budget_stop, Some(cap));
+            assert_eq!(trace.final_.served_from, ServedFrom::Error);
+            assert!(trace.attempts.is_empty());
+            assert_eq!(trace.final_.total_cost_usd, 0.0);
+
+            assert_eq!(
+                budget_send(&state, header, "two").await.status(),
+                StatusCode::OK,
+                "another principal is unaffected"
+            );
+            assert_eq!(rx.try_recv().expect("trace").final_.budget_stop, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn enforce_session_cap_trips_mid_session() {
+        let metrics = crate::metrics::install().unwrap();
+        assert_enforce_cap(
+            firstpass_core::BudgetCap::PerSessionUsd,
+            "x-firstpass-session",
+        )
+        .await;
+        assert!(
+            metrics.render().lines().any(|l| l
+                .strip_prefix("firstpass_budget_stops_total{budget=\"per_session_usd\"} ")
+                .is_some_and(|v| v != "0")),
+            "session stops are counted"
+        );
+    }
+
+    #[tokio::test]
+    async fn enforce_daily_cap_trips_per_credential() {
+        assert_enforce_cap(firstpass_core::BudgetCap::PerDayUsd, "x-api-key").await;
+    }
+
+    /// Observe passthrough binds `per_session_usd` too, and receipts the refusal.
+    #[tokio::test]
+    async fn observe_session_cap_refuses_and_receipts() {
+        use axum::http::StatusCode;
+        let defaults = ProxyConfig::from_lookup(|_| None).unwrap();
+        let first = byok_trace(&defaults);
+        let cost = first.final_.total_cost_usd;
+        let model = "anthropic/claude-haiku-4-5";
+        let worst =
+            crate::vk::floors(&defaults.prices, [model].into_iter(), BYOK_REQ, 0).unwrap()[model];
+        let usd = worst + cost / 2.0;
+        let (state, mut rx) = budget_byok_state(
+            format!("[budget]\nper_session_usd = {usd}\n"),
+            std::time::Duration::ZERO,
+        )
+        .await;
+        let send = |session: &str| {
+            let mut h = HeaderMap::new();
+            h.insert("x-firstpass-session", session.parse().unwrap());
+            observe_passthrough(
+                state.clone(),
+                h,
+                Bytes::from_static(BYOK_REQ),
+                Some(session.to_owned()),
+                "default".to_owned(),
+                None,
+            )
+        };
+
+        assert_eq!(send("one").await.status(), StatusCode::OK);
+        assert_eq!(rx.recv().await.expect("trace").final_.budget_stop, None);
+        let blocked = send("one").await;
+        assert_eq!(blocked.status(), StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(body_json(blocked).await["error"]["type"], "budget_exceeded");
+        let receipt = rx.recv().await.expect("refusal receipt");
+        assert_eq!(
+            receipt.final_.budget_stop,
+            Some(firstpass_core::BudgetCap::PerSessionUsd)
+        );
+        assert!(receipt.attempts.is_empty());
+        assert_eq!(send("two").await.status(), StatusCode::OK);
     }
 
     /// End to end through the real passthrough: a key under its `[budget] per_day_usd` is

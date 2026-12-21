@@ -9,10 +9,11 @@
 use crate::calibrate::gate_score;
 use crate::gate::{Gate, GateHealthRegistry, aggregate_with_policy};
 use crate::provider::{Auth, ModelRequest, ModelResponse, ProviderError, ProviderRegistry};
+use firstpass_core::config::OnExhausted;
 use firstpass_core::verdict::reason;
 use firstpass_core::{
-    Attempt, ElasticAction, ElasticDecision, Features, FinalOutcome, GENESIS_HASH, GateResult,
-    Mode, ModelRef, PolicyRef, PriceTable, RequestInfo, ServedFrom, Trace, Verdict,
+    Attempt, BudgetCap, ElasticAction, ElasticDecision, Features, FinalOutcome, GENESIS_HASH,
+    GateResult, Mode, ModelRef, PolicyRef, PriceTable, RequestInfo, ServedFrom, Trace, Verdict,
 };
 use jiff::Timestamp;
 use std::collections::HashMap;
@@ -31,6 +32,8 @@ pub enum EngineOutcome {
     RateLimited(Option<Duration>),
     /// Nothing could be served — every rung errored, or a hard (non-failover) error occurred.
     Failed(String),
+    /// A `[budget]` cap refused the request.
+    OverBudget(BudgetCap),
 }
 
 /// Everything the engine needs for one decision. Borrowed to avoid cloning the ladder/request
@@ -56,6 +59,10 @@ pub struct EnforceCtx<'a> {
     pub prices: &'a PriceTable,
     /// Per-request USD cap (`None` = uncapped).
     pub budget_per_request_usd: Option<f64>,
+    /// What a cap that stops escalation does (`[budget] on_exhausted`).
+    pub on_exhausted: OnExhausted,
+    /// Session and day caps, checked before every upstream call. `None` = neither applies.
+    pub hold: Option<&'a crate::budget::Hold>,
     /// Hard ceiling on rungs attempted this request.
     pub max_rungs: u32,
     /// Same-rung retries of an upstream 429 before failing over.
@@ -153,6 +160,8 @@ async fn run_ladder(ctx: &EnforceCtx<'_>) -> LadderRun {
         auth: ctx.auth,
         prices: ctx.prices,
         budget_per_request_usd: ctx.budget_per_request_usd,
+        on_exhausted: ctx.on_exhausted,
+        hold: ctx.hold,
         max_rungs: ctx.max_rungs,
         rate_limit_retries: ctx.rate_limit_retries,
         rate_limit_max_wait: ctx.rate_limit_max_wait,
@@ -179,6 +188,7 @@ async fn run_ladder(ctx: &EnforceCtx<'_>) -> LadderRun {
             retry_after: retry.rate_limits.retry_after,
         },
         elastic: retry.elastic,
+        budget_stop: retry.budget_stop,
     }
 }
 
@@ -194,7 +204,13 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
         hard_error,
         rate_limits,
         elastic,
+        budget_stop,
     } = run_ladder(&ctx).await;
+    // A cap stopped the ladder before anything passed: refuse if the operator asked for errors,
+    // or if there is no attempt to serve.
+    let refused = budget_stop.filter(|_| {
+        served_rung.is_none() && (ctx.on_exhausted == OnExhausted::Error || best.is_none())
+    });
 
     // Decide what to serve.
     let (outcome, served_from, served_tokens) = match (served_rung, &best) {
@@ -225,6 +241,14 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
             };
             (outcome, ServedFrom::Error, (0, 0))
         }
+    };
+
+    let (outcome, served_from, served_tokens) = match refused {
+        Some(cap) => {
+            served_rung = None;
+            (EngineOutcome::OverBudget(cap), ServedFrom::Error, (0, 0))
+        }
+        None => (outcome, served_from, served_tokens),
     };
 
     // Counterfactual: what the top rung would have cost for the served token counts.
@@ -269,6 +293,7 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
             savings_usd: 0.0,
             cache_source: None,
             cache_similarity: None,
+            budget_stop,
         },
         probe: None,
         rollout: None,
@@ -300,6 +325,8 @@ struct LadderRun {
     /// Elastic verification decision on the served (or last-attempted) rung, `None` when elastic is
     /// off. Recorded on the trace so an auditor sees *why* the expensive gates were skipped or run.
     elastic: Option<ElasticDecision>,
+    /// The cap that kept a further rung from being called.
+    budget_stop: Option<BudgetCap>,
 }
 
 /// Attempts that ended in a 429 after retries, and the shortest `retry-after` among them.
@@ -477,6 +504,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
     // Elastic decision on the most recent rung; on serve this is the served rung's decision, which
     // is what the trace records. Stays `None` while elastic is off.
     let mut last_elastic: Option<ElasticDecision> = None;
+    let mut budget_stop: Option<BudgetCap> = None;
 
     let rungs = eligible_rungs(ctx);
     for (pos, &j) in rungs.iter().enumerate() {
@@ -501,6 +529,13 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
             ));
             continue;
         };
+
+        if let Some(hold) = ctx.hold
+            && let Err(cap) = hold.reserve(model_str, spent)
+        {
+            budget_stop = Some(cap);
+            break;
+        }
 
         let mut req = ctx.base_request.clone();
         req.model = model_str.clone();
@@ -671,6 +706,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                     && spent >= cap
                     && pos + 1 < rungs.len()
                 {
+                    budget_stop = Some(BudgetCap::PerRequestUsd);
                     break;
                 }
             }
@@ -686,6 +722,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
         hard_error,
         rate_limits,
         elastic: last_elastic,
+        budget_stop,
     }
 }
 
@@ -701,6 +738,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
     let mut served_rung: Option<u32> = None;
     let mut hard_error: Option<String> = None;
     let mut rate_limits = RateLimits::default();
+    let mut budget_stop: Option<BudgetCap> = None;
 
     let rungs = eligible_rungs(ctx);
     let speculation = ctx.speculation as usize;
@@ -724,9 +762,26 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
             {
                 continue;
             }
+            if let Some(hold) = ctx.hold {
+                let committed = spent
+                    + inflight
+                        .keys()
+                        .map(|&k| hold.estimate(&ctx.ladder[k]))
+                        .sum::<f64>();
+                if let Err(cap) = hold.reserve(&ctx.ladder[j], committed) {
+                    // Only the rung due now is a stop; one ahead is just not prefetched.
+                    if j == idx {
+                        budget_stop = Some(cap);
+                    }
+                    break;
+                }
+            }
             if let Some(handle) = spawn_rung(ctx, j) {
                 inflight.insert(j, handle);
             }
+        }
+        if budget_stop.is_some() {
+            break;
         }
 
         let model_str = &ctx.ladder[idx];
@@ -893,6 +948,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                     && spent >= cap
                     && pos + 1 < rungs.len()
                 {
+                    budget_stop = Some(BudgetCap::PerRequestUsd);
                     done = true;
                 }
                 pos += 1;
@@ -939,6 +995,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
         // The speculative engine intentionally ignores elastic (running every gate is always
         // bound-safe); no skip decision to record.
         elastic: None,
+        budget_stop,
     }
 }
 
@@ -1271,6 +1328,8 @@ mod tests {
             auth,
             prices,
             budget_per_request_usd: budget,
+            on_exhausted: OnExhausted::default(),
+            hold: None,
             max_rungs: 3,
             rate_limit_retries: 2,
             rate_limit_max_wait: Duration::from_secs(3),
@@ -1588,6 +1647,97 @@ mod tests {
             "budget should cut escalation short, got {}",
             trace.attempts.len()
         );
+    }
+
+    #[tokio::test]
+    async fn per_request_stop_honours_on_exhausted_and_is_recorded() {
+        let ladder = vec![HAIKU.to_owned(), SONNET.to_owned()];
+        let gates: Vec<Box<dyn Gate>> = vec![Box::new(JsonValidGate)];
+        let req = base_request();
+        let providers = registry(vec![
+            ("anthropic", HAIKU, Ok(resp(HAIKU, "not json"))),
+            ("anthropic", SONNET, Ok(resp(SONNET, "{}"))),
+        ]);
+        let (auth, prices) = (Auth::default(), PriceTable::defaults());
+        let health = GateHealthRegistry::new();
+        for speculation in [0, 1] {
+            for on_exhausted in [OnExhausted::ServeBestAttempt, OnExhausted::Error] {
+                let mut c = ctx(
+                    &ladder,
+                    &gates,
+                    &req,
+                    &providers,
+                    &auth,
+                    &prices,
+                    Some(0.0),
+                    &health,
+                );
+                c.speculation = speculation;
+                c.on_exhausted = on_exhausted;
+                let (out, trace) = route_enforce(c).await;
+                assert_eq!(trace.final_.budget_stop, Some(BudgetCap::PerRequestUsd));
+                assert_eq!(trace.attempts.len(), 1);
+                match on_exhausted {
+                    OnExhausted::ServeBestAttempt => {
+                        assert!(matches!(out, EngineOutcome::Served(r) if r.model == HAIKU));
+                        assert_eq!(trace.final_.served_from, ServedFrom::BestAttempt);
+                    }
+                    OnExhausted::Error => {
+                        assert!(matches!(
+                            out,
+                            EngineOutcome::OverBudget(BudgetCap::PerRequestUsd)
+                        ));
+                        assert_eq!(trace.final_.served_from, ServedFrom::Error);
+                        assert_eq!(trace.final_.served_rung, None);
+                        assert!(trace.final_.total_cost_usd > 0.0, "spend stays on record");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn session_cap_is_checked_before_each_prefetch() {
+        let ladder = vec![HAIKU.to_owned(), SONNET.to_owned()];
+        let gates: Vec<Box<dyn Gate>> = vec![Box::new(JsonValidGate)];
+        let req = base_request();
+        let providers = registry(vec![
+            ("anthropic", HAIKU, Ok(resp(HAIKU, "not json"))),
+            ("anthropic", SONNET, Ok(resp(SONNET, "{}"))),
+        ]);
+        let (auth, prices) = (Auth::default(), PriceTable::defaults());
+        let health = GateHealthRegistry::new();
+        let body = br#"{"max_tokens":500}"#;
+        let worst = crate::vk::floors(&prices, [HAIKU].into_iter(), body, 0).unwrap()[HAIKU];
+        for speculation in [0, 1] {
+            // Room for the first rung's worst case and nothing else.
+            let budget = firstpass_core::config::Budget {
+                per_session_usd: Some(worst * 1.01),
+                ..Default::default()
+            };
+            let hold = crate::budget::Hold::new(
+                &budget,
+                &Arc::default(),
+                &Arc::default(),
+                &prices,
+                crate::budget::HoldRequest {
+                    tenant: "acme",
+                    session: Some("s"),
+                    day_key: None,
+                    models: &ladder,
+                    body,
+                },
+            )
+            .unwrap();
+            let mut c = ctx(
+                &ladder, &gates, &req, &providers, &auth, &prices, None, &health,
+            );
+            c.speculation = speculation;
+            c.hold = Some(&hold);
+            let (_, trace) = route_enforce(c).await;
+            assert_eq!(trace.attempts.len(), 1, "speculation {speculation}");
+            assert_eq!(trace.final_.budget_stop, Some(BudgetCap::PerSessionUsd));
+        }
     }
 
     #[tokio::test]
