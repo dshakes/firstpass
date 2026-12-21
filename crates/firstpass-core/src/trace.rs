@@ -378,6 +378,15 @@ pub struct Attempt {
     /// this field existed still deserializes and re-derives the same hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_model: Option<String>,
+    /// Upstream 429s retried on this rung before the recorded outcome. Skipped when zero, so a
+    /// receipt written before this field existed still re-derives the same hash.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub rate_limit_retries: u32,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if passes a reference
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
 }
 
 /// `skip_serializing_if` helper: keeps zero-valued cache fields out of the canonical JSON, so a
@@ -617,6 +626,7 @@ mod tests {
                     gates: vec![GateResult::deterministic("cargo-test", Verdict::Fail, 3100)],
                     verdict: Verdict::Fail,
                     truncated: false,
+                    rate_limit_retries: 0,
                 },
                 Attempt {
                     reported_model: None,
@@ -632,6 +642,7 @@ mod tests {
                     gates: vec![GateResult::deterministic("cargo-test", Verdict::Pass, 2950)],
                     verdict: Verdict::Pass,
                     truncated: false,
+                    rate_limit_retries: 0,
                 },
             ],
             deferred: vec![],
@@ -810,6 +821,18 @@ mod tests {
             a.reported_model = reported.map(str::to_owned);
             assert_eq!(a.model_mismatch(), want, "{model} vs {reported:?}");
         }
+    }
+
+    #[test]
+    fn rate_limit_retries_is_omitted_when_zero_and_hashed_when_set() {
+        let t = sample_trace(GENESIS_HASH, 1);
+        let j = serde_json::to_string(&t).unwrap();
+        assert!(!j.contains("rate_limit_retries"), "0 must be omitted: {j}");
+        let mut with = t.clone();
+        with.attempts[0].rate_limit_retries = 2;
+        assert_ne!(with.hash().unwrap(), t.hash().unwrap());
+        let back: Trace = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
+        assert_eq!(back, with);
     }
 
     /// `reported_model: None` is absent from the wire and hash-neutral; `Some` is inside the chain

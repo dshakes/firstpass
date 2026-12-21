@@ -1752,6 +1752,7 @@ mod tests {
                 gates: vec![],
                 verdict: Verdict::Pass,
                 truncated: false,
+                rate_limit_retries: 0,
             }],
             deferred: Vec::new(),
             final_: FinalOutcome {
@@ -1872,6 +1873,7 @@ mod tests {
                     )],
                     verdict: Verdict::Pass,
                     truncated: false,
+                    rate_limit_retries: 0,
                 })
                 .collect(),
             final_: FinalOutcome {
@@ -2000,6 +2002,7 @@ mod tests {
                 gates: vec![GateResult::deterministic("non-empty", Verdict::Pass, 0)],
                 verdict: Verdict::Pass,
                 truncated: false,
+                rate_limit_retries: 0,
             }],
             final_: FinalOutcome {
                 served_rung: Some(1),
@@ -2087,6 +2090,7 @@ mod tests {
                     gates: vec![GateResult::deterministic("non-empty", Verdict::Fail, 0)],
                     verdict: Verdict::Fail,
                     truncated: false,
+                    rate_limit_retries: 0,
                 },
                 Attempt {
                     reported_model: None,
@@ -2102,6 +2106,7 @@ mod tests {
                     gates: vec![GateResult::deterministic("non-empty", Verdict::Pass, 0)],
                     verdict: Verdict::Pass,
                     truncated: false,
+                    rate_limit_retries: 0,
                 },
             ],
             deferred: Vec::new(),

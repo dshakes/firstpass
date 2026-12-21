@@ -2,7 +2,7 @@
 //!
 //! Cheapest rung first: call the model, gate the output, serve the first output that passes;
 //! escalate exactly one rung on gate failure, up to a ladder/budget/`max_rungs` ceiling. A
-//! failover-eligible provider error (transport / 5xx) abstains and moves to the next rung — so
+//! failover-eligible provider error (transport / 429 after retries / 5xx) abstains and moves to the next rung — so
 //! cross-provider failover falls out of the same loop (§7.2). This is the real-typed, async
 //! version of the `Firstpass` policy proven in `firstpass-bench`; the semantics are identical.
 
@@ -16,7 +16,7 @@ use firstpass_core::{
 };
 use jiff::Timestamp;
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -26,6 +26,9 @@ pub enum EngineOutcome {
     /// An output was served (from a passing attempt, or the best attempt when the ladder was
     /// exhausted without a pass).
     Served(ModelResponse),
+    /// Nothing could be served because every attempt was rate limited (429) upstream; carries the
+    /// shortest `retry-after` any of them sent.
+    RateLimited(Option<Duration>),
     /// Nothing could be served — every rung errored, or a hard (non-failover) error occurred.
     Failed(String),
 }
@@ -55,6 +58,10 @@ pub struct EnforceCtx<'a> {
     pub budget_per_request_usd: Option<f64>,
     /// Hard ceiling on rungs attempted this request.
     pub max_rungs: u32,
+    /// Same-rung retries of an upstream 429 before failing over.
+    pub rate_limit_retries: u32,
+    /// Most time one rung may wait between those retries.
+    pub rate_limit_max_wait: Duration,
     /// Prefetch depth: fire this many rungs ahead concurrently while gating in ladder order.
     /// `0` = serial (the default): one call at a time, byte-identical to the original engine.
     pub speculation: u32,
@@ -147,6 +154,8 @@ async fn run_ladder(ctx: &EnforceCtx<'_>) -> LadderRun {
         prices: ctx.prices,
         budget_per_request_usd: ctx.budget_per_request_usd,
         max_rungs: ctx.max_rungs,
+        rate_limit_retries: ctx.rate_limit_retries,
+        rate_limit_max_wait: ctx.rate_limit_max_wait,
         speculation: ctx.speculation,
         serve_threshold: ctx.serve_threshold,
         elastic: ctx.elastic,
@@ -165,6 +174,10 @@ async fn run_ladder(ctx: &EnforceCtx<'_>) -> LadderRun {
         best: retry.best,
         served_rung: retry.served_rung,
         hard_error: retry.hard_error,
+        rate_limits: RateLimits {
+            count: run.rate_limits.count + retry.rate_limits.count,
+            retry_after: retry.rate_limits.retry_after,
+        },
         elastic: retry.elastic,
     }
 }
@@ -179,6 +192,7 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
         best,
         mut served_rung,
         hard_error,
+        rate_limits,
         elastic,
     } = run_ladder(&ctx).await;
 
@@ -202,12 +216,14 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
             // A withheld response outranks a shape-fallback hint: falling back to passthrough
             // would hand the client an ungated answer in place of the one the guard blocked.
             let withheld = attempts.iter().any(|a| is_blocked(&ctx, &a.gates));
-            let msg = if withheld {
-                WITHHELD_BY_GUARD.to_owned()
+            let outcome = if withheld {
+                EngineOutcome::Failed(WITHHELD_BY_GUARD.to_owned())
+            } else if !attempts.is_empty() && rate_limits.count == attempts.len() {
+                EngineOutcome::RateLimited(rate_limits.retry_after)
             } else {
-                hard_error.unwrap_or_else(|| "all rungs failed".to_owned())
+                EngineOutcome::Failed(hard_error.unwrap_or_else(|| "all rungs failed".to_owned()))
             };
-            (EngineOutcome::Failed(msg), ServedFrom::Error, (0, 0))
+            (outcome, ServedFrom::Error, (0, 0))
         }
     };
 
@@ -280,9 +296,31 @@ struct LadderRun {
     best: Option<(u32, ModelResponse)>,
     served_rung: Option<u32>,
     hard_error: Option<String>,
+    rate_limits: RateLimits,
     /// Elastic verification decision on the served (or last-attempted) rung, `None` when elastic is
     /// off. Recorded on the trace so an auditor sees *why* the expensive gates were skipped or run.
     elastic: Option<ElasticDecision>,
+}
+
+/// Attempts that ended in a 429 after retries, and the shortest `retry-after` among them.
+#[derive(Default)]
+struct RateLimits {
+    count: usize,
+    retry_after: Option<Duration>,
+}
+
+impl RateLimits {
+    fn record(&mut self, err: &ProviderError) {
+        if let ProviderError::Http {
+            status: 429,
+            retry_after,
+            ..
+        } = err
+        {
+            self.count += 1;
+            self.retry_after = self.retry_after.into_iter().chain(*retry_after).min();
+        }
+    }
 }
 
 /// The shared serve decision (SPEC §10.1), used by both [`run_serial`] and [`run_speculative`] so
@@ -418,6 +456,7 @@ pub async fn regate_cached(ctx: &EnforceCtx<'_>, resp: &ModelResponse) -> Regate
             gates: gate_results,
             verdict,
             truncated: false,
+            rate_limit_retries: 0,
             reported_model: resp.reported_model(),
         },
         gate_cost_usd,
@@ -434,6 +473,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
     let mut best: Option<(u32, ModelResponse)> = None;
     let mut served_rung: Option<u32> = None;
     let mut hard_error: Option<String> = None;
+    let mut rate_limits = RateLimits::default();
     // Elastic decision on the most recent rung; on serve this is the served rung's decision, which
     // is what the trace records. Stays `None` while elastic is off.
     let mut last_elastic: Option<ElasticDecision> = None;
@@ -465,17 +505,23 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
         let mut req = ctx.base_request.clone();
         req.model = model_str.clone();
 
-        match call_rung(provider.as_ref(), &req, ctx.auth).await {
+        let (called, retries) = call_rung(
+            provider.as_ref(),
+            &req,
+            ctx.auth,
+            ctx.rate_limit_retries,
+            ctx.rate_limit_max_wait,
+        )
+        .await;
+        match called {
             Err(err) if err.is_failover_eligible() => {
-                // Transport / 5xx: abstain and fail over to the next rung.
+                // Transport / 429 / 5xx: abstain and fail over to the next rung.
                 let ms = elapsed_ms(start);
-                attempts.push(abstain_attempt(
-                    idx,
-                    model_str,
-                    provider.id(),
-                    reason::PROVIDER_ERROR,
-                    ms,
-                ));
+                rate_limits.record(&err);
+                attempts.push(Attempt {
+                    rate_limit_retries: retries,
+                    ..abstain_attempt(idx, model_str, provider.id(), reason::PROVIDER_ERROR, ms)
+                });
                 continue;
             }
             Err(err) => {
@@ -609,6 +655,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                     gates: gate_results,
                     verdict,
                     truncated: resp.truncated(),
+                    rate_limit_retries: retries,
                 });
                 // A blocked attempt must not become the best-attempt fallback.
                 if !blocked {
@@ -637,6 +684,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
         best,
         served_rung,
         hard_error,
+        rate_limits,
         elastic: last_elastic,
     }
 }
@@ -652,11 +700,11 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
     let mut best: Option<(u32, ModelResponse)> = None;
     let mut served_rung: Option<u32> = None;
     let mut hard_error: Option<String> = None;
+    let mut rate_limits = RateLimits::default();
 
     let rungs = eligible_rungs(ctx);
     let speculation = ctx.speculation as usize;
-    let mut inflight: HashMap<usize, JoinHandle<Result<ModelResponse, ProviderError>>> =
-        HashMap::new();
+    let mut inflight: HashMap<usize, JoinHandle<RungCall>> = HashMap::new();
 
     let mut pos = 0;
     // `done` = a rung passed or hard-errored: stop consuming, then cancel/harvest the rest.
@@ -713,6 +761,10 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
         let t0 = Instant::now();
         let joined = handle.await;
         let ms = elapsed_ms(t0);
+        let (joined, retries) = match joined {
+            Ok((called, retries)) => (Ok(called), retries),
+            Err(e) => (Err(e), 0),
+        };
 
         match joined {
             // Task panicked or was aborted out from under us: treat as a transport abstain.
@@ -727,13 +779,17 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                 pos += 1;
             }
             Ok(Err(err)) if err.is_failover_eligible() => {
-                attempts.push(abstain_attempt(
-                    idx as u32,
-                    model_str,
-                    provider.id(),
-                    reason::PROVIDER_ERROR,
-                    ms,
-                ));
+                rate_limits.record(&err);
+                attempts.push(Attempt {
+                    rate_limit_retries: retries,
+                    ..abstain_attempt(
+                        idx as u32,
+                        model_str,
+                        provider.id(),
+                        reason::PROVIDER_ERROR,
+                        ms,
+                    )
+                });
                 pos += 1;
             }
             Ok(Err(err)) => {
@@ -823,6 +879,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                     gates: gate_results,
                     verdict,
                     truncated: resp.truncated(),
+                    rate_limit_retries: retries,
                 });
                 // A blocked attempt must not become the best-attempt fallback.
                 if !blocked {
@@ -849,7 +906,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
     // dropped uncounted; exact wasted-spend under cancellation is unknowable, don't fabricate it.
     for (j, handle) in inflight.drain() {
         if handle.is_finished() {
-            if let Ok(Ok(resp)) = handle.await {
+            if let Ok((Ok(resp), _)) = handle.await {
                 // Cache-aware for the same reason the gated path is: this is real, already-billed
                 // spend feeding `spent`, which the budget cap reads. A speculative call against a
                 // cached prompt bills mostly through the cache counters, so pricing it on
@@ -878,6 +935,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
         best,
         served_rung,
         hard_error,
+        rate_limits,
         // The speculative engine intentionally ignores elastic (running every gate is always
         // bound-safe); no skip decision to record.
         elastic: None,
@@ -886,10 +944,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
 
 /// Spawn a rung's `complete()` as a concurrent task, or `None` if the model ref is malformed or its
 /// provider isn't registered (the consume path records that abstain in ladder order).
-fn spawn_rung(
-    ctx: &EnforceCtx<'_>,
-    j: usize,
-) -> Option<JoinHandle<Result<ModelResponse, ProviderError>>> {
+fn spawn_rung(ctx: &EnforceCtx<'_>, j: usize) -> Option<JoinHandle<RungCall>> {
     let model_str = ctx.ladder.get(j)?;
     let provider = match ModelRef::parse(model_str) {
         Ok(m) => ctx.providers.get(&m.provider)?,
@@ -898,8 +953,9 @@ fn spawn_rung(
     let mut req = ctx.base_request.clone();
     req.model = model_str.clone();
     let auth = ctx.auth.clone();
+    let (retries, max_wait) = (ctx.rate_limit_retries, ctx.rate_limit_max_wait);
     Some(tokio::spawn(async move {
-        call_rung(provider.as_ref(), &req, &auth).await
+        call_rung(provider.as_ref(), &req, &auth, retries, max_wait).await
     }))
 }
 
@@ -920,8 +976,51 @@ fn batch_ineligible(ctx: &EnforceCtx<'_>, rung: &str) -> bool {
     firstpass_core::cost::split_rung(rung).2 && ctx.auth.latency.is_none()
 }
 
-/// Call a rung on its tier: the provider's Batch API for `@batch` rungs, the sync API otherwise.
+/// A rung call's final result and how many 429s were retried to get it.
+type RungCall = (Result<ModelResponse, ProviderError>, u32);
+
+/// [`call_once`], retrying a 429 on the same rung up to `max_retries` times while the waits fit
+/// in `max_wait`. `@batch` rungs are never retried: resubmitting a batch could bill it twice.
 async fn call_rung(
+    provider: &dyn crate::provider::Provider,
+    req: &ModelRequest,
+    auth: &Auth,
+    max_retries: u32,
+    max_wait: Duration,
+) -> RungCall {
+    let batch = firstpass_core::cost::split_rung(&req.model).2;
+    let mut waited = Duration::ZERO;
+    let mut retries = 0;
+    loop {
+        let out = call_once(provider, req, auth).await;
+        let Err(ProviderError::Http {
+            status: 429,
+            retry_after,
+            ..
+        }) = &out
+        else {
+            return (out, retries);
+        };
+        let delay = retry_after.unwrap_or_else(|| backoff(retries));
+        if batch || retries >= max_retries || delay > max_wait.saturating_sub(waited) {
+            return (out, retries);
+        }
+        tokio::time::sleep(delay).await;
+        waited += delay;
+        retries += 1;
+    }
+}
+
+/// Exponential backoff with jitter: uniform in `[step/2, step]`, `step = 250ms * 2^retry`.
+fn backoff(retry: u32) -> Duration {
+    let half = 125_u64 << retry.min(16);
+    // The low bits of a v7 UUID are random; no RNG dependency needed for jitter.
+    let jitter = Uuid::now_v7().as_u128() as u64 % (half + 1);
+    Duration::from_millis(half + jitter)
+}
+
+/// Call a rung on its tier: the provider's Batch API for `@batch` rungs, the sync API otherwise.
+async fn call_once(
     provider: &dyn crate::provider::Provider,
     req: &ModelRequest,
     auth: &Auth,
@@ -969,6 +1068,7 @@ fn abstain_attempt(rung: u32, model: &str, provider: &str, reason: &str, ms: u64
         gates: vec![GateResult::abstain(provider, reason, ms)],
         verdict: Verdict::Abstain,
         truncated: false,
+        rate_limit_retries: 0,
     }
 }
 
@@ -991,7 +1091,7 @@ fn abstain_attempt(rung: u32, model: &str, provider: &str, reason: &str, ms: u64
 /// distinct status for it. Deliberately narrow: an unrecognised 400 stays fatal, because escalating
 /// a genuinely malformed request just spends money on the same rejection at a higher price.
 fn is_context_overflow(err: &ProviderError) -> bool {
-    let ProviderError::Http { status, body } = err else {
+    let ProviderError::Http { status, body, .. } = err else {
         return false;
     };
     if *status != 400 && *status != 413 {
@@ -1030,7 +1130,7 @@ fn is_unsupported_shape(err: &ProviderError, base: &ModelRequest) -> bool {
 
 fn hard_reason(err: &ProviderError) -> (&'static str, String) {
     match err {
-        ProviderError::Http { status, body } => {
+        ProviderError::Http { status, body, .. } => {
             tracing::warn!(
                 status = *status,
                 body = %body.chars().take(512).collect::<String>(),
@@ -1054,6 +1154,7 @@ mod tests {
         ProviderError::Http {
             status,
             body: body.to_owned(),
+            retry_after: None,
         }
     }
 
@@ -1171,6 +1272,8 @@ mod tests {
             prices,
             budget_per_request_usd: budget,
             max_rungs: 3,
+            rate_limit_retries: 2,
+            rate_limit_max_wait: Duration::from_secs(3),
             speculation: 0,
             serve_threshold: None,
             elastic: None,
@@ -1199,7 +1302,7 @@ mod tests {
 
         match out {
             EngineOutcome::Served(r) => assert_eq!(r.model, HAIKU),
-            EngineOutcome::Failed(e) => panic!("expected served, got {e}"),
+            other => panic!("expected served, got {other:?}"),
         }
         assert_eq!(trace.attempts.len(), 1);
         assert_eq!(trace.final_.escalations, 0);
@@ -1416,7 +1519,7 @@ mod tests {
                 assert_eq!(r.model, SONNET, "must serve the passing rung's model");
                 assert_eq!(r.text, "the correct answer");
             }
-            EngineOutcome::Failed(e) => panic!("expected served answer, got error: {e}"),
+            other => panic!("expected served answer, got error: {other:?}"),
         }
         assert_eq!(trace.attempts.len(), 2);
         assert_eq!(trace.attempts[0].verdict, Verdict::Fail);
@@ -1523,6 +1626,7 @@ mod tests {
                 Err(ProviderError::Http {
                     status: 400,
                     body: "bad request".into(),
+                    retry_after: None,
                 }),
             ),
             ("anthropic", SONNET, Ok(resp(SONNET, "would have worked"))),
@@ -1544,6 +1648,210 @@ mod tests {
             "must not escalate past a client error"
         );
         assert_eq!(trace.final_.served_from, ServedFrom::Error);
+    }
+
+    /// Per-model scripted outcomes, consumed in order (the last one repeats), with a call log.
+    #[derive(Debug, Default)]
+    struct Scripted {
+        script: HashMap<String, Vec<Result<ModelResponse, ProviderError>>>,
+        calls: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl Scripted {
+        fn answer(&self, req: &ModelRequest) -> Result<ModelResponse, ProviderError> {
+            let mut calls = self.calls.lock().unwrap();
+            let n = calls.iter().filter(|m| **m == req.model).count();
+            calls.push(req.model.clone());
+            let script = &self.script[&req.model];
+            script[n.min(script.len() - 1)].clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for Scripted {
+        async fn complete(
+            &self,
+            req: &ModelRequest,
+            _auth: &Auth,
+        ) -> Result<ModelResponse, ProviderError> {
+            self.answer(req)
+        }
+        async fn complete_batch(
+            &self,
+            req: &ModelRequest,
+            _auth: &Auth,
+        ) -> Result<ModelResponse, ProviderError> {
+            self.answer(req)
+        }
+        fn id(&self) -> &str {
+            "anthropic"
+        }
+    }
+
+    fn limited(retry_after_secs: Option<u64>) -> Result<ModelResponse, ProviderError> {
+        Err(ProviderError::Http {
+            status: 429,
+            body: "slow down".into(),
+            retry_after: retry_after_secs.map(Duration::from_secs),
+        })
+    }
+
+    /// Route a HAIKU -> SONNET ladder over `script`; returns the outcome, trace, models called
+    /// and the (paused) time the ladder spent waiting.
+    async fn route_scripted(
+        ladder: &[String],
+        script: Vec<(&str, Vec<Result<ModelResponse, ProviderError>>)>,
+        speculation: u32,
+    ) -> (EngineOutcome, Trace, Vec<String>, Duration) {
+        let provider = Scripted {
+            script: script.into_iter().map(|(m, o)| (m.to_owned(), o)).collect(),
+            calls: Arc::default(),
+        };
+        let calls = Arc::clone(&provider.calls);
+        let mut map: HashMap<String, Arc<dyn Provider>> = HashMap::new();
+        map.insert("anthropic".into(), Arc::new(provider));
+        let providers = ProviderRegistry::from_map(map);
+        let gates: Vec<Box<dyn Gate>> = vec![Box::new(NonEmptyGate)];
+        let req = base_request();
+        let (auth, prices) = (
+            Auth {
+                latency: Some(Duration::from_secs(3600)),
+                ..Auth::default()
+            },
+            PriceTable::defaults(),
+        );
+        let health = GateHealthRegistry::new();
+        let mut c = ctx(
+            ladder, &gates, &req, &providers, &auth, &prices, None, &health,
+        );
+        c.speculation = speculation;
+        let start = tokio::time::Instant::now();
+        let (out, trace) = route_enforce(c).await;
+        let waited = start.elapsed();
+        let calls = calls.lock().unwrap().clone();
+        (out, trace, calls, waited)
+    }
+
+    fn two_rungs() -> Vec<String> {
+        vec![HAIKU.to_owned(), SONNET.to_owned()]
+    }
+
+    fn count(calls: &[String], model: &str) -> usize {
+        calls.iter().filter(|m| *m == model).count()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_429_is_retried_on_the_same_rung() {
+        for speculation in [0, 1] {
+            let (out, trace, calls, waited) = route_scripted(
+                &two_rungs(),
+                vec![
+                    (HAIKU, vec![limited(None), Ok(resp(HAIKU, "ok"))]),
+                    (SONNET, vec![Ok(resp(SONNET, "ok"))]),
+                ],
+                speculation,
+            )
+            .await;
+            assert!(matches!(out, EngineOutcome::Served(r) if r.model == HAIKU));
+            assert_eq!(count(&calls, HAIKU), 2, "speculation={speculation}");
+            assert_eq!(trace.attempts.len(), 1);
+            assert_eq!(trace.attempts[0].rate_limit_retries, 1);
+            assert_eq!(trace.final_.escalations, 0);
+            // Backoff: jittered within [125ms, 250ms] (timer granularity is 1ms).
+            assert!(
+                (125..=251).contains(&waited.as_millis()),
+                "speculation={speculation}: {waited:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_persistent_429_fails_over_to_the_next_rung() {
+        for speculation in [0, 1] {
+            let (out, trace, calls, _) = route_scripted(
+                &two_rungs(),
+                vec![
+                    (HAIKU, vec![limited(None)]),
+                    (SONNET, vec![Ok(resp(SONNET, "ok"))]),
+                ],
+                speculation,
+            )
+            .await;
+            assert!(matches!(out, EngineOutcome::Served(r) if r.model == SONNET));
+            assert_eq!(count(&calls, HAIKU), 3, "speculation={speculation}");
+            assert_eq!(trace.attempts[0].verdict, Verdict::Abstain);
+            assert_eq!(trace.attempts[0].rate_limit_retries, 2);
+            assert_eq!(trace.attempts[0].cost_usd, 0.0);
+            assert_eq!(trace.final_.served_rung, Some(1));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_after_is_honoured_within_the_wait_cap() {
+        // 60s is past the 3s cap: fail over at once, without sleeping.
+        // 2s fits once; a second 2s would total 4s, so it fails over after one retry.
+        for (secs, haiku_calls, want_wait) in [(60, 1, 0), (2, 2, 2)] {
+            let (out, _, calls, waited) = route_scripted(
+                &two_rungs(),
+                vec![
+                    (HAIKU, vec![limited(Some(secs))]),
+                    (SONNET, vec![Ok(resp(SONNET, "ok"))]),
+                ],
+                0,
+            )
+            .await;
+            assert!(matches!(out, EngineOutcome::Served(r) if r.model == SONNET));
+            assert_eq!(count(&calls, HAIKU), haiku_calls, "retry-after {secs}");
+            assert_eq!(waited.as_secs(), want_wait, "retry-after {secs}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_rung_429_is_reported_as_rate_limited() {
+        for speculation in [0, 1] {
+            let (out, trace, _, _) = route_scripted(
+                &two_rungs(),
+                vec![
+                    (HAIKU, vec![limited(Some(60))]),
+                    (SONNET, vec![limited(Some(30))]),
+                ],
+                speculation,
+            )
+            .await;
+            assert!(
+                matches!(out, EngineOutcome::RateLimited(Some(d)) if d.as_secs() == 30),
+                "speculation={speculation}: {out:?}"
+            );
+            assert_eq!(trace.attempts.len(), 2);
+            assert_eq!(trace.final_.served_from, ServedFrom::Error);
+        }
+        // A mix of 429 and another failure keeps the existing engine error.
+        let (out, ..) = route_scripted(
+            &two_rungs(),
+            vec![
+                (HAIKU, vec![limited(Some(60))]),
+                (SONNET, vec![Err(ProviderError::Transport("down".into()))]),
+            ],
+            0,
+        )
+        .await;
+        assert!(matches!(out, EngineOutcome::Failed(_)), "{out:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_rung_429_is_not_resubmitted() {
+        let batch = format!("{HAIKU}@batch");
+        let (_, trace, calls, _) = route_scripted(
+            &[batch.clone(), SONNET.to_owned()],
+            vec![
+                (&batch, vec![limited(None)]),
+                (SONNET, vec![Ok(resp(SONNET, "ok"))]),
+            ],
+            0,
+        )
+        .await;
+        assert_eq!(count(&calls, &batch), 1);
+        assert_eq!(trace.final_.served_rung, Some(1));
     }
 
     #[tokio::test]
@@ -1734,13 +2042,8 @@ mod tests {
                 "spec={spec}: {out:?}"
             );
 
-            // 401/403/429 stay hard on a native request; a Chat-shaped 400 stays hard too.
-            for (req, s) in [
-                (&native, 401),
-                (&native, 403),
-                (&native, 429),
-                (&base_request(), 400),
-            ] {
+            // 401/403 stay hard on a native request; a Chat-shaped 400 stays hard too.
+            for (req, s) in [(&native, 401), (&native, 403), (&base_request(), 400)] {
                 let (providers, log) = counted_registry(vec![
                     (HAIKU, Err(reject(s))),
                     (SONNET, Ok(resp(SONNET, "served"))),
@@ -2056,7 +2359,7 @@ mod tests {
         let (out, trace) = route_enforce(c).await;
         match out {
             EngineOutcome::Served(r) => assert_eq!(r.model, SONNET),
-            EngineOutcome::Failed(e) => panic!("expected served, got {e}"),
+            other => panic!("expected served, got {other:?}"),
         }
         assert_eq!(trace.final_.served_rung, Some(1));
         assert_eq!(trace.attempts.len(), 2);
@@ -2164,7 +2467,7 @@ mod tests {
         assert_eq!(trace.final_.served_rung, Some(1));
         match out {
             EngineOutcome::Served(r) => assert_eq!(r.model, SONNET),
-            EngineOutcome::Failed(e) => panic!("expected best-attempt served, got {e}"),
+            other => panic!("expected best-attempt served, got {other:?}"),
         }
     }
 
@@ -2467,7 +2770,7 @@ mod tests {
                     "served text must be from the passing rung"
                 );
             }
-            EngineOutcome::Failed(e) => panic!("expected served answer, got error: {e}"),
+            other => panic!("expected served answer, got error: {other:?}"),
         }
         assert_eq!(trace.final_.served_rung, Some(2));
         assert_eq!(trace.final_.served_from, ServedFrom::Attempt);

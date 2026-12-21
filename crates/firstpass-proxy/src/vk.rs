@@ -2407,6 +2407,8 @@ mod serving_tests {
         redirect_to: Option<String>,
         /// Answer every request with this status and a complete JSON error body.
         status: Option<u16>,
+        /// `retry-after` sent with that status.
+        retry_after: Option<&'static str>,
     }
 
     impl Mock {
@@ -2511,11 +2513,16 @@ mod serving_tests {
         m.now.fetch_sub(1, Ordering::SeqCst);
         if let Some(code) = m.status {
             let code = StatusCode::from_u16(code).unwrap();
-            return (
+            let mut resp = (
                 code,
                 axum::Json(json!({ "type": "error", "error": { "type": "x" } })),
             )
                 .into_response();
+            if let Some(v) = m.retry_after {
+                resp.headers_mut()
+                    .insert("retry-after", axum::http::HeaderValue::from_static(v));
+            }
+            return resp;
         }
         if let Some(to) = &m.redirect_to {
             return (
@@ -4189,13 +4196,13 @@ mod serving_tests {
         }
     }
 
-    /// An enforce rung rejected with 429 is debited $0. A 4xx is not failover-eligible
-    /// (`ProviderError::is_failover_eligible`), so the request ends there (502) and rung 2 is
-    /// never called: "rung 1 = 429, rung 2 served" cannot occur in this engine.
+    /// An enforce rung rejected with 429 is debited $0 and the ladder fails over to rung 2, which
+    /// is what gets billed.
     #[tokio::test]
-    async fn rejected_enforce_rung_costs_nothing() {
+    async fn rate_limited_enforce_rung_fails_over_and_costs_nothing() {
         let limited = spawn_mock(Mock {
             status: Some(429),
+            retry_after: Some("30"),
             ..Mock::default()
         })
         .await;
@@ -4215,13 +4222,39 @@ mod serving_tests {
         ))
         .await;
         let k = mk_key(&db, 100.0, &KeySpec::default());
-        assert_eq!(
-            h.send(msg_req(k.plaintext())).await.0,
-            StatusCode::BAD_GATEWAY
+        assert_eq!(h.send(msg_req(k.plaintext())).await.0, StatusCode::OK);
+        let t = h.trace().await;
+        assert_eq!(mock.hits().len(), 1, "rung 2 served");
+        let (spent, reserved, inflight) = h.grants().key_usage(&k.key_id);
+        assert_eq!((reserved, inflight), (0.0, 0));
+        assert!(
+            (spent - t.final_.total_cost_usd).abs() < 1e-12,
+            "the refused rung adds no floor: {spent}"
         );
-        h.trace().await;
-        assert!(mock.hits().is_empty(), "rung 2 not called");
-        assert_eq!(h.grants().key_usage(&k.key_id), (0.0, 0.0, 0));
+    }
+
+    /// Every rung 429: the client gets 429 and the upstream's `retry-after`, not a 502. The 30s
+    /// hint is past the wait cap, so nothing is retried or slept on.
+    #[tokio::test]
+    async fn every_rung_rate_limited_relays_429_and_retry_after() {
+        let mock = Mock {
+            status: Some(429),
+            retry_after: Some("30"),
+            ..Mock::default()
+        };
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let toml = enforce_toml(r#"["anthropic/claude-haiku-4-5"]"#, "");
+        let h = harness(vk_config(&db, &upstream, Some(toml), &["anthropic"], &[])).await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let resp = app(h.state.clone())
+            .unwrap()
+            .oneshot(msg_req(k.plaintext()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(resp.headers()["retry-after"], "30");
+        assert_eq!(mock.hits().len(), 1);
     }
 
     /// Finding B: the detector on its own: nested and escaped duplicates, trailing bytes and

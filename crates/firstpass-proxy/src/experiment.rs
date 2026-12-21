@@ -2060,6 +2060,7 @@ mod tests {
             gates: vec![],
             verdict: Verdict::Pass,
             truncated,
+            rate_limit_retries: 0,
         };
         let mut errored = trace("t", "a", Arm::Incumbent, 0.01);
         errored.final_.served_from = ServedFrom::Error;

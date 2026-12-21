@@ -772,6 +772,7 @@ mod tests {
             }],
             verdict,
             truncated: false,
+            rate_limit_retries: 0,
         };
         let mut trace = Trace {
             trace_id: uuid::Uuid::now_v7(),
@@ -846,6 +847,7 @@ mod tests {
             }],
             verdict: Verdict::Fail,
             truncated: false,
+            rate_limit_retries: 0,
         };
         let sonnet = firstpass_core::Attempt {
             reported_model: None,
@@ -869,6 +871,7 @@ mod tests {
             }],
             verdict: Verdict::Pass,
             truncated: false,
+            rate_limit_retries: 0,
         };
         let total = haiku_cost + sonnet_cost;
         let mut trace = Trace {
@@ -1296,6 +1299,7 @@ serve_threshold = 0.75
             gates: vec![],
             verdict: Verdict::Pass,
             truncated: false,
+            rate_limit_retries: 0,
         };
         let mut trace = Trace {
             trace_id: uuid::Uuid::now_v7(),

@@ -835,6 +835,7 @@ mod tests {
                 gates: vec![GateResult::deterministic("non-empty", verdict, 1)],
                 verdict,
                 truncated: false,
+                rate_limit_retries: 0,
             }],
             final_: FinalOutcome {
                 served_rung: Some(0),

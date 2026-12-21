@@ -1288,6 +1288,7 @@ mod tests {
             gates: vec![],
             verdict: Verdict::Pass,
             truncated: false,
+            rate_limit_retries: 0,
         };
         let mut trace = Trace {
             trace_id: uuid::Uuid::now_v7(),

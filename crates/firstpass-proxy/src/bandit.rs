@@ -665,6 +665,7 @@ mod tests {
             gates: vec![],
             verdict,
             truncated: false,
+            rate_limit_retries: 0,
         }
     }
 

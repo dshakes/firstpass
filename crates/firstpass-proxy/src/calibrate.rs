@@ -403,6 +403,7 @@ mod tests {
             }],
             verdict,
             truncated: false,
+            rate_limit_retries: 0,
         };
         let mut trace = Trace {
             trace_id: uuid::Uuid::now_v7(),

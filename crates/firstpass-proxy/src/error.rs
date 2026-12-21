@@ -47,6 +47,10 @@ pub enum ProxyError {
     #[error("rate limited")]
     RateLimited,
 
+    /// Every rung the ladder tried was rate limited upstream. Relays the shortest `retry-after`.
+    #[error("upstream rate limited")]
+    UpstreamRateLimited(Option<std::time::Duration>),
+
     /// A virtual key, or its team, is out of today's budget or at its in-flight bound (ADR 0017
     /// D4). One message for every cause, so no figure about the key or the team is disclosed.
     #[error("budget exceeded")]
@@ -72,7 +76,7 @@ impl ProxyError {
             ProxyError::NotFound(_) => "not_found",
             ProxyError::Unauthorized => "unauthorized",
             ProxyError::Internal(_) => "internal_error",
-            ProxyError::RateLimited => "rate_limited",
+            ProxyError::RateLimited | ProxyError::UpstreamRateLimited(_) => "rate_limited",
             ProxyError::BudgetExceeded => "budget_exceeded",
             ProxyError::ModelNotAllowed => "model_not_allowed",
             ProxyError::CredentialUnavailable => "upstream_credential_unavailable",
@@ -86,7 +90,9 @@ impl ProxyError {
             ProxyError::NotFound(_) => StatusCode::NOT_FOUND,
             ProxyError::Unauthorized => StatusCode::UNAUTHORIZED,
             ProxyError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            ProxyError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            ProxyError::RateLimited | ProxyError::UpstreamRateLimited(_) => {
+                StatusCode::TOO_MANY_REQUESTS
+            }
             ProxyError::BudgetExceeded => StatusCode::PAYMENT_REQUIRED,
             ProxyError::ModelNotAllowed => StatusCode::FORBIDDEN,
             ProxyError::CredentialUnavailable => StatusCode::SERVICE_UNAVAILABLE,
@@ -106,6 +112,7 @@ impl ProxyError {
             ProxyError::Unauthorized => "unauthorized".to_owned(),
             ProxyError::Internal(_) => "internal error".to_owned(),
             ProxyError::RateLimited => "rate limited".to_owned(),
+            ProxyError::UpstreamRateLimited(_) => "upstream rate limited".to_owned(),
             ProxyError::BudgetExceeded => {
                 "this key's daily budget or concurrency limit is reached, or this request's worst \
                  case (body size plus max_tokens) does not fit what the budget has left: send a \
@@ -157,7 +164,15 @@ impl IntoResponse for ProxyError {
                 message: &message,
             },
         };
-        (status, Json(body)).into_response()
+        let mut response = (status, Json(body)).into_response();
+        if let ProxyError::UpstreamRateLimited(Some(wait)) = self {
+            // Whole seconds, rounded up: `retry-after` has no finer unit.
+            let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+            response
+                .headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, secs.into());
+        }
+        response
     }
 }
 

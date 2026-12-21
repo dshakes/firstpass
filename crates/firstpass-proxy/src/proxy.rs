@@ -733,6 +733,13 @@ fn record_trace_metrics(trace: &Trace) {
             "rung" => a.rung.to_string()
         )
         .record(a.latency_ms as f64);
+        if a.rate_limit_retries > 0 {
+            metrics::counter!(
+                "firstpass_rate_limit_retries_total",
+                "provider" => a.provider.clone()
+            )
+            .increment(u64::from(a.rate_limit_retries));
+        }
         metrics::counter!(
             "firstpass_attempt_total",
             "provider" => a.provider.clone(),
@@ -1705,6 +1712,7 @@ async fn evaluate_shadow(
         .routing
         .as_ref()
         .is_some_and(|r| r.escalation.prompt_cache);
+    let (rate_limit_retries, rate_limit_max_wait) = rate_limit_policy(state);
     let ctx = EnforceCtx {
         condense: routing_cfg_condense(state),
         ladder: &route.ladder,
@@ -1716,6 +1724,8 @@ async fn evaluate_shadow(
         prices: &state.config.prices,
         budget_per_request_usd: budget,
         max_rungs,
+        rate_limit_retries,
+        rate_limit_max_wait,
         // Shadow is a measurement, not a latency-sensitive serve: no speculation (it would spend
         // more to save time nobody is waiting on) and no elastic verification.
         speculation: 0,
@@ -1905,6 +1915,7 @@ fn spawn_paired_challenger(
             .as_ref()
             .is_some_and(|r| r.escalation.prompt_cache);
 
+        let (rate_limit_retries, rate_limit_max_wait) = rate_limit_policy(&state);
         let ctx = EnforceCtx {
             condense: routing_cfg_condense(&state),
             ladder: &challenger.ladder,
@@ -1916,6 +1927,8 @@ fn spawn_paired_challenger(
             prices: &state.config.prices,
             budget_per_request_usd: budget,
             max_rungs,
+            rate_limit_retries,
+            rate_limit_max_wait,
             speculation: 0,
             serve_threshold: None,
             elastic: None,
@@ -3263,6 +3276,7 @@ async fn enforce_pipeline_inner(
         .filter(|(ch, _)| ch.is_paired())
         .map(|_| (features.clone(), tenant.clone(), session_id.clone()));
 
+    let (rate_limit_retries, rate_limit_max_wait) = rate_limit_policy(state);
     let ctx = EnforceCtx {
         condense: routing_cfg_condense(state),
         ladder,
@@ -3274,6 +3288,8 @@ async fn enforce_pipeline_inner(
         prices: &state.config.prices,
         budget_per_request_usd: budget,
         max_rungs,
+        rate_limit_retries,
+        rate_limit_max_wait,
         speculation,
         serve_threshold,
         elastic,
@@ -3721,8 +3737,25 @@ async fn enforce_pipeline_inner(
 
     match outcome {
         EngineOutcome::Served(resp) => Ok(resp),
+        EngineOutcome::RateLimited(retry_after) => {
+            Err(ProxyError::UpstreamRateLimited(retry_after))
+        }
         EngineOutcome::Failed(msg) => Err(ProxyError::Engine(msg)),
     }
+}
+
+/// `[escalation] rate_limit_retries` / `rate_limit_max_wait_ms`, or their defaults.
+fn rate_limit_policy(state: &AppState) -> (u32, std::time::Duration) {
+    let default = firstpass_core::config::Escalation::default();
+    let e = state
+        .config
+        .routing
+        .as_ref()
+        .map_or(&default, |c| &c.escalation);
+    (
+        e.rate_limit_retries,
+        std::time::Duration::from_millis(e.rate_limit_max_wait_ms),
+    )
 }
 
 /// Anthropic enforce pipeline: parse → inner pipeline → Anthropic-shaped response JSON.
@@ -5105,6 +5138,7 @@ fn build_trace(
         latency_ms,
         gates: Vec::new(),
         verdict: Verdict::Pass,
+        rate_limit_retries: 0,
         truncated: serde_json::from_slice::<Value>(resp_body)
             .is_ok_and(|v| crate::provider::hit_output_limit(&v)),
     };
@@ -5256,6 +5290,7 @@ fn build_stream_trace_from_usage(
         gates: Vec::new(),
         verdict,
         truncated,
+        rate_limit_retries: 0,
     };
 
     let mut trace = base_trace(config, req_body, latency_ms, session_header, api);
@@ -9231,6 +9266,7 @@ mod tests {
             gates: vec![],
             verdict: Verdict::Pass,
             truncated: false,
+            rate_limit_retries: 0,
         });
         let trace_id = trace.trace_id.to_string();
         if served {

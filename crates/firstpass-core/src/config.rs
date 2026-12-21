@@ -974,6 +974,14 @@ pub struct Escalation {
     /// Hard ceiling on rungs climbed within one request.
     #[serde(default = "default_max_rungs")]
     pub max_rungs_per_request: u32,
+    /// Same-rung retries of an upstream HTTP 429 before failing over to the next rung. `0`
+    /// fails over at once. `@batch` rungs are never retried (a resubmit could bill twice).
+    #[serde(default = "default_rate_limit_retries")]
+    pub rate_limit_retries: u32,
+    /// Most time one rung may spend waiting between those retries. A wait (the upstream's
+    /// `retry-after`, else exponential backoff) that would exceed it fails over instead.
+    #[serde(default = "default_rate_limit_max_wait_ms")]
+    pub rate_limit_max_wait_ms: u64,
     /// Optionally start higher for the rest of a session that keeps failing.
     #[serde(default)]
     pub session_promotion: Option<SessionPromotion>,
@@ -1452,6 +1460,14 @@ fn default_bandit_exploration() -> f64 {
     1.0
 }
 
+const fn default_rate_limit_retries() -> u32 {
+    2
+}
+
+const fn default_rate_limit_max_wait_ms() -> u64 {
+    3_000
+}
+
 const fn default_max_rungs() -> u32 {
     3
 }
@@ -1466,6 +1482,8 @@ impl Default for Escalation {
     fn default() -> Self {
         Self {
             max_rungs_per_request: default_max_rungs(),
+            rate_limit_retries: default_rate_limit_retries(),
+            rate_limit_max_wait_ms: default_rate_limit_max_wait_ms(),
             session_promotion: None,
             speculation: 0,
             serve_threshold: None,
@@ -3764,5 +3782,16 @@ discount = 0.98
         let c = Config::parse(&toml).unwrap();
         assert_eq!(c.mcp_servers.len(), 1);
         assert_eq!(c.mcp_servers[0].id, "github");
+    }
+
+    #[test]
+    fn rate_limit_retry_keys_default_on_and_parse() {
+        let d = Escalation::default();
+        assert_eq!((d.rate_limit_retries, d.rate_limit_max_wait_ms), (2, 3_000));
+        let e: Escalation = toml::from_str("").unwrap();
+        assert_eq!((e.rate_limit_retries, e.rate_limit_max_wait_ms), (2, 3_000));
+        let e: Escalation =
+            toml::from_str("rate_limit_retries = 0\nrate_limit_max_wait_ms = 10").unwrap();
+        assert_eq!((e.rate_limit_retries, e.rate_limit_max_wait_ms), (0, 10));
     }
 }
