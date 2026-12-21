@@ -251,6 +251,12 @@ pub struct Trace {
     /// compatible. An identifier, not a secret: it names the spender and does not authenticate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_id: Option<String>,
+    /// Why this request was served WITHOUT gating although an `enforce` route matched it (e.g.
+    /// `ladder_dialect_mismatch`, `mode_observe`), or `no_gate_ran` when no gate reached a verdict
+    /// on the served answer. Absent otherwise, and skipped when absent, so a receipt written
+    /// before this field existed still deserializes and re-derives the same hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ungated_reason: Option<String>,
 }
 
 /// Which controller supplied the serve threshold. Precedence is e-process > ACI > fixed
@@ -658,6 +664,7 @@ mod tests {
             experiment: None,
             upstream_provider: String::new(),
             key_id: None,
+            ungated_reason: None,
         };
         t.recompute_savings();
         t
@@ -831,6 +838,25 @@ mod tests {
         assert_eq!(rt, with);
         let next = sample_trace(&rt.hash().unwrap(), 2);
         assert!(verify_chain(&[rt, next], GENESIS_HASH).is_ok());
+    }
+
+    /// A receipt written before `ungated_reason` existed still verifies; `Some` is inside the
+    /// chain.
+    #[test]
+    fn ungated_reason_none_is_absent_and_some_is_chained() {
+        let old = sample_trace(GENESIS_HASH, 1);
+        let j = serde_json::to_string(&old).unwrap();
+        assert!(!j.contains("ungated_reason"), "None must be omitted: {j}");
+        let back: Trace = serde_json::from_str(&j).unwrap();
+        assert_eq!(back.hash().unwrap(), old.hash().unwrap());
+
+        let mut with = sample_trace(&back.hash().unwrap(), 2);
+        let plain = with.hash().unwrap();
+        with.ungated_reason = Some("ladder_dialect_mismatch".into());
+        assert_ne!(with.hash().unwrap(), plain);
+        let rt: Trace = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
+        assert_eq!(rt, with);
+        assert!(verify_chain(&[back, rt], GENESIS_HASH).is_ok());
     }
 
     // ── experiment backward-compat ───────────────────────────────────────────

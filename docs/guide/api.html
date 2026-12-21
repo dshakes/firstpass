@@ -153,6 +153,7 @@ curl http://localhost:8080/healthz           # 200 when ready</code></pre></div>
 <div class="tblwrap"><table>
   <thead><tr><th>Header</th><th>Effect</th></tr></thead>
   <tbody>
+    <tr><td><code>x-firstpass-model</code></td><td>Pin the request to one rung of its route's ladder (exact rung string): gates run, nothing escalates, any other value is a 400. Ignored in observe.</td></tr>
     <tr><td><code>x-firstpass-mode</code></td><td>Override the routing mode for this request (highest precedence).</td></tr>
     <tr><td><code>x-firstpass-session</code></td><td>Group requests into one session for the audit trail and session promotion. Taken verbatim, trimmed and capped at 256 bytes; a blank value is ignored. Without it, agent session headers and body fields are used, else each request is its own session (<a href="agents.html#sessions">sessions</a>).</td></tr>
     <tr><td><code>x-firstpass-agent</code></td><td>The calling agent, matched by <code>match = { agent = "..." }</code> on a <code>[[route]]</code>. When absent or blank it is inferred from the User-Agent of Claude Code (<code>claude-cli/</code>), Codex (<code>codex_cli_rs/</code>) and Gemini CLI (<code>GeminiCLI</code>); other clients, such as aider, still need the header.</td></tr>
@@ -161,6 +162,7 @@ curl http://localhost:8080/healthz           # 200 when ready</code></pre></div>
     <tr><td><code>x-firstpass-latency</code></td><td>How long the caller will wait, as <code>&lt;int&gt;s|m|h|d</code> (e.g. <code>24h</code>); values over 24h are clamped. Without it, <code>@batch</code> rungs are skipped. An absent, zero or unparsable value counts as absent. Only the Anthropic provider has a batch path (<a href="configuration.html#rungs">rung syntax</a>).</td></tr>
   </tbody>
 </table></div>
+<p>Response headers: <code>x-firstpass-served-model</code>, <code>x-firstpass-rung</code>, <code>x-firstpass-route</code>, <code>x-firstpass-reason</code> and <code>x-firstpass-gated</code>, plus <code>x-firstpass-ungated-reason</code> when an enforce route was bypassed or no gate reached a verdict. Streaming enforce responses report the outcome as an SSE comment (<code>: firstpass ...</code>) before the first event, because headers are sent before the ladder runs.</p>
 <div class="note"><span class="nt">Key idea</span> The mode header is useful for <strong>testing and pinning</strong>: set <code>x-firstpass-mode: observe</code> on a request to run it as a byte-passthrough without touching routing logic, or <code>quality</code> to force the strong rung for a specific call. See <a href="routing.html#precedence">routing precedence</a> for the full override order. Mode headers are not forwarded to the upstream provider — they are consumed by Firstpass and stripped before the call goes out.</div>
 <div class="recap"><code>x-firstpass-mode</code> overrides routing for <b>one request</b> and takes highest precedence — useful for testing, pinning, or bypassing the cascade entirely with <code>observe</code>.</div>
 

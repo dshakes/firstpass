@@ -2800,6 +2800,51 @@ mod serving_tests {
             .unwrap()
     }
 
+    /// `x-firstpass-model` cannot reach past a key's allow-list: a key that does not cover the
+    /// route stays refused, pinned or not.
+    #[tokio::test]
+    async fn model_pin_does_not_bypass_the_key_allow_list() {
+        let upstream = spawn_mock(Mock::default()).await;
+        let toml = enforce_toml(
+            r#"["anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-4-5"]"#,
+            "",
+        );
+        let db = temp_db();
+        let config = vk_config(&db, &upstream, Some(toml), &["anthropic"], &[]);
+        let narrow = mk_key(
+            &db,
+            100.0,
+            &KeySpec {
+                models: &["anthropic/claude-haiku-4-5"],
+                ..KeySpec::default()
+            },
+        );
+        let wide = mk_key(
+            &db,
+            100.0,
+            &KeySpec {
+                models: &["anthropic/*"],
+                ..KeySpec::default()
+            },
+        );
+        let h = harness(config).await;
+        let pinned = |vk: &str, model: &str| {
+            post("/v1/messages")
+                .header("x-api-key", vk)
+                .header("x-firstpass-model", model)
+                .body(Body::from(MSG))
+                .unwrap()
+        };
+        for model in ["anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-4-5"] {
+            let (status, body) = h.send(pinned(narrow.plaintext(), model)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{model}: {body}");
+        }
+        let (status, body) = h
+            .send(pinned(wide.plaintext(), "anthropic/claude-sonnet-4-5"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
     // ── T1: credentials ────────────────────────────────────────────────────────────────────
 
     /// The request one T1 case sends: the VK in `x-firstpass-key`, a caller decoy in every other
