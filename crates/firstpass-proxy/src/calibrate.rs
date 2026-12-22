@@ -383,6 +383,7 @@ mod tests {
         };
         let attempt = Attempt {
             gate_ms: None,
+            losses: Vec::new(),
             reported_model: None,
             rung: 0,
             model: "claude-haiku-4-5".to_owned(),

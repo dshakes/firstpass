@@ -26,6 +26,8 @@ pub(crate) struct Served {
     pub rung: Option<u32>,
     pub reason: &'static str,
     pub gated: bool,
+    /// `x-firstpass-losses` for the served answer, if translation lost anything.
+    pub losses: Option<String>,
 }
 
 /// The facts gathered about one request. Each is set at most once.
@@ -41,6 +43,8 @@ pub(crate) struct Note {
     served: OnceLock<Served>,
     /// A `[breaker]` in warn mode tripped: stamped on this request's receipt.
     breaker: OnceLock<firstpass_core::BreakerTrip>,
+    /// What inbound translation lost, for every rung sent the translated form.
+    inbound_losses: std::sync::Mutex<Vec<firstpass_core::LossEntry>>,
     /// Header signals, so observe traces carry what enforce traces carry.
     wire: crate::wire::WireSignals,
     /// Set only when trace export is on: where to send this request's spans, and its parent.
@@ -167,6 +171,24 @@ pub(crate) fn served(served: Served) {
     });
 }
 
+pub(crate) fn add_inbound_losses(losses: Vec<firstpass_core::LossEntry>) {
+    with(|n| {
+        if let Ok(mut l) = n.inbound_losses.lock() {
+            crate::loss::merge(&mut l, losses);
+        }
+    });
+}
+
+pub(crate) fn inbound_losses() -> Vec<firstpass_core::LossEntry> {
+    NOTE.try_with(|n| {
+        n.inbound_losses
+            .lock()
+            .map(|l| l.clone())
+            .unwrap_or_default()
+    })
+    .unwrap_or_default()
+}
+
 /// The pinned rung index (into the matched route's configured ladder), if this request is pinned.
 pub(crate) fn pin() -> Option<u32> {
     NOTE.try_with(|n| n.pin.get().copied()).ok().flatten()
@@ -272,6 +294,9 @@ impl Note {
         }
         if let Some(r) = reason {
             out.push(("x-firstpass-reason", r.to_owned()));
+        }
+        if let Some(l) = self.served.get().and_then(|s| s.losses.clone()) {
+            out.push(("x-firstpass-losses", l));
         }
         if let Some(ix) = self.route_ix.get() {
             out.push(("x-firstpass-route", ix.to_string()));

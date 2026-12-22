@@ -727,6 +727,9 @@ fn cmd_explain(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                         a.verdict,
                         gates.join(", ")
                     );
+                    for l in &a.losses {
+                        println!("    translation {l}");
+                    }
                 }
             }
             Ok(())

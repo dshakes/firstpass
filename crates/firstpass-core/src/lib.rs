@@ -70,7 +70,8 @@ pub use select::{
 pub use switch::{BreakEven, SwitchCost, SwitchDecision, SwitchTraffic, switch_cost};
 pub use trace::{
     Attempt, BreakerAction, BreakerKind, BreakerTrip, BudgetCap, DeferredVerdict, ElasticAction,
-    ElasticDecision, ExperimentRecord, FinalOutcome, PinRule, PolicyRef, ProbeRegime, ProbeSignal,
-    RequestInfo, ServedFrom, SessionPinDecision, SkippedRung, SwitchArithmetic, Trace,
+    ElasticDecision, ExperimentRecord, FinalOutcome, LossDirection, LossEntry, LossKind, PinRule,
+    PolicyRef, ProbeRegime, ProbeSignal, RequestInfo, ServedFrom, SessionPinDecision, SkippedRung,
+    SwitchArithmetic, Trace,
 };
 pub use verdict::{GateResult, Score, Verdict};

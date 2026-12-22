@@ -14,6 +14,8 @@ use axum::{Extension, Json, Router};
 use bytes::Bytes;
 use firstpass_core::features::{hour_bucket, token_bucket};
 use firstpass_core::hashchain::sha256_hex;
+
+use crate::loss::Kind;
 use firstpass_core::{
     Attempt, DeferredVerdict, Dialect, FEATURE_VERSION, Features, FinalOutcome, GENESIS_HASH, Mode,
     ModelRef, PolicyRef, ProbeRegime, ProbeSignal, RequestInfo, RoutingMode, Score, ServedFrom,
@@ -887,6 +889,14 @@ fn record_trace_metrics(trace: &Trace) {
     for s in &trace.skipped_rungs {
         metrics::counter!("firstpass_preflight_skips_total", "reason" => s.reason.clone())
             .increment(1);
+    }
+    for l in trace.attempts.iter().flat_map(|a| &a.losses) {
+        metrics::counter!(
+            "firstpass_translation_losses_total",
+            "kind" => l.kind.as_str(),
+            "direction" => l.direction.as_str(),
+        )
+        .increment(u64::from(l.count));
     }
     if let Some(reason) = &trace.ungated_reason {
         metrics::counter!("firstpass_ungated_total", "reason" => reason.clone()).increment(1);
@@ -2855,7 +2865,8 @@ fn served_note(trace: &Trace, budget: Option<f64>, rungs: usize) -> note::Served
     let served = trace
         .final_
         .served_rung
-        .and_then(|rung| trace.attempts.iter().find(|a| a.rung == rung));
+        // Last: a condensed retry repeats a rung index, and the retry is what served.
+        .and_then(|rung| trace.attempts.iter().rfind(|a| a.rung == rung));
     // Capped out with rungs left unattempted is the only way the budget changes the outcome.
     let budget_stop = trace.final_.budget_stop.is_some()
         || (budget.is_some_and(|cap| trace.final_.total_cost_usd >= cap)
@@ -2881,6 +2892,7 @@ fn served_note(trace: &Trace, budget: Option<f64>, rungs: usize) -> note::Served
         }
     };
     note::Served {
+        losses: served.and_then(|a| crate::loss::header_value(&a.losses)),
         model: served.map(|a| a.model.clone()),
         rung: trace.final_.served_rung,
         reason,
@@ -3103,7 +3115,8 @@ fn body_session(json: &Value, salt: &str) -> Option<String> {
         };
         prefix.push(serde_json::json!([role, text]));
     }
-    let bytes = serde_json::to_vec(&prefix).ok()?;
+    // Canonical (sorted) keys: the derived id must not depend on the client's key order.
+    let bytes = firstpass_core::canonical_json(&prefix).ok()?.into_bytes();
     let h = prompt_hash(salt, &bytes);
     Some(format!("conv:{}", h.get(..16)?))
 }
@@ -3232,7 +3245,7 @@ fn tool_call_fingerprint(name: &str, args: Option<&Value>) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     name.hash(&mut h);
     // `to_string` on a serde_json::Value with sorted keys would be ideal; serde_json preserves
-    // input order by default, so two logically-identical calls with different key order hash
+    // input order, so two logically-identical calls with different key order hash
     // differently. That direction is safe: it under-reports repetition rather than inventing it,
     // and an agent retrying a call almost always re-emits it byte-identically.
     if let Some(a) = args {
@@ -3979,7 +3992,11 @@ async fn enforce_pipeline_inner(
         if let Some(hold) = &hold {
             hold.settle(&trace);
         }
+        if let Some(a) = trace.attempts.first_mut() {
+            a.losses = crate::loss::response(&entry.response.raw, api);
+        }
         note::served(note::Served {
+            losses: crate::loss::header_value(&crate::loss::response(&entry.response.raw, api)),
             model: Some(entry.response.model.clone()),
             rung: ladder
                 .iter()
@@ -4310,6 +4327,13 @@ async fn enforce_pipeline_inner(
     let shape_fallback = pin.is_none()
         && matches!(&outcome, EngineOutcome::Failed(m) if m == crate::router::RESPONSES_SHAPE_UNSUPPORTED);
     if !shape_fallback {
+        // Only the served rung's answer is rendered back to the client.
+        if let EngineOutcome::Served(resp) = &outcome
+            && let Some(rung) = trace.final_.served_rung
+            && let Some(a) = trace.attempts.iter_mut().rev().find(|a| a.rung == rung)
+        {
+            crate::loss::merge(&mut a.losses, crate::loss::response(&resp.raw, api));
+        }
         let served = served_note(&trace, budget, ladder.len());
         if !served.gated && served.model.is_some() {
             trace.ungated_reason = Some(note::NO_GATE_RAN.to_owned());
@@ -4505,7 +4529,7 @@ async fn enforce_pipeline_openai_as(
         .challenger
         .as_ref()
         .is_none_or(|c| all_openai_of(&c.ladder) == all_openai);
-    let Some(base_request) = parse_openai_request(body, all_openai) else {
+    let Some(base_request) = crate::loss::inbound(|| parse_openai_request(body, all_openai)) else {
         return Err(ProxyError::BadRequest(
             "request body is not a valid OpenAI Chat Completions request".to_owned(),
         ));
@@ -4654,10 +4678,8 @@ fn parse_model_request(body: &[u8]) -> Option<ModelRequest> {
                 .unwrap_or_else(|| Value::String(String::new())),
         })
         .collect();
-    let system = json
-        .get("system")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    // Blocks too: a rung that rebuilds the body (Gemini, condensed retry) has only this.
+    let system = json.get("system").and_then(crate::provider::system_text);
     let max_tokens = json
         .get("max_tokens")
         .and_then(Value::as_u64)
@@ -4943,8 +4965,18 @@ fn anthropic_sse_from_message(message: &Value) -> String {
                 );
                 // No delta events — fall through to content_block_stop below.
             }
+            // Server-tool and newer block types: whole in `content_block_start`. Rendering them
+            // as empty text would lose them without a trace.
+            Some(t) if t != "text" => {
+                sse_event(
+                    &mut out,
+                    "content_block_start",
+                    &serde_json::json!({ "type": "content_block_start", "index": i,
+                        "content_block": block }),
+                );
+            }
             _ => {
-                // text (and any other text-bearing block): start empty, stream the text as one delta.
+                // text: start empty, stream the text as one delta.
                 let text = block.get("text").and_then(Value::as_str).unwrap_or("");
                 sse_event(
                     &mut out,
@@ -4958,6 +4990,18 @@ fn anthropic_sse_from_message(message: &Value) -> String {
                     &serde_json::json!({ "type": "content_block_delta", "index": i,
                         "delta": { "type": "text_delta", "text": text } }),
                 );
+                for citation in block
+                    .get("citations")
+                    .and_then(Value::as_array)
+                    .map_or(&[][..], Vec::as_slice)
+                {
+                    sse_event(
+                        &mut out,
+                        "content_block_delta",
+                        &serde_json::json!({ "type": "content_block_delta", "index": i,
+                            "delta": { "type": "citations_delta", "citation": citation } }),
+                    );
+                }
             }
         }
         sse_event(
@@ -5825,6 +5869,7 @@ fn build_trace(
 
     let attempt = Attempt {
         gate_ms: None,
+        losses: Vec::new(),
         reported_model: None,
         rung: 0,
         model,
@@ -5986,6 +6031,7 @@ fn build_stream_trace_from_usage(
 
     let attempt = Attempt {
         gate_ms: None,
+        losses: Vec::new(),
         reported_model: None,
         rung: 0,
         model,
@@ -6337,26 +6383,91 @@ fn translate_openai_tools(tools: &Value) -> Value {
     Value::Array(converted)
 }
 
-/// Translate OpenAI `tool_choice` to Anthropic `tool_choice`. Best-effort.
-fn translate_openai_tool_choice(tc: &Value) -> Value {
-    match tc {
-        Value::String(s) => match s.as_str() {
-            "auto" => serde_json::json!({ "type": "auto" }),
-            "required" => serde_json::json!({ "type": "any" }),
-            // ponytail: "none" has no direct Anthropic equivalent; omit = no constraint
-            _ => serde_json::json!({ "type": "auto" }),
-        },
-        Value::Object(_) => {
-            // {"type":"function","function":{"name":"foo"}} → {"type":"tool","name":"foo"}
-            if tc.get("type").and_then(Value::as_str) == Some("function") {
-                let name = tc.pointer("/function/name").cloned().unwrap_or(Value::Null);
-                serde_json::json!({ "type": "tool", "name": name })
-            } else {
-                serde_json::json!({ "type": "auto" })
-            }
+/// What [`translate_openai_user_content`] does not carry.
+fn record_user_part_losses(content: &Value) {
+    let Some(parts) = content.as_array() else {
+        return;
+    };
+    for part in parts {
+        let detail = part.pointer("/image_url/detail").and_then(Value::as_str);
+        if detail.is_some_and(|d| d != "auto") {
+            crate::loss::record(Kind::FieldDropped, 1, Some("detail"));
         }
-        _ => serde_json::json!({ "type": "auto" }),
+        crate::loss::record(
+            Kind::CacheControlDropped,
+            crate::loss::cache_markers(part),
+            None,
+        );
+        match part.get("type").and_then(Value::as_str) {
+            Some("text" | "image_url") => {}
+            Some("input_audio") => {
+                crate::loss::record(Kind::ContentPartDropped, 1, Some("audio"));
+            }
+            Some("file") => crate::loss::record(Kind::ContentPartDropped, 1, Some("document")),
+            _ => crate::loss::record(Kind::ContentPartDropped, 1, Some("other")),
+        }
     }
+}
+
+/// What the translated assistant turn does not carry.
+fn record_assistant_losses(msg: &Value) {
+    let present = |k: &str| msg.get(k).is_some_and(|v| !v.is_null());
+    for k in ["reasoning_content", "reasoning"] {
+        crate::loss::record(Kind::ThinkingDropped, usize::from(present(k)), None);
+    }
+    crate::loss::record(Kind::RefusalDropped, usize::from(present("refusal")), None);
+    for k in ["audio", "function_call", "name"] {
+        let detail = match k {
+            "audio" => "audio",
+            "name" => "name",
+            _ => "function_call",
+        };
+        crate::loss::record(Kind::FieldDropped, usize::from(present(k)), Some(detail));
+    }
+    let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) else {
+        return;
+    };
+    // With tool calls only string content is carried.
+    let parts = msg.get("content").and_then(Value::as_array);
+    crate::loss::record(
+        Kind::ContentPartDropped,
+        parts.map_or(0, Vec::len),
+        Some("assistant"),
+    );
+    let bad_args = calls
+        .iter()
+        .filter_map(|c| c.pointer("/function/arguments").and_then(Value::as_str))
+        .filter(|a| serde_json::from_str::<Value>(a).is_err())
+        .count();
+    crate::loss::record(Kind::ToolArgumentsRewritten, bad_args, None);
+}
+
+/// Request-level fields a translated (rebuilt) Chat request does not carry.
+fn record_rebuild_losses(obj: &serde_json::Map<String, Value>) {
+    crate::loss::dropped_fields(
+        obj,
+        &[
+            "model",
+            "messages",
+            "tools",
+            "max_tokens",
+            "max_completion_tokens",
+        ],
+    );
+    let has = |k: &str| obj.get(k).is_some_and(|v| !v.is_null());
+    if !has("max_tokens") && !has("max_completion_tokens") {
+        crate::loss::record(Kind::MaxTokensSynthesized, 1, None);
+    }
+    let strict = obj
+        .get("tools")
+        .and_then(Value::as_array)
+        .map_or(0, |tools| {
+            tools
+                .iter()
+                .filter(|t| t.pointer("/function/strict").and_then(Value::as_bool) == Some(true))
+                .count()
+        });
+    crate::loss::record(Kind::FieldDropped, strict, Some("strict"));
 }
 
 /// Parse an OpenAI Chat Completions request body into the normalized [`ModelRequest`].
@@ -6380,7 +6491,6 @@ pub fn parse_openai_request(body: &[u8], carry_raw: bool) -> Option<ModelRequest
     let mut system: Option<String> = None;
     let mut messages: Vec<ChatMessage> = Vec::with_capacity(messages_json.len());
     let mut tools = Value::Null;
-    let mut tool_choice_override: Option<Value> = None;
 
     for msg in messages_json {
         let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
@@ -6398,7 +6508,20 @@ pub fn parse_openai_request(body: &[u8], carry_raw: bool) -> Option<ModelRequest
                         .join(""),
                     _ => String::new(),
                 };
+                if !carry_raw {
+                    let parts = msg.get("content").and_then(Value::as_array);
+                    let other =
+                        parts.map_or(0, |p| p.iter().filter(|p| p.get("text").is_none()).count());
+                    crate::loss::record(Kind::ContentPartDropped, other, Some("system"));
+                    let markers = msg.get("content").map_or(0, crate::loss::cache_markers);
+                    crate::loss::record(Kind::CacheControlDropped, markers, None);
+                }
                 if !text.is_empty() {
+                    // One leading system message becomes `system` exactly; more, or a later one,
+                    // changes where the instruction sits.
+                    if !carry_raw && (system.is_some() || !messages.is_empty()) {
+                        crate::loss::record(Kind::SystemRelocated, 1, None);
+                    }
                     system = Some(match system {
                         Some(prev) => format!("{prev}\n\n{text}"),
                         None => text,
@@ -6407,13 +6530,24 @@ pub fn parse_openai_request(body: &[u8], carry_raw: bool) -> Option<ModelRequest
             }
             "user" => {
                 let content_val = msg.get("content").unwrap_or(&Value::Null);
-                let translated = translate_openai_user_content(content_val)?;
+                let translated = match translate_openai_user_content(content_val) {
+                    Some(t) => t,
+                    // Raw carry sends the client's bytes; only the normalized view is partial.
+                    None if carry_raw => content_val.clone(),
+                    None => return None,
+                };
+                if !carry_raw {
+                    record_user_part_losses(content_val);
+                }
                 messages.push(ChatMessage {
                     role: "user".to_owned(),
                     content: translated,
                 });
             }
             "assistant" => {
+                if !carry_raw {
+                    record_assistant_losses(msg);
+                }
                 if let Some(tc_arr) = msg.get("tool_calls").and_then(Value::as_array) {
                     // Tool-call turn: translate tool_calls to Anthropic tool_use blocks.
                     let mut blocks: Vec<Value> = Vec::new();
@@ -6482,17 +6616,22 @@ pub fn parse_openai_request(body: &[u8], carry_raw: bool) -> Option<ModelRequest
                     content: Value::Array(vec![result_block]),
                 });
             }
-            _ => {} // skip unknown roles
+            // Unknown roles (the legacy `function` result included).
+            _ => {
+                if !carry_raw {
+                    crate::loss::record(Kind::MessageDropped, 1, None);
+                }
+            }
         }
+    }
+    if !carry_raw && let Some(obj) = json.as_object() {
+        record_rebuild_losses(obj);
     }
 
     // Translate tools and tool_choice (only when NOT raw-carry; raw-carry forwards them as-is).
     if !carry_raw {
         if let Some(t) = json.get("tools") {
             tools = translate_openai_tools(t);
-        }
-        if let Some(tc) = json.get("tool_choice") {
-            tool_choice_override = Some(translate_openai_tool_choice(tc));
         }
     } else {
         tools = json.get("tools").cloned().unwrap_or(Value::Null);
@@ -6515,16 +6654,8 @@ pub fn parse_openai_request(body: &[u8], carry_raw: bool) -> Option<ModelRequest
         .unwrap_or_default()
         .to_owned();
 
-    // For translation path, embed tool_choice into tools value so it's available downstream.
-    // ponytail: this stuffs tool_choice into the Anthropic body via the raw=Null path in
-    // anthropic_wire_body, which rebuilds from normalized fields. Tool_choice isn't a
-    // ModelRequest field, so we carry it via a synthetic tools wrapper... actually we don't
-    // need this — anthropic_wire_body rebuilds from normalized fields that include `tools`
-    // but not `tool_choice`. The translation path loses tool_choice for non-raw-carry. This
-    // is the known ceiling; full fidelity on mixed ladders requires adding tool_choice to
-    // ModelRequest or always using raw carry.
-    let _ = tool_choice_override; // accepted limitation on translation path
-
+    // ponytail: `tool_choice` is not a `ModelRequest` field, so the translation path drops it
+    // (recorded by `record_rebuild_losses`); add the field if callers need it honoured.
     Some(ModelRequest {
         model,
         system,
@@ -7251,7 +7382,9 @@ async fn responses(
         )
         .await;
     }
-    let chat_body = Bytes::from(crate::responses::request_to_chat(&parsed).to_string());
+    let chat_body = Bytes::from(
+        crate::loss::inbound(|| crate::responses::request_to_chat(&parsed)).to_string(),
+    );
 
     if let Some(routing) = state.config.routing.as_ref() {
         let features = extract_openai_features(&headers, &chat_body);
@@ -7833,7 +7966,9 @@ async fn gemini_generate_content(
     }
 
     // Convert to Chat body for routing/features/gating.
-    let chat_body = Bytes::from(crate::gemini::request_to_chat(&parsed, model).to_string());
+    let chat_body = Bytes::from(
+        crate::loss::inbound(|| crate::gemini::request_to_chat(&parsed, model)).to_string(),
+    );
 
     if let Some(routing) = state.config.routing.as_ref() {
         let features = extract_openai_features(&headers, &chat_body);
@@ -8195,7 +8330,8 @@ async fn enforce_pipeline_gemini_as(
         .challenger
         .as_ref()
         .is_none_or(|c| all_openai_of(&c.ladder) == all_openai);
-    let Some(base_request) = parse_openai_request(chat_body, all_openai) else {
+    let Some(base_request) = crate::loss::inbound(|| parse_openai_request(chat_body, all_openai))
+    else {
         return Err(ProxyError::BadRequest(
             "Gemini request could not be translated to a valid Chat Completions request".to_owned(),
         ));
@@ -10183,6 +10319,7 @@ mod tests {
         );
         trace.attempts.push(Attempt {
             gate_ms: None,
+            losses: Vec::new(),
             reported_model: None,
             rung: 0,
             model: "anthropic/claude-haiku-4-5".into(),

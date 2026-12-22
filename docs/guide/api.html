@@ -141,6 +141,10 @@ curl http://localhost:8080/healthz           # 200 when ready</code></pre></div>
   <div class="row"><div class="k">firstpass_cache_regate_rejections_total</div><div class="v">Similar-cache candidates that the re-run gates refused.</div></div>
   <div class="row"><div class="k">firstpass_reported_model_mismatch_total{provider}</div><div class="v">Attempts whose provider-reported model disagrees with the requested one (<a href="receipts.html#optional">details</a>). It is the provider's self-report; routing is unchanged.</div></div>
 </div>
+<p>Translation losses (<a href="providers.html#loss">details</a>):</p>
+<div class="defs">
+  <div class="row"><div class="k">firstpass_translation_losses_total{kind,direction}</div><div class="v">Elements dropped, rewritten or added while translating, per attempt.</div></div>
+</div>
 <p>One counter covers per-key budgets (<a href="configuration.html#byok">details</a>):</p>
 <div class="defs">
   <div class="row"><div class="k">firstpass_byok_over_budget_total</div><div class="v">Passthrough requests refused with HTTP 402 because the caller's key was over its daily budget, or because too many distinct keys were already metered that day.</div></div>
@@ -162,7 +166,7 @@ curl http://localhost:8080/healthz           # 200 when ready</code></pre></div>
     <tr><td><code>x-firstpass-latency</code></td><td>How long the caller will wait, as <code>&lt;int&gt;s|m|h|d</code> (e.g. <code>24h</code>); values over 24h are clamped. Without it, <code>@batch</code> rungs are skipped. An absent, zero or unparsable value counts as absent. Only the Anthropic provider has a batch path (<a href="configuration.html#rungs">rung syntax</a>).</td></tr>
   </tbody>
 </table></div>
-<p>Response headers: <code>x-firstpass-served-model</code>, <code>x-firstpass-rung</code>, <code>x-firstpass-route</code>, <code>x-firstpass-reason</code> and <code>x-firstpass-gated</code>, plus <code>x-firstpass-ungated-reason</code> when an enforce route was bypassed or no gate reached a verdict. Streaming enforce responses report the outcome as an SSE comment (<code>: firstpass ...</code>) before the first event, because headers are sent before the ladder runs.</p>
+<p>Response headers: <code>x-firstpass-served-model</code>, <code>x-firstpass-rung</code>, <code>x-firstpass-route</code>, <code>x-firstpass-reason</code> and <code>x-firstpass-gated</code>, plus <code>x-firstpass-ungated-reason</code> when an enforce route was bypassed or no gate reached a verdict. <code>x-firstpass-losses: kind=count,kind=count</code> appears when translating the served answer or its request dropped, rewrote or added something (<a href="providers.html#loss">what translation loses</a>). Streaming enforce responses report the outcome as an SSE comment (<code>: firstpass ...</code>) before the first event, because headers are sent before the ladder runs.</p>
 <div class="note"><span class="nt">Key idea</span> The mode header is useful for <strong>testing and pinning</strong>: set <code>x-firstpass-mode: observe</code> on a request to run it as a byte-passthrough without touching routing logic, or <code>quality</code> to force the strong rung for a specific call. See <a href="routing.html#precedence">routing precedence</a> for the full override order. Mode headers are not forwarded to the upstream provider — they are consumed by Firstpass and stripped before the call goes out.</div>
 <div class="recap"><code>x-firstpass-mode</code> overrides routing for <b>one request</b> and takes highest precedence — useful for testing, pinning, or bypassing the cascade entirely with <code>observe</code>.</div>
 

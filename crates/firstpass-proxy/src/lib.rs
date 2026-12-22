@@ -47,6 +47,7 @@ pub mod judge;
 pub mod key_custody;
 pub mod kiosk;
 pub mod launch;
+mod loss;
 pub mod mcp;
 pub mod mcp_gateway;
 pub mod metrics;

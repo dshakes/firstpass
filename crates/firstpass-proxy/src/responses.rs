@@ -72,6 +72,8 @@
 
 use serde_json::{Map, Value};
 
+use crate::loss::Kind;
+
 /// Convert a Responses request body into a Chat Completions one.
 ///
 /// The pieces that actually move:
@@ -99,6 +101,8 @@ pub fn request_to_chat(body: &Value) -> Value {
             messages.push(serde_json::json!({ "role": "user", "content": s }));
         }
         Some(Value::Array(turns)) => {
+            let reasoning = turns.iter().filter(|t| is_dropped_item(t)).count();
+            crate::loss::record(Kind::ReasoningItemDropped, reasoning, None);
             for turn in turns.iter().filter(|t| !is_dropped_item(t)) {
                 if let Some(m) = turn_to_message(turn) {
                     push_message(&mut messages, m);
@@ -110,6 +114,11 @@ pub fn request_to_chat(body: &Value) -> Value {
     // Tool definitions: Responses puts name/parameters on the item; Chat nests them under
     // `function`.
     if let Some(Value::Array(tools)) = obj.get("tools") {
+        let custom = tools
+            .iter()
+            .filter(|t| t.get("type").and_then(Value::as_str) == Some("custom"))
+            .count();
+        crate::loss::record(Kind::ToolRewritten, custom, Some("custom"));
         let converted: Vec<Value> = tools.iter().filter_map(tool_to_chat).collect();
         if converted.len() == tools.len() {
             out.insert("tools".to_owned(), Value::Array(converted));
@@ -180,7 +189,9 @@ pub fn request_to_chat(body: &Value) -> Value {
         "stream_options",
         "text",
     ] {
-        out.remove(k);
+        if let Some(v) = out.remove(k) {
+            record_removed(k, &v);
+        }
     }
     // Meaningful (false forbids parallel calls), but OpenAI 400s it on a request with no tools.
     // `tools: []` / `null` counts as none.
@@ -192,6 +203,25 @@ pub fn request_to_chat(body: &Value) -> Value {
         out.remove("parallel_tool_calls");
     }
     Value::Object(out)
+}
+
+/// Record a Responses-only control removed from the Chat body, when removing it changes anything.
+fn record_removed(key: &'static str, v: &Value) {
+    let lossy = match key {
+        // `effort` is carried as `reasoning_effort`.
+        "reasoning" => v
+            .as_object()
+            .is_some_and(|r| r.iter().any(|(k, v)| k != "effort" && !v.is_null())),
+        "include" => v.as_array().is_some_and(|a| !a.is_empty()),
+        "store" => v.as_bool() == Some(true),
+        "prompt_cache_key" | "service_tier" | "client_metadata" => !v.is_null(),
+        "text" => v.get("verbosity").is_some_and(|x| !x.is_null()),
+        // Stream framing: the proxy does its own.
+        _ => false,
+    };
+    if lossy {
+        crate::loss::record(Kind::FieldDropped, 1, Some(key));
+    }
 }
 
 /// One Responses `input` turn → one Chat Completions message.
@@ -232,6 +262,15 @@ fn turn_to_message(turn: &Value) -> Option<Value> {
                     .join("");
                 Value::String(text)
             } else {
+                let detail = parts
+                    .iter()
+                    .filter(|p| {
+                        p.get("detail")
+                            .and_then(Value::as_str)
+                            .is_some_and(|d| d != "auto")
+                    })
+                    .count();
+                crate::loss::record(Kind::FieldDropped, detail, Some("detail"));
                 Value::Array(parts.iter().filter_map(part_to_chat).collect())
             }
         }

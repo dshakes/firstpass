@@ -48,6 +48,8 @@
 
 use serde_json::{Map, Value};
 
+use crate::loss::Kind;
+
 // ── inbound (Gemini → Chat) ───────────────────────────────────────────────────
 
 /// Split a percent-DECODED Gemini `{model_action}` path segment into `(model, action)`.
@@ -114,6 +116,7 @@ pub fn request_to_chat(body: &Value, model: &str) -> Value {
             .and_then(crate::provider::gemini_thinking_effort)
         {
             out.insert("reasoning_effort".to_owned(), Value::String(e.to_owned()));
+            crate::loss::record(Kind::EffortRewritten, 1, None);
         }
     }
 
@@ -124,7 +127,25 @@ pub fn request_to_chat(body: &Value, model: &str) -> Value {
             .flat_map(|t| {
                 t.get("functionDeclarations")
                     .and_then(Value::as_array)
-                    .map_or(vec![], |fds| fds.iter().filter_map(fd_to_chat).collect())
+                    .map_or(vec![], |fds| {
+                        let extra = fds
+                            .iter()
+                            .filter_map(Value::as_object)
+                            .flat_map(Map::keys)
+                            .filter(|k| {
+                                !matches!(
+                                    k.as_str(),
+                                    "name" | "description" | "parameters" | "parametersJsonSchema"
+                                )
+                            })
+                            .count();
+                        crate::loss::record(
+                            Kind::FieldDropped,
+                            extra,
+                            Some("function_declaration"),
+                        );
+                        fds.iter().filter_map(fd_to_chat).collect()
+                    })
             })
             .collect();
         if !converted.is_empty() {
@@ -157,6 +178,12 @@ fn content_to_messages(content: &Value, turn: usize) -> Vec<Value> {
         return vec![];
     };
 
+    let signed_text = parts
+        .iter()
+        .filter(|p| p.get("functionCall").is_none() && p.get("thoughtSignature").is_some())
+        .count();
+    crate::loss::record(Kind::ThinkingSignatureDropped, signed_text, None);
+
     // functionCall parts → single assistant message with tool_calls list.
     // Positional IDs: call_{turn}_{idx} so parallel calls to the same function differ.
     // The index counts functionCall parts only (not text), so it matches the ordinal of the
@@ -175,6 +202,13 @@ fn content_to_messages(content: &Value, turn: usize) -> Vec<Value> {
                 .get("args")
                 .cloned()
                 .unwrap_or_else(|| Value::Object(Map::new()));
+            // Gemini's own id is optional; Chat needs one, so it is positional either way.
+            let kind = if fc.get("id").is_some() {
+                Kind::ToolIdRewritten
+            } else {
+                Kind::ToolIdSynthesized
+            };
+            crate::loss::record(kind, 1, None);
             let mut call = serde_json::json!({
                 "id": format!("call_{turn}_{idx}"),
                 "type": "function",

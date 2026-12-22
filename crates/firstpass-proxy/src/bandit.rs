@@ -653,6 +653,7 @@ mod tests {
     fn stub_attempt(rung: u32, verdict: Verdict) -> Attempt {
         Attempt {
             gate_ms: None,
+            losses: Vec::new(),
             reported_model: None,
             rung,
             model: HAIKU.to_owned(),

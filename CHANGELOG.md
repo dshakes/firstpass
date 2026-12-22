@@ -17,10 +17,21 @@
   `firstpass_otel_export_failures_total`. See `docs/observability/opentelemetry.md`.
 
 ### Fixed
+- An Anthropic-inbound request served by an OpenAI rung sent `system` as an unknown top-level field;
+  it is now a leading system message (and `stop_sequences` is sent as `stop`).
+- A block-form `system` prompt was lost when the body was rebuilt (Gemini rung, condensed retry).
+- The Anthropic stream renderer turned server-tool blocks into empty text and dropped citations.
+- An `http(s)` image URL returned 400 on an all-OpenAI ladder that forwards the body verbatim.
+- Verbatim carry re-ordered JSON object keys (`tools`, `messages`, `system`); key order is now the
+  client's.
 - Enforce receipts now record OpenAI-compatible `cached_tokens` (Chat and Responses) as cache reads
   instead of billing them as fresh input; observe does the same for non-streamed Responses bodies.
 
 ### Added
+- **Loss ledger:** every element translation drops, rewrites or adds is recorded on the receipt
+  attempt (`losses`; omitted when empty, older receipts verify unchanged), disclosed in the
+  `x-firstpass-losses` response header (SSE comment when streaming), counted in
+  `firstpass_translation_losses_total{kind,direction}` and shown by `firstpass explain`.
 - **Cache-aware session pinning (ADR 0020):** routes with `[route.session] policy = "pin"` pin each
   `(session, agent)` to the cheapest model that keeps the cache warm, and only switch when
   break-even arithmetic says it pays. Five rules (Cold, PinnedToolLoop, Stay, Downgrade,
