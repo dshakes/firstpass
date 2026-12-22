@@ -14,7 +14,7 @@
 <a href="https://github.com/dshakes/firstpass/stargazers"><img src="https://img.shields.io/github/stars/dshakes/firstpass?style=flat&color=19E3B1" alt="stars"></a>
 </p>
 
-**[Website](https://dshakes.github.io/firstpass/)** · **[Guide](https://dshakes.github.io/firstpass/guide/)** · [Install](#install) · [Quickstart](#quickstart) · [Proof](#the-proof) · [Certified selection](#it-says-no-too)
+**[Website](https://dshakes.github.io/firstpass/)** · **[Guide](https://dshakes.github.io/firstpass/guide/)** · [Coding agents](#coding-agents-in-one-command) · [Features](#feature-map) · [Install](#install) · [Proof](#the-proof) · [Limits](#not-verified-not-built)
 
 </div>
 
@@ -25,6 +25,57 @@
 Firstpass is an open-source (Apache-2.0, Rust) proxy that sits between your agent and your LLM provider. Every request opens on the cheapest model in your ladder. **Your own check** (tests, a schema, a judge) runs on the real output. Pass, and it is served. Fail, and it escalates one rung and is checked again. Every decision leaves a hash-chained receipt anyone can re-derive.
 
 Adopting it is one environment variable. Leaving is unsetting it.
+
+## What is different
+
+Task-based routing, live model switching and verify-before-serve exist in other routers ([research](docs/research/2026-12-agentic-routing.md)). What Firstpass adds is evidence you can check:
+
+- **A statistical bound on served failures**, computed from your own gate and outcome data, with its assumptions stated ([guarantee](https://dshakes.github.io/firstpass/guide/guarantee.html)).
+- **Receipts you can re-verify** offline, with published checkpoints against rewrite and truncation ([receipts](https://dshakes.github.io/firstpass/guide/receipts.html)).
+- **Savings net of measured quality**: a cheaper model is certified or halted on your sessions, and the gate's own false accepts are measured from downstream outcomes ([experiments](https://dshakes.github.io/firstpass/guide/experiments.html)).
+- **Cache-aware session pinning**, with the switch arithmetic on the receipt. It is list-price arithmetic, not yet measured on live traffic ([routing](https://dshakes.github.io/firstpass/guide/routing.html#pinning)).
+
+## Coding agents in one command
+
+```bash
+firstpass onboard --preset coding-agent           # dry run: shows the config and steps
+firstpass onboard --preset coding-agent --apply
+firstpass launch claude                           # or: firstpass launch codex
+```
+
+Then read your own numbers:
+
+```bash
+firstpass spend      # cost and cache split by request class, session or agent
+firstpass savings    # against the top rung of each ladder
+firstpass evals      # gate outcomes, and gate false accepts once you post outcomes
+```
+
+The preset routes on the agent's own request labels, pins the main loop to one model per session, runs breakers in warn mode and leaves experimental features off. It **enforces**, so the ladder's model answers rather than the one you picked, and savings are not guaranteed. [The generated file and caveats](https://dshakes.github.io/firstpass/guide/quickstart.html#coding-agent).
+
+## Feature map
+
+| | Feature | What you get | Docs |
+|---|---|---|---|
+| **See** | Spend views | `firstpass spend --by …`, `GET /v1/spend` | [CLI](https://dshakes.github.io/firstpass/guide/cli.html#spend) |
+| | Receipts | Every decision: rungs, verdicts, cost, pin, losses | [Receipts](https://dshakes.github.io/firstpass/guide/receipts.html#routing-fields) |
+| | OpenTelemetry | Opt-in OTLP/HTTP spans | [OTel](docs/observability/opentelemetry.md) |
+| | Latency split | `firstpass latency`: proxy, gates, first byte, escalation | [CLI](https://dshakes.github.io/firstpass/guide/cli.html#inspect) |
+| | Drift alarm | Advisory gate pass-rate change per model | [Drift](docs/observability/gate-drift.md) |
+| **Control** | Budgets | Per request, session, day; reserved before the call | [[budget]](https://dshakes.github.io/firstpass/guide/configuration.html#budget) |
+| | Breakers | Stop looping or fanning-out agents | [[breaker]](https://dshakes.github.io/firstpass/guide/configuration.html#breaker) |
+| | Class routes | Ladders per request class and agent type | [Routing](https://dshakes.github.io/firstpass/guide/routing.html#classes) |
+| | Session pinning | Keep the warm cache; switch when it pays | [Routing](https://dshakes.github.io/firstpass/guide/routing.html#pinning) |
+| | Aliases and sunsets | Retarget a model in one line; retirement warnings | [Config](https://dshakes.github.io/firstpass/guide/configuration.html#model-alias) |
+| | Hot reload | `kill -HUP <pid>` | [Config](https://dshakes.github.io/firstpass/guide/configuration.html#reload) |
+| **Prove** | Gates | Tests, schema, judge, consistency on the real output | [Gates](https://dshakes.github.io/firstpass/guide/gates.html) |
+| | Served-failure bound | A serve threshold with a stated risk level | [Guarantee](https://dshakes.github.io/firstpass/guide/guarantee.html) |
+| | Challenger experiments | Certified, halted or undecided, per session | [Experiments](https://dshakes.github.io/firstpass/guide/experiments.html#certificate) |
+| | Gate false accepts | Measured from downstream outcomes, or "unmeasured" | [Guarantee](https://dshakes.github.io/firstpass/guide/guarantee.html#false-accept) |
+| | Checkpoints | Detect truncation and whole-chain rewrites | [Receipts](https://dshakes.github.io/firstpass/guide/receipts.html#checkpoints) |
+| | Loss ledger | What translation dropped or changed | [Providers](https://dshakes.github.io/firstpass/guide/providers.html#loss) |
+
+Session budgets and session breakers key on client-supplied session and agent headers: they stop runaway cooperating agents and accidents, not a client that rotates session ids. Per-day and virtual-key budgets are the hard caps.
 
 ## The problem
 
@@ -118,6 +169,22 @@ Verification needs something to verify against. Firstpass is strongest where "co
 
 Related approaches and what is borrowed versus new (the verified cascade itself is prior art: FrugalGPT, AutoMix): [docs/related-work.md](docs/related-work.md).
 
+## Not verified, not built
+
+**Not verified against live traffic or real infrastructure:**
+
+- Session-pinning savings. The arithmetic uses list prices and has only been tested in code.
+- Effort rungs on current Claude models are sent as `output_config.effort` with adaptive thinking; not run against the live API.
+- OpenTelemetry `gen_ai.*` names follow the semantic conventions as understood; not validated against the live registry.
+- The Helm chart has not been verified on a real cluster.
+- Proxy overhead figures are from a [mock-upstream micro-benchmark](docs/benchmarks/proxy-overhead.md), not a provider.
+
+**Not built:**
+
+- Streaming while verifying. Enforced answers are buffered and gated, then sent; `stream = "window"` is rejected.
+- Multi-challenger certification (one challenger per route).
+- A randomized audit slice, so gate false accepts are measured only on answers that happened to get an outcome.
+
 ---
 
 ## Install
@@ -164,15 +231,7 @@ Leaving is `unset ANTHROPIC_BASE_URL`.
 
 Point the agent at the proxy; nothing else about the agent changes.
 
-### One opinionated starting config
-
-```bash
-firstpass onboard --preset coding-agent          # dry run
-firstpass onboard --preset coding-agent --apply
-firstpass launch claude                          # or: firstpass launch codex
-```
-
-It routes on the agent's own request labels, pins the main loop to one model per session, runs breakers in dry run and leaves the experimental features off. It **enforces**, so the ladder's model answers rather than the one you picked, and savings are not guaranteed. [The generated file and caveats](https://dshakes.github.io/firstpass/guide/quickstart.html#coding-agent).
+For a one-command start see [Coding agents in one command](#coding-agents-in-one-command).
 
 | Agent | Route it through Firstpass | Endpoint it hits |
 |---|---|---|
@@ -215,7 +274,7 @@ session_promotion = { after_failures = 2, window = "30m" }
 
 Firstpass is a proxy in front of your provider calls. Your agent keeps its endpoint; the response is byte-identical to the served rung.
 
-<div align="center"><img src="assets/architecture.svg" alt="Architecture: your agent calls the proxy on POST /v1/messages (Anthropic), POST /v1/chat/completions (OpenAI Chat), POST /v1/responses (OpenAI Responses) or POST /v1beta/models/{m}:generateContent (Gemini). Inside, the request flows Route, Gate, Escalate, Serve; a ladder rung can carry an effort level (model@low to model@high). Rungs call providers with your own keys, with failover on 5xx. Every decision writes a SHA-256 hash-chained receipt; deferred outcomes on /v1/feedback tune the serve threshold. Coding-agent tool-call turns are gated by non-empty, json-valid and tool-args-valid, and agent conversations are grouped into sessions without a header. A dashed box below the proxy marks the experimental, default-off MCP gateway at POST /mcp/{server_id}." width="900"></div>
+<div align="center"><img src="assets/architecture.svg" alt="Architecture: your agent calls the proxy on POST /v1/messages (Anthropic), POST /v1/chat/completions (OpenAI Chat), POST /v1/responses (OpenAI Responses) or POST /v1beta/models/{m}:generateContent (Gemini). Inside, the request flows Route, Gate, Escalate, Serve; a ladder rung can carry an effort level (model@low to model@high). Rungs call providers with your own keys, with failover on 5xx. Every decision writes a SHA-256 hash-chained receipt; deferred outcomes on /v1/feedback tune the serve threshold. Coding-agent tool-call turns are gated by non-empty, json-valid and tool-args-valid, and agent conversations are grouped into sessions without a header. A dashed box below the proxy marks the experimental, default-off MCP gateway at POST /mcp/{server_id}. A strip at the bottom lists the request path in order: wire signals, route match, budget and breaker check, session pin, context-window fit, rung call, concurrent gates, escalate or serve, receipt with translation losses, spend views and OpenTelemetry." width="900"></div>
 
 | Endpoint | For |
 | --- | --- |
@@ -378,7 +437,7 @@ rungs = [
 
 `rungs` needs exactly one entry per rung of every `enforce` route's ladder; a mismatch is rejected at parse. Run OpenJev locally ([razorback16/openjev](https://github.com/razorback16/openjev)): `OPENJEV_BACKEND=mlx python -m openjev` on Apple Silicon, or `docker compose up` on NVIDIA. The `decision` gate is `[[gate]] decision = { provider = "typesafe", model = "jev-latest", threshold = 0.6 }`; transport errors or unparseable replies abstain, never pass.
 
-Comparison on method, not marketing (RouteLLM, Not Diamond, Martian, FrugalGPT, AutoMix, CP-Router, and others): [docs/related-work.md](docs/related-work.md).
+Comparison on method, not marketing (RouteLLM, Not Diamond, Martian, FrugalGPT, AutoMix, CP-Router, and others): [docs/related-work.md](docs/related-work.md). Further reading: the [agentic routing research report](docs/research/2026-12-agentic-routing.md) (2026-12-21, mostly abstract-level paper findings) and the [roadmap](docs/roadmap.md).
 
 <details>
 <summary><b>Configuration</b> (12-factor, env-driven)</summary>
@@ -402,7 +461,7 @@ Multi-tenant deployments add per-tenant auth (Argon2id), rate limits, gate-healt
 
 ## Status
 
-**Version 0.11.0, pre-1.0, developed in the open.** Published on crates.io (`firstpass-proxy`, `firstpass-core`), PyPI, Homebrew, GHCR and GitHub Releases. Shipped: both wire dialects, all gate kinds, start-rung bandit, conformal and Learn-then-Test bounds, OPE, receipts with export and verify, certified model selection. Research or unfinished: elastic verification is not default-on, four provider dialects await live wire verification, and the hosted multi-tenant plane, a soak period and an external security audit are still open. GA is a checklist we publish ([ADR 0003](docs/adr/0003-production-ga-readiness.md), [GA handoff](docs/ga-handoff.md)), not an adjective.
+**Version 0.11.0, pre-1.0, developed in the open.** Published on crates.io (`firstpass-proxy`, `firstpass-core`), PyPI, Homebrew, GHCR and GitHub Releases. Shipped: both wire dialects, all gate kinds, start-rung bandit, conformal and Learn-then-Test bounds, OPE, receipts with export, verify and checkpoints, certified model selection. Unreleased on this branch: see [CHANGELOG](CHANGELOG.md). Research or unfinished: elastic verification is not default-on, four provider dialects await live wire verification, and the hosted multi-tenant plane, a soak period and an external security audit are still open. GA is a checklist we publish ([ADR 0003](docs/adr/0003-production-ga-readiness.md), [GA handoff](docs/ga-handoff.md)), not an adjective.
 
 ## Links
 
