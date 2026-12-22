@@ -48,9 +48,10 @@ pub mod verdict;
 
 pub use config::{
     AbstainPolicy, AuthScheme, BanditAlgorithm, BanditConfig, Breaker, Budget, Config,
-    ConsistencyDef, DecisionDef, Dialect, Escalation, GateDef, JudgeDef, McpServerDef, Mode,
-    ModePreset, ModelRef, OnExhausted, PredictorConfig, PriceDef, PriorConfig, ProbeConfig,
-    ProviderDef, Route, RoutingMode, SessionPromotion,
+    ConsistencyDef, DecisionDef, Dialect, DowngradePolicy, Escalation, GateDef, JudgeDef,
+    McpServerDef, Mode, ModePreset, ModelRef, OnExhausted, PredictorConfig, PriceDef, PriorConfig,
+    ProbeConfig, ProviderDef, Route, RoutingMode, SessionConfig, SessionPolicy, SessionPromotion,
+    UpgradeSignal,
 };
 pub use conformal::{ConformalResult, calibrate, served_failure_rate};
 pub use cost::{ModelPrice, PriceTable};
@@ -66,7 +67,7 @@ pub use select::{Arm, Experiment, Report as ExperimentReport, Status as Experime
 pub use switch::{BreakEven, SwitchCost, SwitchDecision, SwitchTraffic, switch_cost};
 pub use trace::{
     Attempt, BreakerAction, BreakerKind, BreakerTrip, BudgetCap, DeferredVerdict, ElasticAction,
-    ElasticDecision, ExperimentRecord, FinalOutcome, PolicyRef, ProbeRegime, ProbeSignal,
-    RequestInfo, ServedFrom, Trace,
+    ElasticDecision, ExperimentRecord, FinalOutcome, PinRule, PolicyRef, ProbeRegime, ProbeSignal,
+    RequestInfo, ServedFrom, SessionPinDecision, SwitchArithmetic, Trace,
 };
 pub use verdict::{GateResult, Score, Verdict};

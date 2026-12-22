@@ -31,6 +31,31 @@ pub const SESSION_IDLE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// tenant so one tenant filling its table cannot refuse another's sessions.
 pub const MAX_SESSIONS: usize = 50_000;
 
+/// Cache-aware session pin state for one agent (ADR 0020).
+///
+/// One entry per `agent_id` (None = main conversation). Bounded by the session table TTL.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PinEntry {
+    /// The agent this entry tracks. `None` = main conversation.
+    pub(crate) agent_id: Option<String>,
+    /// Currently pinned rung string, e.g. `"anthropic/claude-haiku-4-5"`. `None` when cold.
+    pub(crate) pinned_rung: Option<String>,
+    /// Hash of the ladder in effect when this pin was set. Reset on mismatch (config reload).
+    pub(crate) ladder_fp: u64,
+    /// Running sum of uncached input tokens (the `d` in break-even arithmetic).
+    pub(crate) sum_new_tokens: f64,
+    /// Running sum of output tokens (the `o` in break-even arithmetic).
+    pub(crate) sum_output_tokens: f64,
+    /// Total calls recorded in this pin slot.
+    pub(crate) call_count: u64,
+    /// Calls in the current turn (since last detected turn boundary).
+    pub(crate) calls_this_turn: u64,
+    /// Sum of calls-per-turn for completed turns (for expected-remaining-calls estimate).
+    pub(crate) sum_calls_per_turn: f64,
+    /// Number of completed turns observed.
+    pub(crate) completed_turns: u64,
+}
+
 #[derive(Debug)]
 struct Session {
     t: Tally,
@@ -41,6 +66,8 @@ struct Session {
     agents: HashMap<u64, u32>,
     /// What each provider cache last reported for this session.
     cache: SessionCache,
+    /// Cache-aware session pin state per agent (ADR 0020).
+    pins: Vec<PinEntry>,
 }
 
 impl Session {
@@ -51,7 +78,25 @@ impl Session {
             requests: 0,
             agents: HashMap::new(),
             cache: SessionCache::default(),
+            pins: Vec::new(),
         }
+    }
+
+    /// Get or create the pin entry for `agent` (None = main conversation).
+    fn pin_entry(&mut self, agent: Option<&str>) -> &mut PinEntry {
+        if let Some(pos) = self
+            .pins
+            .iter()
+            .position(|p| p.agent_id.as_deref() == agent)
+        {
+            return &mut self.pins[pos];
+        }
+        self.pins.push(PinEntry {
+            agent_id: agent.map(str::to_owned),
+            ..Default::default()
+        });
+        let last = self.pins.len() - 1;
+        &mut self.pins[last]
     }
 
     fn idle(&self, now: Instant) -> bool {
@@ -202,6 +247,47 @@ impl SessionMeter {
         let all = self.inner.lock().ok()?;
         let s = all.get(tenant)?.get(&session_key(tenant, session))?;
         s.cache.warmest(agent, now)
+    }
+
+    /// Read a copy of the pin entry for `(tenant, session, agent)`.
+    ///
+    /// Returns `None` when the session does not exist yet. The caller may treat `None` the same
+    /// as a default (cold) entry — it just means the session table has no row yet.
+    #[must_use]
+    pub(crate) fn read_pin(
+        &self,
+        tenant: &str,
+        session: &str,
+        agent: Option<&str>,
+    ) -> Option<PinEntry> {
+        let all = self.inner.lock().ok()?;
+        let key = session_key(tenant, session);
+        let s = all.get(tenant)?.get(&key)?;
+        Some(
+            s.pins
+                .iter()
+                .find(|p| p.agent_id.as_deref() == agent)
+                .cloned()
+                .unwrap_or_else(|| PinEntry {
+                    agent_id: agent.map(str::to_owned),
+                    ..Default::default()
+                }),
+        )
+    }
+
+    /// Write back a pin entry for the session identified by `key` (`tenant\x1fsession`),
+    /// creating the session row if needed.
+    pub(crate) fn write_pin(&self, key: &str, agent: Option<&str>, entry: PinEntry, now: Instant) {
+        let Ok(mut all) = self.inner.lock() else {
+            return;
+        };
+        let g = all.entry(tenant_of(key).to_owned()).or_default();
+        if !make_room(g, key, now) {
+            return;
+        }
+        let s = g.entry(key.to_owned()).or_insert_with(|| Session::new(now));
+        s.seen = now;
+        *s.pin_entry(agent) = entry;
     }
 
     fn settle(&self, key: &str, reserved: f64, cost: f64, now: Instant) {

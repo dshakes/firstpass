@@ -360,6 +360,9 @@ fn price_table(routing: Option<&RoutingConfig>) -> PriceTable {
             p.cache_read_multiplier,
         );
         prices = prices.with_cache_write_multiplier(&p.model, p.cache_write_multiplier);
+        if let Some(ekc) = p.effort_keeps_cache {
+            prices = prices.with_effort_keeps_cache(&p.model, ekc);
+        }
     }
     prices
 }

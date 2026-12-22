@@ -7,6 +7,14 @@
   instead of billing them as fresh input; observe does the same for non-streamed Responses bodies.
 
 ### Added
+- **Cache-aware session pinning (ADR 0020):** routes with `[route.session] policy = "pin"` pin each
+  `(session, agent)` to the cheapest model that keeps the cache warm, and only switch when
+  break-even arithmetic says it pays. Five rules (Cold, PinnedToolLoop, Stay, Downgrade,
+  UpgradeGateFail) are recorded on every trace receipt under `session_pin`, including the full
+  break-even calculation and a post-serve reconciliation delta. Config rejects
+  `policy = "pin"` + `speculation > 0` or `session_promotion` on the same route.
+  `firstpass spend --switches` adds a switch-penalty summary. Metrics:
+  `firstpass_switch_penalty_estimated_usd_total` and `firstpass_switch_penalty_billed_usd_total`.
 - Per-session cache ledger (which provider cache is warm, and how large) and the switch
   break-even arithmetic. Recorded only; routing is unchanged.
 - `[[price]] cache_write_multiplier` (default 1.25) and `[cache_ttl_secs]` (default 300 per

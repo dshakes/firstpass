@@ -61,6 +61,7 @@ pub mod reload;
 pub mod responses;
 pub mod router;
 pub mod run;
+pub mod session_pinner;
 pub mod shadow;
 pub mod spend;
 pub mod store;

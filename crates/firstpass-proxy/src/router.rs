@@ -308,6 +308,7 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
         upstream_provider: String::new(),
         key_id: None,
         ungated_reason: None,
+        session_pin: None,
     };
     trace.recompute_savings();
     (outcome, trace)
