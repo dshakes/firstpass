@@ -3,6 +3,29 @@
 ## [Unreleased]
 
 ### Added
+- **Session and day budgets with worst-case reservation:** `[budget] per_session_usd` and enforce-mode
+  `per_day_usd` reserve each call's worst case before it is sent; receipts gain `final.budget_stop`.
+  Limit: in memory per process, gate spend is not reserved, and a client that rotates session ids
+  escapes the session cap.
+- **429 handling:** `[escalation] rate_limit_retries` (default 2) and `rate_limit_max_wait_ms`
+  (default 3000) retry the same rung, then fail over; `@batch` rungs are not retried.
+- **Response disclosure and request pin:** `x-firstpass-served-model`, `-rung`, `-route`, `-reason`,
+  `-gated`, `-ungated-reason`; `x-firstpass-model` pins a request to one rung of its route's ladder
+  (ignored in observe); receipts gain `ungated_reason`. Streams report these in an SSE comment.
+- **Circuit breakers (`[breaker]`):** per-session request, agent and depth limits, repeated failed
+  tool calls and body size, with `on_trip = "refuse"|"warn"`; trips are receipted as `final.breaker`.
+  Limit: per process, and session limits key on client-supplied headers.
+- **Context-window pre-flight:** `[[price]] context_window` skips rungs a request cannot fit
+  (receipt `skipped_rungs`); no windows are built in.
+- **Concurrent gates and latency fields:** gates run concurrently; receipts gain
+  `attempts[].gate_ms` and `final.ttfb_ms`, and `firstpass latency` splits proxy overhead, gate
+  time, time to first byte and escalation tax. Route key `stream = "buffer"` is the only mode;
+  `"window"` is rejected. A [mock-upstream micro-benchmark](docs/benchmarks/proxy-overhead.md)
+  records proxy overhead; it is not a provider measurement.
+- **Certificate v2 (ADR 0019):** paired experiments count the first pair per session, and
+  `firstpass experiment` prints what each certificate covers. `firstpass evals` reports gate false
+  accepts from downstream outcomes with an exact interval, or "unmeasured". Limit: one challenger
+  per route, and the labelled answers are not a random sample.
 - **`firstpass onboard --preset coding-agent`:** one commented `firstpass.toml` for Claude Code or
   Codex with request-class routes, session pinning on the main loop, breakers in warn mode and
   budgets left commented out. `firstpass doctor` now reports the share of recent requests that
@@ -24,34 +47,17 @@
   `traceparent`. No prompt or completion content, credentials or raw session ids are exported, and
   export never blocks a request. New metrics `firstpass_otel_spans_dropped_total` and
   `firstpass_otel_export_failures_total`. See `docs/observability/opentelemetry.md`.
-
-### Fixed
-- **Effort rungs on current Claude models.** An `@low|@medium|@high` rung, or an effort crossing
-  from another dialect, was sent to Anthropic as `thinking.budget_tokens`, which Claude 4.7 and
-  later reject with a 400. It is now `output_config.effort` with adaptive thinking; Haiku 4.5 and
-  older keep the budget form. Not run against the live API.
-- **Session pinning:** a session whose cheaper rung failed its gate is no longer sent back down
-  on cost alone, and auxiliary calls no longer read or move the conversation's pin.
-- An Anthropic-inbound request served by an OpenAI rung sent `system` as an unknown top-level field;
-  it is now a leading system message (and `stop_sequences` is sent as `stop`).
-- A block-form `system` prompt was lost when the body was rebuilt (Gemini rung, condensed retry).
-- The Anthropic stream renderer turned server-tool blocks into empty text and dropped citations.
-- An `http(s)` image URL returned 400 on an all-OpenAI ladder that forwards the body verbatim.
-- Verbatim carry re-ordered JSON object keys (`tools`, `messages`, `system`); key order is now the
-  client's.
-- Enforce receipts now record OpenAI-compatible `cached_tokens` (Chat and Responses) as cache reads
-  instead of billing them as fresh input; observe does the same for non-streamed Responses bodies.
-
-### Added
 - **Loss ledger:** every element translation drops, rewrites or adds is recorded on the receipt
   attempt (`losses`; omitted when empty, older receipts verify unchanged), disclosed in the
   `x-firstpass-losses` response header (SSE comment when streaming), counted in
   `firstpass_translation_losses_total{kind,direction}` and shown by `firstpass explain`.
 - **Cache-aware session pinning (ADR 0020):** routes with `[route.session] policy = "pin"` pin each
-  `(session, agent)` to the cheapest model that keeps the cache warm, and only switch when
-  break-even arithmetic says it pays. Five rules (Cold, PinnedToolLoop, Stay, Downgrade,
-  UpgradeGateFail) are recorded on every trace receipt under `session_pin`, including the full
-  break-even calculation and a post-serve reconciliation delta. Config rejects
+  `(session, agent)` to one model and move down only when list-price break-even arithmetic says it
+  pays. A session that escalated is not sent back down on cost alone, and auxiliary calls neither
+  read nor move the pin. Five rules (Cold, PinnedToolLoop, Stay, Downgrade,
+  UpgradeGateFail) are recorded on every trace receipt under `session_pin`, including, when a downgrade
+  was weighed, the break-even calculation and a post-serve reconciliation delta. Limit: list-price arithmetic, not
+  measured on live traffic; effort-first upgrades are reserved and not implemented. Config rejects
   `policy = "pin"` + `speculation > 0` or `session_promotion` on the same route.
   `firstpass spend --switches` adds a switch-penalty summary. Metrics:
   `firstpass_switch_penalty_estimated_usd_total` and `firstpass_switch_penalty_billed_usd_total`.
@@ -76,6 +82,21 @@
 - The proxy shuts down gracefully on SIGTERM as well as Ctrl-C. It used to ignore SIGTERM, so
   `docker stop` and Kubernetes waited out the grace period and killed it.
 - With `FIRSTPASS_CONFIG` set, SIGHUP no longer terminates the proxy.
+
+### Fixed
+- **Effort rungs on current Claude models.** An `@low|@medium|@high` rung, or an effort crossing
+  from another dialect, was sent to Anthropic as `thinking.budget_tokens`, which Claude 4.7 and
+  later reject with a 400. It is now `output_config.effort` with adaptive thinking; Haiku 4.5 and
+  older keep the budget form. Not run against the live API.
+- An Anthropic-inbound request served by an OpenAI rung sent `system` as an unknown top-level field;
+  it is now a leading system message (and `stop_sequences` is sent as `stop`).
+- A block-form `system` prompt was lost when the body was rebuilt (Gemini rung, condensed retry).
+- The Anthropic stream renderer turned server-tool blocks into empty text and dropped citations.
+- An `http(s)` image URL returned 400 on an all-OpenAI ladder that forwards the body verbatim.
+- Verbatim carry re-ordered JSON object keys (`tools`, `messages`, `system`); key order is now the
+  client's.
+- Enforce receipts now record OpenAI-compatible `cached_tokens` (Chat and Responses) as cache reads
+  instead of billing them as fresh input; observe does the same for non-streamed Responses bodies.
 
 ## [0.11.0] - 2026-12-18
 

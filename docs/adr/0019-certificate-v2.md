@@ -151,7 +151,7 @@ remain byte-identical; nothing on the hash chain is affected.
 mode:
 
 ```
-"non-inferior within 5.0pp on gate verdicts (not independently labelled), session as unit, anytime-valid at α=0.05"
+"non-inferior within 5.0pp on gate verdicts (not independently labelled), first pair per session as unit, anytime-valid at α=0.05"
 ```
 
 For live mode with deferred feedback:

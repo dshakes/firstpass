@@ -12,6 +12,33 @@ This roadmap is ordered by a single rule: **never claim what a committed command
 reproduce**, then widen the traffic the engine can route, then deepen the science, then
 harden for GA. Each phase has a hard exit gate.
 
+## This cycle (2026-12, unreleased)
+
+**Shipped** (see [CHANGELOG](../CHANGELOG.md)): budgets and breakers, class routes from agent headers,
+hot reload, spend views, response headers and request pin, cache ledger and session pinning
+([ADR 0020](adr/0020-cache-aware-session-pinning.md)), session-clustered paired experiments, the
+certificate statement and measured gate false accepts ([ADR 0019](adr/0019-certificate-v2.md)),
+translation loss ledger, concurrent gates and latency fields, OpenTelemetry export, Helm chart,
+checkpoints, model aliases and sunsets, gate drift alarm.
+
+**Designed, not built:**
+
+- Split-sample selection and certification with a family-wise correction, needed before more than one
+  challenger per route (ADR 0019 §A).
+- A randomized, session-level audit slice with logged propensities (ADR 0019 §D).
+- Running the gate-verdict and outcome tests together on one route (ADR 0019 §C).
+- Effort-first upgrades before a model switch (ADR 0020).
+- Streaming while verifying (`stream = "window"`).
+
+**Open questions that need live traffic:**
+
+- Does session pinning save money at billed prices, and how far are the estimates from the bill?
+- Does session-level dedup change paired decisions on real workloads (ADR 0019)?
+- What is the gate's false-accept rate on a real workload (ADR 0019)?
+- What split between selection and certification folds is right (ADR 0019)?
+
+Background: [research report](research/2026-12-agentic-routing.md).
+
 ## Phase 0 — Truth & trust
 
 Make every public claim reproducible or remove it.

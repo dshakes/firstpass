@@ -45,24 +45,28 @@ is reserved for a future pass once provider effort semantics are stable.
 ### Break-even arithmetic
 
 ```
-switch_penalty_usd = cached_tokens × (to.cache_write_rate − from.cache_read_rate)
-                   + cached_tokens × (to.input_rate − from.input_rate)   # first re-read
-per_call_saving_usd = new_tokens_per_call × (from.input_rate − to.input_rate)
-                    + output_tokens_per_call × (from.output_rate − to.output_rate)
-break_even_calls = switch_penalty_usd / per_call_saving_usd
-decided_switch   = break_even_calls × (1 + safety_margin) ≤ expected_remaining_calls
+penalty_usd         = (L − L_warm_on_target) × (w_to − r_to)
+per_call_saving_usd = (L·r_from + d·w_from + o·q_from) − (L·r_to + d·w_to + o·q_to)
+break_even_calls    = penalty_usd / per_call_saving_usd     (saving ≤ 0 → never)
+decided_switch      = expected_remaining_calls > break_even_calls × (1 + safety_margin)
 ```
+
+`L` cached tokens, `d` new input tokens and `o` output tokens per call; `w`, `r`, `q` are the
+per-token cache-write, cache-read and output prices (`firstpass_core::switch`).
+
+*Corrected 2026-12-22 to match the implementation; the original text priced the first re-read
+separately and used input rather than cache-write rates.*
 
 `expected_remaining_calls` comes from (priority order):
 1. `session.expected_remaining_calls` override in config.
-2. Session mean calls-per-turn × 3 turns (learned from prior turns).
+2. 3 × session mean calls-per-turn, at least 10 (once a turn has completed).
 3. Default 20.
 
 ### Config
 
 ```toml
 [[route]]
-match = { prefix = "/v1/messages" }
+match = {}
 mode  = "enforce"
 ladder = ["anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-5"]
 gates  = ["non-empty"]
@@ -71,8 +75,8 @@ gates  = ["non-empty"]
 policy                    = "pin"      # only valid value today
 safety_margin             = 0.5        # break-even × 1.5 ≤ remaining to approve
 expected_remaining_calls  = 30.0       # optional override; default: session-learned
-upgrade_on                = ["gate-fail"]
-downgrade                 = "at-turn-boundary"
+upgrade_on                = ["gate_fail"]
+downgrade                 = "at_turn_boundary"
 ```
 
 Validation rejects:
@@ -105,27 +109,29 @@ boundary. That equals the route's behaviour without pinning.
 
 ```json
 "session_pin": {
-  "rule": "Stay",
+  "rule": "stay",
   "pinned_before": "anthropic/claude-haiku-4-5",
   "pinned_after":  "anthropic/claude-haiku-4-5",
   "switch": {
-    "cached_tokens": 18450,
-    "new_tokens_per_call": 1200,
-    "output_tokens_per_call": 420,
-    "from_input_per_mtok": 0.80,
-    "to_input_per_mtok": 3.00,
-    "penalty_usd": 0.00147,
-    "per_call_saving_usd": 0.000924,
-    "break_even_calls": 1.59,
+    "cached_tokens": 40000,
+    "new_tokens_per_call": 1000,
+    "output_tokens_per_call": 500,
+    "from_input_per_mtok": 3.0,
+    "to_input_per_mtok": 1.0,
+    "penalty_usd": 0.046,
+    "per_call_saving_usd": 0.0155,
+    "break_even_calls": { "after": 2.97 },
     "safety_margin": 0.5,
-    "expected_remaining_calls": 20.0,
-    "expected_remaining_calls_basis": "default",
-    "decided_switch": false,
-    "penalty_billed_usd": null,
-    "penalty_delta_usd": null
+    "expected_remaining_calls": 4.0,
+    "expected_remaining_calls_basis": "config_override",
+    "decided_switch": false
   }
 }
 ```
+
+Rule values are `cold`, `pinned_tool_loop`, `stay`, `downgrade`, `upgrade_gate_fail` and `upgrade_effort`
+(never emitted). `upgrade_gate_fail` is recorded whenever the served rung is above the start rung, which
+includes a provider-error failover, and it blocks later downgrades the same way.
 
 After the model responds, `penalty_billed_usd` and `penalty_delta_usd` are filled
 in if a switch was authorised (reconciliation: estimated vs actually billed tokens).

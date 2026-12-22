@@ -689,6 +689,23 @@ after_failures = 3        # escalations within `window` before the session is pr
 window         = "30m"    # sliding window, and the idle TTL after which a promotion is forgotten
 probe_every    = 5        # every 5th turn, start one rung LOWER to test whether it is still needed
 max_sessions   = 10000    # hard cap on tracked sessions; oldest evicted first
+
+# Ids that are not built in need a [[gate]] block; these commands are placeholders.
+[[gate]]
+id     = "schema"
+schema = { type = "object" }
+
+[[gate]]
+id  = "judge-diff"
+judge = { model = "anthropic/claude-opus-4-8", rubric = "Does the change do what was asked?", threshold = 0.7 }
+
+[[gate]]
+id  = "patch-applies"
+cmd = ["scripts/gates/patch-applies"]
+
+[[gate]]
+id  = "lint-diff"
+cmd = ["scripts/gates/lint-diff"]
 ```
 
 `match` keys are ANDed and the first matching route wins: `agent`, `subagent`, `task_kind`,
@@ -718,18 +735,27 @@ switches that would rewrite more cache than the remaining session would ever sav
 [route.session]
 policy                   = "pin"
 safety_margin            = 0.5     # authorise switch only when break_even × 1.5 ≤ remaining
-expected_remaining_calls = 30.0    # optional override; default: 3 × mean-calls-per-turn
-upgrade_on               = ["gate-fail"]
-downgrade                = "at-turn-boundary"
+expected_remaining_calls = 30.0    # optional override; default: 3 × mean calls per turn (min 10), else 20
+upgrade_on               = ["gate_fail"]          # default
+downgrade                = "at_turn_boundary"     # default; or "never"
 ```
 
 Five rules apply in order (first match wins): **Cold** (no pin yet → pin to bandit start-rung),
 **PinnedToolLoop** (tool call within the same turn → stay, skip arithmetic), **Stay** (arithmetic
 says no → stay on pin, record numbers), **Downgrade** (turn boundary + arithmetic says yes →
-switch to cheaper rung), **UpgradeGateFail** (gate failed on pinned rung → upgrade and repin).
+switch to cheaper rung), **UpgradeGateFail** (served above the start rung → re-pin to what served;
+this includes a provider-error failover).
+
+A switch is authorised when `expected_remaining_calls > n* × (1 + safety_margin)`, with
+`n* = L(w_B − r_B) / (cost per call on A − cost per call on B)` and a call costing
+`L·r + d·w + o·q` (cached `L`, new input `d`, output `o`; cache-read, cache-write and output
+prices). After an escalation the session is not downgraded until the pin resets (24 h idle, restart
+or ladder change). `auxiliary`, challenger-arm, `x-firstpass-model` and `max`-mode requests do not
+use the pin. Effort-first upgrades are reserved and not implemented. The arithmetic uses list prices
+and is not measured on live traffic.
 
 Every enforce receipt for a pinned route gains a `session_pin` field with the rule that fired, the
-model before and after, and the full break-even arithmetic (including a post-serve reconciliation
+model before and after, and, when a downgrade was weighed, the full break-even arithmetic (including a post-serve reconciliation
 delta when a switch was authorised). `policy = "pin"` is mutually exclusive with
 `[escalation.session_promotion]` and `escalation.speculation > 0` on the same route — config is
 rejected at parse.
@@ -856,6 +882,22 @@ a wrong promotion costs money, never correctness — and the probe bounds even t
 
 ---
 
+### 8.5 Model aliases and sunsets
+
+`[[model_alias]] alias = "…", target = "provider/model"` names a model. Aliases work in route and
+challenger ladders and in judge/consistency gate models, are resolved at parse (receipts carry the
+real model), and may not contain `/`, `@` or spaces; cycles, duplicates and unpriced targets are
+rejected. `[[price]] sunset = "YYYY-MM-DD"` is operator-supplied; within the top-level
+`sunset_horizon_days` (default 30) it warns at startup and reload, shows in `doctor`, sets
+`firstpass_model_sunset_days{model}` and adds `x-firstpass-model-sunset` to responses.
+
+### 8.6 Gate drift alarm (advisory)
+
+Per (route, model, gate set) the first 200 pass/fail verdicts are the reference; each later block of
+100 is compared by a two-sided Fisher exact test at level `0.01 / (k(k+1))`. Under independent,
+unchanging outcomes the lifetime false-alarm probability per key is at most 1%. It cannot tell
+provider drift from workload change, **never changes routing**, and is per process.
+
 ## 9. The trace schema (designed for v1/v2 training from the first record)
 
 ### 9.1 Record (JSON, one per routed request)
@@ -877,6 +919,7 @@ a wrong promotion costs money, never correctness — and the probe bounds even t
     // fills the cache or was hit, so an auditor can match the two. Omitted otherwise.
     "features": { /* §9.2 */ }
   },
+  // Optional fields, omitted when absent (§9.4): "ungated_reason", "skipped_rungs", "session_pin".
   "attempts": [
     {
       "rung": 0, "model": "claude-haiku-4-5", "provider": "anthropic",
@@ -938,6 +981,45 @@ a policy trained on v3 features never silently scores v4 vectors.
   policies (§11) make this the default architecture, not a promise.
 
 ---
+
+### 9.4 Routing, translation and latency fields
+
+All are optional and omitted when absent, so older receipts re-derive the same hash.
+
+| Field | Meaning |
+|---|---|
+| `ungated_reason` | why an answer on an enforce route was not gated, or `no_gate_ran` |
+| `skipped_rungs[]` | `{rung, model, reason}` for rungs not called because the request could not fit |
+| `session_pin` | `{rule, pinned_before, pinned_after, switch}` (§8.4) |
+| `attempts[].losses[]` | loss ledger: `{kind, direction, count, detail?}`; fixed vocabulary, never content |
+| `attempts[].gate_ms`, `final.ttfb_ms` | latency split (§7.1a) |
+| `attempts[].rate_limit_retries` | 429s retried on that rung |
+| `final.budget_stop`, `final.breaker` | the cap or breaker that intervened |
+
+**Loss ledger.** Every element translation drops, rewrites or adds is recorded on the attempt,
+disclosed in `x-firstpass-losses`, counted in `firstpass_translation_losses_total{kind,direction}`
+and shown by `firstpass explain`. Kind tokens are a contract: add, never rename.
+
+**Response headers.** `x-firstpass-served-model`, `-rung`, `-route`, `-reason`, `-gated`,
+`-ungated-reason`, `-losses`, `-model-sunset`, `-stream-mode`. A request's `x-firstpass-model` pins it
+to one exact rung of its route's ladder; anything else is a 400.
+
+### 9.5 Chain checkpoints
+
+The hash chain detects edits that do not recompute later hashes. It does not stop the holder of the
+store from rewriting or truncating all of it. `firstpass checkpoint` prints
+`firstpass-checkpoint v1 <chain> <records> <head_hash>` for publication elsewhere;
+`firstpass verify --checkpoint <line|file>` exits 1 (broken), 2 (could not check), 3 (truncated) or
+4 (rewritten). Records after the checkpoint are not covered. A receipt records the provider's report
+of the model served, not proof of it.
+
+### 9.6 Certificate statement and gate false accepts
+
+An experiment report states margin, outcome source (gate verdicts or deferred feedback), unit
+(session; first pair per session in paired mode) and `alpha` (ADR 0019). A gate-verdict certificate
+says nothing about independently labelled task quality. `firstpass evals` reports served,
+gate-passed answers that later failed downstream with an exact 95% interval, or `unmeasured`; the
+labelled set is not a random sample.
 
 ## 10. The tier-clearance benchmark (Milestone 0 — before any product code beyond a harness)
 
