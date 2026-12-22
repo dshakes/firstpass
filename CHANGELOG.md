@@ -7,6 +7,11 @@
   Code and Codex already send. `task_kind` is now set for `explore` and `review` agents, so those
   routes match. `firstpass launch claude` sets `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1`.
   `FEATURE_VERSION` 3 -> 4; older receipts verify unchanged.
+- `kill -HUP <pid>` reloads `FIRSTPASS_CONFIG` without a restart (unix). In-flight requests finish
+  on the old config; a refused file changes nothing. Logged and counted in `/metrics`.
+
+### Changed
+- With `FIRSTPASS_CONFIG` set, SIGHUP no longer terminates the proxy.
 
 ## [0.11.0] - 2026-12-18
 

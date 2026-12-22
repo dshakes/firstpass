@@ -95,6 +95,8 @@ pub struct ProxyConfig {
     /// The operator's own provider credentials, read once from the environment (ADR 0017 D2).
     /// Read only in virtual-key mode, where the auth middleware injects them; `Debug` redacts them.
     pub operator_keys: OperatorKeys,
+    /// SHA-256 of the routing config text `routing` was parsed from; `None` without one.
+    pub config_hash: Option<String>,
 }
 
 /// The operator's provider API keys, as read from `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and
@@ -223,11 +225,9 @@ impl ProxyConfig {
             "enforce" => Mode::Enforce,
             other => return Err(ConfigError::UnsupportedMode(other.to_owned())),
         };
-        let routing = match lookup("FIRSTPASS_CONFIG_TOML") {
-            Some(toml) => {
-                Some(RoutingConfig::parse(&toml).map_err(|e| ConfigError::Config(e.to_string()))?)
-            }
-            None => None,
+        let (routing, config_hash) = match lookup("FIRSTPASS_CONFIG_TOML") {
+            Some(toml) => (Some(parse_routing(&toml)?), Some(hash_of(&toml))),
+            None => (None, None),
         };
         let max_concurrency = match lookup("FIRSTPASS_MAX_CONCURRENCY") {
             Some(s) => s.parse().map_err(|e| {
@@ -312,22 +312,7 @@ impl ProxyConfig {
             tenant_keys,
             prompt_salt,
             mode,
-            prices: {
-                // Operator [[price]] overrides pin THIS deployment's real prices onto the
-                // built-in defaults — savings math tracks the contract, not a stale list.
-                let mut prices = PriceTable::defaults();
-                if let Some(cfg) = routing.as_ref() {
-                    for p in &cfg.price_defs {
-                        prices = prices.with_rates(
-                            &p.model,
-                            p.input_per_mtok,
-                            p.output_per_mtok,
-                            p.cache_read_multiplier,
-                        );
-                    }
-                }
-                prices
-            },
+            prices: price_table(routing.as_ref()),
             routing,
             max_concurrency,
             tenant_rate_per_sec,
@@ -335,8 +320,47 @@ impl ProxyConfig {
             default_routing_mode,
             virtual_keys,
             operator_keys,
+            config_hash,
         })
     }
+
+    /// This configuration with its routing document replaced (config reload). Every
+    /// environment-derived setting is kept; the document is validated exactly as at startup.
+    ///
+    /// # Errors
+    /// [`ConfigError::Config`] if `toml` fails to parse or validate.
+    pub fn with_routing_toml(&self, toml: &str) -> Result<Self, ConfigError> {
+        let routing = Some(parse_routing(toml)?);
+        Ok(Self {
+            prices: price_table(routing.as_ref()),
+            routing,
+            config_hash: Some(hash_of(toml)),
+            ..self.clone()
+        })
+    }
+}
+
+fn parse_routing(toml: &str) -> Result<RoutingConfig, ConfigError> {
+    RoutingConfig::parse(toml).map_err(|e| ConfigError::Config(e.to_string()))
+}
+
+fn hash_of(toml: &str) -> String {
+    firstpass_core::hashchain::sha256_hex(toml.as_bytes())
+}
+
+/// Built-in prices with the operator's `[[price]]` overrides pinned on top, so savings math
+/// tracks the contract, not a stale list.
+fn price_table(routing: Option<&RoutingConfig>) -> PriceTable {
+    let mut prices = PriceTable::defaults();
+    for p in routing.iter().flat_map(|c| &c.price_defs) {
+        prices = prices.with_rates(
+            &p.model,
+            p.input_per_mtok,
+            p.output_per_mtok,
+            p.cache_read_multiplier,
+        );
+    }
+    prices
 }
 
 #[cfg(test)]

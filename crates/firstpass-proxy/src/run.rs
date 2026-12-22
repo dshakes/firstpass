@@ -38,6 +38,84 @@ pub fn build_gate_health(config: &ProxyConfig) -> GateHealthRegistry {
     gate_health
 }
 
+// Builders shared by startup and config reload, so both wire a config the same way.
+
+pub(crate) fn build_adaptive(
+    config: &ProxyConfig,
+) -> Option<Arc<std::sync::Mutex<firstpass_core::conformal::AdaptiveConformal>>> {
+    // Online adaptive conformal (opt-in): seed the live threshold from the fixed one (or 0.5) and
+    // let /v1/feedback track it. Absent config => None => fixed-threshold behavior, byte-identical.
+    let routing = config.routing.as_ref()?;
+    let a = routing.escalation.adaptive.as_ref()?;
+    let init = routing.escalation.serve_threshold.unwrap_or(0.5);
+    Some(Arc::new(std::sync::Mutex::new(
+        firstpass_core::conformal::AdaptiveConformal::new(a.alpha, a.gamma, init),
+    )))
+}
+
+pub(crate) fn build_eprocess(
+    config: &ProxyConfig,
+) -> Option<Arc<std::sync::Mutex<firstpass_core::eprocess::EProcessRiskControl>>> {
+    // Anytime-valid risk control (opt-in, ADR 0011). Absent => None => existing behaviour,
+    // byte-identical. Present, it still contributes nothing until it certifies something, so
+    // enabling it cannot change serving until the evidence exists.
+    let e = config.routing.as_ref()?.escalation.eprocess.as_ref()?;
+    Some(Arc::new(std::sync::Mutex::new(
+        firstpass_core::eprocess::EProcessRiskControl::new(e.alpha, e.delta, e.bet, &e.grid),
+    )))
+}
+
+/// An empty start-rung bandit, when configured.
+pub(crate) fn new_bandit(config: &ProxyConfig) -> Option<StartRungBandit> {
+    let bc = config.routing.as_ref()?.escalation.bandit.as_ref()?;
+    let algorithm = match bc.algorithm {
+        firstpass_core::BanditAlgorithm::Ucb1 => crate::bandit::Algorithm::Ucb1,
+        firstpass_core::BanditAlgorithm::Thompson => crate::bandit::Algorithm::Thompson,
+    };
+    // Seed from a fresh UUID: per-process randomness, no new deps (tests seed explicitly).
+    let seed = uuid::Uuid::now_v7().as_u128() as u64;
+    Some(StartRungBandit::with_algorithm(
+        bc.min_observations,
+        bc.exploration,
+        algorithm,
+        bc.discount,
+        seed,
+    ))
+}
+
+/// A zero-init gate-pass predictor, when configured.
+pub(crate) fn new_predictor(config: &ProxyConfig) -> Option<firstpass_core::PassPredictor> {
+    let pc = config.routing.as_ref()?.escalation.predictor.as_ref()?;
+    Some(firstpass_core::PassPredictor::new(pc.lr, pc.l2))
+}
+
+/// Verified predictive routing (opt-in, ADR): a pre-generation decision-model prior on the
+/// start rung. Fails open — a missing API key just disables the prior, it never blocks startup
+/// or serving, and the gate still verifies every output regardless.
+pub(crate) fn build_prior(config: &ProxyConfig) -> Option<Arc<crate::prior::PriorClient>> {
+    let pc = config.routing.as_ref()?.escalation.prior.as_ref()?;
+    match std::env::var(&pc.api_key_env) {
+        Ok(api_key) => {
+            let http = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_millis(pc.timeout_ms))
+                .build()
+                .ok()?;
+            Some(Arc::new(crate::prior::PriorClient::new(
+                http,
+                pc.clone(),
+                api_key,
+            )))
+        }
+        Err(_) => {
+            tracing::warn!(
+                env_var = %pc.api_key_env,
+                "escalation.prior configured but API key env var is unset — disabling prior (fail open)"
+            );
+            None
+        }
+    }
+}
+
 /// Open the trace store, build [`AppState`], and serve the HTTP proxy until Ctrl-C.
 ///
 /// # Errors
@@ -89,38 +167,10 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
             );
         }
     }
-    // Online adaptive conformal (opt-in): seed the live threshold from the fixed one (or 0.5) and
-    // let /v1/feedback track it. Absent config => None => fixed-threshold behavior, byte-identical.
-    let adaptive = config
-        .routing
-        .as_ref()
-        .and_then(|r| r.escalation.adaptive.as_ref())
-        .map(|a| {
-            let init = config
-                .routing
-                .as_ref()
-                .and_then(|r| r.escalation.serve_threshold)
-                .unwrap_or(0.5);
-            Arc::new(std::sync::Mutex::new(
-                firstpass_core::conformal::AdaptiveConformal::new(a.alpha, a.gamma, init),
-            ))
-        });
+    let adaptive = build_adaptive(&config);
     let tenant_rate_limiter = crate::proxy::build_tenant_rate_limiter(&config);
 
-    // Anytime-valid risk control (opt-in, ADR 0011). Absent => None => existing behaviour,
-    // byte-identical. Present, it still contributes nothing until it certifies something, so
-    // enabling it cannot change serving until the evidence exists.
-    let eprocess = config
-        .routing
-        .as_ref()
-        .and_then(|r| r.escalation.eprocess.as_ref())
-        .map(|e| {
-            Arc::new(std::sync::Mutex::new(
-                firstpass_core::eprocess::EProcessRiskControl::new(
-                    e.alpha, e.delta, e.bet, &e.grid,
-                ),
-            ))
-        });
+    let eprocess = build_eprocess(&config);
 
     // Session promotion (opt-in): in-memory and per-process by design. A promotion is a statement
     // about a live conversation, so it should not outlive the process that observed it — and a
@@ -139,111 +189,63 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
     // restarts. Forgiving: an unreadable or absent store simply yields an empty bandit.
     // ponytail: operator-wide load (load_all_traces) is correct here — the bandit is also
     // operator-wide, keyed by context bucket, not by tenant.
-    let bandit = config
-        .routing
-        .as_ref()
-        .and_then(|r| r.escalation.bandit.as_ref())
-        .map(|bc| {
-            let algorithm = match bc.algorithm {
-                firstpass_core::BanditAlgorithm::Ucb1 => crate::bandit::Algorithm::Ucb1,
-                firstpass_core::BanditAlgorithm::Thompson => crate::bandit::Algorithm::Thompson,
-            };
-            // Seed from a fresh UUID: per-process randomness, no new deps (tests seed explicitly).
-            let seed = uuid::Uuid::now_v7().as_u128() as u64;
-            let mut b = StartRungBandit::with_algorithm(
-                bc.min_observations,
-                bc.exploration,
-                algorithm,
-                bc.discount,
-                seed,
-            );
-            if let Ok(traces_history) = store::load_all_traces(&config.db_path) {
-                for trace in &traces_history {
-                    // A challenger trace's rungs index a different ladder; feeding them would
-                    // teach the incumbent ladder's bandit about models it never ran.
-                    if trace
-                        .experiment
-                        .as_ref()
-                        .is_some_and(|e| e.arm == firstpass_core::Arm::Challenger)
-                    {
-                        continue;
-                    }
-                    let ctx = ContextBucket::from_features(&trace.request.features);
-                    b.feed_trace_attempts(&ctx, &trace.attempts);
+    let bandit = new_bandit(&config).map(|mut b| {
+        if let Ok(traces_history) = store::load_all_traces(&config.db_path) {
+            for trace in &traces_history {
+                // A challenger trace's rungs index a different ladder; feeding them would
+                // teach the incumbent ladder's bandit about models it never ran.
+                if trace
+                    .experiment
+                    .as_ref()
+                    .is_some_and(|e| e.arm == firstpass_core::Arm::Challenger)
+                {
+                    continue;
                 }
-                tracing::info!(
-                    n = traces_history.len(),
-                    "bandit warm-started from trace store"
-                );
+                let ctx = ContextBucket::from_features(&trace.request.features);
+                b.feed_trace_attempts(&ctx, &trace.attempts);
             }
-            Arc::new(std::sync::Mutex::new(b))
-        });
+            tracing::info!(
+                n = traces_history.len(),
+                "bandit warm-started from trace store"
+            );
+        }
+        Arc::new(std::sync::Mutex::new(b))
+    });
 
     // Per-query gate-pass predictor (ADR 0008 Phase 2, opt-in): warm-start from stored traces so
     // the model survives restarts — every attempt with a clear Pass/Fail verdict is a training
     // example. Forgiving: an unreadable or absent store simply yields a zero-init predictor.
-    let predictor = config
-        .routing
-        .as_ref()
-        .and_then(|r| r.escalation.predictor.as_ref())
-        .map(|pc| {
-            let mut p = firstpass_core::PassPredictor::new(pc.lr, pc.l2);
-            if let Ok(traces_history) = store::load_all_traces(&config.db_path) {
-                let mut n = 0usize;
-                for trace in &traces_history {
-                    if trace
-                        .experiment
-                        .as_ref()
-                        .is_some_and(|e| e.arm == firstpass_core::Arm::Challenger)
-                    {
-                        continue; // rung-indexed state belongs to the incumbent ladder
-                    }
-                    for attempt in &trace.attempts {
-                        match attempt.verdict {
-                            firstpass_core::Verdict::Pass => {
-                                p.update(&trace.request.features, attempt.rung, true);
-                                n += 1;
-                            }
-                            firstpass_core::Verdict::Fail => {
-                                p.update(&trace.request.features, attempt.rung, false);
-                                n += 1;
-                            }
-                            firstpass_core::Verdict::Abstain => {}
+    let predictor = new_predictor(&config).map(|mut p| {
+        if let Ok(traces_history) = store::load_all_traces(&config.db_path) {
+            let mut n = 0usize;
+            for trace in &traces_history {
+                if trace
+                    .experiment
+                    .as_ref()
+                    .is_some_and(|e| e.arm == firstpass_core::Arm::Challenger)
+                {
+                    continue; // rung-indexed state belongs to the incumbent ladder
+                }
+                for attempt in &trace.attempts {
+                    match attempt.verdict {
+                        firstpass_core::Verdict::Pass => {
+                            p.update(&trace.request.features, attempt.rung, true);
+                            n += 1;
                         }
+                        firstpass_core::Verdict::Fail => {
+                            p.update(&trace.request.features, attempt.rung, false);
+                            n += 1;
+                        }
+                        firstpass_core::Verdict::Abstain => {}
                     }
                 }
-                tracing::info!(examples = n, "predictor warm-started from trace store");
             }
-            Arc::new(std::sync::Mutex::new(p))
-        });
+            tracing::info!(examples = n, "predictor warm-started from trace store");
+        }
+        Arc::new(std::sync::Mutex::new(p))
+    });
 
-    // Verified predictive routing (opt-in, ADR): a pre-generation decision-model prior on the
-    // start rung. Fails open — a missing API key just disables the prior, it never blocks startup
-    // or serving, and the gate still verifies every output regardless.
-    let prior = config
-        .routing
-        .as_ref()
-        .and_then(|r| r.escalation.prior.as_ref())
-        .and_then(|pc| match std::env::var(&pc.api_key_env) {
-            Ok(api_key) => {
-                let http = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_millis(pc.timeout_ms))
-                    .build()
-                    .ok()?;
-                Some(Arc::new(crate::prior::PriorClient::new(
-                    http,
-                    pc.clone(),
-                    api_key,
-                )))
-            }
-            Err(_) => {
-                tracing::warn!(
-                    env_var = %pc.api_key_env,
-                    "escalation.prior configured but API key env var is unset — disabling prior (fail open)"
-                );
-                None
-            }
-        });
+    let prior = build_prior(&config);
 
     // Certified-selection experiments: rebuilt from receipts, so a restart cannot re-serve a
     // challenger that was already proven worse. A no-op unless some route has a challenger.
@@ -306,11 +308,28 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
         vk,
     };
 
+    // Config reload (SIGHUP) is wired only when the routing config came from a file; otherwise
+    // there is nothing to re-read and SIGHUP keeps its default action.
+    let config_path = state
+        .config
+        .config_hash
+        .as_ref()
+        .and_then(|_| std::env::var_os("FIRSTPASS_CONFIG"));
+    let router = match config_path {
+        Some(path) => {
+            let reloader = crate::reload::Reloader::new(state, path.into())?;
+            #[cfg(unix)]
+            reloader.listen_sighup()?;
+            reloader.router()
+        }
+        None => app(state)?,
+    };
+
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     tracing::info!(%bind, "firstpass listening");
     tracing::info!("offboard: unset ANTHROPIC_BASE_URL");
 
-    axum::serve(listener, app(state)?)
+    axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 

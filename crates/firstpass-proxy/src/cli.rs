@@ -84,7 +84,11 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
     checks.push(Check::new(
         "config",
         CheckStatus::Ok,
-        format!("default mode {:?}, {route_count} route(s)", config.mode),
+        format!(
+            "default mode {:?}, {route_count} route(s), sha256 {}",
+            config.mode,
+            config.config_hash.as_deref().unwrap_or("none")
+        ),
     ));
 
     // Enforce is only meaningful with an enforce route to activate the engine.
