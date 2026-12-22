@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Added
+- **Helm chart** (`deploy/helm/firstpass`): single-replica Deployment with a persistent receipt
+  store, non-root read-only-root security context, referenced (never templated) key Secret and an
+  optional ServiceMonitor.
 - **OpenTelemetry trace export (opt-in):** set `OTEL_EXPORTER_OTLP_ENDPOINT` to send each finished
   request as OTLP/HTTP JSON spans (model, tokens, cost, routing decision), continuing an inbound
   `traceparent`. No prompt or completion content, credentials or raw session ids are exported, and

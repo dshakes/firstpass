@@ -1,0 +1,67 @@
+# There is deliberately no replica count: the receipt store is SQLite and each replica would keep its
+# own hash chain, so the chart always runs one pod.
+
+image:
+  repository: ghcr.io/dshakes/firstpass
+  # Defaults to "v<appVersion>", the tag the release workflow publishes.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# Contents of firstpass.toml. Empty: no file, the proxy only observes.
+config: ""
+# config: |
+#   [[route]]
+#   match = {}
+#   mode = "enforce"
+#   ladder = ["anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-5"]
+#   gates = ["non-empty"]
+
+# Roll the pod when `config` changes. Set false to hot-reload with SIGHUP instead (see the docs).
+rollOnConfigChange: true
+
+# Name of a Secret you created. Every key becomes an environment variable, e.g. ANTHROPIC_API_KEY,
+# OPENAI_API_KEY, FIRSTPASS_PROMPT_SALT, OTEL_EXPORTER_OTLP_HEADERS.
+# A server-side provider key is spent by anyone who can reach the Service.
+existingSecret: ""
+
+# Extra plain environment variables, e.g. OTEL_EXPORTER_OTLP_ENDPOINT or FIRSTPASS_MODE.
+env: []
+
+service:
+  type: ClusterIP
+  port: 8080
+
+persistence:
+  # false: receipts live in an emptyDir and are LOST whenever the pod is replaced.
+  enabled: true
+  size: 5Gi
+  storageClass: ""
+  # Use a claim you manage instead of creating one.
+  existingClaim: ""
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+# Needs the Prometheus Operator CRDs.
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  labels: {}
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

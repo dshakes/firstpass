@@ -70,6 +70,7 @@ pip install firstpass          # or: uvx firstpass
 brew install dshakes/tap/firstpass-proxy
 docker run -p 8080:8080 ghcr.io/dshakes/firstpass
 cargo install --git https://github.com/dshakes/firstpass</code></pre></div>
+<p>On a cluster, see <a href="quickstart.html#kubernetes">Deploying on Kubernetes</a>.</p>
 <div class="note warn"><span class="nt">Common mistake</span> Skipping <code>firstpass doctor</code> after install and going straight to <code>firstpass up</code>. Doctor validates your provider keys, config file, and network connectivity — problems that would cause a confusing crash or silent failure at startup show up cleanly there instead.</div>
 <div class="recap">Install with one command; run <b><code>firstpass doctor</code></b> before anything else to confirm everything is wired.</div>
 
