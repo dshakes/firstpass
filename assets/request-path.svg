@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 484" width="960" height="484" role="img" aria-labelledby="t d">
+<title id="t">The enforce request path</title>
+<desc id="d">In order: classify and breaker check, route match and start rung, session pin, budget hold, rung call, gates, escalate, serve, receipt, feedback, calibrate. Observe mode only forwards and writes a receipt.</desc>
+<style>text{font-family:system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;font-size:14px}.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}.t{font-size:16px;font-weight:600}.h{font-size:13px;font-weight:700;letter-spacing:.08em}rect,path.d{stroke-width:1.5}.ln,.lnA,.lnB{fill:none;stroke-width:1.5}.bg{fill:#ffffff;stroke:#d0d7de}.box{fill:#f6f8fa;stroke:#d0d7de}.good{fill:#e3f7f0;stroke:#0b7a5b}.bad{fill:#fdecec;stroke:#c4292f}.hold{fill:#fdf3da;stroke:#855800}text{fill:#1f2328}.mut{fill:#59636e}.acc{fill:#0b7a5b}.red{fill:#c4292f}.amb{fill:#855800}.ln{stroke:#59636e}.lnA{stroke:#0b7a5b}.lnB{stroke:#c4292f}.hd{fill:#59636e}.hdA{fill:#0b7a5b}.hdB{fill:#c4292f}@media (prefers-color-scheme: dark){.bg{fill:#0d1117;stroke:#3d444d}.box{fill:#161b22;stroke:#3d444d}.good{fill:#0f2a23;stroke:#3fe0b0}.bad{fill:#2d1517;stroke:#ff7b72}.hold{fill:#2a2111;stroke:#e3b341}text{fill:#e6edf3}.mut{fill:#9da7b3}.acc{fill:#3fe0b0}.red{fill:#ff7b72}.amb{fill:#e3b341}.ln{stroke:#9da7b3}.lnA{stroke:#3fe0b0}.lnB{stroke:#ff7b72}.hd{fill:#9da7b3}.hdA{fill:#3fe0b0}.hdB{fill:#ff7b72}}</style>
+<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L8 4L0 8Z" class="hd"/></marker><marker id="aA" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L8 4L0 8Z" class="hdA"/></marker><marker id="aB" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L8 4L0 8Z" class="hdB"/></marker></defs>
+<rect x="1" y="1" width="958" height="482" rx="16" class="bg"/>
+<text x="32" y="40" class="h mut">BEFORE ANY MODEL CALL</text>
+<rect x="32" y="56" width="190" height="80" rx="10" class="box"/><text x="127.0" y="83.0" class="t" text-anchor="middle">1  Classify</text><text x="127.0" y="103.0" class="mut" text-anchor="middle">breaker check,</text><text x="127.0" y="121.0" class="mut" text-anchor="middle">agent headers</text>
+<path d="M222 96H256" class="ln" marker-end="url(#a)"/>
+<rect x="258" y="56" width="190" height="80" rx="10" class="box"/><text x="353.0" y="83.0" class="t" text-anchor="middle">2  Route</text><text x="353.0" y="103.0" class="mut" text-anchor="middle">first match wins;</text><text x="353.0" y="121.0" class="mut" text-anchor="middle">pick start rung</text>
+<path d="M448 96H482" class="ln" marker-end="url(#a)"/>
+<rect x="484" y="56" width="190" height="80" rx="10" class="box"/><text x="579.0" y="83.0" class="t" text-anchor="middle">3  Session pin</text><text x="579.0" y="103.0" class="mut" text-anchor="middle">keep the warm</text><text x="579.0" y="121.0" class="mut" text-anchor="middle">model if it pays</text>
+<path d="M674 96H708" class="ln" marker-end="url(#a)"/>
+<rect x="710" y="56" width="190" height="80" rx="10" class="box"/><text x="805.0" y="83.0" class="t" text-anchor="middle">4  Budget hold</text><text x="805.0" y="103.0" class="mut" text-anchor="middle">reserve worst case,</text><text x="805.0" y="121.0" class="mut" text-anchor="middle">may refuse</text>
+<path d="M805 136V152H127V190" class="ln" marker-end="url(#a)"/>
+<text x="330" y="178" class="h mut">IN THE LADDER</text>
+<rect x="32" y="192" width="190" height="80" rx="10" class="box"/><text x="127.0" y="219.0" class="t" text-anchor="middle">5  Rung call</text><text x="127.0" y="239.0" class="mut" text-anchor="middle">skip too-small rungs,</text><text x="127.0" y="257.0" class="mut" text-anchor="middle">429: retry, fail over</text>
+<path d="M222 232H256" class="ln" marker-end="url(#a)"/>
+<rect x="258" y="192" width="190" height="80" rx="10" class="hold"/><text x="353.0" y="219.0" class="t" text-anchor="middle">6  Gates</text><text x="353.0" y="239.0" class="mut" text-anchor="middle">run concurrently</text><text x="353.0" y="257.0" class="mut" text-anchor="middle">on the real output</text>
+<path d="M448 232H482" class="ln" marker-end="url(#a)"/>
+<rect x="484" y="192" width="190" height="80" rx="10" class="bad"/><text x="579.0" y="219.0" class="t" text-anchor="middle">7  Escalate</text><text x="579.0" y="239.0" class="mut" text-anchor="middle">gate failed: next</text><text x="579.0" y="257.0" class="mut" text-anchor="middle">rung, then gate</text>
+<path d="M674 232H708" class="ln" marker-end="url(#a)"/>
+<rect x="710" y="192" width="190" height="80" rx="10" class="good"/><text x="805.0" y="219.0" class="t" text-anchor="middle">8  Serve</text><text x="805.0" y="239.0" class="mut" text-anchor="middle">the answer, with</text><text x="805.0" y="257.0" class="mut" text-anchor="middle">x-firstpass-* headers</text>
+
+<path d="M805 272V288H127V326" class="ln" marker-end="url(#a)"/>
+<rect x="32" y="328" width="190" height="80" rx="10" class="box"/><text x="127.0" y="355.0" class="t" text-anchor="middle">9  Receipt</text><text x="127.0" y="375.0" class="mut" text-anchor="middle">hash-chained;</text><text x="127.0" y="393.0" class="mut" text-anchor="middle">spend, OpenTelemetry</text>
+<path d="M222 368H256" class="ln" marker-end="url(#a)"/>
+<rect x="258" y="328" width="190" height="80" rx="10" class="box"/><text x="353.0" y="355.0" class="t" text-anchor="middle">10  Feedback</text><text x="353.0" y="375.0" class="mut" text-anchor="middle">POST /v1/feedback</text><text x="353.0" y="393.0" class="mut" text-anchor="middle">adds the outcome</text>
+<path d="M448 368H482" class="ln" marker-end="url(#a)"/>
+<rect x="484" y="328" width="190" height="80" rx="10" class="box"/><text x="579.0" y="355.0" class="t" text-anchor="middle">11  Calibrate</text><text x="579.0" y="375.0" class="mut" text-anchor="middle">outcomes set the</text><text x="579.0" y="393.0" class="mut" text-anchor="middle">serve threshold</text>
+<text x="480" y="440" class="mut" text-anchor="middle">Observe mode (the default) forwards the request unchanged and only writes the receipt.</text>
+<text x="480" y="462" class="mut" text-anchor="middle">Pinning, budgets, breakers and calibration act only when configured.</text>
+</svg>

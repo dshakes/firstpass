@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 452" width="960" height="452" role="img" aria-labelledby="t d">
+<title id="t">Cache-aware session pinning: the break-even calculation</title>
+<desc id="d">A worked example from ADR 0020. Moving a session from a model priced at 3 dollars per million input tokens to one at 1 dollar costs a 0.046 dollar cache rewrite and saves 0.0155 dollars per call, so it breaks even after 2.97 calls. With a safety margin of 0.5 it needs more than 4.45 remaining calls. Only 4 are expected, so the session stays. List-price arithmetic, not measured on live traffic.</desc>
+<style>text{font-family:system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;font-size:14px}.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}.t{font-size:16px;font-weight:600}.h{font-size:13px;font-weight:700;letter-spacing:.08em}rect,path.d{stroke-width:1.5}.ln,.lnA,.lnB{fill:none;stroke-width:1.5}.bg{fill:#ffffff;stroke:#d0d7de}.box{fill:#f6f8fa;stroke:#d0d7de}.good{fill:#e3f7f0;stroke:#0b7a5b}.bad{fill:#fdecec;stroke:#c4292f}.hold{fill:#fdf3da;stroke:#855800}text{fill:#1f2328}.mut{fill:#59636e}.acc{fill:#0b7a5b}.red{fill:#c4292f}.amb{fill:#855800}.ln{stroke:#59636e}.lnA{stroke:#0b7a5b}.lnB{stroke:#c4292f}.hd{fill:#59636e}.hdA{fill:#0b7a5b}.hdB{fill:#c4292f}@media (prefers-color-scheme: dark){.bg{fill:#0d1117;stroke:#3d444d}.box{fill:#161b22;stroke:#3d444d}.good{fill:#0f2a23;stroke:#3fe0b0}.bad{fill:#2d1517;stroke:#ff7b72}.hold{fill:#2a2111;stroke:#e3b341}text{fill:#e6edf3}.mut{fill:#9da7b3}.acc{fill:#3fe0b0}.red{fill:#ff7b72}.amb{fill:#e3b341}.ln{stroke:#9da7b3}.lnA{stroke:#3fe0b0}.lnB{stroke:#ff7b72}.hd{fill:#9da7b3}.hdA{fill:#3fe0b0}.hdB{fill:#ff7b72}}</style>
+<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L8 4L0 8Z" class="hd"/></marker><marker id="aA" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L8 4L0 8Z" class="hdA"/></marker><marker id="aB" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L8 4L0 8Z" class="hdB"/></marker></defs>
+<rect x="1" y="1" width="958" height="450" rx="16" class="bg"/>
+<text x="32" y="40" class="h mut">PROMPT CACHES ARE PER MODEL. SWITCHING MID-SESSION PAYS TO REBUILD ONE.</text>
+<rect x="32" y="60" width="360" height="96" rx="10" class="good"/><text x="212.0" y="95.0" class="t" text-anchor="middle">Stay on the pinned model</text><text x="212.0" y="115.0" class="mut" text-anchor="middle">40,000 cached tokens, already warm</text><text x="212.0" y="133.0" class="mut" text-anchor="middle">$0.02325 per call</text>
+<rect x="568" y="60" width="360" height="96" rx="10" class="box"/><text x="748.0" y="95.0" class="t" text-anchor="middle">Move to the cheaper model</text><text x="748.0" y="115.0" class="mut" text-anchor="middle">cold cache: must be written again</text><text x="748.0" y="133.0" class="mut" text-anchor="middle">$0.00775 per call</text>
+<path d="M392 108H566" class="ln" marker-end="url(#a)"/>
+<text x="480" y="96" class="mut" text-anchor="middle">worth it?</text>
+<rect x="32" y="180" width="896" height="148" rx="10" class="box"/>
+<text x="56" y="212" class="t">one-off penalty</text>
+<text x="280" y="212" class="m">40,000 x ($1.25 - $0.10) per million</text>
+<text x="720" y="212" class="m">= $0.046</text>
+<text x="56" y="244" class="t">saving per call</text>
+<text x="280" y="244" class="m">$0.02325 - $0.00775</text>
+<text x="720" y="244" class="m">= $0.0155</text>
+<text x="56" y="276" class="t">break-even</text>
+<text x="280" y="276" class="m">$0.046 / $0.0155</text>
+<text x="720" y="276" class="m">= 2.97 calls</text>
+<text x="56" y="308" class="t">with safety margin</text>
+<text x="280" y="308" class="m">2.97 x (1 + 0.5)</text>
+<text x="720" y="308" class="m">= 4.45 calls</text>
+<rect x="32" y="348" width="896" height="56" rx="10" class="good"/><text x="480.0" y="381.0" class="t" text-anchor="middle">4 calls expected, 4.45 needed: stay</text>
+<text x="480" y="432" class="mut" text-anchor="middle">List prices. Not yet measured on live traffic. The inputs and the decision are written on the receipt.</text>
+</svg>

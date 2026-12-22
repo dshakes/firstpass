@@ -133,59 +133,31 @@
 <div class="note warn"><span class="nt">Common mistake</span> Assuming the hash chain detects dropped receipts. It catches <em>tampering with written records</em> — any edit, reorder, or in-place deletion breaks a <code>prev_hash</code> link. But a receipt that was <em>never written</em> leaves the chain over the surviving records perfectly intact: there is no mismatch to find, because the missing record was never a link. The chain proves the integrity of what's there, not the completeness of what should be. Use <a href="#durable">durable mode</a> to close that write gap first; the chain handles everything else.</div>
 <div class="recap">Each receipt's SHA-256 hash covers its content and its predecessor's hash — edit, reorder, or delete any record and the break is localized and provable at the exact index.</div>
 
+<div class="figure"><img src="../assets/diagrams/receipts.svg" alt="Receipts form a hash chain; verify re-derives it and a published checkpoint catches truncation or rewrite." style="width:100%;height:auto" loading="lazy"><figcaption>What plain verify catches, and what needs a checkpoint.</figcaption></div>
 <h2 id="record">A real receipt<a class="anchor" href="#record" aria-label="Link to this section">#</a></h2>
-<div class="tldr">A receipt (internally a <b>Trace</b>) carries: an <code>attempts[]</code> array — one entry per rung tried, with model, provider, in/out tokens, cost, latency, each gate's verdict, and the overall verdict — and a <code>final{}</code> block with the served rung and model, total cost, gate overhead, total latency, escalation count, the counterfactual baseline, and savings. The two hashes at the root are the chain links that make every record auditable.</div>
-<p>A receipt is a JSON object. The load-bearing fields are the trace id, the attempts (each with its gate verdicts and cost), the mode, the total cost, and the two hashes.</p>
+<div class="tldr">A receipt (internally a <b>Trace</b>) carries: an <code>attempts[]</code> array — one entry per rung tried, with model, provider, in/out tokens, cost, latency, each gate's verdict, and the overall verdict — and a <code>final{}</code> block with the served rung and model, total cost, gate overhead, total latency, escalation count, the counterfactual baseline, and savings. The <code>prev_hash</code> link at the root is what chains each record to the one before.</div>
+<p>A receipt is a JSON object. The sample below is from a run of the proxy against a local mock model, with fields trimmed. An export stores <code>prev_hash</code>; a record&#x27;s own hash is re-derived from its contents. The saving is negative here because the request paid for both rungs.</p>
 <p class="subh">The attempts array — one entry per rung tried</p>
-<p>Each entry in <code>attempts</code> records one model call end-to-end: which rung, which model and provider, how many tokens were consumed and at what cost, the latency, each gate's name and verdict, and the overall verdict (<code>"serve"</code> or <code>"escalate"</code>). If there are two attempts, the first rung failed a gate and the router escalated to the next rung automatically.</p>
+<p>Each entry in <code>attempts</code> records one model call end-to-end: which rung, which model and provider, how many tokens were consumed and at what cost, the latency, each gate's name and verdict, and the overall verdict (<code>"pass"</code>, <code>"fail"</code> or <code>"abstain"</code>). If there are two attempts, the first rung failed a gate and the router escalated to the next rung automatically.</p>
 <p class="subh">The final block — the decision summary</p>
-<p>The <code>final</code> block summarizes what the caller received. <code>served_rung</code> and <code>served_from</code> name the winning attempt. <code>counterfactual_baseline_usd</code> is what the same call would have cost routed straight to the configured strong model; <code>savings_usd</code> is the difference. These two fields are how you audit the router's cost claim — per call, in the log, not in a dashboard you have to trust.</p>
+<p>The <code>final</code> block summarizes what the caller received. <code>served_rung</code> names the winning rung and <code>served_from</code> says where the answer came from. <code>counterfactual_baseline_usd</code> is what the same call would have cost routed straight to the configured strong model; <code>savings_usd</code> is the difference. These two fields are how you audit the router's cost claim — per call, in the log, not in a dashboard you have to trust.</p>
 <div class="codeblock"><div class="cb-head"><span>json</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>{
-  &quot;trace_id&quot;: &quot;tr_9f2c8a41d3e7&quot;,
-  &quot;ts&quot;: &quot;2026-07-20T18:42:07Z&quot;,
-  &quot;tenant_id&quot;: &quot;acme-prod&quot;,
-  &quot;session_id&quot;: &quot;sess_8821b&quot;,
-  &quot;mode&quot;: &quot;balanced&quot;,
-  &quot;policy&quot;: &quot;default&quot;,
-  &quot;request&quot;: { &quot;api&quot;: &quot;anthropic.messages&quot;, &quot;prompt_hash&quot;: &quot;sha256:1a2b3c…&quot;,
-               &quot;features&quot;: { &quot;tool_count&quot;: 0, &quot;has_images&quot;: false } },
+  &quot;prev_hash&quot;: &quot;0000000000000000000000000000000000000000000000000000000000000000&quot;,
+  &quot;mode&quot;: &quot;enforce&quot;,
   &quot;attempts&quot;: [
-    {
-      &quot;rung&quot;: 0, &quot;model&quot;: &quot;anthropic/claude-haiku-4-5&quot;, &quot;provider&quot;: &quot;anthropic&quot;,
-      &quot;in_tokens&quot;: 312, &quot;out_tokens&quot;: 84, &quot;cost_usd&quot;: 0.0003, &quot;latency_ms&quot;: 418,
-      &quot;gates&quot;: [
-        { &quot;name&quot;: &quot;json-valid&quot;, &quot;verdict&quot;: &quot;pass&quot; },
-        { &quot;name&quot;: &quot;schema&quot;,     &quot;verdict&quot;: &quot;fail&quot;, &quot;reason&quot;: &quot;missing &#x27;total&#x27;&quot; }
-      ],
-      &quot;verdict&quot;: &quot;escalate&quot;
-    },
-    {
-      &quot;rung&quot;: 1, &quot;model&quot;: &quot;openai/gpt-4.1-mini&quot;, &quot;provider&quot;: &quot;openai&quot;,
-      &quot;in_tokens&quot;: 398, &quot;out_tokens&quot;: 91, &quot;cost_usd&quot;: 0.0018, &quot;latency_ms&quot;: 631,
-      &quot;gates&quot;: [
-        { &quot;name&quot;: &quot;json-valid&quot;, &quot;verdict&quot;: &quot;pass&quot; },
-        { &quot;name&quot;: &quot;schema&quot;,     &quot;verdict&quot;: &quot;pass&quot;, &quot;score&quot;: 0.83 }
-      ],
-      &quot;verdict&quot;: &quot;serve&quot;
-    }
+    { &quot;rung&quot;: 0, &quot;model&quot;: &quot;anthropic/claude-haiku-4-5&quot;, &quot;cost_usd&quot;: 0.000732,
+      &quot;gates&quot;: [{ &quot;gate_id&quot;: &quot;json-valid&quot;, &quot;verdict&quot;: &quot;fail&quot; }], &quot;verdict&quot;: &quot;fail&quot; },
+    { &quot;rung&quot;: 1, &quot;model&quot;: &quot;anthropic/claude-sonnet-5&quot;, &quot;cost_usd&quot;: 0.002196,
+      &quot;gates&quot;: [{ &quot;gate_id&quot;: &quot;json-valid&quot;, &quot;verdict&quot;: &quot;pass&quot; }], &quot;verdict&quot;: &quot;pass&quot; }
   ],
-  &quot;final&quot;: {
-    &quot;served_rung&quot;: 1,
-    &quot;served_from&quot;: &quot;openai/gpt-4.1-mini&quot;,
-    &quot;total_cost_usd&quot;: 0.0021,
-    &quot;gate_cost_usd&quot;: 0.0000,
-    &quot;total_latency_ms&quot;: 1049,
-    &quot;escalations&quot;: 1,
-    &quot;counterfactual_baseline_usd&quot;: 0.0089,
-    &quot;savings_usd&quot;: 0.0068
-  },
-  &quot;prev_hash&quot;: &quot;sha256:a91f7c…&quot;,
-  &quot;hash&quot;: &quot;sha256:5c02d9…&quot;
+  &quot;final&quot;: { &quot;served_rung&quot;: 1, &quot;served_from&quot;: &quot;attempt&quot;, &quot;escalations&quot;: 1,
+             &quot;total_cost_usd&quot;: 0.002928,
+             &quot;counterfactual_baseline_usd&quot;: 0.002196, &quot;savings_usd&quot;: -0.000732 }
 }</code></pre></div>
 <div class="note"><span class="nt">Key idea</span> The receipt tells you <em>what would have happened</em> alongside what did. <code>counterfactual_baseline_usd</code> is the cost if every call had gone straight to the strong model; <code>savings_usd</code> is the difference. This is how you audit the router's savings claim — per call, in the log, without trusting a dashboard.</div>
 <div class="note info"><span class="nt">Under the hood</span> The savings counterfactual counts cache-read tokens at full input price — a known modeling gap if your workload is heavily cached. <code>total_cost_usd</code> is what Firstpass actually spent; what you would have spent unrouted depends on your provider's cache pricing, which Firstpass does not model.</div>
 <div class="note warn"><span class="nt">Common mistake</span> Reading only <code>total_cost_usd</code> and ignoring <code>gate_cost_usd</code>. Gate cost is the overhead Firstpass added to verify the output; it is already folded into <code>total_cost_usd</code>, but isolating it lets you measure the verification tax against the savings shown in <code>savings_usd</code>.</div>
-<div class="recap">A receipt is a <b>Trace</b> — an <code>attempts[]</code> array with per-rung costs and gate verdicts, and a <code>final{}</code> block with savings accounting — plus the two hash links that make it chain-verifiable.</div>
+<div class="recap">A receipt is a <b>Trace</b> — an <code>attempts[]</code> array with per-rung costs and gate verdicts, and a <code>final{}</code> block with savings accounting — plus the <code>prev_hash</code> link that makes it chain-verifiable.</div>
 
 <p class="subh" id="optional">Optional fields</p>
 <p>These fields are omitted when absent, so a receipt written without them hashes the same as before.</p>
