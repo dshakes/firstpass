@@ -28,7 +28,7 @@ Adopting it is one environment variable. Leaving is unsetting it.
 
 ## What is different
 
-Task-based routing, live model switching and verify-before-serve exist in other routers ([research](docs/research/2026-12-agentic-routing.md)). What Firstpass adds is evidence you can check:
+Task-based routing, live model switching and verify-before-serve exist in other routers ([comparison](docs/related-work.md)). What Firstpass adds is evidence you can check:
 
 - **A statistical bound on served failures**, computed from your own gate and outcome data, with its assumptions stated ([guarantee](https://dshakes.github.io/firstpass/guide/guarantee.html)).
 - **Receipts you can re-verify** offline, with published checkpoints against rewrite and truncation ([receipts](https://dshakes.github.io/firstpass/guide/receipts.html)).
@@ -437,7 +437,7 @@ rungs = [
 
 `rungs` needs exactly one entry per rung of every `enforce` route's ladder; a mismatch is rejected at parse. Run OpenJev locally ([razorback16/openjev](https://github.com/razorback16/openjev)): `OPENJEV_BACKEND=mlx python -m openjev` on Apple Silicon, or `docker compose up` on NVIDIA. The `decision` gate is `[[gate]] decision = { provider = "typesafe", model = "jev-latest", threshold = 0.6 }`; transport errors or unparseable replies abstain, never pass.
 
-Comparison on method, not marketing (RouteLLM, Not Diamond, Martian, FrugalGPT, AutoMix, CP-Router, and others): [docs/related-work.md](docs/related-work.md). Further reading: the [agentic routing research report](docs/research/2026-12-agentic-routing.md) (2026-12-21, mostly abstract-level paper findings) and the [roadmap](docs/roadmap.md).
+Comparison on method, not marketing (RouteLLM, Not Diamond, Martian, FrugalGPT, AutoMix, CP-Router, and others): [docs/related-work.md](docs/related-work.md). See also the [roadmap](docs/roadmap.md).
 
 <details>
 <summary><b>Configuration</b> (12-factor, env-driven)</summary>

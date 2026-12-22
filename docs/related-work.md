@@ -104,11 +104,6 @@ measures OpenJev, not hosted Jev, which remains unmeasured — full numbers in
 [`docs/benchmarks/decision-gate-study.md`](benchmarks/decision-gate-study.md), addendum in
 [ADR 0013](adr/0013-verified-predictive-routing.md).
 
-## Further reading
-
-[Agentic routing research, December 2026](research/2026-12-agentic-routing.md): the project's own
-survey of routers and papers, with [seven notes](research/notes/). Paper findings are mostly
-abstract-level.
 
 ## Not yet comparable
 

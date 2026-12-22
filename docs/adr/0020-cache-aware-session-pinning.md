@@ -130,8 +130,9 @@ boundary. That equals the route's behaviour without pinning.
 ```
 
 Rule values are `cold`, `pinned_tool_loop`, `stay`, `downgrade`, `upgrade_gate_fail` and `upgrade_effort`
-(never emitted). `upgrade_gate_fail` is recorded whenever the served rung is above the start rung, which
-includes a provider-error failover, and it blocks later downgrades the same way.
+(never emitted). `upgrade_gate_fail` is recorded when a rung below the served one failed its gate; it
+re-pins to what served and blocks later downgrades. A failover past a provider error, a rate limit
+or a context-window skip is not a quality signal: the pin stays where it was.
 
 After the model responds, `penalty_billed_usd` and `penalty_delta_usd` are filled
 in if a switch was authorised (reconciliation: estimated vs actually billed tokens).

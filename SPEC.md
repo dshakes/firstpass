@@ -743,8 +743,8 @@ downgrade                = "at_turn_boundary"     # default; or "never"
 Five rules apply in order (first match wins): **Cold** (no pin yet → pin to bandit start-rung),
 **PinnedToolLoop** (tool call within the same turn → stay, skip arithmetic), **Stay** (arithmetic
 says no → stay on pin, record numbers), **Downgrade** (turn boundary + arithmetic says yes →
-switch to cheaper rung), **UpgradeGateFail** (served above the start rung → re-pin to what served;
-this includes a provider-error failover).
+switch to cheaper rung), **UpgradeGateFail** (a rung below the served one failed its gate → re-pin to what served;
+a failover past a provider error, rate limit or context skip leaves the pin).
 
 A switch is authorised when `expected_remaining_calls > n* × (1 + safety_margin)`, with
 `n* = L(w_B − r_B) / (cost per call on A − cost per call on B)` and a call costing

@@ -84,6 +84,14 @@
 - With `FIRSTPASS_CONFIG` set, SIGHUP no longer terminates the proxy.
 
 ### Fixed
+- **Security: repeat-tool-call breaker.** Matching each tool result to its call scanned every earlier
+  call, so one large request cost quadratic time on a worker thread. The search is now bounded.
+- **Security: enforce-mode `per_day_usd`.** The cap was bucketed by the caller's credential header
+  even when an operator key paid, so a new header value got a new cap. It is now bucketed by tenant
+  unless every rung is paid with the caller's own key.
+- **`/healthz` is outside the concurrency limit,** so a saturated proxy still answers its liveness probe.
+- **Session pinning** no longer treats a failover past a provider error, rate limit or context skip
+  as a gate failure.
 - **Effort rungs on current Claude models.** An `@low|@medium|@high` rung, or an effort crossing
   from another dialect, was sent to Anthropic as `thinking.budget_tokens`, which Claude 4.7 and
   later reject with a 400. It is now `output_config.effort` with adaptive thinking; Haiku 4.5 and

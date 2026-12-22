@@ -6,7 +6,7 @@ distribution-free served-failure guarantee), and give every decision a tamper-ev
 receipt. The routing literature's two documented failure modes — predictive routers that
 collapse toward always-picking-the-strongest model, and cascades that pay for every rung —
 are exactly what the predict-to-start + verify-to-serve split avoids; the guarantee and the
-receipt are the parts no category incumbent ships.
+receipt are the parts we did not find in the routers we compared against ([related work](related-work.md)).
 
 This roadmap is ordered by a single rule: **never claim what a committed command can't
 reproduce**, then widen the traffic the engine can route, then deepen the science, then
@@ -37,7 +37,6 @@ checkpoints, model aliases and sunsets, gate drift alarm.
 - What is the gate's false-accept rate on a real workload (ADR 0019)?
 - What split between selection and certification folds is right (ADR 0019)?
 
-Background: [research report](research/2026-12-agentic-routing.md).
 
 ## Phase 0 — Truth & trust
 
