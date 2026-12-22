@@ -1047,7 +1047,7 @@ pub struct Breaker {
     /// length, the same upper bound `[budget]` reserves with: real token counts are typically
     /// several times smaller, and inline images inflate it further.
     #[serde(default)]
-    pub max_context_tokens: Option<u64>,
+    pub max_context_bytes: Option<u64>,
     /// Whether a trip refuses the request or only records it.
     #[serde(default)]
     pub on_trip: crate::trace::BreakerAction,
@@ -1067,7 +1067,7 @@ impl Breaker {
     pub const fn any(&self) -> bool {
         self.session_scoped()
             || self.max_repeat_tool_calls.is_some()
-            || self.max_context_tokens.is_some()
+            || self.max_context_bytes.is_some()
     }
 
     fn validate(&self) -> Result<()> {
@@ -1098,7 +1098,7 @@ impl Breaker {
                 2,
                 max,
             ),
-            ("max_context_tokens", self.max_context_tokens, 1, u64::MAX),
+            ("max_context_bytes", self.max_context_bytes, 1, u64::MAX),
         ] {
             if value.is_some_and(|v| v < lo || v > hi) {
                 return Err(Error::InvalidConfig(format!(
@@ -2350,7 +2350,7 @@ cmd = ["true"]
             ("max_agents_per_session", "257", "256"),
             ("max_agent_depth", "0", "1"),
             ("max_repeat_tool_calls", "1", "2"),
-            ("max_context_tokens", "0", "1"),
+            ("max_context_bytes", "0", "1"),
         ] {
             let parse = |v: &str| Config::parse(&format!("[breaker]\n{key} = {v}\n"));
             assert!(parse(bad).unwrap_err().to_string().contains(key), "{bad}");

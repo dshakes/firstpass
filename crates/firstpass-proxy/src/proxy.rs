@@ -533,10 +533,10 @@ fn breaker_check(state: &AppState, req: BreakerRequest<'_>) -> Option<Box<Respon
     let salt = &state.config.prompt_salt;
     let mut tripped = Vec::new();
     if breaker
-        .max_context_tokens
+        .max_context_bytes
         .is_some_and(|n| req.body.len() as u64 > n)
     {
-        tripped.push(BreakerKind::MaxContextTokens);
+        tripped.push(BreakerKind::MaxContextBytes);
     }
     if let Some(n) = breaker.max_repeat_tool_calls
         && serde_json::from_slice::<Value>(req.body)
@@ -603,7 +603,7 @@ fn breaker_check(state: &AppState, req: BreakerRequest<'_>) -> Option<Box<Respon
         BreakerKind::MaxAgentsPerSession => breaker.max_agents_per_session.map(u64::from),
         BreakerKind::MaxAgentDepth => breaker.max_agent_depth.map(u64::from),
         BreakerKind::MaxRepeatToolCalls => breaker.max_repeat_tool_calls.map(u64::from),
-        BreakerKind::MaxContextTokens => breaker.max_context_tokens,
+        BreakerKind::MaxContextBytes => breaker.max_context_bytes,
         BreakerKind::SessionTableFull => Some(crate::budget::MAX_SESSIONS as u64),
     };
     let mut response = ProxyError::BreakerTripped(name, limit.unwrap_or_default()).into_response();
@@ -16494,11 +16494,11 @@ mod tests {
 
     #[tokio::test]
     async fn breaker_context_limit_is_exact() {
-        let (state, _rx) = breaker_state(&format!("max_context_tokens = {}", BYOK_REQ.len())).await;
+        let (state, _rx) = breaker_state(&format!("max_context_bytes = {}", BYOK_REQ.len())).await;
         assert!(breaker_send(&state, "s", &[]).await.status().is_success());
         let longer = format!("{} ", std::str::from_utf8(BYOK_REQ).unwrap());
         let resp = breaker_post(&state, "/v1/messages", &[], &longer).await;
-        assert_tripped(resp, "max_context_tokens").await;
+        assert_tripped(resp, "max_context_bytes").await;
     }
 
     #[tokio::test]

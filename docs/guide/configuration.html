@@ -328,7 +328,7 @@ on_exhausted    = &quot;serve_best_attempt&quot;   # serve_best_attempt (default
     <tr><td><code>max_agents_per_session</code></td><td>Session</td><td>A new agent appears after N distinct ones (1 to 256). Known agents keep working. Ids come from <code>x-claude-code-agent-id</code>, else <code>x-firstpass-subagent</code></td></tr>
     <tr><td><code>max_agent_depth</code></td><td>Session</td><td>Nesting depth, from <code>x-claude-code-parent-agent-id</code>, exceeds N. No parent or an unseen one is depth 1</td></tr>
     <tr><td><code>max_repeat_tool_calls</code></td><td>Request</td><td>The conversation ends in N (at least 2) identical failed tool calls</td></tr>
-    <tr><td><code>max_context_tokens</code></td><td>Request</td><td>The body is over N bytes, the upper-bound estimate <code>[budget]</code> uses. Real token counts are typically several times smaller; inline images inflate it</td></tr>
+    <tr><td><code>max_context_bytes</code></td><td>Request</td><td>The body is over N bytes, the upper-bound estimate <code>[budget]</code> uses. Real token counts are typically several times smaller; inline images inflate it</td></tr>
     <tr><td><code>on_trip</code></td><td></td><td><code>"refuse"</code> (default) or <code>"warn"</code> (record and count only)</td></tr>
   </tbody>
 </table></div>
@@ -338,7 +338,7 @@ max_requests_per_session = 1000
 max_agents_per_session   = 50
 max_agent_depth          = 3
 max_repeat_tool_calls    = 5
-max_context_tokens       = 2000000   # bytes of request body, not billed tokens
+max_context_bytes       = 2000000   # bytes of request body, not billed tokens
 on_trip                  = &quot;warn&quot;</code></pre></div>
 <ul>
   <li><b>Where.</b> Enforce and observe passthrough on all four model endpoints, before anything is sent upstream. Token counting and the MCP gateway are not covered.</li>

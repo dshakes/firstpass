@@ -166,7 +166,7 @@ fn breaker_reason(kind: firstpass_core::BreakerKind) -> &'static str {
         K::MaxAgentsPerSession => "this session has spawned its maximum number of agents",
         K::MaxAgentDepth => "agents in this session are nested too deeply",
         K::MaxRepeatToolCalls => "the same tool call was repeated too many times in a row",
-        K::MaxContextTokens => "the conversation has grown too large",
+        K::MaxContextBytes => "the conversation has grown too large",
         K::SessionTableFull => "the proxy is tracking too many sessions to admit a new one",
     }
 }

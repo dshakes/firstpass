@@ -768,7 +768,7 @@ anything is sent upstream (`count_tokens` / `countTokens` and the MCP gateway ar
 | `max_agents_per_session` (1..=256) | a new agent appears after N distinct ones; known agents keep working. The id is `x-claude-code-agent-id`, else `x-firstpass-subagent` |
 | `max_agent_depth` | the agent's nesting depth exceeds N. Depth comes from `x-claude-code-parent-agent-id`; no parent, or one not seen by this process, is depth 1 |
 | `max_repeat_tool_calls` (>= 2) | the conversation ends in N calls to the same tool with identical arguments (compared as parsed JSON), all failed |
-| `max_context_tokens` | the request body is more than N bytes: the upper-bound input estimate `[budget]` uses, typically several times the real token count, and inflated by inline images |
+| `max_context_bytes` | the request body is more than N bytes: the upper-bound input estimate `[budget]` uses, typically several times the real token count, and inflated by inline images |
 | `on_trip` | `"refuse"` (default) or `"warn"`: record and count, never block |
 
 The first three are per (tenant, session), the identity `per_session_usd` uses; a request with no

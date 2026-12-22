@@ -550,8 +550,8 @@ pub enum BreakerKind {
     MaxAgentDepth,
     /// `max_repeat_tool_calls`.
     MaxRepeatToolCalls,
-    /// `max_context_tokens`.
-    MaxContextTokens,
+    /// `max_context_bytes`.
+    MaxContextBytes,
     /// The session table is full, so a new session cannot be tracked (fail closed).
     SessionTableFull,
 }
@@ -565,7 +565,7 @@ impl BreakerKind {
             Self::MaxAgentsPerSession => "max_agents_per_session",
             Self::MaxAgentDepth => "max_agent_depth",
             Self::MaxRepeatToolCalls => "max_repeat_tool_calls",
-            Self::MaxContextTokens => "max_context_tokens",
+            Self::MaxContextBytes => "max_context_bytes",
             Self::SessionTableFull => "session_table_full",
         }
     }
