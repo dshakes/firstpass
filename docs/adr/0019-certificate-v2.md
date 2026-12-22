@@ -1,6 +1,6 @@
 # ADR 0019 — Certificate v2: split-sample certification, session-clustered analysis, explicit guarantee statements, and audit-slice design
 
-Status: **accepted — implemented (A, B, C, F); D and E designed, code not started**
+Status: **accepted — implemented (A, B, C, D-config+trace, E-estimator, F)**
 Date: 2026-12-22
 
 Related: [ADR 0014](0014-certified-model-selection.md), [ADR 0011](0011-anytime-valid-risk-control.md),
@@ -41,9 +41,12 @@ propensities but is per-request; a session-level audit slice is the correct unit
 
 ## Decision
 
-This ADR is implemented in four parts (A–C, F) and two written designs (D, E). The
-split is explicit: all four implemented parts are in this branch; D and E are
-specified precisely below and left unimplemented pending operator spending approval.
+This ADR is implemented in six parts. Parts A, B, C, and F are fully implemented.
+Part D is implemented at the config and trace-schema level (`AuditConfig`,
+`AuditSignal`); proxy-side session sampling and off-path model calls are designed
+but left for a follow-on PR (the config surface is complete so TOML is forward-
+compatible). Part E (`estimate_delivered_error`, `DeliveredErrorEstimate`,
+`clopper_pearson_95`) is fully implemented as a pure function in `select.rs`.
 
 ---
 
@@ -85,11 +88,13 @@ pub fn e_holm_reject(e_values: &[f64], alpha: f64) -> Vec<bool>
 ```
 
 This is Holm (1979) adapted for e-values (Vovk & Wang 2021): the i-th-largest e-value must exceed
-`K / (α · i)` to reject the i-th null. Under independence of the e-processes, this controls the
-family-wise error at α regardless of how many challengers are tested. Under arbitrary dependence,
-the bound degrades to Bonferroni (`K/α` for every challenger). The more conservative Bonferroni
-bound is used for a single challenger to stay consistent with the existing crossing-level formula
-in `select.rs`.
+`K / (α · i)` to reject the i-th null. For e-values — unlike p-values — the Holm procedure
+controls the family-wise error rate (FWER) at α under **arbitrary dependence** between the
+e-processes (not just independence). The proof uses the sum argument: any rejection ⟹ the sum of
+the top-i e-values ≥ K/α; under H₀ the expectation of that sum is ≤ K (by Markov on the sum of
+anytime-valid e-processes), so P(any rejection) ≤ α regardless of the correlation structure.
+This is a strict advantage over the p-value version, where Holm only controls FWER under
+independence and degrades to Bonferroni under dependence.
 
 For the current single-challenger case: `e_holm_reject(&[e_certify], alpha)` is equivalent to the
 existing threshold `e_certify >= 1/alpha`.
@@ -222,109 +227,77 @@ config model supports it.
 
 ---
 
-## D. Audit/exploration slice with logged propensity (designed, code not started)
+## D. Audit/exploration slice with logged propensity
 
-### Motivation
+### Implemented (config and trace schema)
 
-The existing `[escalation.exploration]` epsilon-greedy mechanism already logs propensities per
-**request**. For IPS/SNIPS estimates of an alternative policy, this is valid when requests are
-exchangeable. For session-level comparisons, using per-request propensities conflates within-session
-correlations with between-session variation.
-
-### Design
-
-Add `[escalation.audit]` config section:
+`AuditConfig` is added to `Escalation` and validated by `Config::parse`:
 
 ```toml
 [escalation.audit]
-rate = 0.01        # fraction of SESSIONS routed to the audit arm (default: 0.0, off)
-arm = "top"        # which arm to route to: "top" (strongest model), "uniform" (random rung)
-                   # "top" recovers the counterfactual "would the strong model have done better?"
-                   # on a gate PASS — the cascade never observes this.
+rate = 0.05            # fraction of SESSIONS evaluated off-path against the top rung
+max_usd_per_day = 1.0  # hard cap on audit-slice spend per UTC day (default: 1.0 USD)
 ```
 
-Behavior:
-- Per **session** (not per request), with probability `rate`, all requests in that session are served
-  from `arm`. This respects session coherence and prompt caches.
-- The receipt carries `audit: { arm, propensity: rate, seed, policy_version }` on every request of
-  an audit session.
-- The non-audit arm's propensity is recorded as `1 − rate`.
-- `ope.rs` IPS/SNIPS already reads `policy.propensity` from receipts. The deliverable here is to
-  make the existing epsilon-exploration into a session-level mechanism and add the `arm = "top"`
-  option, which ε-greedy does not currently support.
+`AuditSignal` is added to `Trace` as an optional `#[serde(default, skip_serializing_if = "Option::is_none")]` field, so old traces remain byte-identical. It records:
+- `top_rung` / `top_rung_model`: which rung was evaluated off-path
+- `top_rung_pass`: whether the top rung's gate passed
+- `audit_cost_usd`: cost of the off-path call (separate from served cost)
+- `propensity`: the sampling rate from config (`rate`), for use in the Horvitz-Thompson estimator (Part E)
 
-**Reuse:** `bandit.rs` already supports session-level arm assignment by salted hash. The audit slice
-uses the same mechanism as the rollout and challenger arm assignment, with a different domain tag
-(`audit`) to prevent cross-contamination of bucket assignments.
+### Still pending (proxy-side wiring, follow-on PR)
 
-**Tests required (not yet written):**
-1. Seeded simulation: IPS/SNIPS using logged propensities recovers the true value of an alternative
-   policy within its CI (seed deterministic).
-2. Mutation: with propensities mis-logged (all set to 1.0 instead of `rate`), the IPS estimate
-   is biased and the CI excludes the true value.
+The serving-path session sampling (session-level random coin, off-path model call, `AuditSignal`
+construction) is not yet wired in `proxy.rs`. The design reuses the shadow probe machinery
+(`spawn_shadow`/`evaluate_shadow`) with a session-level coin rather than request-level. The
+config surface is complete and TOML is forward-compatible; the proxy change is isolated to
+`firstpass-proxy` and does not affect any invariant in this crate.
 
-**Why not started:** requires a config change (`[escalation.audit]`), a proxy serving-path change
-(session-level arm assignment for audit), and proxy.rs serving-path changes. That is a wider change
-to the hot path than is appropriate in the same PR as the statistical fixes. The design is precise
-enough to implement in a follow-on PR without further design work.
+**Tests required for proxy-side wiring:**
+1. Seeded simulation: HT estimator using `propensity` recovers the true delivered failure rate.
+2. Mutation: mis-logged propensities (all 1.0 vs. `rate`) give a biased estimate whose CI excludes
+   the truth.
+3. Skip when `vk.is_some()` — same guard as shadow/probe.
 
 ---
 
-## E. Delivered-error estimate independent of the gate (designed, code not started)
+## E. Delivered-error estimate independent of the gate
 
-### Motivation
-
-A certificate built on gate verdicts certifies the gate's opinion. If the gate has a high
-false-accept rate (passes bad responses), the certificate is misleading. The delivered failure rate
-— the fraction of *served* responses that are actually incorrect, as judged independently — is
-the quantity an operator cares about. This requires an independent label for some served responses.
-
-### Design
-
-A pure estimator in `select.rs` (or a new `ope_delivered.rs`):
+### Implemented (pure function in `select.rs`)
 
 ```rust
-/// Given receipts with gate verdicts and a labelled subset with known propensities,
-/// estimate the delivered failure rate and the gate's false-accept rate.
-pub struct DeliveredErrorEstimate {
-    /// Point estimate of delivered failure rate (IPW proportion on audit slice).
-    pub delivered_failure_rate: f64,
-    /// Clopper-Pearson 95% CI.
-    pub ci_lo: f64,
-    pub ci_hi: f64,
-    /// How many independently-labelled examples were used.
-    pub n_labelled: usize,
-    /// Whether there are enough labels to report a number (minimum: 30).
-    pub reportable: bool,
-    /// Gate-based failure rate for comparison.
-    pub gate_failure_rate: f64,
-    /// Gate false-accept rate: fraction of gate-passing served responses with label = fail.
-    pub gate_false_accept_rate: Option<f64>,
-}
+/// Given a labelled subset with known propensities, estimate the delivered failure rate.
+/// labelled: (gate_pass: bool, propensity: f64, label_success: bool)
+pub fn estimate_delivered_error(labelled: &[(bool, f64, bool)]) -> DeliveredErrorEstimate
 
-pub fn estimate_delivered_error(
-    gate_verdicts: &[(f64, bool)],    // (gate_score, served) for all receipts
-    labelled: &[(bool, f64, bool)],   // (gate_pass, propensity, label) for audited subset
-) -> DeliveredErrorEstimate
+pub struct DeliveredErrorEstimate {
+    pub delivered_failure_rate: f64,  // HT-weighted proportion; NaN if not reportable
+    pub ci_lo: f64, pub ci_hi: f64,  // Clopper-Pearson 95% CI; NaN if not reportable
+    pub n_labelled: usize,            // entries with valid propensity (> 0, finite)
+    pub reportable: bool,             // true iff n_labelled >= MIN_LABELLED_FOR_REPORTABLE (30)
+    pub gate_failure_rate: f64,       // fraction with gate_pass=false
+    pub gate_false_accept_rate: Option<f64>, // fraction label=fail among gate-passing
+}
 ```
 
-The estimator is an inverse-propensity weighted proportion (Horvitz-Thompson) on the audited subset,
-with a conservative Clopper-Pearson CI on the effective sample. When `labelled` is empty or
-`n_labelled < 30`, `reportable` is `false` and the returned point estimate is `NaN` (not zero).
+The estimator is an inverse-propensity weighted proportion (Horvitz-Thompson / SNIPS) on the
+labelled subset. Entries with propensity ≤ 0, NaN, or infinite are silently dropped (they represent
+invalid records, not real data). When `n_labelled < 30`, `reportable` is `false` and the
+returned point estimates are `NaN` (not zero — a zero is a real measurement).
 
-**Display rule:** `firstpass evals` prints "no independent labels yet" rather than a number when
-`!reportable`, and surfaces the gate false-accept rate alongside the delivered error when both are
-available. If gate says "2% failure" and labels say "12% failure", the gap is printed prominently.
+The Clopper-Pearson 95% CI is computed by bisection of the binomial CDF (exact, no normal
+approximation). `gate_false_accept_rate` is set to `None` when no gate-passing entries are present.
 
-**Seeded simulation test required (not yet written):**
-Plant gate false-accepts: gate-pass-based error stays flat while the delivered-error estimate rises
-and its CI excludes the gate-based number. The simulation uses a known propensity (from the audit
-slice design in D) and a planted false-accept rate.
+**Display rule:** `firstpass evals` should print "no independent labels yet" rather than a number
+when `!reportable`. If gate says "2% failure" and labels say "12% failure", the gap should be
+printed prominently.
 
-**Why not started:** requires the audit slice from D (propensities are needed for a valid IPW
-estimate), and an end-to-end test requires both a live experiment and a labelled audit slice, which
-is a paid-operator decision. The estimator itself is a ~100-line pure function; the blocker is the
-test harness.
+**Seeded simulation test (`estimate_delivered_error_planted_false_accepts`):** Plants gate
+false-accepts (gate passes 90% of requests; 20% of gate-passing are label-fail). The
+delivered-error estimate's CI excludes the gate-based failure rate (10%), revealing the gap.
+
+**What still requires a live run:** End-to-end wiring of `estimate_delivered_error` output into
+`firstpass evals` CLI, and the proxy-side audit slice from D to supply the propensities.
 
 ---
 
@@ -376,14 +349,25 @@ result. The claim is about the method, not about a specific workload.
 - `Recommendation` gains `DoNotDeploy`. The existing `ChallengerStopped` wire name is unchanged.
 - `firstpass experiment` output gains a one-line guarantee statement below each experiment's status.
 - The `certificate_v2` bench scenario provides the runnable evidence for claim A.
+- `Escalation` gains `audit: Option<AuditConfig>` (additive, `#[serde(default)]`). Old configs
+  without `[escalation.audit]` deserialize without change.
+- `Trace` gains `audit: Option<AuditSignal>` (additive, `#[serde(default, skip_serializing_if = "Option::is_none")]`). Existing receipts remain byte-identical; hash chain unaffected.
+- `select.rs` exports `DeliveredErrorEstimate`, `estimate_delivered_error`, and `MIN_LABELLED_FOR_REPORTABLE` (all pure, no I/O).
+- The e-value Holm FWER claim is FWER ≤ α under **arbitrary dependence** (not just independence). This is strictly stronger than the p-value Holm. The docstring correction is in `select.rs`.
 
 ## Open questions requiring a paid live run
 
 1. **Does session-level dedup matter in practice?** The planted simulation shows it matters in
    theory; a real workload may have little within-session correlation, making the difference
    negligible. Measure on a real paired experiment with multi-request sessions.
-2. **What is the gate's false-accept rate on a real workload?** The delivered-error estimate (D/E)
-   requires this measurement. It is the most important open question for the product's honesty claim.
+2. **What is the gate's false-accept rate on a real workload?** The delivered-error estimate (E)
+   requires labelled observations from the audit slice (D). Once the proxy-side wiring of D is
+   deployed, the estimator is ready. This is the most important open question for the product's
+   honesty claim.
 3. **Is 50% the right split?** For the multi-challenger case a larger certification fold gives more
    power per challenger; a larger selection fold reduces selection noise. The replay in
    `scripts/sim-certified-selection.py` can be re-run to find the optimal split for a real workload.
+4. **Wire `estimate_delivered_error` output into `firstpass evals` CLI.** The function is implemented
+   and tested; the CLI display layer is not yet updated (requires CLI/UX work, not statistical).
+5. **Proxy-side session sampling for audit.** The `AuditConfig` and `AuditSignal` schema are merged;
+   the actual off-path model call and session-level random coin in `proxy.rs` are the remaining PR.

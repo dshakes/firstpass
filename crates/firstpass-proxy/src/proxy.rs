@@ -223,6 +223,7 @@ fn cache_hit_trace(
         ungated_reason: None,
         skipped_rungs: Vec::new(),
         session_pin: None,
+        audit: None,
     }
 }
 
@@ -6141,6 +6142,7 @@ fn base_trace(
         ungated_reason: None,
         skipped_rungs: Vec::new(),
         session_pin: None,
+        audit: None,
     }
 }
 

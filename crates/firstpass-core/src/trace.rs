@@ -267,6 +267,40 @@ pub struct Trace {
     /// compatible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_pin: Option<SessionPinDecision>,
+    /// Audit-slice signal (ADR 0019 §D): off-path evaluation against the top rung for a sampled
+    /// fraction of enforce requests. The served answer is unchanged. Absent unless
+    /// `[escalation.audit]` is configured AND this session was selected for auditing —
+    /// byte-identical to earlier traces and hash-chain compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<AuditSignal>,
+}
+
+/// Audit-slice signal (ADR 0019 §D). Off-path evaluation of the served request against the top
+/// rung in the ladder, run on a randomly sampled fraction of enforce sessions. The served answer
+/// is never changed. The signal is recorded with the sampling propensity so a downstream
+/// Horvitz-Thompson estimator (Part E) can produce an unbiased delivered-error estimate.
+///
+/// This is NOT a counterfactual prediction; it is an independent evaluation on the SAME request.
+/// The separation means: `audit.top_rung_pass` is an unbiased sample of whether the top rung
+/// would have gated this request as passing, independent of what the served rung did.
+///
+/// **Never** pool this into the conformal calibration set for served failures — the sampling
+/// was conditional on the serve already happening, and mixing counterfactuals into the served-
+/// failure rate would bias the bound.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditSignal {
+    /// Ladder rung index (0 = cheapest) of the top rung that was evaluated.
+    pub top_rung: u32,
+    /// Model identifier (`provider/model`) of the top rung that was evaluated.
+    pub top_rung_model: String,
+    /// Whether the top rung's gate passed for this request.
+    pub top_rung_pass: bool,
+    /// USD cost of the off-path top-rung call — **separate** from `trace.final_.total_cost_usd`
+    /// so savings math is not polluted by measurement cost.
+    pub audit_cost_usd: f64,
+    /// Session-level sampling probability that chose this session for auditing (= `audit.rate`
+    /// from config). Used as the propensity weight in the Horvitz-Thompson estimator.
+    pub propensity: f64,
 }
 
 /// A rung the router did not call (see [`Trace::skipped_rungs`]).
@@ -868,6 +902,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            audit: None,
         };
         t.recompute_savings();
         t

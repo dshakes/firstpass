@@ -313,6 +313,7 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
         ungated_reason: None,
         skipped_rungs: skipped,
         session_pin: None,
+        audit: None,
     };
     trace.recompute_savings();
     (outcome, trace)
