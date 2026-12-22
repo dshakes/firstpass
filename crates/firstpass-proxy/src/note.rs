@@ -38,6 +38,8 @@ pub(crate) struct Note {
     /// Set when the enforce pipeline takes the request, before it has an outcome (streaming).
     engaged: OnceLock<bool>,
     served: OnceLock<Served>,
+    /// A `[breaker]` in warn mode tripped: stamped on this request's receipt.
+    breaker: OnceLock<firstpass_core::BreakerTrip>,
     /// Header signals, so observe traces carry what enforce traces carry.
     wire: crate::wire::WireSignals,
 }
@@ -88,6 +90,16 @@ pub(crate) fn ungated_reason() -> Option<String> {
     NOTE.try_with(|n| n.ungated.get().map(|r| (*r).to_owned()))
         .ok()
         .flatten()
+}
+
+pub(crate) fn breaker_warned(trip: firstpass_core::BreakerTrip) {
+    with(|n| {
+        let _ = n.breaker.set(trip);
+    });
+}
+
+pub(crate) fn breaker() -> Option<firstpass_core::BreakerTrip> {
+    NOTE.try_with(|n| n.breaker.get().copied()).ok().flatten()
 }
 
 pub(crate) fn wire() -> crate::wire::WireSignals {

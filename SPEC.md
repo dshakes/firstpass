@@ -757,6 +757,36 @@ the credential that path forwards): a key whose spend for the UTC day reaches th
 HTTP 402 with `{"error":{"type":"budget_exceeded", ...}}`. With a cap set, a new key beyond 10,000
 distinct keys in a day is refused the same way. The meter is in memory and resets on restart.
 
+**Circuit breakers (`[breaker]`).** Deterministic, non-monetary limits that stop a runaway agent
+before a money cap does. No model is called and nothing is predicted. Every key is optional; an
+absent key is off. They apply to enforce and observe passthrough on all four model endpoints, before
+anything is sent upstream (`count_tokens` / `countTokens` and the MCP gateway are not covered).
+
+| Key | Trips when |
+|---|---|
+| `max_requests_per_session` | the session already had N requests admitted |
+| `max_agents_per_session` (1..=256) | a new agent appears after N distinct ones; known agents keep working. The id is `x-claude-code-agent-id`, else `x-firstpass-subagent` |
+| `max_agent_depth` | the agent's nesting depth exceeds N. Depth comes from `x-claude-code-parent-agent-id`; no parent, or one not seen by this process, is depth 1 |
+| `max_repeat_tool_calls` (>= 2) | the conversation ends in N calls to the same tool with identical arguments (compared as parsed JSON), all failed |
+| `max_context_tokens` | the request body is more than N bytes: the upper-bound input estimate `[budget]` uses, typically several times the real token count, and inflated by inline images |
+| `on_trip` | `"refuse"` (default) or `"warn"`: record and count, never block |
+
+The first three are per (tenant, session), the identity `per_session_usd` uses; a request with no
+derivable session is exempt. The last two apply to every request. "Failed" is `is_error: true`
+(Anthropic) or an `error` key in `functionResponse.response` (Gemini); Chat Completions and Responses
+have no error marker, so identical consecutive calls count whatever they returned (legitimate polling
+trips). A new human turn ends the streak: a user message with no tool result, or text beside one that
+is not a `<system-reminder>`.
+
+A refusal is HTTP 402 with `{"error":{"type":"breaker_tripped", ...}}`, `x-firstpass-reason: breaker`
+and no `retry-after`; the message names the breaker and limit and tells the agent to stop. A refused
+request is not counted against the session. Every trip is receipted as
+`final.breaker = {name, action}` (absent otherwise, so earlier receipts hash unchanged) and counted
+in `firstpass_breaker_trips_total{breaker,action}`; when several trip at once the receipt names the
+first. State shares the session table of `per_session_usd`: per process, in memory, forgotten after
+24 h idle, kept across a config reload. When the table (50,000 sessions) is full of live sessions a
+new one trips `session_table_full`.
+
 ```toml
 # Last resort only: condense a conversation that overflowed EVERY rung's context window.
 # Absent (the default) = such a request fails, which is today's behaviour.

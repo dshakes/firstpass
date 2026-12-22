@@ -319,6 +319,36 @@ on_exhausted    = &quot;serve_best_attempt&quot;   # serve_best_attempt (default
 <div class="note warn"><span class="nt">Limits</span> The meter is in memory: a restart resets today's spend and restarts each key's receipt chain at genesis. It applies to observe passthrough only; it is not a per-key limit on enforce-mode routing.</div>
 <div class="recap">Every cap is <code>None</code> (uncapped) until you set it — the numbers above are an example, not the shipped default. A request that would exceed any set ceiling is rejected before the upstream call, not truncated after.</div>
 
+<h2 id="breaker">[breaker]<a class="anchor" href="#breaker" aria-label="Link to this section">#</a></h2>
+<div class="tldr">Non-monetary circuit breakers that stop a runaway agent before a dollar cap does. Plain rule checks, no model calls. Every key is optional and <b>off</b> until set.</div>
+<div class="tblwrap"><table>
+  <thead><tr><th>Key</th><th>Scope</th><th>Trips when</th></tr></thead>
+  <tbody>
+    <tr><td><code>max_requests_per_session</code></td><td>Session</td><td>N requests were already admitted</td></tr>
+    <tr><td><code>max_agents_per_session</code></td><td>Session</td><td>A new agent appears after N distinct ones (1 to 256). Known agents keep working. Ids come from <code>x-claude-code-agent-id</code>, else <code>x-firstpass-subagent</code></td></tr>
+    <tr><td><code>max_agent_depth</code></td><td>Session</td><td>Nesting depth, from <code>x-claude-code-parent-agent-id</code>, exceeds N. No parent or an unseen one is depth 1</td></tr>
+    <tr><td><code>max_repeat_tool_calls</code></td><td>Request</td><td>The conversation ends in N (at least 2) identical failed tool calls</td></tr>
+    <tr><td><code>max_context_tokens</code></td><td>Request</td><td>The body is over N bytes, the upper-bound estimate <code>[budget]</code> uses. Real token counts are typically several times smaller; inline images inflate it</td></tr>
+    <tr><td><code>on_trip</code></td><td></td><td><code>"refuse"</code> (default) or <code>"warn"</code> (record and count only)</td></tr>
+  </tbody>
+</table></div>
+<p>A starting point for coding agents, <b>not a measured recommendation</b>. Run it with <code>on_trip = "warn"</code>, watch <code>firstpass_breaker_trips_total</code>, then tighten and switch to <code>"refuse"</code>:</p>
+<div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[breaker]
+max_requests_per_session = 1000
+max_agents_per_session   = 50
+max_agent_depth          = 3
+max_repeat_tool_calls    = 5
+max_context_tokens       = 2000000   # bytes of request body, not billed tokens
+on_trip                  = &quot;warn&quot;</code></pre></div>
+<ul>
+  <li><b>Where.</b> Enforce and observe passthrough on all four model endpoints, before anything is sent upstream. Token counting and the MCP gateway are not covered.</li>
+  <li><b>Session.</b> The same (tenant, session) identity <code>per_session_usd</code> uses. A request with no derivable session skips the session-scoped breakers.</li>
+  <li><b>Failed calls.</b> Anthropic <code>is_error</code>; Gemini an <code>error</code> key in the function response. Chat Completions and Responses have no error marker, so identical consecutive calls count whatever they returned. A new human turn ends the streak.</li>
+  <li><b>Refusal.</b> <code>HTTP 402</code>, error type <code>breaker_tripped</code>, header <code>x-firstpass-reason: breaker</code>, no <code>retry-after</code>. The message tells the agent to stop and report to the user.</li>
+  <li><b>Record.</b> Each trip is receipted as <code>final.breaker</code> (name and action) and counted in <code>firstpass_breaker_trips_total{breaker,action}</code>.</li>
+</ul>
+<div class="note warn"><span class="nt">Limits</span> State is <b>per process</b> and in memory: N replicas allow up to N times each limit, a restart forgets it, and a session idle for 24 h starts over. It is kept across a config reload. A caller that changes its session id starts fresh.</div>
+
 <h2 id="provider">[[provider]]<a class="anchor" href="#provider" aria-label="Link to this section">#</a></h2>
 <div class="tldr">Repeatable. Each block registers a model endpoint as a named provider. Reference it in a route's ladder as <code>id/model-id</code>. Only <code>anthropic</code> and <code>openai</code> are built in — anything else (Groq, a self-hosted vLLM/Ollama, Bedrock, Vertex) needs its own <code>[[provider]]</code> block.</div>
 <p>Repeatable. Adds a provider endpoint, keyed by <code>id</code> (<a href="providers.html#custom">detail</a>).</p>
@@ -474,7 +504,7 @@ deny_tools  = [&quot;delete_*&quot;]</code></pre></div>
 <h2 id="reload">Reloading config<a class="anchor" href="#reload" aria-label="Link to this section">#</a></h2>
 <div class="tldr">On unix, <code>kill -HUP &lt;pid&gt;</code> re-reads <code>FIRSTPASS_CONFIG</code> without a restart. Requests already in flight finish on the old config; new ones use the new one. A file that fails validation changes nothing.</div>
 <p>There is no <code>reload</code> subcommand and no admin endpoint. Without <code>FIRSTPASS_CONFIG</code>, and on non-unix targets, there is no reload; restart instead. With it set, SIGHUP no longer stops the proxy (so it also survives its terminal closing).</p>
-<p><b>Reloads:</b> routes, ladders, gates, budgets, escalation settings, prices, <code>[guard]</code>, <code>[guardrail]</code> and <code>[[provider]]</code>. The file goes through the same validation as startup.</p>
+<p><b>Reloads:</b> routes, ladders, gates, budgets, breakers, escalation settings, prices, <code>[guard]</code>, <code>[guardrail]</code> and <code>[[provider]]</code>. The file goes through the same validation as startup.</p>
 <p><b>Restart required</b> (the reload is refused as a whole and logged):</p>
 <ul>
   <li>any change to a route that has <code>[route.challenger]</code>, including its position, or to <code>[[gate]]</code> while such a route exists</li>
@@ -482,7 +512,7 @@ deny_tools  = [&quot;delete_*&quot;]</code></pre></div>
   <li>removing, reordering or re-matching routes while <code>[guardrail]</code> or <code>[route.shadow]</code> is configured (appending is fine)</li>
   <li>every environment variable: listen address, <code>FIRSTPASS_MODE</code>, database, keys and feature flags</li>
 </ul>
-<p><b>Learned state.</b> Spend meters, virtual-key budgets, guardrail demotions and auto-disabled gates carry over. If a ladder, a route's gates, <code>[[gate]]</code>, <code>[[provider]]</code> or <code>serve_threshold</code> changes, or a feature's own section does, the bandit, predictor, adaptive threshold, e-process, session promotion and verified cache start empty (the log lists which). A Redis-backed verified cache or session promotion is not flushed: its entries live until their TTL. A later restart warm-starts the bandit and predictor from all receipts, including those from earlier ladders.</p>
+<p><b>Learned state.</b> Spend meters, circuit-breaker session counts, virtual-key budgets, guardrail demotions and auto-disabled gates carry over. If a ladder, a route's gates, <code>[[gate]]</code>, <code>[[provider]]</code> or <code>serve_threshold</code> changes, or a feature's own section does, the bandit, predictor, adaptive threshold, e-process, session promotion and verified cache start empty (the log lists which). A Redis-backed verified cache or session promotion is not flushed: its entries live until their TTL. A later restart warm-starts the bandit and predictor from all receipts, including those from earlier ladders.</p>
 <p><b>Audit.</b> Reloads are <em>not</em> written to the hash-chained receipt store. Each one logs the old and new SHA-256 of the file, and <code>/metrics</code> exposes <code>firstpass_config_reloads_total{result="ok|error"}</code>, <code>firstpass_config_info{sha256="…"}</code> (1 on the active file) and <code>firstpass_config_last_reload_timestamp_seconds</code>. <code>firstpass doctor</code> prints the hash of the file on disk, so you can compare the two.</p>
 
 <h2 id="env">Environment variables<a class="anchor" href="#env" aria-label="Link to this section">#</a></h2>
@@ -512,7 +542,7 @@ deny_tools  = [&quot;delete_*&quot;]</code></pre></div>
 
 <nav class="pager" aria-label="Pagination"><a class="prev" href="providers.html"><span class="dir">← Previous</span><span class="t">Providers</span></a><a class="next" href="cli.html"><span class="dir">Next →</span><span class="t">CLI reference</span></a></nav>
 </main>
-<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#shape" class="">Config shape</a><a href="#route" class="">[[route]]</a><a href="#gate" class="">Gates</a><a href="#guard" class="">[guard]</a><a href="#escalation" class="">[escalation]</a><a href="#budget" class="">[budget]</a><a href="#provider" class="">[[provider]]</a><a href="#modes" class="">Routing modes</a><a href="#progressive" class="">Progressive delivery</a><a href="#mcp-gateway" class="">[[mcp_server]]</a><a href="#virtual-keys" class="">Virtual keys</a><a href="#reload" class="">Reloading config</a><a href="#env" class="">Environment variables</a><a href="#tenancy" class="">Multi-tenant</a></nav>
+<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#shape" class="">Config shape</a><a href="#route" class="">[[route]]</a><a href="#gate" class="">Gates</a><a href="#guard" class="">[guard]</a><a href="#escalation" class="">[escalation]</a><a href="#budget" class="">[budget]</a><a href="#breaker" class="">[breaker]</a><a href="#provider" class="">[[provider]]</a><a href="#modes" class="">Routing modes</a><a href="#progressive" class="">Progressive delivery</a><a href="#mcp-gateway" class="">[[mcp_server]]</a><a href="#virtual-keys" class="">Virtual keys</a><a href="#reload" class="">Reloading config</a><a href="#env" class="">Environment variables</a><a href="#tenancy" class="">Multi-tenant</a></nav>
 </div>
 <footer class="foot"><div class="wrap">
   <div class="cols">

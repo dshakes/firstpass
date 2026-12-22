@@ -20,6 +20,7 @@ use firstpass_core::{
     TaskKind, Trace, Verdict,
     features::{DifficultyHint, TrajectorySignals},
 };
+use firstpass_core::{BreakerAction, BreakerKind, BreakerTrip};
 use futures_core::Stream;
 use serde::Deserialize;
 use serde_json::Value;
@@ -205,6 +206,7 @@ fn cache_hit_trace(
             cache_source: Some(entry.source),
             cache_similarity: None,
             budget_stop: None,
+            breaker: None,
         },
         deferred: Vec::new(),
         predicted_pass: None,
@@ -509,6 +511,125 @@ fn emit_trace(
     offer_trace(traces, spill, trace);
 }
 
+/// An inbound model request, as `[breaker]` sees it.
+struct BreakerRequest<'a> {
+    headers: &'a HeaderMap,
+    body: &'a Bytes,
+    tenant: &'a str,
+    provider: &'static str,
+    api: &'static str,
+    vk: Option<&'a Arc<crate::vk::Grant>>,
+}
+
+/// `[breaker]`, checked once per request by each model handler before anything else is reserved
+/// or sent, so it covers enforce and observe alike. A refusal is receipted and returned; a warn
+/// is left on the request's note for its receipt.
+fn breaker_check(state: &AppState, req: BreakerRequest<'_>) -> Option<Box<Response>> {
+    let breaker = &state.config.routing.as_ref()?.breaker;
+    if !breaker.any() {
+        return None;
+    }
+    let salt = &state.config.prompt_salt;
+    let mut tripped = Vec::new();
+    if breaker
+        .max_context_tokens
+        .is_some_and(|n| req.body.len() as u64 > n)
+    {
+        tripped.push(BreakerKind::MaxContextTokens);
+    }
+    if let Some(n) = breaker.max_repeat_tool_calls
+        && serde_json::from_slice::<Value>(req.body)
+            .is_ok_and(|v| crate::breaker::trailing_repeats(&v) >= n)
+    {
+        tripped.push(BreakerKind::MaxRepeatToolCalls);
+    }
+    let mut session = header_session(req.headers, salt);
+    if breaker.session_scoped() {
+        session = session.or_else(|| {
+            // Gemini bodies are hashed through their Chat translation, as enforce does.
+            if req.provider == "google" {
+                let parsed = serde_json::from_slice::<Value>(req.body).ok()?;
+                body_session(&crate::gemini::request_to_chat(&parsed, ""), salt)
+            } else {
+                body_session_bytes(req.body, salt)
+            }
+        });
+        if let Some(s) = &session {
+            state.sessions.admit(
+                &crate::budget::session_key(req.tenant, s),
+                breaker,
+                agent_ref(req.headers),
+                &mut tripped,
+                Instant::now(),
+            );
+        }
+    }
+    let name = *tripped.first()?;
+    let action = breaker.on_trip;
+    for kind in &tripped {
+        metrics::counter!("firstpass_breaker_trips_total",
+            "breaker" => kind.as_str(), "action" => action.as_str())
+        .increment(1);
+    }
+    let trip = BreakerTrip { name, action };
+    if action == BreakerAction::Warn {
+        note::breaker_warned(trip);
+        return None;
+    }
+    let mut trace = build_error_trace(
+        &state.config,
+        req.body,
+        0,
+        session.as_deref(),
+        req.provider,
+        req.api,
+    );
+    trace.tenant_id = req.tenant.to_owned();
+    trace.final_.breaker = Some(trip);
+    note::wire().apply(&mut trace.request.features);
+    let meter = req
+        .vk
+        .map_or(crate::vk::Meter::None, |g| crate::vk::Meter::Vk(g.clone()));
+    emit_trace(
+        &state.traces,
+        state.spill.as_ref(),
+        &state.byok,
+        &meter,
+        trace,
+    );
+    let limit = match name {
+        BreakerKind::MaxRequestsPerSession => breaker.max_requests_per_session.map(u64::from),
+        BreakerKind::MaxAgentsPerSession => breaker.max_agents_per_session.map(u64::from),
+        BreakerKind::MaxAgentDepth => breaker.max_agent_depth.map(u64::from),
+        BreakerKind::MaxRepeatToolCalls => breaker.max_repeat_tool_calls.map(u64::from),
+        BreakerKind::MaxContextTokens => breaker.max_context_tokens,
+        BreakerKind::SessionTableFull => Some(crate::budget::MAX_SESSIONS as u64),
+    };
+    let mut response = ProxyError::BreakerTripped(name, limit.unwrap_or_default()).into_response();
+    response.headers_mut().insert(
+        "x-firstpass-reason",
+        axum::http::HeaderValue::from_static("breaker"),
+    );
+    Some(Box::new(response))
+}
+
+/// The agent a request belongs to: Claude Code's agent id, else `x-firstpass-subagent`.
+fn agent_ref(headers: &HeaderMap) -> Option<crate::budget::AgentRef> {
+    let hash = |name: &str| {
+        use std::hash::{Hash, Hasher};
+        let v = headers.get(name)?.to_str().ok()?.trim();
+        (!v.is_empty()).then(|| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            v.hash(&mut h);
+            h.finish()
+        })
+    };
+    Some(crate::budget::AgentRef {
+        id: hash("x-claude-code-agent-id").or_else(|| hash(SUBAGENT_HEADER))?,
+        parent: hash("x-claude-code-parent-agent-id"),
+    })
+}
+
 /// How an observe passthrough is metered: the VK grant when there is one (VK requests skip
 /// `byok_gate`: the injected operator key is not a BYOK key), else the BYOK gate as before.
 /// Either is then wrapped in the `per_session_usd` hold when that cap is set.
@@ -571,6 +692,7 @@ fn observe_meter(
         );
         trace.tenant_id = call.tenant.to_owned();
         trace.final_.budget_stop = Some(cap);
+        trace.final_.breaker = note::breaker();
         // Releases whatever `meter` reserved, at zero cost.
         emit_trace(
             &state.traces,
@@ -2261,6 +2383,19 @@ async fn messages(
     body: Bytes,
 ) -> Response {
     let vk = vk.map(|Extension(g)| g);
+    if let Some(refused) = breaker_check(
+        &state,
+        BreakerRequest {
+            headers: &headers,
+            body: &body,
+            tenant: &tenant,
+            provider: "anthropic",
+            api: "anthropic.messages",
+            vk: vk.as_ref(),
+        },
+    ) {
+        return *refused;
+    }
     if let Err(denied) = vk_check(
         &state,
         vk.as_deref(),
@@ -3753,6 +3888,7 @@ async fn enforce_pipeline_inner(
             reason: "cache_hit",
             gated: true,
         });
+        trace.final_.breaker = note::breaker();
         offer_trace(&state.traces, state.spill.as_ref(), trace);
         return Ok(entry.response);
     }
@@ -4086,6 +4222,7 @@ async fn enforce_pipeline_inner(
         hold.settle(&trace);
     }
     if !shape_fallback {
+        trace.final_.breaker = note::breaker();
         offer_trace(&state.traces, state.spill.as_ref(), trace);
     }
 
@@ -4894,6 +5031,7 @@ fn stream_trace_callback(
     let spill = state.spill.clone();
     let byok = state.byok.clone();
     let ungated_reason = note::ungated_reason();
+    let breaker = note::breaker();
     let wire = note::wire();
     move |usage: SseUsage, reason: SseEndReason| {
         // A VK is charged its floor when a 2xx stream ends without final usage (finding 2c/3):
@@ -4991,6 +5129,7 @@ fn stream_trace_callback(
         // request-borne.
         trace.tenant_id = tenant;
         trace.ungated_reason = ungated_reason;
+        trace.final_.breaker = breaker;
         wire.apply(&mut trace.request.features);
         emit_trace(&traces, spill.as_ref(), &byok, &key, trace);
     }
@@ -5285,6 +5424,7 @@ fn spawn_trace(
     let spill = state.spill.clone();
     let byok = state.byok.clone();
     let ungated_reason = note::ungated_reason();
+    let breaker = note::breaker();
     let wire = note::wire();
     tokio::spawn(async move {
         let mut trace = match resp_body {
@@ -5310,6 +5450,7 @@ fn spawn_trace(
         // Stamp the resolved tenant identity — never the config default nor anything request-borne.
         trace.tenant_id = tenant;
         trace.ungated_reason = ungated_reason;
+        trace.final_.breaker = breaker;
         wire.apply(&mut trace.request.features);
         emit_trace(&traces, spill.as_ref(), &byok, &key, trace);
     });
@@ -5554,6 +5695,7 @@ fn build_trace(
         cache_source: None,
         cache_similarity: None,
         budget_stop: None,
+        breaker: None,
     };
     trace.recompute_savings();
     trace
@@ -5711,6 +5853,7 @@ fn build_stream_trace_from_usage(
         cache_source: None,
         cache_similarity: None,
         budget_stop: None,
+        breaker: None,
     };
     trace.recompute_savings();
     trace
@@ -5779,6 +5922,7 @@ fn build_error_trace(
         cache_source: None,
         cache_similarity: None,
         budget_stop: None,
+        breaker: None,
     };
     trace.recompute_savings();
     trace
@@ -5830,6 +5974,7 @@ fn base_trace(
             cache_source: None,
             cache_similarity: None,
             budget_stop: None,
+            breaker: None,
         },
         probe: None,
         rollout: None,
@@ -6715,6 +6860,19 @@ async fn chat_completions(
     body: Bytes,
 ) -> Response {
     let vk = vk.map(|Extension(g)| g);
+    if let Some(refused) = breaker_check(
+        &state,
+        BreakerRequest {
+            headers: &headers,
+            body: &body,
+            tenant: &tenant,
+            provider: "openai",
+            api: "openai.chat_completions",
+            vk: vk.as_ref(),
+        },
+    ) {
+        return *refused;
+    }
     if let Err(denied) = vk_check(
         &state,
         vk.as_deref(),
@@ -6829,6 +6987,19 @@ async fn responses(
     body: Bytes,
 ) -> Response {
     let vk = vk.map(|Extension(g)| g);
+    if let Some(refused) = breaker_check(
+        &state,
+        BreakerRequest {
+            headers: &headers,
+            body: &body,
+            tenant: &tenant,
+            provider: "openai",
+            api: "openai.responses",
+            vk: vk.as_ref(),
+        },
+    ) {
+        return *refused;
+    }
     // Routed on the Chat translation, as below. A body that does not parse matches no route and
     // is checked on its inbound model alone (which it lacks, so a restricted key is refused).
     if let Err(denied) = vk_check(
@@ -7393,6 +7564,19 @@ async fn gemini_generate_content(
     }
 
     let is_streaming = action == "streamGenerateContent";
+    if let Some(refused) = breaker_check(
+        &state,
+        BreakerRequest {
+            headers: &headers,
+            body: &body,
+            tenant: &tenant,
+            provider: "google",
+            api: "gemini.generate_content",
+            vk: vk.as_ref(),
+        },
+    ) {
+        return *refused;
+    }
     if let Err(denied) = vk_check(
         &state,
         vk.as_deref(),
@@ -16059,6 +16243,265 @@ mod tests {
         );
         assert!(receipt.attempts.is_empty());
         assert_eq!(send("two").await.status(), StatusCode::OK);
+    }
+
+    async fn breaker_state(breaker: &str) -> (AppState, mpsc::Receiver<Trace>) {
+        budget_byok_state(format!("[breaker]\n{breaker}\n"), std::time::Duration::ZERO).await
+    }
+
+    /// One request through the whole router, so the disclosure middleware runs too.
+    async fn breaker_post(
+        state: &AppState,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> Response {
+        use tower::ServiceExt as _;
+        let mut req = axum::http::Request::post(uri)
+            .header("content-type", "application/json")
+            .header("x-api-key", "k");
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let req = req.body(Body::from(body.to_owned())).unwrap();
+        app(state.clone()).unwrap().oneshot(req).await.unwrap()
+    }
+
+    /// A passthrough message in `session` from the agent the headers name.
+    async fn breaker_send(state: &AppState, session: &str, extra: &[(&str, &str)]) -> Response {
+        let mut headers = vec![("x-firstpass-session", session)];
+        headers.extend_from_slice(extra);
+        let body = std::str::from_utf8(BYOK_REQ).unwrap();
+        breaker_post(state, "/v1/messages", &headers, body).await
+    }
+
+    async fn assert_tripped(resp: Response, breaker: &str) {
+        assert_eq!(resp.status(), axum::http::StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(resp.headers()["x-firstpass-reason"], "breaker");
+        assert!(!resp.headers().contains_key("retry-after"));
+        let v = body_json(resp).await;
+        assert_eq!(v["error"]["type"], "breaker_tripped");
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(message.contains("Stop and report to the user"), "{message}");
+        assert!(message.contains(breaker), "{message}");
+    }
+
+    fn refused(name: BreakerKind) -> Option<BreakerTrip> {
+        Some(BreakerTrip {
+            name,
+            action: BreakerAction::Refuse,
+        })
+    }
+
+    #[tokio::test]
+    async fn breaker_caps_requests_per_session_and_tenant() {
+        let (state, mut rx) = breaker_state("max_requests_per_session = 2").await;
+        for _ in 0..2 {
+            assert!(breaker_send(&state, "one", &[]).await.status().is_success());
+            assert_eq!(rx.recv().await.unwrap().final_.breaker, None);
+        }
+        for _ in 0..2 {
+            let resp = breaker_send(&state, "one", &[]).await;
+            assert_tripped(resp, "max_requests_per_session (limit 2)").await;
+            let receipt = rx.recv().await.unwrap();
+            assert_eq!(
+                receipt.final_.breaker,
+                refused(BreakerKind::MaxRequestsPerSession)
+            );
+            assert!(receipt.attempts.is_empty());
+        }
+        assert!(breaker_send(&state, "two", &[]).await.status().is_success());
+        // The same session id under another tenant is another session.
+        let mut tripped = Vec::new();
+        state.sessions.admit(
+            &crate::budget::session_key("other", "one"),
+            &state.config.routing.as_ref().unwrap().breaker,
+            None,
+            &mut tripped,
+            Instant::now(),
+        );
+        assert!(tripped.is_empty());
+    }
+
+    #[tokio::test]
+    async fn breaker_refuses_new_agents_and_keeps_known_ones() {
+        let (state, _rx) = breaker_state("max_agents_per_session = 2").await;
+        let agent = "x-claude-code-agent-id";
+        let ours = "x-firstpass-subagent";
+        let send = async |session, header, id| {
+            breaker_send(&state, session, &[(header, id)])
+                .await
+                .status()
+                .is_success()
+        };
+        assert!(send("s", agent, "a").await);
+        assert!(send("s", ours, "b").await);
+        let resp = breaker_send(&state, "s", &[(agent, "c")]).await;
+        assert_tripped(resp, "max_agents_per_session").await;
+        assert!(send("s", agent, "a").await, "known agent");
+        assert!(send("s", ours, "b").await, "known agent");
+        assert!(
+            breaker_send(&state, "s", &[]).await.status().is_success(),
+            "main"
+        );
+        assert!(send("other", agent, "c").await);
+    }
+
+    #[tokio::test]
+    async fn breaker_bounds_agent_depth_through_parent_links() {
+        let (state, _rx) = breaker_state("max_agent_depth = 2").await;
+        let send = async |id: &str, parent: &str| {
+            let mut h = vec![("x-claude-code-agent-id", id)];
+            if !parent.is_empty() {
+                h.push(("x-claude-code-parent-agent-id", parent));
+            }
+            breaker_send(&state, "s", &h).await
+        };
+        assert!(send("a", "").await.status().is_success(), "depth 1");
+        assert!(send("b", "a").await.status().is_success(), "depth 2");
+        assert_tripped(send("c", "b").await, "max_agent_depth").await;
+        assert!(
+            send("b", "").await.status().is_success(),
+            "known depth holds"
+        );
+        assert!(
+            send("d", "never-seen").await.status().is_success(),
+            "depth 1"
+        );
+        assert!(send("e", "d").await.status().is_success(), "depth 2");
+    }
+
+    /// A conversation ending in `n` identical failed `bash` calls, in `uri`'s dialect.
+    fn repeat_body(uri: &str, n: usize) -> String {
+        use serde_json::json;
+        let turns = |i: usize| match uri {
+            "/v1/messages" => [
+                json!({"role":"assistant","content":[{"type":"tool_use","id":i.to_string(),"name":"bash","input":{}}]}),
+                json!({"role":"user","content":[{"type":"tool_result","tool_use_id":i.to_string(),"is_error":true}]}),
+            ],
+            "/v1/chat/completions" => [
+                json!({"role":"assistant","tool_calls":[{"id":i.to_string(),"type":"function","function":{"name":"bash","arguments":"{}"}}]}),
+                json!({"role":"tool","tool_call_id":i.to_string(),"content":"x"}),
+            ],
+            "/v1/responses" => [
+                json!({"type":"function_call","call_id":i.to_string(),"name":"bash","arguments":"{}"}),
+                json!({"type":"function_call_output","call_id":i.to_string(),"output":"x"}),
+            ],
+            _ => [
+                json!({"role":"model","parts":[{"functionCall":{"name":"bash","args":{}}}]}),
+                json!({"role":"user","parts":[{"functionResponse":{"name":"bash","response":{"error":"x"}}}]}),
+            ],
+        };
+        let history: Vec<Value> = (0..n).flat_map(turns).collect();
+        match uri {
+            "/v1/responses" => json!({"model":"m","input":history}),
+            "/v1/messages" | "/v1/chat/completions" => {
+                json!({"model":"claude-haiku-4-5","max_tokens":8,"messages":history})
+            }
+            _ => json!({ "contents": history }),
+        }
+        .to_string()
+    }
+
+    /// Every dialect refuses with the same shape, with no upstream to reach and no session.
+    #[tokio::test]
+    async fn breaker_repeat_refusal_on_every_dialect() {
+        let (state, mut rx) = breaker_state("max_repeat_tool_calls = 3").await;
+        for uri in [
+            "/v1/messages",
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1beta/models/gemini-2.5-flash:generateContent",
+        ] {
+            let resp = breaker_post(&state, uri, &[], &repeat_body(uri, 3)).await;
+            assert_tripped(resp, "max_repeat_tool_calls (limit 3)").await;
+            assert_eq!(
+                rx.recv().await.unwrap().final_.breaker,
+                refused(BreakerKind::MaxRepeatToolCalls),
+                "{uri}"
+            );
+        }
+        let resp = breaker_post(&state, "/v1/messages", &[], &repeat_body("/v1/messages", 2)).await;
+        assert!(resp.status().is_success());
+        assert_eq!(rx.recv().await.unwrap().final_.breaker, None);
+    }
+
+    #[tokio::test]
+    async fn breaker_context_limit_is_exact() {
+        let (state, _rx) = breaker_state(&format!("max_context_tokens = {}", BYOK_REQ.len())).await;
+        assert!(breaker_send(&state, "s", &[]).await.status().is_success());
+        let longer = format!("{} ", std::str::from_utf8(BYOK_REQ).unwrap());
+        let resp = breaker_post(&state, "/v1/messages", &[], &longer).await;
+        assert_tripped(resp, "max_context_tokens").await;
+    }
+
+    #[tokio::test]
+    async fn breaker_warn_mode_never_blocks_but_records_and_counts() {
+        let (state, mut rx) =
+            breaker_state("max_requests_per_session = 1\non_trip = \"warn\"").await;
+        assert!(breaker_send(&state, "s", &[]).await.status().is_success());
+        assert_eq!(rx.recv().await.unwrap().final_.breaker, None);
+        let resp = breaker_send(&state, "s", &[]).await;
+        assert!(resp.status().is_success());
+        assert_eq!(resp.headers()["x-firstpass-reason"], "passthrough");
+        assert_eq!(
+            rx.recv().await.unwrap().final_.breaker,
+            Some(BreakerTrip {
+                name: BreakerKind::MaxRequestsPerSession,
+                action: BreakerAction::Warn,
+            })
+        );
+        let metrics = breaker_get(&state, "/metrics").await;
+        assert!(
+            metrics.lines().any(|l| l.starts_with(
+                "firstpass_breaker_trips_total{breaker=\"max_requests_per_session\",action=\"warn\"}"
+            )),
+            "{metrics}"
+        );
+    }
+
+    async fn breaker_get(state: &AppState, uri: &str) -> String {
+        use tower::ServiceExt as _;
+        let req = axum::http::Request::get(uri).body(Body::empty()).unwrap();
+        let resp = app(state.clone()).unwrap().oneshot(req).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// Enforce: a warned request is receipted with its trip, a refused one never reaches a model.
+    #[tokio::test]
+    async fn breaker_covers_enforce() {
+        for (mode, want_ok) in [("warn", true), ("refuse", false)] {
+            let (mut state, mut rx) = budget_state("");
+            let toml = format!(
+                "[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"{BUDGET_HAIKU}\", \
+                 \"{BUDGET_SONNET}\"]\ngates = [\"json-valid\"]\n[breaker]\n\
+                 max_requests_per_session = 1\non_trip = \"{mode}\"\n"
+            );
+            state.config = Arc::new(
+                ProxyConfig::from_lookup(|k| match k {
+                    "FIRSTPASS_CONFIG_TOML" => Some(toml.clone()),
+                    "FIRSTPASS_MODE" => Some("enforce".to_owned()),
+                    _ => None,
+                })
+                .unwrap(),
+            );
+            let body = std::str::from_utf8(&user_body()).unwrap().to_owned();
+            let headers = [("x-firstpass-session", "s")];
+            breaker_post(&state, "/v1/messages", &headers, &body).await;
+            assert_eq!(rx.try_recv().unwrap().final_.breaker, None);
+            let resp = breaker_post(&state, "/v1/messages", &headers, &body).await;
+            assert_eq!(resp.status().is_success(), want_ok, "{mode}");
+            let receipt = rx.try_recv().unwrap();
+            assert_eq!(receipt.mode == Mode::Enforce, want_ok);
+            assert_eq!(receipt.attempts.is_empty(), !want_ok);
+            assert_eq!(
+                receipt.final_.breaker.map(|t| t.action.as_str()),
+                Some(mode)
+            );
+        }
     }
 
     /// End to end through the real passthrough: a key under its `[budget] per_day_usd` is
