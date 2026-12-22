@@ -15,6 +15,7 @@
 //!   firstpass-bench --verifier-bakeoff <candidates.jsonl> <mbpp.jsonl> <scratch_dir>  # V0-V3 held-out bake-off (specs/verifier-bakeoff.md; sandbox + live OpenJev + live local judge/test-writer)
 //!   firstpass-bench --paired-replay <dir|checkpoint.jsonl|sessions.jsonl>  # ADR 0014 selection replayed on recorded paired outcomes, $0
 //!   firstpass-bench --multiturn-selfcheck  # prove the multi-turn harness + pre-registered bar work, no spend
+//!   firstpass-bench --certificate-v2  # ADR 0019 §F: split-sample vs same-data false-adopt rates, no spend
 
 use firstpass_bench::coding::{
     CandidateSolver, CodingReport, GeneratedSolver, Judge, LiveJudge, LiveSolver, coding_suite,
@@ -95,6 +96,25 @@ fn main() {
     // FIRSTPASS_ABLATION_N=<n> (default 8000) tasks; sweeps context->difficulty signal levels.
     // Elastic-verification offline validation (ADR 0008 Phase 3): does skipping the expensive
     // gate on the confident majority save cost while holding served-failure <= alpha (held-out)?
+    // Certificate v2 bench scenario F (ADR 0019): split-sample vs same-data false-adopt rates.
+    if args.iter().any(|a| a == "--certificate-v2") {
+        let n = std::env::var("FIRSTPASS_CERT_REPS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(2_000);
+        let pairs = std::env::var("FIRSTPASS_CERT_PAIRS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(2_000);
+        let reps = firstpass_bench::certificate_v2::run(n, pairs, 0xDEAD_C0DE_CAFE_BABE);
+        print!("{}", firstpass_bench::certificate_v2::render(&reps));
+        if let Err(e) = firstpass_bench::certificate_v2::gate(&reps) {
+            eprintln!("GATE FAIL: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if args.iter().any(|a| a == "--elastic") {
         let n = std::env::var("FIRSTPASS_ELASTIC_N")
             .ok()

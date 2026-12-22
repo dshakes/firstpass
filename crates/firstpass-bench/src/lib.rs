@@ -12,6 +12,7 @@
 
 pub mod ablation;
 pub mod agentic;
+pub mod certificate_v2;
 pub mod coding;
 pub mod coding_policy;
 pub mod competitors;
