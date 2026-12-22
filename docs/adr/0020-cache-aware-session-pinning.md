@@ -81,6 +81,15 @@ Validation rejects:
 - `safety_margin < 0` or non-finite.
 - `expected_remaining_calls ≤ 0` or non-finite.
 
+**Challenger arms** skip session pinning entirely (`on_challenger = true` bypasses the pin decision).
+The challenger ladder has its own rung names; writing a pin keyed to the incumbent ladder
+is incorrect, and reading a pin written for the incumbent would start the challenger at a stale rung.
+The conservative choice is for challengers to follow the Cold rule on every call.
+
+**`UpgradeEffort`** (prefer a same-model higher-effort rung before switching models when
+`effort_keeps_cache = true`) is **reserved** for a future pass once provider effort semantics are
+stable. The rule enum already defines `UpgradeEffort`; it is never emitted by the current code.
+
 ### Receipt field
 
 ```json
@@ -98,8 +107,8 @@ Validation rejects:
     "per_call_saving_usd": 0.000924,
     "break_even_calls": 1.59,
     "safety_margin": 0.5,
-    "expected_remaining": 20.0,
-    "expected_remaining_basis": "default",
+    "expected_remaining_calls": 20.0,
+    "expected_remaining_calls_basis": "default",
     "decided_switch": false,
     "penalty_billed_usd": null,
     "penalty_delta_usd": null
@@ -149,6 +158,14 @@ start-rung (Rule Cold).
   "avg_delta_usd": 0.0011
 }
 ```
+
+### Pricing note
+
+All savings and penalty estimates use the **list prices** in `PriceTable` (or any per-model
+`[[price]]` override). This arithmetic has **not been measured on live traffic** and should be
+treated as an approximation. It is re-derivable from the receipt fields alone, so any auditor can
+verify the numbers, but it cannot account for private discounts, tier pricing, or provider-side
+rounding. The safety margin (`safety_margin`) exists precisely to absorb estimation error.
 
 ## Alternatives considered
 
