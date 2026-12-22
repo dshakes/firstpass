@@ -942,8 +942,16 @@ pub(crate) fn epsilon_propensity(chosen: u32, greedy: u32, epsilon: f64, k: usiz
 /// [`ProxyError::Internal`] if the Prometheus recorder fails to install (see
 /// [`crate::metrics::install`]).
 pub fn app(state: AppState) -> Result<Router, ProxyError> {
+    let limit = tower::limit::GlobalConcurrencyLimitLayer::new(state.config.max_concurrency);
+    app_with_limit(state, limit)
+}
+
+/// [`app`] with a caller-owned concurrency limit, so routers rebuilt by a config reload share one.
+pub(crate) fn app_with_limit(
+    state: AppState,
+    limit: tower::limit::GlobalConcurrencyLimitLayer,
+) -> Result<Router, ProxyError> {
     crate::metrics::install()?;
-    let max_concurrency = state.config.max_concurrency;
 
     // Tenant-facing business routes: every one runs the auth middleware, which injects the resolved
     // `TenantId` into request extensions (the authenticated tenant when `require_auth` is on, the
@@ -996,9 +1004,7 @@ pub fn app(state: AppState) -> Result<Router, ProxyError> {
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         // Concurrency load-shed: cap in-flight requests under the cap rather than falling over.
         // Deliberately NOT a request timeout — that would sever in-flight SSE streams.
-        .layer(tower::limit::GlobalConcurrencyLimitLayer::new(
-            max_concurrency,
-        ))
+        .layer(limit)
         .with_state(state))
 }
 

@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+- `kill -HUP <pid>` reloads `FIRSTPASS_CONFIG` without a restart (unix). In-flight requests finish
+  on the old config; a refused file changes nothing. Logged and counted in `/metrics`.
+
+### Changed
+- With `FIRSTPASS_CONFIG` set, SIGHUP no longer terminates the proxy.
+
 ## [0.11.0] - 2026-12-18
 
 Gateway features, each opt-in or default-off. Output guard gates, a canonical cache key with

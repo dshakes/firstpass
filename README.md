@@ -380,6 +380,8 @@ Comparison on method, not marketing (RouteLLM, Not Diamond, Martian, FrugalGPT, 
 | `FIRSTPASS_DB` | trace store path | `firstpass.db` |
 | `FIRSTPASS_RECEIPTS` | `best_effort` \| `durable` (durable spills receipts to disk under backpressure and drains on boot; the chain stays valid) | `best_effort` |
 
+**Reloading config** (unix): `kill -HUP <pid>` re-reads `FIRSTPASS_CONFIG`. In-flight requests finish on the old config, and an invalid file changes nothing. Environment variables, `[[mcp_server]]` and `[route.challenger]` routes need a restart: [details](docs/guide/configuration.html#reload).
+
 Other endpoints: `POST /v1/feedback` · `GET /v1/capabilities` · `GET /healthz` · `GET /metrics`. `route.mode = "enforce"` is what enables enforcement per route.
 
 Multi-tenant deployments add per-tenant auth (Argon2id), rate limits, gate-health scoping and AES-256-GCM key custody, all opt-in and default-off ([ADR 0004](docs/adr/0004-hosted-multitenant-plane.md)).

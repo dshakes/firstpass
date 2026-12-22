@@ -561,7 +561,7 @@ impl GateHealth {
 /// a budget for is simply never auto-disabled).
 #[derive(Debug, Default)]
 pub struct GateHealthRegistry {
-    budgets: std::collections::HashMap<String, (usize, f64)>,
+    budgets: std::sync::RwLock<std::collections::HashMap<String, (usize, f64)>>,
     state: Mutex<std::collections::HashMap<(String, String), GateHealth>>,
 }
 
@@ -575,21 +575,37 @@ impl GateHealthRegistry {
     /// Register an error budget for `gate_id` (window size + max abstain fraction).
     #[must_use]
     pub fn with_budget(
-        mut self,
+        self,
         gate_id: impl Into<String>,
         window: usize,
         max_error_rate: f64,
     ) -> Self {
-        self.budgets
-            .insert(gate_id.into(), (window, max_error_rate));
+        self.ensure_budget(gate_id, window, max_error_rate);
         self
+    }
+
+    /// Register a budget on a registry that is already shared (config reload). Accounting and
+    /// auto-disabled state of gates already registered are untouched.
+    pub fn ensure_budget(&self, gate_id: impl Into<String>, window: usize, max_error_rate: f64) {
+        self.budgets
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(gate_id.into(), (window, max_error_rate));
+    }
+
+    fn budget(&self, gate_id: &str) -> Option<(usize, f64)> {
+        self.budgets
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(gate_id)
+            .copied()
     }
 
     /// Whether `gate_id` is currently enabled for `tenant` (unregistered gates are always
     /// enabled; a poisoned accounting lock fails open rather than blocking every request).
     #[must_use]
     pub fn enabled(&self, tenant: &str, gate_id: &str) -> bool {
-        let Some(&(window, max_error_rate)) = self.budgets.get(gate_id) else {
+        let Some((window, max_error_rate)) = self.budget(gate_id) else {
             return true;
         };
         let Ok(mut state) = self.state.lock() else {
@@ -604,7 +620,7 @@ impl GateHealthRegistry {
     /// Record one outcome for `(tenant, gate_id)` (`errored` = abstained/crashed). No-op if the
     /// gate has no registered budget, or if the accounting lock is poisoned.
     pub fn record(&self, tenant: &str, gate_id: &str, errored: bool) {
-        let Some(&(window, max_error_rate)) = self.budgets.get(gate_id) else {
+        let Some((window, max_error_rate)) = self.budget(gate_id) else {
             return;
         };
         let Ok(mut state) = self.state.lock() else {
