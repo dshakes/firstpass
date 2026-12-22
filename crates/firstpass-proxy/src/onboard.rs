@@ -29,6 +29,8 @@ pub struct Environment {
     pub has_api_key: bool,
     /// The `claude` CLI (Claude Code) is on PATH — we can offer MCP wiring.
     pub has_claude_cli: bool,
+    /// The `codex` CLI (OpenAI Codex CLI) is on PATH — same coding-agent trigger.
+    pub has_codex_cli: bool,
     /// Target bind, e.g. `127.0.0.1:8080`.
     pub bind: String,
 }
@@ -291,6 +293,34 @@ pub fn render_config(choice: &LadderChoice) -> String {
              # the hot path. Nothing routes differently until mode = \"enforce\".\n",
         );
     }
+    out
+}
+
+/// Render a minimal observe config: one catch-all route with only the `non-empty` built-in gate.
+/// Used as the default when no coding agent is detected and no explicit shape flag was given, so
+/// a JSON-extraction example never silently becomes the config for a prose or tool workload.
+#[must_use]
+pub fn render_minimal_observe_config(provider: Provider) -> String {
+    let quoted = |xs: [&str; 2]| -> String { format!("\"{}\", \"{}\"", xs[0], xs[1]) };
+    let mut out =
+        "# firstpass.toml — written by `firstpass onboard`. Re-run onboard to regenerate.\n\
+         #   FIRSTPASS_CONFIG=./firstpass.toml firstpass up\n\
+         # Pass --shape json|code|prose|mixed to onboard to pick a gate for your output type.\n\n"
+            .to_string();
+    if let Some(block) = provider.provider_block() {
+        out.push_str(block);
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "[[route]]                   # routes match top to bottom; first match wins\n\
+         match  = {{}}                 # everything\n\
+         mode   = \"observe\"\n\
+         ladder = [{}]\n\
+         gates  = [\"non-empty\"]\n\n\
+         # observe: every request is forwarded unchanged and a receipt is written off\n\
+         # the hot path. Nothing routes differently until mode = \"enforce\".\n",
+        quoted(provider.ladder()),
+    ));
     out
 }
 
@@ -558,6 +588,7 @@ pub fn render_json(env: &Environment, steps: &[Step], apply: bool) -> serde_json
             "already_routed": env.already_routed,
             "has_api_key": env.has_api_key,
             "has_claude_cli": env.has_claude_cli,
+            "has_codex_cli": env.has_codex_cli,
             "bind": env.bind,
         },
         "steps": steps_json,
@@ -686,6 +717,7 @@ pub fn detect(
         already_routed: env("ANTHROPIC_BASE_URL").is_some_and(|v| v == base_url),
         has_api_key: env("ANTHROPIC_API_KEY").is_some(),
         has_claude_cli: on_path("claude"),
+        has_codex_cli: on_path("codex"),
         bind,
     }
 }
@@ -726,6 +758,10 @@ pub struct ConfigPlan {
     pub choice: LadderChoice,
     /// Write [`render_coding_agent`] instead; `choice.shape` is then unused.
     pub coding_agent: bool,
+    /// Write a minimal observe config with only the `non-empty` built-in gate — used when the
+    /// environment was not recognised and no explicit flags were given, so a confusing
+    /// JSON-extraction example is never the silent default.
+    pub minimal: bool,
 }
 
 /// Build the ordered plan for this environment. `rc_already_wired` is whether the rc file already
@@ -745,6 +781,8 @@ pub fn plan(
             path: c.path.clone(),
             toml: if c.coding_agent {
                 render_coding_agent(c.choice.provider, c.choice.mode)
+            } else if c.minimal {
+                render_minimal_observe_config(c.choice.provider)
             } else {
                 render_config(&c.choice)
             },
@@ -775,43 +813,38 @@ pub fn plan(
 pub fn render(env: &Environment, steps: &[Step], apply: bool) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "detected: shell={} · proxy_running={} · routed={} · api_key={} · claude_cli={}\n\n",
-        env.shell, env.proxy_running, env.already_routed, env.has_api_key, env.has_claude_cli
+        "detected  shell={}  proxy_running={}  api_key={}  claude={}\n\n",
+        env.shell, env.proxy_running, env.has_api_key, env.has_claude_cli
     ));
     for (i, s) in steps.iter().enumerate() {
         let n = i + 1;
         match s {
             Step::WriteConfig { path, toml } => {
-                out.push_str(&format!("{n}. write {} —\n", path.display()));
+                out.push_str(&format!("{n}. write {}\n", path.display()));
                 for line in toml.lines() {
                     out.push_str(&format!("     {line}\n"));
                 }
             }
-            Step::StartProxy { config } => {
+            Step::StartProxy { .. } => {
                 let what = if enforces(steps) {
                     "enforce routes: the ladder answers, not the model you asked for"
                 } else {
                     "observe mode: watches, changes nothing"
                 };
                 out.push_str(&format!(
-                    "{n}. start the proxy — `firstpass up` ({what}), log → firstpass-proxy.log\n"
+                    "{n}. start proxy on {} ({what}) — log: firstpass-proxy.log\n",
+                    env.bind
                 ));
-                if let Some(c) = config {
-                    out.push_str(&format!(
-                        "     with FIRSTPASS_CONFIG={} — the proxy has no default config path\n",
-                        c.display()
-                    ));
-                }
             }
             Step::WireShell { rc, line } => out.push_str(&format!(
-                "{n}. route your agents — append to {}:\n     {line}\n",
+                "{n}. append to {}:\n     {line}\n",
                 rc.display()
             )),
             Step::SuggestClaudeMcp => out.push_str(&format!(
-                "{n}. (optional) let Claude Code query receipts as tools:\n     claude mcp add firstpass -- firstpass mcp\n"
+                "{n}. optional: wire receipts into Claude Code's tools:\n     claude mcp add firstpass -- firstpass mcp\n"
             )),
             Step::Verify => out.push_str(&format!(
-                "{n}. verify — probe /healthz and /v1/capabilities, report what's routed\n"
+                "{n}. self-check: probe /healthz to confirm proxy is Firstpass\n"
             )),
             Step::AlreadyDone(why) => out.push_str(&format!("{n}. ✓ {why}\n")),
         }
@@ -823,9 +856,7 @@ pub fn render(env: &Environment, steps: &[Step], apply: bool) -> String {
         );
     }
     if !apply {
-        out.push_str(
-            "\ndry run — nothing changed. Re-run with `firstpass onboard --apply` to execute.\n",
-        );
+        out.push_str("\ndry run — nothing changed. Run: firstpass onboard --apply\n");
     }
     out
 }
@@ -1141,6 +1172,7 @@ mod tests {
             already_routed: false,
             has_api_key: false,
             has_claude_cli: true,
+            has_codex_cli: false,
             bind: "127.0.0.1:8080".into(),
         };
         let steps = plan(&fresh, home, false, None);
@@ -1173,6 +1205,7 @@ mod tests {
             already_routed: false,
             has_api_key: false,
             has_claude_cli: false,
+            has_codex_cli: false,
             bind: "127.0.0.1:8080".into(),
         };
         let text = render(&e, &plan(&e, home, false, None), false);
@@ -1194,6 +1227,7 @@ mod tests {
             already_routed: false,
             has_api_key: true,
             has_claude_cli: false,
+            has_codex_cli: false,
             bind: "127.0.0.1:1".into(), // verify step will fail fast — that's fine, we assert wiring
         };
         let (rc_path, line) = shell_wiring("zsh", &dir, &e.bind);
@@ -1328,12 +1362,14 @@ mod tests {
             already_routed: false,
             has_api_key: true,
             has_claude_cli: false,
+            has_codex_cli: false,
             bind: "127.0.0.1:8080".into(),
         };
         let cfg = ConfigPlan {
             path: PathBuf::from("firstpass.toml"),
             choice: LadderChoice::default(),
             coding_agent: false,
+            minimal: false,
         };
         let steps = plan(&env, home, false, Some(&cfg));
         assert!(
@@ -1364,6 +1400,7 @@ mod tests {
             already_routed: true,
             has_api_key: true,
             has_claude_cli: false,
+            has_codex_cli: false,
             bind: "127.0.0.1:1".into(),
         };
         let steps = vec![Step::WriteConfig {
@@ -1391,6 +1428,7 @@ mod tests {
             already_routed: false,
             has_api_key: true,
             has_claude_cli: false,
+            has_codex_cli: false,
             bind: "127.0.0.1:8080".into(),
         };
         let cfg = ConfigPlan {
@@ -1401,6 +1439,7 @@ mod tests {
                 mode: firstpass_core::Mode::Enforce,
             },
             coding_agent: false,
+            minimal: false,
         };
         let text = render(&env, &plan(&env, home, false, Some(&cfg)), false);
         assert!(text.contains("write firstpass.toml"));
@@ -1550,6 +1589,7 @@ mod tests {
                     ..LadderChoice::default()
                 },
                 coding_agent: true,
+                minimal: false,
             };
             let steps = plan(&env, std::path::Path::new("/home/u"), false, Some(&cfg));
             let text = render(&env, &steps, false);
@@ -1662,6 +1702,7 @@ mod tests {
             already_routed: false,
             has_api_key: false,
             has_claude_cli: false,
+            has_codex_cli: false,
             bind: "127.0.0.1:8080".into(),
         }
     }
@@ -1675,6 +1716,7 @@ mod tests {
             path: PathBuf::from("firstpass.toml"),
             choice: LadderChoice::default(),
             coding_agent: false,
+            minimal: false,
         };
         let steps = plan(&env, home, false, Some(&cfg));
         let doc = render_json(&env, &steps, false);
