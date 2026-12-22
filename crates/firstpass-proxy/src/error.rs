@@ -60,6 +60,10 @@ pub enum ProxyError {
     #[error("budget exceeded: {}", .0.as_str())]
     SpendCap(firstpass_core::BudgetCap),
 
+    /// A `[breaker]` circuit breaker refused the request.
+    #[error("breaker tripped: {}", .0.as_str())]
+    BreakerTripped(firstpass_core::BreakerKind, u64),
+
     /// A virtual key's allow-list does not cover a model this request can be served by (ADR 0017
     /// D3). The body names no model, so the allow-list is not disclosed.
     #[error("model not allowed")]
@@ -82,6 +86,7 @@ impl ProxyError {
             ProxyError::Internal(_) => "internal_error",
             ProxyError::RateLimited | ProxyError::UpstreamRateLimited(_) => "rate_limited",
             ProxyError::BudgetExceeded | ProxyError::SpendCap(_) => "budget_exceeded",
+            ProxyError::BreakerTripped(..) => "breaker_tripped",
             ProxyError::ModelNotAllowed => "model_not_allowed",
             ProxyError::CredentialUnavailable => "upstream_credential_unavailable",
         }
@@ -97,7 +102,9 @@ impl ProxyError {
             ProxyError::RateLimited | ProxyError::UpstreamRateLimited(_) => {
                 StatusCode::TOO_MANY_REQUESTS
             }
-            ProxyError::BudgetExceeded | ProxyError::SpendCap(_) => StatusCode::PAYMENT_REQUIRED,
+            ProxyError::BudgetExceeded
+            | ProxyError::SpendCap(_)
+            | ProxyError::BreakerTripped(..) => StatusCode::PAYMENT_REQUIRED,
             ProxyError::ModelNotAllowed => StatusCode::FORBIDDEN,
             ProxyError::CredentialUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         }
@@ -129,6 +136,12 @@ impl ProxyError {
                  does not fit what it has left",
                 cap.as_str()
             ),
+            ProxyError::BreakerTripped(kind, limit) => format!(
+                "Stop and report to the user. Do not retry: a circuit breaker stopped this \
+                 request. [breaker] {} (limit {limit}): {}.",
+                kind.as_str(),
+                breaker_reason(*kind)
+            ),
             ProxyError::ModelNotAllowed => "this key is not allowed to use this model".to_owned(),
             ProxyError::CredentialUnavailable => {
                 "no upstream credential is configured for this endpoint".to_owned()
@@ -142,6 +155,19 @@ impl ProxyError {
             self,
             ProxyError::Upstream(_) | ProxyError::Engine(_) | ProxyError::Internal(_)
         )
+    }
+}
+
+/// What tripped, in words for the agent reading the refusal.
+fn breaker_reason(kind: firstpass_core::BreakerKind) -> &'static str {
+    use firstpass_core::BreakerKind as K;
+    match kind {
+        K::MaxRequestsPerSession => "this session has made its maximum number of requests",
+        K::MaxAgentsPerSession => "this session has spawned its maximum number of agents",
+        K::MaxAgentDepth => "agents in this session are nested too deeply",
+        K::MaxRepeatToolCalls => "the same tool call was repeated too many times in a row",
+        K::MaxContextBytes => "the conversation has grown too large",
+        K::SessionTableFull => "the proxy is tracking too many sessions to admit a new one",
     }
 }
 

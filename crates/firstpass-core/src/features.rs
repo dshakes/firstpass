@@ -13,6 +13,12 @@ use serde::{Deserialize, Serialize};
 /// computed. Recorded per trace as `features@vN`.
 /// Feature-extraction contract version.
 ///
+/// **v4** added the wire signals coding agents put on their own requests: [`Features::request_class`],
+/// [`Features::agent_type`], [`Features::turn_boundary`], [`Features::prompt_id`] and
+/// [`Features::client_model`], plus [`Features::agent_id`] / [`Features::parent_agent_id`]. The proxy also sets [`Features::task_kind`] to `explore` / `review`
+/// when an agent says so (before v4 it was always `other`). Every new field is omitted when it has
+/// no signal, so a v3 record re-serializes to the bytes that were hashed.
+///
 /// **v3** changed how `difficulty_hint` is COMPUTED: the `deep` threshold moved from
 /// `assistant_turns >= 8` to `>= 5`, because 8 was unreachable in every workload measured (MBPP
 /// capped observed depth at 2; agentic SWE-bench at 7 against an 8-turn cap), leaving
@@ -28,7 +34,7 @@ use serde::{Deserialize, Serialize};
 /// hint available. Leaving it at 1 would let a policy fitted on v2 traffic be replayed against v1
 /// traces as though the missing hints were real zeroes — silently mixing "no signal" with "not
 /// measured", which is the class of error the version field exists to prevent.
-pub const FEATURE_VERSION: u32 = 3;
+pub const FEATURE_VERSION: u32 = 4;
 
 /// Coarse task classification. `Other` is the safe default when classification is uncertain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -49,6 +55,54 @@ pub enum TaskKind {
     /// Anything not confidently classified (the safe default).
     #[default]
     Other,
+}
+
+/// What kind of request a coding agent says it is making. Read from request headers, never
+/// guessed from prompt text or model name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestClass {
+    /// The agent's main conversation loop.
+    Main,
+    /// A spawned agent.
+    Subagent,
+    /// A workflow step.
+    Workflow,
+    /// Context compaction.
+    Compaction,
+    /// A side request: titles, classifiers, summaries, memory consolidation.
+    Auxiliary,
+    /// The client did not say.
+    #[default]
+    Unknown,
+}
+
+impl RequestClass {
+    /// Whether the client gave no class (omitted from the wire form).
+    #[must_use]
+    pub fn is_unknown(&self) -> bool {
+        *self == Self::Unknown
+    }
+}
+
+/// The kind of spawned agent, from a closed set: client text outside it is dropped, never stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentType {
+    /// Read-only search and navigation.
+    Explore,
+    /// Planning.
+    Plan,
+    /// General-purpose worker.
+    GeneralPurpose,
+    /// A user-defined agent.
+    Custom,
+    /// A member of an agent team.
+    Teammate,
+    /// A fork of the parent conversation.
+    Fork,
+    /// Code review.
+    Review,
 }
 
 /// Raw counts read off an agent conversation, before they are collapsed into a
@@ -187,6 +241,28 @@ pub struct Features {
     /// Calling subagent identity, when known (e.g. `"test-runner"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent: Option<String>,
+    /// What kind of request the agent says this is.
+    #[serde(default, skip_serializing_if = "RequestClass::is_unknown")]
+    pub request_class: RequestClass,
+    /// The kind of spawned agent, when the client says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<AgentType>,
+    /// `true` when the request opens a new user turn, `false` when it returns a tool result,
+    /// absent when the body shows neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_boundary: Option<bool>,
+    /// The client's id (a UUID) for the user prompt this request serves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<String>,
+    /// The client's id for the spawned agent that sent this request (identifier characters only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// The id of the agent that spawned [`Features::agent_id`], for nested spawns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_agent_id: Option<String>,
+    /// The model name the client asked for (model-id characters only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_model: Option<String>,
     /// Coarse bucket of the prompt's token count (see [`token_bucket`]) — never the raw count.
     pub prompt_token_bucket: u32,
     /// Number of tools/functions offered in the request.
@@ -237,6 +313,13 @@ impl Features {
             language: None,
             agent: None,
             subagent: None,
+            request_class: RequestClass::Unknown,
+            agent_type: None,
+            turn_boundary: None,
+            prompt_id: None,
+            agent_id: None,
+            parent_agent_id: None,
+            client_model: None,
             prompt_token_bucket: 0,
             tool_count: 0,
             has_images: false,
@@ -546,6 +629,37 @@ mod v1_chain_regression {
             "a v1 record must re-derive to its original hash; a mismatch is reported to the \
              operator as TAMPERED, with no tampering having occurred"
         );
+    }
+
+    /// A v3 receipt has none of the v4 wire-signal fields; it must still parse and re-derive to
+    /// the hash it was sealed with.
+    #[test]
+    fn a_v3_receipt_hash_is_still_re_derivable_by_todays_binary() {
+        let v3 = r#"{"version":3,"task_kind":"other","agent":"claude-code","subagent":"x","prompt_token_bucket":3,"tool_count":2,"has_images":false,"session_failure_count":0,"difficulty_hint":2,"hour_bucket":9}"#;
+        let original: serde_json::Value = serde_json::from_str(v3).expect("v3 must parse");
+        let f: Features = serde_json::from_str(v3).expect("v3 must parse into v4 struct");
+        assert_eq!(f.version, 3);
+        assert_eq!(f.request_class, RequestClass::Unknown);
+        assert_eq!(
+            crate::hashchain::record_hash(&original).expect("must hash"),
+            crate::hashchain::record_hash(&f).expect("must hash"),
+        );
+    }
+
+    #[test]
+    fn v4_signals_serialize_under_their_wire_names() {
+        let mut f = Features::new(TaskKind::Explore);
+        f.request_class = RequestClass::Subagent;
+        f.agent_type = Some(AgentType::GeneralPurpose);
+        f.turn_boundary = Some(false);
+        f.agent_id = Some("a1".into());
+        f.parent_agent_id = Some("a0".into());
+        let v = serde_json::to_value(&f).expect("must serialize");
+        assert_eq!(v["request_class"], "subagent");
+        assert_eq!(v["agent_type"], "general-purpose");
+        assert_eq!(v["turn_boundary"], false);
+        assert_eq!(v["agent_id"], "a1");
+        assert_eq!(v["parent_agent_id"], "a0");
     }
 
     /// ...and a v2 vector that actually carries a hint must still emit it, or the field is

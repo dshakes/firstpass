@@ -645,6 +645,11 @@ mode  = "enforce"
 ladder = ["anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-5"]
 gates  = ["schema", "judge-diff"]
 
+[[route]]                      # side requests (titles, summaries), whatever model was asked for
+match = { request_class = "auxiliary", client_model = "claude-*" }
+mode  = "enforce"
+ladder = ["anthropic/claude-haiku-4-5"]
+
 [[route]]
 match = { task_kind = "code_edit" }
 mode  = "enforce"
@@ -674,6 +679,24 @@ window         = "30m"    # sliding window, and the idle TTL after which a promo
 probe_every    = 5        # every 5th turn, start one rung LOWER to test whether it is still needed
 max_sessions   = 10000    # hard cap on tracked sessions; oldest evicted first
 ```
+
+`match` keys are ANDed and the first matching route wins: `agent`, `subagent`, `task_kind`,
+`language`, `request_class`, `agent_type`, `client_model`.
+
+- `request_class`: `main` | `subagent` | `workflow` | `compaction` | `auxiliary` | `unknown`.
+- `agent_type`: `explore` | `plan` | `general-purpose` | `custom` | `teammate` | `fork` | `review`.
+- `client_model`: the model name the client asked for, exact or a prefix ending in `*`.
+
+These come from request headers, with no model call and no prompt inspection, in this order:
+`x-firstpass-subagent` (class `subagent`); Claude Code's `x-claude-code-request-class` and
+`x-claude-code-agent-type` (sent when the client runs with `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1`,
+which `firstpass launch claude` sets); Codex's `x-openai-subagent`; else `x-claude-code-agent-id`
+implies `subagent`; else `unknown`. `task_kind` is set only for agent type `explore` and `review`;
+nothing infers `code_edit`, `test_gen`, `extract` or `chat`, and `language` is not yet set.
+
+The headers are client claims. They choose among the routes the operator configured and nothing
+else: virtual-key allow-lists and budgets are checked against the route they select. A client can
+claim any class, so do not give a class a weaker route than you would give any caller.
 
 A ladder rung is `provider/model`, optionally suffixed `@low`, `@medium` or `@high` (pins the
 reasoning effort for that rung, replacing the caller's) and `@batch` (the provider's Batch API).
@@ -733,6 +756,36 @@ On observe passthrough, `per_day_usd` is also applied per caller key (identified
 the credential that path forwards): a key whose spend for the UTC day reaches the cap gets
 HTTP 402 with `{"error":{"type":"budget_exceeded", ...}}`. With a cap set, a new key beyond 10,000
 distinct keys in a day is refused the same way. The meter is in memory and resets on restart.
+
+**Circuit breakers (`[breaker]`).** Deterministic, non-monetary limits that stop a runaway agent
+before a money cap does. No model is called and nothing is predicted. Every key is optional; an
+absent key is off. They apply to enforce and observe passthrough on all four model endpoints, before
+anything is sent upstream (`count_tokens` / `countTokens` and the MCP gateway are not covered).
+
+| Key | Trips when |
+|---|---|
+| `max_requests_per_session` | the session already had N requests admitted |
+| `max_agents_per_session` (1..=256) | a new agent appears after N distinct ones; known agents keep working. The id is `x-claude-code-agent-id`, else `x-firstpass-subagent` |
+| `max_agent_depth` | the agent's nesting depth exceeds N. Depth comes from `x-claude-code-parent-agent-id`; no parent, or one not seen by this process, is depth 1 |
+| `max_repeat_tool_calls` (>= 2) | the conversation ends in N calls to the same tool with identical arguments (compared as parsed JSON), all failed |
+| `max_context_bytes` | the request body is more than N bytes: the upper-bound input estimate `[budget]` uses, typically several times the real token count, and inflated by inline images |
+| `on_trip` | `"refuse"` (default) or `"warn"`: record and count, never block |
+
+The first three are per (tenant, session), the identity `per_session_usd` uses; a request with no
+derivable session is exempt. The last two apply to every request. "Failed" is `is_error: true`
+(Anthropic) or an `error` key in `functionResponse.response` (Gemini); Chat Completions and Responses
+have no error marker, so identical consecutive calls count whatever they returned (legitimate polling
+trips). A new human turn ends the streak: a user message with no tool result, or text beside one that
+is not a `<system-reminder>`.
+
+A refusal is HTTP 402 with `{"error":{"type":"breaker_tripped", ...}}`, `x-firstpass-reason: breaker`
+and no `retry-after`; the message names the breaker and limit and tells the agent to stop. A refused
+request is not counted against the session. Every trip is receipted as
+`final.breaker = {name, action}` (absent otherwise, so earlier receipts hash unchanged) and counted
+in `firstpass_breaker_trips_total{breaker,action}`; when several trip at once the receipt names the
+first. State shares the session table of `per_session_usd`: per process, in memory, forgotten after
+24 h idle, kept across a config reload. When the table (50,000 sessions) is full of live sessions a
+new one trips `session_table_full`.
 
 ```toml
 # Last resort only: condense a conversation that overflowed EVERY rung's context window.
@@ -824,7 +877,8 @@ a wrong promotion costs money, never correctness — and the probe bounds even t
 
 No prompt text — only derived features:
 `task_kind` (classified: code_edit | test_gen | explore | review | extract | chat | …),
-`language`, `agent` + `subagent`, `prompt_token_bucket`, `tool_count`,
+`language`, `agent` + `subagent`, `request_class`, `agent_type`, `turn_boundary` (new user turn
+vs tool result), `prompt_id` (client UUID), `agent_id` + `parent_agent_id` (client tokens), `client_model`, `prompt_token_bucket`, `tool_count`,
 `has_images`, `repo_fingerprint` (salted hash), `session_failure_count`,
 `hour_bucket`, `prior_rung_clearance` (per-bucket rolling stats).
 Feature extraction is deterministic and versioned (`features@vN` recorded per trace) —

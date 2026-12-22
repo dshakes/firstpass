@@ -45,15 +45,15 @@ pub mod trace;
 pub mod verdict;
 
 pub use config::{
-    AbstainPolicy, AuthScheme, BanditAlgorithm, BanditConfig, Budget, Config, ConsistencyDef,
-    DecisionDef, Dialect, Escalation, GateDef, JudgeDef, McpServerDef, Mode, ModePreset, ModelRef,
-    OnExhausted, PredictorConfig, PriceDef, PriorConfig, ProbeConfig, ProviderDef, Route,
-    RoutingMode, SessionPromotion,
+    AbstainPolicy, AuthScheme, BanditAlgorithm, BanditConfig, Breaker, Budget, Config,
+    ConsistencyDef, DecisionDef, Dialect, Escalation, GateDef, JudgeDef, McpServerDef, Mode,
+    ModePreset, ModelRef, OnExhausted, PredictorConfig, PriceDef, PriorConfig, ProbeConfig,
+    ProviderDef, Route, RoutingMode, SessionPromotion,
 };
 pub use conformal::{ConformalResult, calibrate, served_failure_rate};
 pub use cost::{ModelPrice, PriceTable};
 pub use error::{Error, Result};
-pub use features::{FEATURE_VERSION, Features, TaskKind};
+pub use features::{AgentType, FEATURE_VERSION, Features, RequestClass, TaskKind};
 pub use guardrail::{Guardrail, GuardrailAction, GuardrailVerdict};
 pub use hashchain::{Chained, GENESIS_HASH, canonical_json, record_hash, verify_chain};
 pub use ltt::{LttDiagnostic, LttResult};
@@ -62,7 +62,8 @@ pub use prior::cumulative_pass;
 pub use rollout::{Challenger, Rollout, RolloutDecision, RolloutKey};
 pub use select::{Arm, Experiment, Report as ExperimentReport, Status as ExperimentStatus};
 pub use trace::{
-    Attempt, BudgetCap, DeferredVerdict, ElasticAction, ElasticDecision, ExperimentRecord,
-    FinalOutcome, PolicyRef, ProbeRegime, ProbeSignal, RequestInfo, ServedFrom, Trace,
+    Attempt, BreakerAction, BreakerKind, BreakerTrip, BudgetCap, DeferredVerdict, ElasticAction,
+    ElasticDecision, ExperimentRecord, FinalOutcome, PolicyRef, ProbeRegime, ProbeSignal,
+    RequestInfo, ServedFrom, Trace,
 };
 pub use verdict::{GateResult, Score, Verdict};

@@ -31,12 +31,18 @@ USAGE:
     firstpass launch <agent> [-- args…]
                                   start a coding agent already pointed here (claude, codex, gemini, or
                                   openai -- <cmd>). Refuses if no proxy is listening, so a down
-                                  proxy does not surface as the agent looking broken.
+                                  proxy does not surface as the agent looking broken. `claude` also
+                                  gets CLAUDE_CODE_GATEWAY_HINT_HEADERS=1 (request labels for routes).
     firstpass offboard            undo it: strip the rc line, stop the proxy, print the unset
     firstpass up                  start the proxy (serves until Ctrl-C)
     firstpass doctor              validate config, provider key, and gate binaries
     firstpass trace [--limit N]   print recent audit traces as JSON lines (default 20)
     firstpass savings [--json]    spend vs the always-top counterfactual, from your own receipts
+    firstpass spend [--by session|agent|subagent|class|agent-type|model|key] [--since 7d|<RFC3339>]
+                    [--session ID] [--top N] [--json] [--tenant ID]
+                    [--drain-window N] [--drain-multiple X] [--drain-floor USD]
+                                  who burned the tokens: cost and cache read/write split per group
+                                  (--session alone prints that session's agent tree)
     firstpass latency [--json]    p50/p95/p99 of the time THIS proxy adds, from your own receipts
     firstpass evals [--json]      per-gate verdict rates + escalation + serve-by-rung, from receipts
     firstpass predictor-eval [--json] [--lr L] [--l2 R]
@@ -98,6 +104,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "doctor" => cmd_doctor(),
         "trace" => cmd_trace(&args),
         "savings" => cmd_savings(&args),
+        "spend" => cmd_spend(&args[2..]),
         "latency" => cmd_latency(&args),
         "evals" => cmd_evals(&args),
         "predictor-eval" => cmd_predictor_eval(&args),
@@ -509,6 +516,33 @@ fn cmd_savings(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// `firstpass spend …` — spend attribution from the trace store. Usage errors exit 2.
+fn cmd_spend(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let config = ProxyConfig::from_env()?;
+    let opts = match firstpass_proxy::spend::Options::parse(args, jiff::Timestamp::now()) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("firstpass spend: {e}");
+            std::process::exit(2);
+        }
+    };
+    let tenant = opts.tenant.as_deref().unwrap_or(&config.tenant_id);
+    let db = std::path::Path::new(&config.db_path);
+    // No store yet is the zero state; an unreadable one is an error, not "no spend".
+    let traces = if db.exists() {
+        store::load_tenant_traces(db, tenant)?
+    } else {
+        Vec::new()
+    };
+    let report = firstpass_proxy::spend::report(traces, &opts);
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("{}", firstpass_proxy::spend::format(&report));
+    }
+    Ok(())
+}
+
 /// `firstpass evals [--json] [--tenant ID]` — the live eval suite computed from receipts:
 /// per-gate pass/fail/abstain, escalation count, and which rung serves. Empty store → zero
 /// state, exit 0, like `savings`.
@@ -575,6 +609,14 @@ fn cmd_explain(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 println!("{}", serde_json::to_string_pretty(&ex)?);
             } else {
                 println!("{}", ex.summary);
+                // The signals a route `match` reads, as their wire names.
+                let matched = serde_json::json!({
+                    "request_class": ex.request_class,
+                    "agent_type": ex.agent_type,
+                    "task_kind": ex.task_kind,
+                    "client_model": ex.client_model,
+                });
+                println!("  matched on {matched}");
                 for a in &ex.attempts {
                     let gates: Vec<String> =
                         a.gates.iter().map(|(g, v)| format!("{g}={v}")).collect();

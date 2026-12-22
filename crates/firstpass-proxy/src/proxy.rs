@@ -20,6 +20,7 @@ use firstpass_core::{
     TaskKind, Trace, Verdict,
     features::{DifficultyHint, TrajectorySignals},
 };
+use firstpass_core::{BreakerAction, BreakerKind, BreakerTrip};
 use futures_core::Stream;
 use serde::Deserialize;
 use serde_json::Value;
@@ -205,6 +206,7 @@ fn cache_hit_trace(
             cache_source: Some(entry.source),
             cache_similarity: None,
             budget_stop: None,
+            breaker: None,
         },
         deferred: Vec::new(),
         predicted_pass: None,
@@ -472,6 +474,7 @@ impl std::fmt::Debug for AppState {
 /// sustained overload is measurable.
 fn offer_trace(traces: &store::TraceSender, spill: Option<&store::SpillHandle>, trace: Trace) {
     record_trace_metrics(&trace);
+    crate::spend::record_live(&trace);
     match traces.try_send(trace) {
         Ok(()) => {}
         Err(TrySendError::Full(t)) => {
@@ -507,6 +510,125 @@ fn emit_trace(
 ) {
     meter.record(byok, &mut trace);
     offer_trace(traces, spill, trace);
+}
+
+/// An inbound model request, as `[breaker]` sees it.
+struct BreakerRequest<'a> {
+    headers: &'a HeaderMap,
+    body: &'a Bytes,
+    tenant: &'a str,
+    provider: &'static str,
+    api: &'static str,
+    vk: Option<&'a Arc<crate::vk::Grant>>,
+}
+
+/// `[breaker]`, checked once per request by each model handler before anything else is reserved
+/// or sent, so it covers enforce and observe alike. A refusal is receipted and returned; a warn
+/// is left on the request's note for its receipt.
+fn breaker_check(state: &AppState, req: BreakerRequest<'_>) -> Option<Box<Response>> {
+    let breaker = &state.config.routing.as_ref()?.breaker;
+    if !breaker.any() {
+        return None;
+    }
+    let salt = &state.config.prompt_salt;
+    let mut tripped = Vec::new();
+    if breaker
+        .max_context_bytes
+        .is_some_and(|n| req.body.len() as u64 > n)
+    {
+        tripped.push(BreakerKind::MaxContextBytes);
+    }
+    if let Some(n) = breaker.max_repeat_tool_calls
+        && serde_json::from_slice::<Value>(req.body)
+            .is_ok_and(|v| crate::breaker::trailing_repeats(&v) >= n)
+    {
+        tripped.push(BreakerKind::MaxRepeatToolCalls);
+    }
+    let mut session = header_session(req.headers, salt);
+    if breaker.session_scoped() {
+        session = session.or_else(|| {
+            // Gemini bodies are hashed through their Chat translation, as enforce does.
+            if req.provider == "google" {
+                let parsed = serde_json::from_slice::<Value>(req.body).ok()?;
+                body_session(&crate::gemini::request_to_chat(&parsed, ""), salt)
+            } else {
+                body_session_bytes(req.body, salt)
+            }
+        });
+        if let Some(s) = &session {
+            state.sessions.admit(
+                &crate::budget::session_key(req.tenant, s),
+                breaker,
+                agent_ref(req.headers),
+                &mut tripped,
+                Instant::now(),
+            );
+        }
+    }
+    let name = *tripped.first()?;
+    let action = breaker.on_trip;
+    for kind in &tripped {
+        metrics::counter!("firstpass_breaker_trips_total",
+            "breaker" => kind.as_str(), "action" => action.as_str())
+        .increment(1);
+    }
+    let trip = BreakerTrip { name, action };
+    if action == BreakerAction::Warn {
+        note::breaker_warned(trip);
+        return None;
+    }
+    let mut trace = build_error_trace(
+        &state.config,
+        req.body,
+        0,
+        session.as_deref(),
+        req.provider,
+        req.api,
+    );
+    trace.tenant_id = req.tenant.to_owned();
+    trace.final_.breaker = Some(trip);
+    note::wire().apply(&mut trace.request.features);
+    let meter = req
+        .vk
+        .map_or(crate::vk::Meter::None, |g| crate::vk::Meter::Vk(g.clone()));
+    emit_trace(
+        &state.traces,
+        state.spill.as_ref(),
+        &state.byok,
+        &meter,
+        trace,
+    );
+    let limit = match name {
+        BreakerKind::MaxRequestsPerSession => breaker.max_requests_per_session.map(u64::from),
+        BreakerKind::MaxAgentsPerSession => breaker.max_agents_per_session.map(u64::from),
+        BreakerKind::MaxAgentDepth => breaker.max_agent_depth.map(u64::from),
+        BreakerKind::MaxRepeatToolCalls => breaker.max_repeat_tool_calls.map(u64::from),
+        BreakerKind::MaxContextBytes => breaker.max_context_bytes,
+        BreakerKind::SessionTableFull => Some(crate::budget::MAX_SESSIONS as u64),
+    };
+    let mut response = ProxyError::BreakerTripped(name, limit.unwrap_or_default()).into_response();
+    response.headers_mut().insert(
+        "x-firstpass-reason",
+        axum::http::HeaderValue::from_static("breaker"),
+    );
+    Some(Box::new(response))
+}
+
+/// The agent a request belongs to: Claude Code's agent id, else `x-firstpass-subagent`.
+fn agent_ref(headers: &HeaderMap) -> Option<crate::budget::AgentRef> {
+    let hash = |name: &str| {
+        use std::hash::{Hash, Hasher};
+        let v = headers.get(name)?.to_str().ok()?.trim();
+        (!v.is_empty()).then(|| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            v.hash(&mut h);
+            h.finish()
+        })
+    };
+    Some(crate::budget::AgentRef {
+        id: hash("x-claude-code-agent-id").or_else(|| hash(SUBAGENT_HEADER))?,
+        parent: hash("x-claude-code-parent-agent-id"),
+    })
 }
 
 /// How an observe passthrough is metered: the VK grant when there is one (VK requests skip
@@ -571,6 +693,7 @@ fn observe_meter(
         );
         trace.tenant_id = call.tenant.to_owned();
         trace.final_.budget_stop = Some(cap);
+        trace.final_.breaker = note::breaker();
         // Releases whatever `meter` reserved, at zero cost.
         emit_trace(
             &state.traces,
@@ -942,8 +1065,16 @@ pub(crate) fn epsilon_propensity(chosen: u32, greedy: u32, epsilon: f64, k: usiz
 /// [`ProxyError::Internal`] if the Prometheus recorder fails to install (see
 /// [`crate::metrics::install`]).
 pub fn app(state: AppState) -> Result<Router, ProxyError> {
+    let limit = tower::limit::GlobalConcurrencyLimitLayer::new(state.config.max_concurrency);
+    app_with_limit(state, limit)
+}
+
+/// [`app`] with a caller-owned concurrency limit, so routers rebuilt by a config reload share one.
+pub(crate) fn app_with_limit(
+    state: AppState,
+    limit: tower::limit::GlobalConcurrencyLimitLayer,
+) -> Result<Router, ProxyError> {
     crate::metrics::install()?;
-    let max_concurrency = state.config.max_concurrency;
 
     // Tenant-facing business routes: every one runs the auth middleware, which injects the resolved
     // `TenantId` into request extensions (the authenticated tenant when `require_auth` is on, the
@@ -974,6 +1105,7 @@ pub fn app(state: AppState) -> Result<Router, ProxyError> {
         .route("/v1/receipts", get(receipts))
         // Same tenant scoping as receipts: an experiment is built from one tenant's outcomes only.
         .route("/v1/experiments", get(experiments))
+        .route("/v1/spend", get(spend))
         .merge(crate::mcp_gateway::routes(&state))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -996,9 +1128,7 @@ pub fn app(state: AppState) -> Result<Router, ProxyError> {
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         // Concurrency load-shed: cap in-flight requests under the cap rather than falling over.
         // Deliberately NOT a request timeout — that would sever in-flight SSE streams.
-        .layer(tower::limit::GlobalConcurrencyLimitLayer::new(
-            max_concurrency,
-        ))
+        .layer(limit)
         .with_state(state))
 }
 
@@ -1188,6 +1318,29 @@ async fn experiments(
         .collect();
     axum::Json(serde_json::json!({ "experiments": views, "configured": configured }))
         .into_response()
+}
+
+/// Receipts the panel's spend tables cover. Bounded so a poll never reads a whole long-lived store.
+const SPEND_PANEL_RECEIPTS: usize = 2000;
+
+/// `GET /v1/spend` — the panel's "spend by request class" and "top sessions", over the tenant's
+/// most recent [`SPEND_PANEL_RECEIPTS`] receipts, with the same aggregation as `firstpass spend`.
+async fn spend(
+    State(state): State<AppState>,
+    Extension(TenantId(tenant)): Extension<TenantId>,
+) -> Response {
+    let db = state.config.db_path.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        // Forgiving on an unreadable store, like `receipts`: a fresh deployment has no database.
+        let traces = crate::store::load_recent_tenant_traces(&db, &tenant, SPEND_PANEL_RECEIPTS)
+            .unwrap_or_default();
+        crate::spend::panel_report(traces)
+    })
+    .await;
+    match report {
+        Ok(r) => axum::Json(r).into_response(),
+        Err(e) => ProxyError::Internal(e.to_string()).into_response(),
+    }
 }
 
 /// Query string for [`receipts`].
@@ -1668,7 +1821,7 @@ const SESSION_HEADER: &str = "x-firstpass-session";
 /// Header carrying the calling agent identity (feature/routing signal).
 const AGENT_HEADER: &str = "x-firstpass-agent";
 /// Header carrying the calling subagent identity.
-const SUBAGENT_HEADER: &str = "x-firstpass-subagent";
+pub(crate) const SUBAGENT_HEADER: &str = "x-firstpass-subagent";
 /// Kick off a shadow evaluation for an observed request, detached (ADR 0009 D2).
 ///
 /// Called only once the caller's response already exists, so nothing here can change what was
@@ -2255,6 +2408,19 @@ async fn messages(
     body: Bytes,
 ) -> Response {
     let vk = vk.map(|Extension(g)| g);
+    if let Some(refused) = breaker_check(
+        &state,
+        BreakerRequest {
+            headers: &headers,
+            body: &body,
+            tenant: &tenant,
+            provider: "anthropic",
+            api: "anthropic.messages",
+            vk: vk.as_ref(),
+        },
+    ) {
+        return *refused;
+    }
     if let Err(denied) = vk_check(
         &state,
         vk.as_deref(),
@@ -2720,7 +2886,7 @@ fn is_stream_request(body: &[u8]) -> bool {
 }
 
 /// Read a header as an owned `String`, if present and valid UTF-8.
-fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
+pub(crate) fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get(name)
         .and_then(|v| v.to_str().ok())
@@ -2734,7 +2900,7 @@ fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
 /// (codex-rs/login/src/auth/default_client.rs `DEFAULT_ORIGINATOR`), Gemini CLI `GeminiCLI` /
 /// `GeminiCLI-{client}` (gemini-cli packages/core/src/core/contentGenerator.ts).
 // ponytail: aider/Cline/Cursor use generic SDK User-Agents; they still need the header.
-fn agent_label(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn agent_label(headers: &HeaderMap) -> Option<String> {
     if let Some(a) = header_str(headers, AGENT_HEADER).filter(|a| !a.trim().is_empty()) {
         return Some(a);
     }
@@ -2752,8 +2918,12 @@ fn agent_label(headers: &HeaderMap) -> Option<String> {
 }
 
 /// Headers coding agents set per conversation, checked after the explicit Firstpass header.
-const AGENT_SESSION_HEADERS: [&str; 3] =
-    ["x-claude-code-session-id", "session_id", "conversation_id"];
+const AGENT_SESSION_HEADERS: [&str; 4] = [
+    "x-claude-code-session-id",
+    "session-id", // Codex
+    "session_id",
+    "conversation_id",
+];
 
 /// Longest session id taken verbatim from a caller header or body field (bounds storage).
 const SESSION_MAX_BYTES: usize = 256;
@@ -3093,10 +3263,11 @@ fn openai_tool_content_looks_like_error(message: &Value) -> bool {
 }
 
 fn extract_features(headers: &HeaderMap, body: &[u8]) -> Features {
-    let (_model, tool_count, has_images) = request_features(body);
+    let (model, tool_count, has_images, turn_boundary) = request_features(body);
     let mut f = Features::new(TaskKind::Other);
-    f.agent = agent_label(headers);
-    f.subagent = header_str(headers, SUBAGENT_HEADER);
+    crate::wire::WireSignals::from_headers(headers).apply(&mut f);
+    f.client_model = model.filter(|m| note::safe(m));
+    f.turn_boundary = turn_boundary;
     f.tool_count = tool_count;
     f.has_images = has_images;
     // Pre-call we don't know the token count, so bucket by request byte size — a coarse,
@@ -3740,6 +3911,7 @@ async fn enforce_pipeline_inner(
             reason: "cache_hit",
             gated: true,
         });
+        trace.final_.breaker = note::breaker();
         offer_trace(&state.traces, state.spill.as_ref(), trace);
         return Ok(entry.response);
     }
@@ -4073,6 +4245,7 @@ async fn enforce_pipeline_inner(
         hold.settle(&trace);
     }
     if !shape_fallback {
+        trace.final_.breaker = note::breaker();
         offer_trace(&state.traces, state.spill.as_ref(), trace);
     }
 
@@ -4881,6 +5054,8 @@ fn stream_trace_callback(
     let spill = state.spill.clone();
     let byok = state.byok.clone();
     let ungated_reason = note::ungated_reason();
+    let breaker = note::breaker();
+    let wire = note::wire();
     move |usage: SseUsage, reason: SseEndReason| {
         // A VK is charged its floor when a 2xx stream ends without final usage (finding 2c/3):
         // dropped or cut before the terminal event, or terminal with no usage reported.
@@ -4977,6 +5152,8 @@ fn stream_trace_callback(
         // request-borne.
         trace.tenant_id = tenant;
         trace.ungated_reason = ungated_reason;
+        trace.final_.breaker = breaker;
+        wire.apply(&mut trace.request.features);
         emit_trace(&traces, spill.as_ref(), &byok, &key, trace);
     }
 }
@@ -5270,6 +5447,8 @@ fn spawn_trace(
     let spill = state.spill.clone();
     let byok = state.byok.clone();
     let ungated_reason = note::ungated_reason();
+    let breaker = note::breaker();
+    let wire = note::wire();
     tokio::spawn(async move {
         let mut trace = match resp_body {
             Some(resp) => build_trace(
@@ -5294,6 +5473,8 @@ fn spawn_trace(
         // Stamp the resolved tenant identity — never the config default nor anything request-borne.
         trace.tenant_id = tenant;
         trace.ungated_reason = ungated_reason;
+        trace.final_.breaker = breaker;
+        wire.apply(&mut trace.request.features);
         emit_trace(&traces, spill.as_ref(), &byok, &key, trace);
     });
 }
@@ -5331,9 +5512,9 @@ fn prompt_hash(salt: &str, body: &[u8]) -> String {
 /// Best-effort request-side feature extraction: model name, tool count, and whether any
 /// message carries image content. Malformed/absent fields fall back to safe defaults rather
 /// than failing the request — this is telemetry, not the served response.
-fn request_features(body: &[u8]) -> (Option<String>, u32, bool) {
+fn request_features(body: &[u8]) -> (Option<String>, u32, bool, Option<bool>) {
     let Ok(json) = serde_json::from_slice::<Value>(body) else {
-        return (None, 0, false);
+        return (None, 0, false, None);
     };
     let model = json.get("model").and_then(Value::as_str).map(str::to_owned);
     let tool_count = json
@@ -5344,7 +5525,12 @@ fn request_features(body: &[u8]) -> (Option<String>, u32, bool) {
         .get("messages")
         .and_then(Value::as_array)
         .is_some_and(|messages| messages.iter().any(message_has_image));
-    (model, tool_count, has_images)
+    (
+        model,
+        tool_count,
+        has_images,
+        crate::wire::turn_boundary(&json),
+    )
 }
 
 /// Whether a single message's content contains an image block (`{"type": "image", ...}`).
@@ -5433,7 +5619,7 @@ fn build_trace(
     api: &str,
     model_hint: Option<&str>,
 ) -> Trace {
-    let (req_model, tool_count, has_images) = request_features(req_body);
+    let (req_model, tool_count, has_images, turn_boundary) = request_features(req_body);
     let usage = response_usage(resp_body);
     let (cache_write_tokens, cache_read_tokens) =
         (usage.cache_write_tokens, usage.cache_read_tokens);
@@ -5513,6 +5699,12 @@ fn build_trace(
     trace.request.features.prompt_token_bucket = token_bucket(in_tokens);
     trace.request.features.tool_count = tool_count;
     trace.request.features.has_images = has_images;
+    trace.request.features.turn_boundary = turn_boundary;
+    trace.request.features.client_model = req_model
+        .as_deref()
+        .or(model_hint)
+        .filter(|m| note::safe(m))
+        .map(str::to_owned);
     trace.attempts.push(attempt);
     trace.final_ = FinalOutcome {
         served_rung: Some(0),
@@ -5526,6 +5718,7 @@ fn build_trace(
         cache_source: None,
         cache_similarity: None,
         budget_stop: None,
+        breaker: None,
     };
     trace.recompute_savings();
     trace
@@ -5566,7 +5759,7 @@ fn build_stream_trace_from_usage(
     api: &str,
     model_hint: Option<&str>,
 ) -> Trace {
-    let (req_model, tool_count, has_images) = request_features(req_body);
+    let (req_model, tool_count, has_images, turn_boundary) = request_features(req_body);
     let (in_tokens, cache_write_tokens, cache_read_tokens, out_tokens) = (
         usage.in_tokens,
         usage.cache_write_tokens,
@@ -5664,6 +5857,12 @@ fn build_stream_trace_from_usage(
     trace.request.features.prompt_token_bucket = token_bucket(in_tokens);
     trace.request.features.tool_count = tool_count;
     trace.request.features.has_images = has_images;
+    trace.request.features.turn_boundary = turn_boundary;
+    trace.request.features.client_model = req_model
+        .as_deref()
+        .or(model_hint)
+        .filter(|m| note::safe(m))
+        .map(str::to_owned);
     trace.attempts.push(attempt);
     trace.final_ = FinalOutcome {
         served_rung,
@@ -5677,6 +5876,7 @@ fn build_stream_trace_from_usage(
         cache_source: None,
         cache_similarity: None,
         budget_stop: None,
+        breaker: None,
     };
     trace.recompute_savings();
     trace
@@ -5726,8 +5926,10 @@ fn build_error_trace(
     provider: &str,
     api: &str,
 ) -> Trace {
-    let (_, tool_count, has_images) = request_features(req_body);
+    let (req_model, tool_count, has_images, turn_boundary) = request_features(req_body);
     let mut trace = base_trace(config, req_body, latency_ms, session_header, api);
+    trace.request.features.turn_boundary = turn_boundary;
+    trace.request.features.client_model = req_model.filter(|m| note::safe(m));
     trace.request.features.tool_count = tool_count;
     trace.request.features.has_images = has_images;
     trace.upstream_provider = provider.to_owned();
@@ -5743,6 +5945,7 @@ fn build_error_trace(
         cache_source: None,
         cache_similarity: None,
         budget_stop: None,
+        breaker: None,
     };
     trace.recompute_savings();
     trace
@@ -5794,6 +5997,7 @@ fn base_trace(
             cache_source: None,
             cache_similarity: None,
             budget_stop: None,
+            breaker: None,
         },
         probe: None,
         rollout: None,
@@ -5881,6 +6085,7 @@ fn openai_messages_have_images(body: &[u8]) -> bool {
 fn extract_openai_features(headers: &HeaderMap, body: &[u8]) -> Features {
     let Ok(json) = serde_json::from_slice::<Value>(body) else {
         let mut f = Features::new(TaskKind::Other);
+        crate::wire::WireSignals::from_headers(headers).apply(&mut f);
         f.hour_bucket = hour_bucket(jiff::Timestamp::now());
         return f;
     };
@@ -5890,8 +6095,13 @@ fn extract_openai_features(headers: &HeaderMap, body: &[u8]) -> Features {
         .map_or(0, |tools| u32::try_from(tools.len()).unwrap_or(u32::MAX));
     let has_images = openai_messages_have_images(body);
     let mut f = Features::new(TaskKind::Other);
-    f.agent = agent_label(headers);
-    f.subagent = header_str(headers, SUBAGENT_HEADER);
+    crate::wire::WireSignals::from_headers(headers).apply(&mut f);
+    f.client_model = json
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|m| note::safe(m))
+        .map(str::to_owned);
+    f.turn_boundary = crate::wire::turn_boundary(&json);
     f.tool_count = tool_count;
     f.has_images = has_images;
     f.prompt_token_bucket = token_bucket(body.len() as u64);
@@ -6671,6 +6881,19 @@ async fn chat_completions(
     body: Bytes,
 ) -> Response {
     let vk = vk.map(|Extension(g)| g);
+    if let Some(refused) = breaker_check(
+        &state,
+        BreakerRequest {
+            headers: &headers,
+            body: &body,
+            tenant: &tenant,
+            provider: "openai",
+            api: "openai.chat_completions",
+            vk: vk.as_ref(),
+        },
+    ) {
+        return *refused;
+    }
     if let Err(denied) = vk_check(
         &state,
         vk.as_deref(),
@@ -6785,6 +7008,19 @@ async fn responses(
     body: Bytes,
 ) -> Response {
     let vk = vk.map(|Extension(g)| g);
+    if let Some(refused) = breaker_check(
+        &state,
+        BreakerRequest {
+            headers: &headers,
+            body: &body,
+            tenant: &tenant,
+            provider: "openai",
+            api: "openai.responses",
+            vk: vk.as_ref(),
+        },
+    ) {
+        return *refused;
+    }
     // Routed on the Chat translation, as below. A body that does not parse matches no route and
     // is checked on its inbound model alone (which it lacks, so a restricted key is refused).
     if let Err(denied) = vk_check(
@@ -7349,6 +7585,19 @@ async fn gemini_generate_content(
     }
 
     let is_streaming = action == "streamGenerateContent";
+    if let Some(refused) = breaker_check(
+        &state,
+        BreakerRequest {
+            headers: &headers,
+            body: &body,
+            tenant: &tenant,
+            provider: "google",
+            api: "gemini.generate_content",
+            vk: vk.as_ref(),
+        },
+    ) {
+        return *refused;
+    }
     if let Err(denied) = vk_check(
         &state,
         vk.as_deref(),
@@ -8655,7 +8904,7 @@ mod tests {
     #[test]
     fn message_with_image_block_sets_has_images() {
         let req = br#"{"messages":[{"role":"user","content":[{"type":"image"}]}]}"#;
-        let (_, _, has_images) = request_features(req);
+        let (_, _, has_images, _) = request_features(req);
         assert!(has_images);
     }
 
@@ -13320,6 +13569,51 @@ mod tests {
         );
     }
 
+    /// Session ids are caller-supplied. `/v1/spend` must hand a hostile one to the panel as inert
+    /// JSON, and the panel must escape it (the interpolation scan below covers every template).
+    #[tokio::test]
+    async fn spend_endpoint_returns_a_hostile_session_id_as_data_and_the_panel_escapes_it() {
+        use tower::ServiceExt;
+        const HOSTILE: &str = "<img src=x onerror=alert(1)>";
+        let (mut state, _rx) = enforce_state(&["anthropic/claude-haiku-4-5"], &[], vec![]);
+        let db = std::env::temp_dir().join(format!("firstpass-panel-{}.db", uuid::Uuid::now_v7()));
+        let config = ProxyConfig {
+            db_path: db.to_str().unwrap().to_owned(),
+            ..(*state.config).clone()
+        };
+        state.config = Arc::new(config);
+        let mut trace = base_trace(&state.config, &Bytes::new(), 1, Some(HOSTILE), "a.b");
+        trace.tenant_id = "default".to_owned();
+        let session = trace.session_id.clone();
+        assert!(session.contains(HOSTILE), "{session}");
+        let (tx, handle) = store::open(&db).unwrap();
+        tx.send(trace).await.unwrap();
+        drop(tx);
+        handle.await.unwrap();
+
+        let resp = app(state)
+            .unwrap()
+            .oneshot(
+                axum::http::Request::get("/v1/spend")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["content-type"], "application/json");
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["receipts"], 1);
+        assert_eq!(v["top_sessions"][0]["key"], session.as_str());
+        assert_eq!(v["by_class"][0]["key"], "unknown");
+        assert!(PANEL_HTML.contains("${esc(r.key)}"));
+        assert!(PANEL_HTML.contains("get('/v1/spend')"));
+        let _ = std::fs::remove_file(&db);
+    }
+
     /// The panel must not be able to run injected script: the CSP pins the one inline script by
     /// hash, and that hash must be the hash of the script actually served.
     #[tokio::test]
@@ -16017,6 +16311,265 @@ mod tests {
         assert_eq!(send("two").await.status(), StatusCode::OK);
     }
 
+    async fn breaker_state(breaker: &str) -> (AppState, mpsc::Receiver<Trace>) {
+        budget_byok_state(format!("[breaker]\n{breaker}\n"), std::time::Duration::ZERO).await
+    }
+
+    /// One request through the whole router, so the disclosure middleware runs too.
+    async fn breaker_post(
+        state: &AppState,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> Response {
+        use tower::ServiceExt as _;
+        let mut req = axum::http::Request::post(uri)
+            .header("content-type", "application/json")
+            .header("x-api-key", "k");
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let req = req.body(Body::from(body.to_owned())).unwrap();
+        app(state.clone()).unwrap().oneshot(req).await.unwrap()
+    }
+
+    /// A passthrough message in `session` from the agent the headers name.
+    async fn breaker_send(state: &AppState, session: &str, extra: &[(&str, &str)]) -> Response {
+        let mut headers = vec![("x-firstpass-session", session)];
+        headers.extend_from_slice(extra);
+        let body = std::str::from_utf8(BYOK_REQ).unwrap();
+        breaker_post(state, "/v1/messages", &headers, body).await
+    }
+
+    async fn assert_tripped(resp: Response, breaker: &str) {
+        assert_eq!(resp.status(), axum::http::StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(resp.headers()["x-firstpass-reason"], "breaker");
+        assert!(!resp.headers().contains_key("retry-after"));
+        let v = body_json(resp).await;
+        assert_eq!(v["error"]["type"], "breaker_tripped");
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(message.contains("Stop and report to the user"), "{message}");
+        assert!(message.contains(breaker), "{message}");
+    }
+
+    fn refused(name: BreakerKind) -> Option<BreakerTrip> {
+        Some(BreakerTrip {
+            name,
+            action: BreakerAction::Refuse,
+        })
+    }
+
+    #[tokio::test]
+    async fn breaker_caps_requests_per_session_and_tenant() {
+        let (state, mut rx) = breaker_state("max_requests_per_session = 2").await;
+        for _ in 0..2 {
+            assert!(breaker_send(&state, "one", &[]).await.status().is_success());
+            assert_eq!(rx.recv().await.unwrap().final_.breaker, None);
+        }
+        for _ in 0..2 {
+            let resp = breaker_send(&state, "one", &[]).await;
+            assert_tripped(resp, "max_requests_per_session (limit 2)").await;
+            let receipt = rx.recv().await.unwrap();
+            assert_eq!(
+                receipt.final_.breaker,
+                refused(BreakerKind::MaxRequestsPerSession)
+            );
+            assert!(receipt.attempts.is_empty());
+        }
+        assert!(breaker_send(&state, "two", &[]).await.status().is_success());
+        // The same session id under another tenant is another session.
+        let mut tripped = Vec::new();
+        state.sessions.admit(
+            &crate::budget::session_key("other", "one"),
+            &state.config.routing.as_ref().unwrap().breaker,
+            None,
+            &mut tripped,
+            Instant::now(),
+        );
+        assert!(tripped.is_empty());
+    }
+
+    #[tokio::test]
+    async fn breaker_refuses_new_agents_and_keeps_known_ones() {
+        let (state, _rx) = breaker_state("max_agents_per_session = 2").await;
+        let agent = "x-claude-code-agent-id";
+        let ours = "x-firstpass-subagent";
+        let send = async |session, header, id| {
+            breaker_send(&state, session, &[(header, id)])
+                .await
+                .status()
+                .is_success()
+        };
+        assert!(send("s", agent, "a").await);
+        assert!(send("s", ours, "b").await);
+        let resp = breaker_send(&state, "s", &[(agent, "c")]).await;
+        assert_tripped(resp, "max_agents_per_session").await;
+        assert!(send("s", agent, "a").await, "known agent");
+        assert!(send("s", ours, "b").await, "known agent");
+        assert!(
+            breaker_send(&state, "s", &[]).await.status().is_success(),
+            "main"
+        );
+        assert!(send("other", agent, "c").await);
+    }
+
+    #[tokio::test]
+    async fn breaker_bounds_agent_depth_through_parent_links() {
+        let (state, _rx) = breaker_state("max_agent_depth = 2").await;
+        let send = async |id: &str, parent: &str| {
+            let mut h = vec![("x-claude-code-agent-id", id)];
+            if !parent.is_empty() {
+                h.push(("x-claude-code-parent-agent-id", parent));
+            }
+            breaker_send(&state, "s", &h).await
+        };
+        assert!(send("a", "").await.status().is_success(), "depth 1");
+        assert!(send("b", "a").await.status().is_success(), "depth 2");
+        assert_tripped(send("c", "b").await, "max_agent_depth").await;
+        assert!(
+            send("b", "").await.status().is_success(),
+            "known depth holds"
+        );
+        assert!(
+            send("d", "never-seen").await.status().is_success(),
+            "depth 1"
+        );
+        assert!(send("e", "d").await.status().is_success(), "depth 2");
+    }
+
+    /// A conversation ending in `n` identical failed `bash` calls, in `uri`'s dialect.
+    fn repeat_body(uri: &str, n: usize) -> String {
+        use serde_json::json;
+        let turns = |i: usize| match uri {
+            "/v1/messages" => [
+                json!({"role":"assistant","content":[{"type":"tool_use","id":i.to_string(),"name":"bash","input":{}}]}),
+                json!({"role":"user","content":[{"type":"tool_result","tool_use_id":i.to_string(),"is_error":true}]}),
+            ],
+            "/v1/chat/completions" => [
+                json!({"role":"assistant","tool_calls":[{"id":i.to_string(),"type":"function","function":{"name":"bash","arguments":"{}"}}]}),
+                json!({"role":"tool","tool_call_id":i.to_string(),"content":"x"}),
+            ],
+            "/v1/responses" => [
+                json!({"type":"function_call","call_id":i.to_string(),"name":"bash","arguments":"{}"}),
+                json!({"type":"function_call_output","call_id":i.to_string(),"output":"x"}),
+            ],
+            _ => [
+                json!({"role":"model","parts":[{"functionCall":{"name":"bash","args":{}}}]}),
+                json!({"role":"user","parts":[{"functionResponse":{"name":"bash","response":{"error":"x"}}}]}),
+            ],
+        };
+        let history: Vec<Value> = (0..n).flat_map(turns).collect();
+        match uri {
+            "/v1/responses" => json!({"model":"m","input":history}),
+            "/v1/messages" | "/v1/chat/completions" => {
+                json!({"model":"claude-haiku-4-5","max_tokens":8,"messages":history})
+            }
+            _ => json!({ "contents": history }),
+        }
+        .to_string()
+    }
+
+    /// Every dialect refuses with the same shape, with no upstream to reach and no session.
+    #[tokio::test]
+    async fn breaker_repeat_refusal_on_every_dialect() {
+        let (state, mut rx) = breaker_state("max_repeat_tool_calls = 3").await;
+        for uri in [
+            "/v1/messages",
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1beta/models/gemini-2.5-flash:generateContent",
+        ] {
+            let resp = breaker_post(&state, uri, &[], &repeat_body(uri, 3)).await;
+            assert_tripped(resp, "max_repeat_tool_calls (limit 3)").await;
+            assert_eq!(
+                rx.recv().await.unwrap().final_.breaker,
+                refused(BreakerKind::MaxRepeatToolCalls),
+                "{uri}"
+            );
+        }
+        let resp = breaker_post(&state, "/v1/messages", &[], &repeat_body("/v1/messages", 2)).await;
+        assert!(resp.status().is_success());
+        assert_eq!(rx.recv().await.unwrap().final_.breaker, None);
+    }
+
+    #[tokio::test]
+    async fn breaker_context_limit_is_exact() {
+        let (state, _rx) = breaker_state(&format!("max_context_bytes = {}", BYOK_REQ.len())).await;
+        assert!(breaker_send(&state, "s", &[]).await.status().is_success());
+        let longer = format!("{} ", std::str::from_utf8(BYOK_REQ).unwrap());
+        let resp = breaker_post(&state, "/v1/messages", &[], &longer).await;
+        assert_tripped(resp, "max_context_bytes").await;
+    }
+
+    #[tokio::test]
+    async fn breaker_warn_mode_never_blocks_but_records_and_counts() {
+        let (state, mut rx) =
+            breaker_state("max_requests_per_session = 1\non_trip = \"warn\"").await;
+        assert!(breaker_send(&state, "s", &[]).await.status().is_success());
+        assert_eq!(rx.recv().await.unwrap().final_.breaker, None);
+        let resp = breaker_send(&state, "s", &[]).await;
+        assert!(resp.status().is_success());
+        assert_eq!(resp.headers()["x-firstpass-reason"], "passthrough");
+        assert_eq!(
+            rx.recv().await.unwrap().final_.breaker,
+            Some(BreakerTrip {
+                name: BreakerKind::MaxRequestsPerSession,
+                action: BreakerAction::Warn,
+            })
+        );
+        let metrics = breaker_get(&state, "/metrics").await;
+        assert!(
+            metrics.lines().any(|l| l.starts_with(
+                "firstpass_breaker_trips_total{breaker=\"max_requests_per_session\",action=\"warn\"}"
+            )),
+            "{metrics}"
+        );
+    }
+
+    async fn breaker_get(state: &AppState, uri: &str) -> String {
+        use tower::ServiceExt as _;
+        let req = axum::http::Request::get(uri).body(Body::empty()).unwrap();
+        let resp = app(state.clone()).unwrap().oneshot(req).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// Enforce: a warned request is receipted with its trip, a refused one never reaches a model.
+    #[tokio::test]
+    async fn breaker_covers_enforce() {
+        for (mode, want_ok) in [("warn", true), ("refuse", false)] {
+            let (mut state, mut rx) = budget_state("");
+            let toml = format!(
+                "[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"{BUDGET_HAIKU}\", \
+                 \"{BUDGET_SONNET}\"]\ngates = [\"json-valid\"]\n[breaker]\n\
+                 max_requests_per_session = 1\non_trip = \"{mode}\"\n"
+            );
+            state.config = Arc::new(
+                ProxyConfig::from_lookup(|k| match k {
+                    "FIRSTPASS_CONFIG_TOML" => Some(toml.clone()),
+                    "FIRSTPASS_MODE" => Some("enforce".to_owned()),
+                    _ => None,
+                })
+                .unwrap(),
+            );
+            let body = std::str::from_utf8(&user_body()).unwrap().to_owned();
+            let headers = [("x-firstpass-session", "s")];
+            breaker_post(&state, "/v1/messages", &headers, &body).await;
+            assert_eq!(rx.try_recv().unwrap().final_.breaker, None);
+            let resp = breaker_post(&state, "/v1/messages", &headers, &body).await;
+            assert_eq!(resp.status().is_success(), want_ok, "{mode}");
+            let receipt = rx.try_recv().unwrap();
+            assert_eq!(receipt.mode == Mode::Enforce, want_ok);
+            assert_eq!(receipt.attempts.is_empty(), !want_ok);
+            assert_eq!(
+                receipt.final_.breaker.map(|t| t.action.as_str()),
+                Some(mode)
+            );
+        }
+    }
+
     /// End to end through the real passthrough: a key under its `[budget] per_day_usd` is
     /// forwarded and metered; once its spend reaches the cap it gets a 402 while another key is
     /// still served.
@@ -16197,6 +16750,128 @@ mod tests {
             .await
             .expect("a trace")
             .expect("channel open")
+    }
+
+    /// One route per signal under test, each with its own one-rung ladder, then a catch-all.
+    /// Without header extraction every request falls to the catch-all (route 4).
+    fn wire_routed_state() -> (AppState, mpsc::Receiver<Trace>) {
+        let (mut state, rx) = enforce_state(&[HAIKU], &[], vec![]);
+        let route = |m: &str, model: &str| {
+            format!("[[route]]\nmatch = {{ {m} }}\nmode = \"enforce\"\nladder = [\"{model}\"]\n")
+        };
+        let toml = [
+            route("request_class = \"auxiliary\"", HAIKU),
+            route("task_kind = \"explore\"", HAIKU),
+            route("task_kind = \"review\"", HAIKU),
+            route("client_model = \"claude-opus*\"", HAIKU),
+            route("", SONNET),
+        ]
+        .concat();
+        state.config = Arc::new(
+            ProxyConfig::from_lookup(|k| (k == "FIRSTPASS_CONFIG_TOML").then(|| toml.clone()))
+                .unwrap(),
+        );
+        let outcomes = HashMap::from([
+            (HAIKU.to_owned(), Ok(model_resp(HAIKU, "haiku"))),
+            (SONNET.to_owned(), Ok(model_resp(SONNET, "sonnet"))),
+        ]);
+        state.providers = ProviderRegistry::from_map(HashMap::from([(
+            "anthropic".to_owned(),
+            Arc::new(MockProvider::new("anthropic", outcomes)) as Arc<dyn Provider>,
+        )]));
+        (state, rx)
+    }
+
+    #[tokio::test]
+    async fn wire_headers_route_to_task_and_class_routes() {
+        let (state, mut rx) = wire_routed_state();
+        let opus = ANTHROPIC_PLAIN.replace("claude-haiku-4-5", "claude-opus-4-8");
+        for (header, body, route, model) in [
+            (
+                Some(("x-claude-code-request-class", "auxiliary")),
+                ANTHROPIC_PLAIN,
+                "0",
+                HAIKU,
+            ),
+            (
+                Some(("x-claude-code-agent-type", "Explore")),
+                ANTHROPIC_PLAIN,
+                "1",
+                HAIKU,
+            ),
+            (
+                Some(("x-openai-subagent", "review")),
+                ANTHROPIC_PLAIN,
+                "2",
+                HAIKU,
+            ),
+            (None, opus.as_str(), "3", HAIKU),
+            (None, ANTHROPIC_PLAIN, "4", SONNET),
+        ] {
+            let headers: Vec<_> = header.into_iter().collect();
+            let resp = post(&state, "/v1/messages", &headers, body).await;
+            assert_eq!(resp.status(), 200, "{header:?}");
+            assert_eq!(h(&resp, "x-firstpass-route"), Some(route), "{header:?}");
+            assert_eq!(
+                h(&resp, "x-firstpass-served-model"),
+                Some(model),
+                "{header:?}"
+            );
+            let features = next_trace(&mut rx).await.request.features;
+            assert_eq!(features.turn_boundary, Some(true), "{header:?}");
+            assert!(features.client_model.is_some(), "{header:?}");
+            if route == "1" {
+                assert_eq!(features.task_kind, TaskKind::Explore);
+                assert_eq!(
+                    features.agent_type,
+                    Some(firstpass_core::AgentType::Explore)
+                );
+            }
+        }
+    }
+
+    /// Observe receipts carry the same labels, on both passthrough trace paths.
+    #[tokio::test]
+    async fn observe_receipts_carry_the_wire_signals() {
+        let (state, mut rx) = disclosure_state("observe", &[HAIKU], "", "ok").await;
+        for stream in ["false", "true"] {
+            let body = ANTHROPIC_PLAIN.replace(
+                "\"max_tokens\"",
+                &format!("\"stream\":{stream},\"max_tokens\""),
+            );
+            let resp = post(
+                &state,
+                "/v1/messages",
+                &[
+                    ("x-claude-code-agent-type", "Explore"),
+                    ("x-claude-code-agent-id", "child"),
+                    ("x-claude-code-parent-agent-id", "parent"),
+                    ("x-firstpass-subagent", "tester"),
+                    ("user-agent", "claude-cli/2.0"),
+                ],
+                &body,
+            )
+            .await;
+            assert_eq!(resp.status(), 200);
+            axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let features = next_trace(&mut rx).await.request.features;
+            assert_eq!(features.task_kind, TaskKind::Explore, "stream={stream}");
+            assert_eq!(features.agent_id.as_deref(), Some("child"));
+            assert_eq!(features.parent_agent_id.as_deref(), Some("parent"));
+            assert_eq!(features.agent.as_deref(), Some("claude-code"));
+            assert_eq!(features.subagent.as_deref(), Some("tester"));
+            assert_eq!(features.client_model.as_deref(), Some("claude-haiku-4-5"));
+            assert_eq!(features.turn_boundary, Some(true));
+        }
+    }
+
+    #[test]
+    fn codex_session_id_header_groups_a_session() {
+        let mut headers = HeaderMap::new();
+        headers.insert("session-id", "abc".parse().unwrap());
+        assert!(header_session(&headers, "salt").is_some_and(|s| s.starts_with("agent:")));
     }
 
     #[tokio::test]

@@ -16,9 +16,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use firstpass_core::config::Budget;
+use firstpass_core::config::{Breaker, Budget, MAX_TRACKED_AGENTS};
 use firstpass_core::cost::PriceTable;
-use firstpass_core::{BudgetCap, Trace};
+use firstpass_core::{BreakerAction, BreakerKind, BudgetCap, Trace};
 
 use crate::byok::{Admit, ByokMeter, Tally, billable};
 
@@ -34,9 +34,22 @@ pub const MAX_SESSIONS: usize = 50_000;
 struct Session {
     t: Tally,
     seen: Instant,
+    /// Requests admitted past the `[breaker]` checks.
+    requests: u32,
+    /// Hashed agent id to nesting depth, at most [`MAX_TRACKED_AGENTS`] entries.
+    agents: HashMap<u64, u32>,
 }
 
 impl Session {
+    fn new(seen: Instant) -> Self {
+        Self {
+            t: Tally::default(),
+            seen,
+            requests: 0,
+            agents: HashMap::new(),
+        }
+    }
+
     fn idle(&self, now: Instant) -> bool {
         self.t.reserved <= 0.0 && now.saturating_duration_since(self.seen) >= SESSION_IDLE_TTL
     }
@@ -60,27 +73,83 @@ impl SessionMeter {
         if g.get(key).is_some_and(|s| s.idle(now)) {
             g.remove(key);
         }
-        if !g.contains_key(key) && g.len() >= MAX_SESSIONS {
-            // ponytail: O(n) sweep when full; an expiry queue if that ever shows up in a profile.
-            g.retain(|_, s| !s.idle(now) && (s.t.spent > 0.0 || s.t.reserved > 0.0));
-            if g.len() >= MAX_SESSIONS {
-                return false;
-            }
+        if !make_room(g, key, now) {
+            return false;
         }
         let t = g.get(key).map(|s| s.t).unwrap_or_default();
         let others = (t.spent + t.reserved - from).max(0.0);
         let fits = others < cap && others + to <= cap;
         if fits {
-            let s = g.entry(key.to_owned()).or_insert(Session {
-                t: Tally::default(),
-                seen: now,
-            });
+            let s = g.entry(key.to_owned()).or_insert_with(|| Session::new(now));
             s.t.reserved = (s.t.reserved - from).max(0.0) + to;
             s.seen = now;
         } else if let Some(s) = g.get_mut(key) {
             s.seen = now;
         }
         fits
+    }
+
+    /// The session half of `[breaker]`, checked and recorded under one lock so concurrent
+    /// requests cannot all pass. `tripped` is what the per-request breakers found. A request
+    /// that is refused is not counted and its agent is not recorded. A poisoned lock or a full
+    /// table trips `session_table_full`.
+    pub(crate) fn admit(
+        &self,
+        key: &str,
+        breaker: &Breaker,
+        agent: Option<AgentRef>,
+        tripped: &mut Vec<BreakerKind>,
+        now: Instant,
+    ) {
+        let Ok(mut all) = self.inner.lock() else {
+            tripped.push(BreakerKind::SessionTableFull);
+            return;
+        };
+        let g = all.entry(tenant_of(key).to_owned()).or_default();
+        if g.get(key).is_some_and(|s| s.idle(now)) {
+            g.remove(key);
+        }
+        if !make_room(g, key, now) {
+            tripped.push(BreakerKind::SessionTableFull);
+            return;
+        }
+        let s = g.entry(key.to_owned()).or_insert_with(|| Session::new(now));
+        s.seen = now;
+        if breaker
+            .max_requests_per_session
+            .is_some_and(|n| s.requests >= n)
+        {
+            tripped.push(BreakerKind::MaxRequestsPerSession);
+        }
+        let mut new_agent = None;
+        if let Some(a) = agent {
+            let known = s.agents.get(&a.id).copied();
+            let depth = known.unwrap_or_else(|| {
+                new_agent = Some(a.id);
+                a.parent
+                    .and_then(|p| s.agents.get(&p))
+                    .map_or(1, |d| d.saturating_add(1))
+            });
+            if new_agent.is_some()
+                && breaker
+                    .max_agents_per_session
+                    .is_some_and(|n| s.agents.len() >= n as usize)
+            {
+                tripped.push(BreakerKind::MaxAgentsPerSession);
+            }
+            if breaker.max_agent_depth.is_some_and(|n| depth > n) {
+                tripped.push(BreakerKind::MaxAgentDepth);
+            }
+            new_agent = new_agent.filter(|_| s.agents.len() < MAX_TRACKED_AGENTS as usize);
+            if (tripped.is_empty() || breaker.on_trip == BreakerAction::Warn)
+                && let Some(id) = new_agent
+            {
+                s.agents.insert(id, depth);
+            }
+        }
+        if tripped.is_empty() || breaker.on_trip == BreakerAction::Warn {
+            s.requests = s.requests.saturating_add(1);
+        }
     }
 
     fn settle(&self, key: &str, reserved: f64, cost: f64, now: Instant) {
@@ -96,6 +165,28 @@ impl SessionMeter {
 /// The tenant half of a `tenant\x1fsession` key.
 fn tenant_of(key: &str) -> &str {
     key.split_once('\x1f').map_or("", |(tenant, _)| tenant)
+}
+
+/// Make sure `key` can be inserted, sweeping idle and empty sessions when the table is full.
+fn make_room(g: &mut HashMap<String, Session>, key: &str, now: Instant) -> bool {
+    if g.contains_key(key) || g.len() < MAX_SESSIONS {
+        return true;
+    }
+    // ponytail: O(n) sweep when full; an expiry queue if that ever shows up in a profile.
+    g.retain(|_, s| !s.idle(now) && (s.t.spent > 0.0 || s.t.reserved > 0.0 || s.requests > 0));
+    g.len() < MAX_SESSIONS
+}
+
+/// The key of `session` within `tenant` in the session table.
+pub(crate) fn session_key(tenant: &str, session: &str) -> String {
+    format!("{tenant}\u{1f}{session}")
+}
+
+/// The agent a request says it comes from, ids hashed so a long one costs nothing to keep.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AgentRef {
+    pub(crate) id: u64,
+    pub(crate) parent: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -150,7 +241,7 @@ impl Hold {
     ) -> Option<Self> {
         let session = budget.per_session_usd.map(|cap| SessionCap {
             meter: sessions.clone(),
-            key: req.session.map(|s| format!("{}\u{1f}{s}", req.tenant)),
+            key: req.session.map(|s| session_key(req.tenant, s)),
             cap,
         });
         let day = budget.per_day_usd.zip(req.day_key.as_ref());
@@ -304,6 +395,13 @@ mod tests {
         }
         assert!(!m.hold("new", 0.0, 1.0, 9.0, t0), "all live: fail closed");
         assert!(m.hold("0", 0.0, 1.0, 9.0, t0), "tracked sessions still run");
+        let breaker = Breaker {
+            max_requests_per_session: Some(9),
+            ..Breaker::default()
+        };
+        let mut tripped = Vec::new();
+        m.admit("unseen", &breaker, None, &mut tripped, t0);
+        assert_eq!(tripped, [BreakerKind::SessionTableFull]);
         m.settle("0", 1.0, 0.0, t0);
         assert!(m.hold("new", 0.0, 1.0, 9.0, t0 + SESSION_IDLE_TTL));
         assert_eq!(m.inner.lock().map(|g| g[""].len()).ok(), Some(1));

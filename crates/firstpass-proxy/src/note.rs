@@ -38,6 +38,10 @@ pub(crate) struct Note {
     /// Set when the enforce pipeline takes the request, before it has an outcome (streaming).
     engaged: OnceLock<bool>,
     served: OnceLock<Served>,
+    /// A `[breaker]` in warn mode tripped: stamped on this request's receipt.
+    breaker: OnceLock<firstpass_core::BreakerTrip>,
+    /// Header signals, so observe traces carry what enforce traces carry.
+    wire: crate::wire::WireSignals,
 }
 
 tokio::task_local! {
@@ -46,7 +50,10 @@ tokio::task_local! {
 
 /// Middleware: open a note for the request and stamp what it learned on the response.
 pub(crate) async fn disclose(request: Request, next: Next) -> Response {
-    let note = Arc::<Note>::default();
+    let note = Arc::new(Note {
+        wire: crate::wire::WireSignals::from_headers(request.headers()),
+        ..Note::default()
+    });
     let mut response = NOTE.scope(note.clone(), next.run(request)).await;
     let success = response.status().is_success();
     note.stamp(response.headers_mut(), success);
@@ -83,6 +90,20 @@ pub(crate) fn ungated_reason() -> Option<String> {
     NOTE.try_with(|n| n.ungated.get().map(|r| (*r).to_owned()))
         .ok()
         .flatten()
+}
+
+pub(crate) fn breaker_warned(trip: firstpass_core::BreakerTrip) {
+    with(|n| {
+        let _ = n.breaker.set(trip);
+    });
+}
+
+pub(crate) fn breaker() -> Option<firstpass_core::BreakerTrip> {
+    NOTE.try_with(|n| n.breaker.get().copied()).ok().flatten()
+}
+
+pub(crate) fn wire() -> crate::wire::WireSignals {
+    NOTE.try_with(|n| n.wire.clone()).unwrap_or_default()
 }
 
 pub(crate) fn passthrough(provider: &str, model: Option<&str>) {
@@ -173,7 +194,7 @@ pub(crate) fn reject_pin(dialect: Dialect, message: &str) -> Response {
 
 /// Model ids only: anything else (spaces, control characters, very long values) is omitted, so a
 /// client-supplied `model` field can never inject a header or an SSE line.
-fn safe(v: &str) -> bool {
+pub(crate) fn safe(v: &str) -> bool {
     !v.is_empty()
         && v.len() <= 200
         && v.bytes()

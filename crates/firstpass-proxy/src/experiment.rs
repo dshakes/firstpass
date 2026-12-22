@@ -2023,6 +2023,7 @@ mod tests {
                 cache_source: None,
                 cache_similarity: None,
                 budget_stop: None,
+                breaker: None,
             },
             probe: None,
             rollout: None,

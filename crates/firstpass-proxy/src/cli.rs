@@ -3,7 +3,7 @@
 //! are kept here (not in the binary) so the judgment is unit-tested.
 
 use crate::config::ProxyConfig;
-use firstpass_core::{Mode, Trace};
+use firstpass_core::{AgentType, Mode, RequestClass, TaskKind, Trace};
 
 /// A single doctor check outcome.
 #[derive(Debug, PartialEq, Eq)]
@@ -84,7 +84,11 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
     checks.push(Check::new(
         "config",
         CheckStatus::Ok,
-        format!("default mode {:?}, {route_count} route(s)", config.mode),
+        format!(
+            "default mode {:?}, {route_count} route(s), sha256 {}",
+            config.mode,
+            config.config_hash.as_deref().unwrap_or("none")
+        ),
     ));
 
     // Enforce is only meaningful with an enforce route to activate the engine.
@@ -104,6 +108,13 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
             format!("{enforce_routes} enforce route(s)"),
         ));
     }
+
+    checks.push(Check::new(
+        "agent-hints",
+        CheckStatus::Ok,
+        "request_class/agent_type routes need Claude Code run with \
+         CLAUDE_CODE_GATEWAY_HINT_HEADERS=1 (`firstpass launch claude` sets it)",
+    ));
 
     // A provider key in the environment. Observe uses the caller's key, so absence is a warning.
     if env("ANTHROPIC_API_KEY").is_some_and(|k| !k.is_empty()) {
@@ -569,6 +580,13 @@ pub struct RouteExplanation {
     pub trace_id: String,
     pub mode: String,
     pub policy: String,
+    /// What the router matched on: the agent's own labels for this request.
+    pub request_class: RequestClass,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<AgentType>,
+    pub task_kind: TaskKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_model: Option<String>,
     /// The model actually served, if any.
     pub served_model: Option<String>,
     pub served_rung: Option<u32>,
@@ -642,6 +660,10 @@ pub fn explain_trace(t: &Trace) -> RouteExplanation {
         }
         .to_owned(),
         policy: t.policy.id.clone(),
+        request_class: t.request.features.request_class,
+        agent_type: t.request.features.agent_type,
+        task_kind: t.request.features.task_kind,
+        client_model: t.request.features.client_model.clone(),
         served_model,
         served_rung: t.final_.served_rung,
         escalations: t.final_.escalations,
@@ -1129,7 +1151,7 @@ fn usage<T>(msg: impl Into<String>) -> Result<T, KeyCliError> {
 
 /// Split `args` into positionals and `--flag value` pairs. A flag in `bare` takes no value; any
 /// flag in neither list is an error, so a typo never silently becomes a default.
-fn split_flags<'a>(
+pub(crate) fn split_flags<'a>(
     args: &'a [String],
     valued: &[&str],
     bare: &[&str],
@@ -1162,7 +1184,7 @@ fn parse_num<T: std::str::FromStr>(flag: &str, v: &str) -> Result<T, KeyCliError
 }
 
 /// `30d` or `12h` -> a duration. Zero and anything else is rejected.
-fn parse_expiry(s: &str) -> Result<jiff::SignedDuration, KeyCliError> {
+pub(crate) fn parse_expiry(s: &str) -> Result<jiff::SignedDuration, KeyCliError> {
     let (n, unit) = s.split_at(s.len().saturating_sub(1));
     let n: i64 = match n.parse() {
         Ok(n) if n > 0 => n,
@@ -1809,6 +1831,7 @@ mod tests {
                 cache_source: None,
                 cache_similarity: None,
                 budget_stop: None,
+                breaker: None,
             },
             probe: None,
             rollout: None,
@@ -1932,6 +1955,7 @@ mod tests {
                 cache_source: None,
                 cache_similarity: None,
                 budget_stop: None,
+                breaker: None,
             },
             deferred: vec![],
             predicted_pass: None,
@@ -2062,6 +2086,7 @@ mod tests {
                 cache_source: None,
                 cache_similarity: None,
                 budget_stop: None,
+                breaker: None,
             },
             deferred: vec![],
             predicted_pass: None,
@@ -2170,6 +2195,7 @@ mod tests {
                 cache_source: None,
                 cache_similarity: None,
                 budget_stop: None,
+                breaker: None,
             },
             probe: None,
             rollout: None,

@@ -6,7 +6,7 @@
 //! bare `match = {}` catch-all goes last.
 
 use crate::error::{Error, Result};
-use crate::features::{Features, TaskKind};
+use crate::features::{AgentType, Features, RequestClass, TaskKind};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -167,6 +167,9 @@ pub struct Config {
     /// Spend caps.
     #[serde(default)]
     pub budget: Budget,
+    /// Non-monetary circuit breakers for runaway agents. All off by default.
+    #[serde(default)]
+    pub breaker: Breaker,
     /// Escalation limits and promotion rules.
     #[serde(default)]
     pub escalation: Escalation,
@@ -885,6 +888,17 @@ pub struct Match {
     /// Require the language to be one of these (or this one, if a bare string).
     #[serde(default)]
     pub language: Option<StringOrVec>,
+    /// Require what the agent says this request is: `main`, `subagent`, `workflow`,
+    /// `compaction`, `auxiliary` or `unknown`.
+    #[serde(default)]
+    pub request_class: Option<RequestClass>,
+    /// Require a kind of spawned agent: `explore`, `plan`, `general-purpose`, `custom`,
+    /// `teammate`, `fork` or `review`.
+    #[serde(default)]
+    pub agent_type: Option<AgentType>,
+    /// Require the model name the client asked for: exact, or a prefix ending in `*`.
+    #[serde(default)]
+    pub client_model: Option<String>,
 }
 
 impl Match {
@@ -911,6 +925,28 @@ impl Match {
             match &f.language {
                 Some(l) if langs.contains(l) => {}
                 _ => return false,
+            }
+        }
+        if let Some(class) = self.request_class
+            && f.request_class != class
+        {
+            return false;
+        }
+        if let Some(kind) = self.agent_type
+            && f.agent_type != Some(kind)
+        {
+            return false;
+        }
+        if let Some(pattern) = &self.client_model {
+            let Some(model) = &f.client_model else {
+                return false;
+            };
+            let hit = match pattern.strip_suffix('*') {
+                Some(prefix) => model.starts_with(prefix),
+                None => model == pattern,
+            };
+            if !hit {
+                return false;
             }
         }
         true
@@ -976,6 +1012,102 @@ pub struct Budget {
     /// whatever this says.
     #[serde(default)]
     pub on_exhausted: OnExhausted,
+}
+
+/// Most distinct agent ids tracked per session; the ceiling for `max_agents_per_session`.
+pub const MAX_TRACKED_AGENTS: u32 = 256;
+
+/// `[breaker]`: deterministic circuit breakers that stop a runaway agent before a money cap does.
+/// Every key is optional; an absent key leaves that breaker off. No model is called.
+///
+/// Applied to enforce and observe passthrough, all inbound dialects, before anything is sent
+/// upstream. Session-scoped breakers use the `(tenant, session)` identity `[budget]` uses; a
+/// request with no derivable session is exempt from them. State is **per process** and in memory:
+/// N replicas allow up to N times each limit, a restart forgets it, and a session idle for 24 h
+/// starts over. A config reload keeps it.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Breaker {
+    /// Requests admitted per session; request N+1 trips.
+    #[serde(default)]
+    pub max_requests_per_session: Option<u32>,
+    /// Distinct agent ids (`x-claude-code-agent-id`, else `x-firstpass-subagent`) per session; a
+    /// request from agent N+1 trips, already-seen agents keep working. At most
+    /// [`MAX_TRACKED_AGENTS`].
+    #[serde(default)]
+    pub max_agents_per_session: Option<u32>,
+    /// Agent nesting depth from `x-claude-code-parent-agent-id` links; depth N+1 trips. An agent
+    /// with no parent, or one this process has not seen, is depth 1.
+    #[serde(default)]
+    pub max_agent_depth: Option<u32>,
+    /// Trips when the conversation ends in N (at least 2) identical failed tool calls.
+    #[serde(default)]
+    pub max_repeat_tool_calls: Option<u32>,
+    /// Trips when the estimated input size exceeds N. The estimate is the request body's byte
+    /// length, the same upper bound `[budget]` reserves with: real token counts are typically
+    /// several times smaller, and inline images inflate it further.
+    #[serde(default)]
+    pub max_context_bytes: Option<u64>,
+    /// Whether a trip refuses the request or only records it.
+    #[serde(default)]
+    pub on_trip: crate::trace::BreakerAction,
+}
+
+impl Breaker {
+    /// Whether any breaker needs a session.
+    #[must_use]
+    pub const fn session_scoped(&self) -> bool {
+        self.max_requests_per_session.is_some()
+            || self.max_agents_per_session.is_some()
+            || self.max_agent_depth.is_some()
+    }
+
+    /// Whether any breaker is on.
+    #[must_use]
+    pub const fn any(&self) -> bool {
+        self.session_scoped()
+            || self.max_repeat_tool_calls.is_some()
+            || self.max_context_bytes.is_some()
+    }
+
+    fn validate(&self) -> Result<()> {
+        let max = u64::from(u32::MAX);
+        for (key, value, lo, hi) in [
+            (
+                "max_requests_per_session",
+                self.max_requests_per_session.map(u64::from),
+                1,
+                max,
+            ),
+            (
+                "max_agents_per_session",
+                self.max_agents_per_session.map(u64::from),
+                1,
+                u64::from(MAX_TRACKED_AGENTS),
+            ),
+            (
+                "max_agent_depth",
+                self.max_agent_depth.map(u64::from),
+                1,
+                max,
+            ),
+            // 1 would refuse after any single failed call, which is not a repeat.
+            (
+                "max_repeat_tool_calls",
+                self.max_repeat_tool_calls.map(u64::from),
+                2,
+                max,
+            ),
+            ("max_context_bytes", self.max_context_bytes, 1, u64::MAX),
+        ] {
+            if value.is_some_and(|v| v < lo || v > hi) {
+                return Err(Error::InvalidConfig(format!(
+                    "[breaker] {key} must be between {lo} and {hi}"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Escalation limits and session-level promotion.
@@ -1646,7 +1778,16 @@ impl Config {
                 )));
             }
         }
+        config.breaker.validate()?;
         for (i, route) in config.routes.iter().enumerate() {
+            // A `*` anywhere else would be compared literally, so the route would never match.
+            if let Some(m) = &route.match_.client_model
+                && (m.is_empty() || m.strip_suffix('*').unwrap_or(m).contains('*'))
+            {
+                return Err(Error::InvalidConfig(format!(
+                    "route[{i}]: match.client_model must be a model name, optionally ending in one `*`"
+                )));
+            }
             // An unknown inline gate id would be skipped at runtime with only a log line, silently
             // removing a check the operator believes is enforcing (e.g. a typo in
             // `tool-args-valid`). Reject it at parse, like an unpriced rung. `deferred_gates` are
@@ -2202,6 +2343,27 @@ cmd = ["true"]
     }
 
     #[test]
+    fn breaker_ranges_are_checked_at_parse() {
+        for (key, bad, good) in [
+            ("max_requests_per_session", "0", "1"),
+            ("max_agents_per_session", "0", "1"),
+            ("max_agents_per_session", "257", "256"),
+            ("max_agent_depth", "0", "1"),
+            ("max_repeat_tool_calls", "1", "2"),
+            ("max_context_bytes", "0", "1"),
+        ] {
+            let parse = |v: &str| Config::parse(&format!("[breaker]\n{key} = {v}\n"));
+            assert!(parse(bad).unwrap_err().to_string().contains(key), "{bad}");
+            assert!(parse(good).is_ok(), "{key} = {good}");
+        }
+        assert!(Config::parse("[breaker]\nmax_retries = 3\n").is_err());
+        assert!(Config::parse("[breaker]\non_trip = \"block\"\n").is_err());
+        let off = Config::parse("").unwrap().breaker;
+        assert!(!off.any());
+        assert_eq!(off.on_trip, crate::trace::BreakerAction::Refuse);
+    }
+
+    #[test]
     fn parses_the_spec_example() {
         let c = Config::parse(SPEC_CONFIG).unwrap();
         assert_eq!(c.routes.len(), 3);
@@ -2239,6 +2401,68 @@ cmd = ["true"]
         let f3 = Features::new(TaskKind::Chat);
         let r3 = c.route_for(&f3).unwrap();
         assert_eq!(r3.mode, Mode::Observe);
+    }
+
+    #[test]
+    fn wire_signal_match_keys_are_all_required() {
+        let c = Config::parse(
+            "[[route]]\nmatch = { request_class = \"subagent\", agent_type = \"general-purpose\", \
+             client_model = \"claude-opus*\" }\nmode = \"observe\"\n",
+        )
+        .unwrap();
+        let m = &c.routes[0].match_;
+        let mut f = Features::new(TaskKind::Other);
+        f.request_class = RequestClass::Subagent;
+        f.agent_type = Some(AgentType::GeneralPurpose);
+        f.client_model = Some("claude-opus-4-8".into());
+        assert!(m.matches(&f));
+
+        type Break = fn(&mut Features);
+        let breaks: [Break; 5] = [
+            |f| f.request_class = RequestClass::Main,
+            |f| f.agent_type = Some(AgentType::Plan),
+            |f| f.agent_type = None,
+            |f| f.client_model = Some("claude-sonnet-5".into()),
+            |f| f.client_model = None,
+        ];
+        for (i, break_one) in breaks.iter().enumerate() {
+            let mut g = f.clone();
+            break_one(&mut g);
+            assert!(!m.matches(&g), "case {i}");
+        }
+    }
+
+    #[test]
+    fn client_model_is_exact_unless_it_ends_in_a_star() {
+        for (pattern, model, want) in [
+            ("claude-opus-4-8", "claude-opus-4-8", true),
+            ("claude-opus-4-8", "claude-opus-4-8-20260101", false),
+            ("claude-opus*", "claude-opus-4-8", true),
+            ("claude-opus*", "claude-opu", false),
+            ("*", "anything", true),
+        ] {
+            let m = Match {
+                client_model: Some(pattern.into()),
+                ..Match::default()
+            };
+            let mut f = Features::new(TaskKind::Other);
+            f.client_model = Some(model.into());
+            assert_eq!(m.matches(&f), want, "{pattern} vs {model}");
+        }
+    }
+
+    #[test]
+    fn a_match_value_that_could_never_match_is_rejected() {
+        for bad in [
+            "client_model = \"claude-*-5\"",
+            "client_model = \"claude**\"",
+            "client_model = \"\"",
+            "request_class = \"side\"",
+            "agent_type = \"Explore\"",
+        ] {
+            let toml = format!("[[route]]\nmatch = {{ {bad} }}\nmode = \"observe\"\n");
+            assert!(Config::parse(&toml).is_err(), "{bad}");
+        }
     }
 
     #[test]

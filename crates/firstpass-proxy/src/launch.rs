@@ -27,6 +27,8 @@ struct Agent {
     /// Base-url env vars to set. More than one when the agent can talk to several vendors and we
     /// want every one of them routed — a half-routed agent silently bypasses the gate.
     vars: &'static [&'static str],
+    /// Other env vars set on the launched process only.
+    extra: &'static [(&'static str, &'static str)],
 }
 
 const AGENTS: &[Agent] = &[
@@ -34,17 +36,21 @@ const AGENTS: &[Agent] = &[
         name: "claude",
         bin: "claude",
         vars: &["ANTHROPIC_BASE_URL"],
+        // Makes Claude Code label requests (class, agent type) so routes can match on them.
+        extra: &[("CLAUDE_CODE_GATEWAY_HINT_HEADERS", "1")],
     },
     Agent {
         name: "codex",
         bin: "codex",
         vars: &["OPENAI_BASE_URL"],
+        extra: &[],
     },
     // Anything OpenAI-compatible: `firstpass launch openai -- <cmd> [args…]`.
     Agent {
         name: "openai",
         bin: "",
         vars: &["OPENAI_BASE_URL"],
+        extra: &[],
     },
     // Gemini CLI (`gemini` binary from `google-gemini/gemini-cli`).
     // Uses `GOOGLE_GEMINI_BASE_URL` with no path suffix — the SDK appends
@@ -53,6 +59,7 @@ const AGENTS: &[Agent] = &[
         name: "gemini",
         bin: "gemini",
         vars: &["GOOGLE_GEMINI_BASE_URL"],
+        extra: &[],
     },
 ];
 
@@ -111,6 +118,12 @@ fn env_for(agent: &Agent, url: &str) -> HashMap<String, String> {
             };
             ((*v).to_owned(), base)
         })
+        .chain(
+            agent
+                .extra
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
+        )
         .collect()
 }
 
@@ -299,6 +312,11 @@ mod tests {
         assert_eq!(
             env_for(claude, "http://127.0.0.1:8080").get("ANTHROPIC_BASE_URL"),
             Some(&"http://127.0.0.1:8080".to_owned())
+        );
+        assert_eq!(
+            env_for(claude, "http://127.0.0.1:8080").get("CLAUDE_CODE_GATEWAY_HINT_HEADERS"),
+            Some(&"1".to_owned()),
+            "without the hint headers class/agent-type routes cannot match"
         );
         let codex = AGENTS.iter().find(|a| a.name == "codex").expect("codex");
         assert_eq!(

@@ -14,6 +14,7 @@
 //! - [`gate`] — runtime verification gates (Batch 3 inline set).
 //! - [`router`] — the enforce-mode escalation engine.
 //! - [`proxy`] — axum routing, observe passthrough, and enforce dispatch.
+//! - [`reload`] — SIGHUP config reload with per-request snapshot semantics.
 //! - [`error`] — structured, no-leak error responses.
 //! - [`key_custody`] — per-tenant AES-256-GCM envelope key custody (ADR 0004 §D5, pre-review).
 //! - [`metrics`] — Prometheus recorder install + `GET /metrics`.
@@ -25,6 +26,7 @@
 
 pub mod affinity;
 pub mod bandit;
+mod breaker;
 pub mod budget;
 pub mod byok;
 pub mod calibrate;
@@ -54,16 +56,19 @@ pub(crate) mod patch_grammar;
 pub mod prior;
 pub mod provider;
 pub mod proxy;
+pub mod reload;
 pub mod responses;
 pub mod router;
 pub mod run;
 pub mod shadow;
+pub mod spend;
 pub mod store;
 pub mod subprocess;
 pub mod tenant_auth;
 pub mod upstream;
 pub mod verified_cache;
 pub mod vk;
+pub(crate) mod wire;
 
 pub use config::ProxyConfig;
 pub use error::ProxyError;
