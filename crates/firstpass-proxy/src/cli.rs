@@ -166,6 +166,24 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
         }
     }
 
+    if let Some(routing) = config.routing.as_ref() {
+        let providers = crate::provider::ProviderRegistry::from_config(
+            &routing.providers,
+            &config.upstream_anthropic,
+            &config.upstream_openai,
+        );
+        for (ix, inbound) in crate::proxy::never_gated_tool_routes(routing, &providers) {
+            checks.push(Check::new(
+                format!("route:{ix}:tool-gating"),
+                CheckStatus::Warn,
+                format!(
+                    "ladder mixes provider dialects: {inbound} tool traffic is never gated \
+                     (served as observe passthrough)"
+                ),
+            ));
+        }
+    }
+
     // MCP gateway (ADR 0018 D7). Silent unless the gateway switch is on or a `[[mcp_server]]` is
     // configured, so a setup that never uses it sees the same report as before.
     let gateway_on = env("FIRSTPASS_MCP_GATEWAY").as_deref() == Some("1");
@@ -1465,6 +1483,30 @@ mod tests {
     }
 
     #[test]
+    fn doctor_warns_when_a_mixed_ladder_can_never_gate_tool_traffic() {
+        let toml = |ladder: &str| {
+            format!("[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = {ladder}\ngates = []\n")
+        };
+        let warn = |ladder: &str| {
+            let config = config_with(Some(&toml(ladder)), "/tmp/doctor-mixed.db");
+            doctor(&config, |_| None)
+                .checks
+                .into_iter()
+                .find(|c| c.name == "route:0:tool-gating")
+        };
+        let mixed = warn(r#"["anthropic/claude-haiku-4-5", "openai/gpt-4.1-mini"]"#).unwrap();
+        assert_eq!(mixed.status, CheckStatus::Warn);
+        assert!(
+            mixed.detail.contains("anthropic, openai/gemini"),
+            "{}",
+            mixed.detail
+        );
+        assert!(warn(r#"["anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-5"]"#).is_none());
+        // Single-dialect ladders are not "mixed", however they treat other inbound APIs.
+        assert!(warn(r#"["openai/gpt-4.1-mini", "openai/gpt-4.1-mini@low"]"#).is_none());
+    }
+
+    #[test]
     fn doctor_flags_a_missing_gate_binary() {
         let toml = "[[route]]\nmatch = {}\nmode = \"enforce\"\nladder = [\"anthropic/claude-haiku-4-5\"]\ngates = [\"good\", \"bad\"]\n\
                     [[gate]]\nid = \"good\"\ncmd = [\"sh\"]\n\
@@ -1779,6 +1821,7 @@ mod tests {
             experiment: None,
             upstream_provider: String::new(),
             key_id: None,
+            ungated_reason: None,
         };
         let t0 = mk(GENESIS_HASH, "s0");
         let t1 = mk(&t0.hash().unwrap(), "s1");
@@ -1902,6 +1945,7 @@ mod tests {
             experiment: None,
             upstream_provider: String::new(),
             key_id: None,
+            ungated_reason: None,
         }
     }
 
@@ -2031,6 +2075,7 @@ mod tests {
             experiment: None,
             upstream_provider: String::new(),
             key_id: None,
+            ungated_reason: None,
         };
 
         let rows = export_training_jsonl(&[mk(Some(0.25), true), mk(None, false)]);
@@ -2137,6 +2182,7 @@ mod tests {
             experiment: None,
             upstream_provider: String::new(),
             key_id: None,
+            ungated_reason: None,
         };
         let ex = explain_trace(&t);
         assert_eq!(

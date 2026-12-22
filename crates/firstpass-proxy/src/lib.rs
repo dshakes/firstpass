@@ -46,6 +46,7 @@ pub mod launch;
 pub mod mcp;
 pub mod mcp_gateway;
 pub mod metrics;
+pub(crate) mod note;
 pub mod onboard;
 pub mod ope;
 pub mod output_guard;

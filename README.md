@@ -329,6 +329,10 @@ Limits: budgets are per process, so each replica enforces the cap separately; a 
 
 `x-firstpass-mode` (or per route / env) selects a profile: `cost`, `balanced`, `quality`, `latency`, `max`. Same ladder, different serve threshold and escalation appetite.
 
+Every proxied response says what served it: `x-firstpass-served-model`, `x-firstpass-rung`, `x-firstpass-route`, `x-firstpass-reason` (`first_pass`, `escalated_gate_fail`, `escalated_provider_error`, `pinned`, `passthrough`, `cache_hit`, `best_attempt`, `budget_stop`, `error`) and `x-firstpass-gated`, with `x-firstpass-ungated-reason` when an enforce route was bypassed or no gate reached a verdict. Streaming enforce responses send their headers before the ladder runs, so the outcome is an SSE comment (`: firstpass ...`) ahead of the first event.
+
+Send `x-firstpass-model: <rung>` to pin a request to one rung of its route's ladder (exact string): gates still run, nothing escalates, anything else is a 400. Observe traffic ignores it.
+
 ### Under the hood
 
 - **Learned start-rung bandit.** UCB1 or Thompson sampling with discounted Beta posteriors ([ADR 0007](docs/adr/0007-thompson-start-rung.md)). It predicts where to start; the gate still decides what to serve.

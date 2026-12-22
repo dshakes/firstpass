@@ -79,6 +79,16 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
         &config.upstream_openai,
     );
     let gate_health = build_gate_health(&config);
+    if let Some(routing) = config.routing.as_ref() {
+        for (route, inbound) in crate::proxy::never_gated_tool_routes(routing, &providers) {
+            tracing::warn!(
+                route,
+                inbound,
+                "enforce route mixes provider dialects: tool traffic from these inbound APIs will \
+                 never be gated (served as observe passthrough)"
+            );
+        }
+    }
     // Online adaptive conformal (opt-in): seed the live threshold from the fixed one (or 0.5) and
     // let /v1/feedback track it. Absent config => None => fixed-threshold behavior, byte-identical.
     let adaptive = config
