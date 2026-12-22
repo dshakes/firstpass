@@ -822,6 +822,7 @@ mod tests {
                 cache_key: None,
             },
             attempts: vec![Attempt {
+                gate_ms: None,
                 reported_model: None,
                 rung: 0,
                 model: "anthropic/claude-haiku-4-5".to_owned(),
@@ -838,6 +839,7 @@ mod tests {
                 rate_limit_retries: 0,
             }],
             final_: FinalOutcome {
+                ttfb_ms: None,
                 served_rung: Some(0),
                 served_from,
                 total_cost_usd: 0.01,

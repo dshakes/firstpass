@@ -751,6 +751,7 @@ mod tests {
             Verdict::Fail
         };
         let attempt = firstpass_core::Attempt {
+            gate_ms: None,
             reported_model: None,
             rung,
             model: model.to_owned(),
@@ -796,6 +797,7 @@ mod tests {
             attempts: vec![attempt],
             deferred: Vec::new(),
             final_: FinalOutcome {
+                ttfb_ms: None,
                 served_rung: Some(rung),
                 served_from: ServedFrom::Attempt,
                 total_cost_usd: cost_usd,
@@ -831,6 +833,7 @@ mod tests {
     /// Two-attempt trace: haiku (rung 0) fails, sonnet (rung 1) passes.
     fn make_escalated_trace(tenant: &str, haiku_cost: f64, sonnet_cost: f64) -> Trace {
         let haiku = firstpass_core::Attempt {
+            gate_ms: None,
             reported_model: None,
             rung: 0,
             model: "haiku".to_owned(),
@@ -855,6 +858,7 @@ mod tests {
             rate_limit_retries: 0,
         };
         let sonnet = firstpass_core::Attempt {
+            gate_ms: None,
             reported_model: None,
             rung: 1,
             model: "sonnet".to_owned(),
@@ -901,6 +905,7 @@ mod tests {
             attempts: vec![haiku, sonnet],
             deferred: Vec::new(),
             final_: FinalOutcome {
+                ttfb_ms: None,
                 served_rung: Some(1),
                 served_from: ServedFrom::Attempt,
                 total_cost_usd: total,
@@ -1296,6 +1301,7 @@ serve_threshold = 0.75
         propensity: Option<f64>,
     ) -> Trace {
         let attempt = firstpass_core::Attempt {
+            gate_ms: None,
             reported_model: None,
             rung,
             model: "m".to_owned(),
@@ -1333,6 +1339,7 @@ serve_threshold = 0.75
             attempts: vec![attempt],
             deferred: Vec::new(),
             final_: FinalOutcome {
+                ttfb_ms: None,
                 served_rung: Some(rung),
                 served_from: ServedFrom::Attempt,
                 total_cost_usd: cost_usd,

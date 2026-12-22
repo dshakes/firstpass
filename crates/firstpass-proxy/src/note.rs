@@ -7,6 +7,7 @@
 
 use std::future::Future;
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use axum::Json;
 use axum::extract::Request;
@@ -44,6 +45,8 @@ pub(crate) struct Note {
     wire: crate::wire::WireSignals,
     /// Set only when trace export is on: where to send this request's spans, and its parent.
     otel: Option<(crate::otel::Exporter, Option<crate::otel::TraceParent>)>,
+    /// When the request reached the proxy.
+    started: Option<Instant>,
 }
 
 tokio::task_local! {
@@ -62,6 +65,7 @@ pub(crate) async fn disclose(request: Request, next: Next) -> Response {
     let note = Arc::new(Note {
         wire: crate::wire::WireSignals::from_headers(request.headers()),
         otel,
+        started: Some(Instant::now()),
         ..Note::default()
     });
     let mut response = NOTE.scope(note.clone(), next.run(request)).await;
@@ -129,6 +133,12 @@ pub(crate) fn breaker_warned(trip: firstpass_core::BreakerTrip) {
 
 pub(crate) fn breaker() -> Option<firstpass_core::BreakerTrip> {
     NOTE.try_with(|n| n.breaker.get().copied()).ok().flatten()
+}
+
+/// Milliseconds since this request reached the proxy; `None` outside a request scope.
+pub(crate) fn elapsed_ms() -> Option<u64> {
+    let started = NOTE.try_with(|n| n.started).ok().flatten()?;
+    Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
 }
 
 pub(crate) fn wire() -> crate::wire::WireSignals {
@@ -270,6 +280,16 @@ impl Note {
     }
 
     fn stamp(&self, headers: &mut HeaderMap, success: bool) {
+        // Every request the enforce pipeline takes is buffered: `stream = "window"` is rejected
+        // at config parse until there is a streaming enforce path.
+        if self.passthrough.get().is_none()
+            && (self.served.get().is_some() || (success && self.engaged.get().is_some()))
+        {
+            headers.insert(
+                HeaderName::from_static("x-firstpass-stream-mode"),
+                HeaderValue::from_static("buffer"),
+            );
+        }
         for (name, value) in self.fields(success) {
             if let Ok(value) = HeaderValue::from_str(&value) {
                 headers.insert(HeaderName::from_static(name), value);

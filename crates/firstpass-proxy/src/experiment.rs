@@ -2012,6 +2012,7 @@ mod tests {
             attempts: vec![],
             deferred: vec![],
             final_: FinalOutcome {
+                ttfb_ms: None,
                 served_rung: Some(0),
                 served_from: ServedFrom::Attempt,
                 total_cost_usd: cost,
@@ -2052,6 +2053,7 @@ mod tests {
     #[test]
     fn arm_health_is_rebuilt_from_receipts() {
         let attempt = |truncated| firstpass_core::trace::Attempt {
+            gate_ms: None,
             reported_model: None,
             rung: 0,
             model: "anthropic/claude-sonnet-5".to_owned(),
