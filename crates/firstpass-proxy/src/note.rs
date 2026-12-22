@@ -42,6 +42,8 @@ pub(crate) struct Note {
     breaker: OnceLock<firstpass_core::BreakerTrip>,
     /// Header signals, so observe traces carry what enforce traces carry.
     wire: crate::wire::WireSignals,
+    /// Set only when trace export is on: where to send this request's spans, and its parent.
+    otel: Option<(crate::otel::Exporter, Option<crate::otel::TraceParent>)>,
 }
 
 tokio::task_local! {
@@ -50,8 +52,16 @@ tokio::task_local! {
 
 /// Middleware: open a note for the request and stamp what it learned on the response.
 pub(crate) async fn disclose(request: Request, next: Next) -> Response {
+    let otel = request
+        .extensions()
+        .get::<crate::otel::Exporter>()
+        .map(|e| {
+            let parent = crate::otel::TraceParent::from_headers(request.headers());
+            (e.clone(), parent)
+        });
     let note = Arc::new(Note {
         wire: crate::wire::WireSignals::from_headers(request.headers()),
+        otel,
         ..Note::default()
     });
     let mut response = NOTE.scope(note.clone(), next.run(request)).await;
@@ -68,6 +78,25 @@ pub(crate) fn carry<F: Future>(f: F) -> impl Future<Output = F::Output> {
 
 pub(crate) fn current() -> Option<Arc<Note>> {
     NOTE.try_with(Arc::clone).ok()
+}
+
+/// Run `f` under a note captured earlier, for a callback that fires outside its request's scope.
+pub(crate) fn within<T>(note: Option<Arc<Note>>, f: impl FnOnce() -> T) -> T {
+    match note {
+        Some(note) => NOTE.sync_scope(note, f),
+        None => f(),
+    }
+}
+
+/// Offer a finished receipt to the trace exporter, if one is on.
+pub(crate) fn export_span(trace: &firstpass_core::Trace) {
+    with(|n| {
+        if let Some((exporter, parent)) = &n.otel {
+            let passthrough = || n.passthrough.get().map(|_| "passthrough");
+            let reason = n.served.get().map(|s| s.reason).or_else(passthrough);
+            exporter.export(trace, *parent, reason, n.route_ix.get().copied());
+        }
+    });
 }
 
 fn with(f: impl FnOnce(&Note)) {

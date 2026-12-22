@@ -477,6 +477,7 @@ impl std::fmt::Debug for AppState {
 fn offer_trace(traces: &store::TraceSender, spill: Option<&store::SpillHandle>, trace: Trace) {
     record_trace_metrics(&trace);
     crate::spend::record_live(&trace);
+    note::export_span(&trace);
     match traces.try_send(trace) {
         Ok(()) => {}
         Err(TrySendError::Full(t)) => {
@@ -5155,6 +5156,7 @@ fn stream_trace_callback(
     let ungated_reason = note::ungated_reason();
     let breaker = note::breaker();
     let wire = note::wire();
+    let request_note = note::current();
     let sessions = state.sessions.clone();
     move |usage: SseUsage, reason: SseEndReason| {
         // A VK is charged its floor when a 2xx stream ends without final usage (finding 2c/3):
@@ -5264,7 +5266,9 @@ fn stream_trace_callback(
                 Instant::now(),
             );
         }
-        emit_trace(&traces, spill.as_ref(), &byok, &key, trace);
+        note::within(request_note, || {
+            emit_trace(&traces, spill.as_ref(), &byok, &key, trace);
+        });
     }
 }
 
@@ -5559,6 +5563,7 @@ fn spawn_trace(
     let ungated_reason = note::ungated_reason();
     let breaker = note::breaker();
     let wire = note::wire();
+    let request_note = note::current();
     let sessions = state.sessions.clone();
     tokio::spawn(async move {
         let mut trace = match resp_body {
@@ -5596,7 +5601,9 @@ fn spawn_trace(
                 Instant::now(),
             );
         }
-        emit_trace(&traces, spill.as_ref(), &byok, &key, trace);
+        note::within(request_note, || {
+            emit_trace(&traces, spill.as_ref(), &byok, &key, trace);
+        });
     });
 }
 

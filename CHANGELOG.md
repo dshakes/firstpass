@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+- **OpenTelemetry trace export (opt-in):** set `OTEL_EXPORTER_OTLP_ENDPOINT` to send each finished
+  request as OTLP/HTTP JSON spans (model, tokens, cost, routing decision), continuing an inbound
+  `traceparent`. No prompt or completion content, credentials or raw session ids are exported, and
+  export never blocks a request. New metrics `firstpass_otel_spans_dropped_total` and
+  `firstpass_otel_export_failures_total`. See `docs/observability/opentelemetry.md`.
+
 ### Fixed
 - Enforce receipts now record OpenAI-compatible `cached_tokens` (Chat and Responses) as cache reads
   instead of billing them as fresh input; observe does the same for non-streamed Responses bodies.

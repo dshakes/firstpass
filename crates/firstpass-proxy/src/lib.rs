@@ -18,6 +18,7 @@
 //! - [`error`] — structured, no-leak error responses.
 //! - [`key_custody`] — per-tenant AES-256-GCM envelope key custody (ADR 0004 §D5, pre-review).
 //! - [`metrics`] — Prometheus recorder install + `GET /metrics`.
+//! - [`otel`] — opt-in OTLP/HTTP trace export of finished receipts.
 //! - [`cli`] — `firstpass doctor` / `trace` logic (validate a setup, read the store).
 //! - [`mcp`] — minimal MCP stdio server so an agent can read its traces and submit feedback.
 //! - [`tenant_auth`] — experimental multi-tenant API-key auth (ADR 0004 §D1, default-off).
@@ -52,6 +53,7 @@ pub mod metrics;
 pub(crate) mod note;
 pub mod onboard;
 pub mod ope;
+pub mod otel;
 pub mod output_guard;
 pub(crate) mod patch_grammar;
 pub mod prior;
