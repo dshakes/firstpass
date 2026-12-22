@@ -25,8 +25,9 @@ use crate::byok::{Admit, ByokMeter, Tally, billable};
 /// A session idle this long is forgotten, and starts again from zero spend.
 pub const SESSION_IDLE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Sessions tracked at once. When all are live, a new session is refused (fail closed: evicting a
-/// live one would hand it a fresh budget).
+/// Sessions tracked at once per tenant. When all of a tenant's are live, its next new session is
+/// refused (fail closed: evicting a live one would hand it a fresh budget). The ceiling is per
+/// tenant so one tenant filling its table cannot refuse another's sessions.
 pub const MAX_SESSIONS: usize = 50_000;
 
 #[derive(Debug)]
@@ -44,16 +45,18 @@ impl Session {
 /// Per-session spend and in-flight reservations.
 #[derive(Debug, Default)]
 pub struct SessionMeter {
-    inner: Mutex<HashMap<String, Session>>,
+    /// Tenant -> session key -> spend. Keys are `tenant\x1fsession`.
+    inner: Mutex<HashMap<String, HashMap<String, Session>>>,
 }
 
 impl SessionMeter {
     /// Move one request's reservation on `key` from `from` to `to`, if the cap allows it. A
     /// poisoned lock refuses.
     fn hold(&self, key: &str, from: f64, to: f64, cap: f64, now: Instant) -> bool {
-        let Ok(mut g) = self.inner.lock() else {
+        let Ok(mut all) = self.inner.lock() else {
             return false;
         };
+        let g = all.entry(tenant_of(key).to_owned()).or_default();
         if g.get(key).is_some_and(|s| s.idle(now)) {
             g.remove(key);
         }
@@ -81,13 +84,18 @@ impl SessionMeter {
     }
 
     fn settle(&self, key: &str, reserved: f64, cost: f64, now: Instant) {
-        if let Ok(mut g) = self.inner.lock()
-            && let Some(s) = g.get_mut(key)
+        if let Ok(mut all) = self.inner.lock()
+            && let Some(s) = all.get_mut(tenant_of(key)).and_then(|g| g.get_mut(key))
         {
             s.t.settle(reserved, cost);
             s.seen = now;
         }
     }
+}
+
+/// The tenant half of a `tenant\x1fsession` key.
+fn tenant_of(key: &str) -> &str {
+    key.split_once('\x1f').map_or("", |(tenant, _)| tenant)
 }
 
 #[derive(Debug)]
@@ -298,7 +306,20 @@ mod tests {
         assert!(m.hold("0", 0.0, 1.0, 9.0, t0), "tracked sessions still run");
         m.settle("0", 1.0, 0.0, t0);
         assert!(m.hold("new", 0.0, 1.0, 9.0, t0 + SESSION_IDLE_TTL));
-        assert_eq!(m.inner.lock().map(|g| g.len()).ok(), Some(1));
+        assert_eq!(m.inner.lock().map(|g| g[""].len()).ok(), Some(1));
+    }
+
+    #[test]
+    fn one_tenant_filling_its_table_does_not_refuse_another_tenants_sessions() {
+        let m = SessionMeter::default();
+        let t0 = Instant::now();
+        for i in 0..MAX_SESSIONS {
+            let k = format!("a\u{1f}{i}");
+            assert!(m.hold(&k, 0.0, 1.0, 9.0, t0));
+            m.settle(&k, 1.0, 1.0, t0);
+        }
+        assert!(!m.hold("a\u{1f}new", 0.0, 1.0, 9.0, t0), "tenant a is full");
+        assert!(m.hold("b\u{1f}new", 0.0, 1.0, 9.0, t0), "tenant b is not");
     }
 
     #[test]
