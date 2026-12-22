@@ -294,8 +294,6 @@ pub enum PinRule {
     Downgrade,
     /// A gate failure on the pinned rung triggered an escalation; re-pinned to the rung that passed.
     UpgradeGateFail,
-    /// An effort-tier upgrade (same model, higher effort) was attempted before a full model switch.
-    UpgradeEffort,
 }
 
 /// The session pin decision written to the receipt for this request (ADR 0020).

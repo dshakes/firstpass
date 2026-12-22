@@ -39,8 +39,8 @@ trace receipt.
 | **Downgrade** | Turn boundary + arithmetic says yes to cheaper rung | Switch down; pay the penalty once |
 | **UpgradeGateFail** | Gate failed on pinned rung | Upgrade to next rung; repin after serve |
 
-`UpgradeEffort` (effort-tier upgrade before model upgrade, using `effort_keeps_cache`)
-is reserved for a future pass once provider effort semantics are stable.
+An effort-first upgrade (try the same model at higher effort before switching models) is not built.
+Changing effort resets the prompt cache on current Anthropic models, so it is not a free step.
 
 ### Break-even arithmetic
 
@@ -90,9 +90,6 @@ The challenger ladder has its own rung names; writing a pin keyed to the incumbe
 is incorrect, and reading a pin written for the incumbent would start the challenger at a stale rung.
 The conservative choice is for challengers to follow the Cold rule on every call.
 
-**`UpgradeEffort`** (prefer a same-model higher-effort rung before switching models when
-`effort_keeps_cache = true`) is **reserved** for a future pass once provider effort semantics are
-stable. The rule enum already defines `UpgradeEffort`; it is never emitted by the current code.
 
 **After an escalation, no downgrade.** Once a cheaper rung has failed its gate in a session, the
 session is not sent back down for the saving: it would fail again and pay the cache penalty in
@@ -129,8 +126,8 @@ boundary. That equals the route's behaviour without pinning.
 }
 ```
 
-Rule values are `cold`, `pinned_tool_loop`, `stay`, `downgrade`, `upgrade_gate_fail` and `upgrade_effort`
-(never emitted). `upgrade_gate_fail` is recorded when a rung below the served one failed its gate; it
+Rule values are `cold`, `pinned_tool_loop`, `stay`, `downgrade` and `upgrade_gate_fail`.
+`upgrade_gate_fail` is recorded when a rung below the served one failed its gate; it
 re-pins to what served and blocks later downgrades. A failover past a provider error, a rate limit
 or a context-window skip is not a quality signal: the pin stays where it was.
 

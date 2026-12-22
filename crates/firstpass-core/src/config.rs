@@ -646,12 +646,6 @@ pub struct PriceDef {
     /// is skipped before it is called. Omit when unsure: unknown is never skipped.
     #[serde(default)]
     pub context_window: Option<u64>,
-    /// When `true`, changing only the effort tier (`@low`/`@medium`/`@high`) keeps the prompt
-    /// cache on this model (e.g. Anthropic models share one cache across effort tiers). When
-    /// absent or `false`, an effort change is treated as a cold switch in session-pin cache
-    /// arithmetic.
-    #[serde(default)]
-    pub effort_keeps_cache: Option<bool>,
     /// The date (`YYYY-MM-DD`) the provider retires this model, as announced to YOU. Never
     /// built in: an invented retirement date is worse than none.
     #[serde(default)]
