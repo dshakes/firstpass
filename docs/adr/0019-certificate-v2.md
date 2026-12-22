@@ -386,6 +386,9 @@ result. The claim is about the method, not about a specific workload.
   rebuilt paired evidence without the one-pair-per-session rule of section B, so the replayed
   e-values could exceed the live ones. Rows written earlier have no session and still count singly.
 - The bench scenario in F shows why tuning on the certification data needs a split.
+- Known limit, unchanged by this ADR: when requests of one session overlap, the pair that counts is
+  the one whose challenger run finishes earliest. If run time is related to the outcome (timeouts are
+  slow), that choice is not independent of it. Sessions whose requests do not overlap are unaffected.
 
 ## Open questions requiring a paid live run
 
