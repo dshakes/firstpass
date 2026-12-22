@@ -116,6 +116,8 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
          CLAUDE_CODE_GATEWAY_HINT_HEADERS=1 (`firstpass launch claude` sets it)",
     ));
 
+    checks.extend(request_class_check(config));
+
     // A provider key in the environment. Observe uses the caller's key, so absence is a warning.
     if env("ANTHROPIC_API_KEY").is_some_and(|k| !k.is_empty()) {
         checks.push(Check::new("anthropic-key", CheckStatus::Ok, "present"));
@@ -285,6 +287,51 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
     }
 
     DoctorReport { checks }
+}
+
+/// Receipts `doctor` samples for [`request_class_check`]: one indexed page, so it stays cheap.
+const CLASS_SAMPLE: usize = 200;
+
+/// The share of recent receipts with no request class. When routes match on the agent's labels and
+/// most requests carry none, those routes are dead. `None` without a readable store or receipts.
+fn request_class_check(config: &ProxyConfig) -> Option<Check> {
+    // Opening a missing database would create it.
+    if !std::path::Path::new(&config.db_path).is_file() {
+        return None;
+    }
+    let recent =
+        crate::store::load_recent_tenant_traces(&config.db_path, &config.tenant_id, CLASS_SAMPLE)
+            .ok()?;
+    let total = recent.len();
+    if total == 0 {
+        return None;
+    }
+    let unknown = recent
+        .iter()
+        .filter(|t| t.request.features.request_class.is_unknown())
+        .count();
+    let routed_on_labels = config.routing.as_ref().is_some_and(|c| {
+        c.routes
+            .iter()
+            .any(|r| r.match_.request_class.is_some() || r.match_.agent_type.is_some())
+    });
+    let dead = routed_on_labels && unknown * 2 > total;
+    let mut detail = format!(
+        "{unknown} of the last {total} requests ({}%) have request_class = unknown",
+        unknown * 100 / total
+    );
+    if dead {
+        detail.push_str(
+            " — the class routes are not matching them. Start Claude Code with `firstpass launch \
+             claude`; other clients may send no class",
+        );
+    }
+    let status = if dead {
+        CheckStatus::Warn
+    } else {
+        CheckStatus::Ok
+    };
+    Some(Check::new("request-class", status, detail))
 }
 
 /// Whether a `host:port` bind address is loopback-only. An unparseable host other than
@@ -1580,6 +1627,56 @@ mod tests {
             .find(|c| c.name == "anthropic-key")
             .unwrap();
         assert_eq!(key.status, CheckStatus::Warn);
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_the_share_of_unlabelled_requests() {
+        let dir = std::env::temp_dir().join(format!("fp-class-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("fp.db");
+        let labelled =
+            crate::onboard::render_coding_agent(crate::onboard::Provider::Anthropic, Mode::Enforce);
+        let config = |toml: &str| {
+            let db = db.to_string_lossy().into_owned();
+            let toml = toml.to_owned();
+            ProxyConfig::from_lookup(move |k| match k {
+                "FIRSTPASS_DB" => Some(db.clone()),
+                "FIRSTPASS_CONFIG_TOML" => Some(toml.clone()),
+                _ => None,
+            })
+            .unwrap()
+        };
+        let cfg = config(&labelled);
+        assert!(request_class_check(&cfg).is_none(), "no store yet");
+        assert!(!db.exists(), "doctor must not create the store");
+
+        let append = async |classes: &[RequestClass]| {
+            let (tx, writer) = crate::store::open(&db).unwrap();
+            for class in classes {
+                let mut t = trace_with_timing(1, &[]);
+                t.tenant_id.clone_from(&cfg.tenant_id);
+                t.request.features.request_class = *class;
+                tx.send(t).await.unwrap();
+            }
+            drop(tx);
+            writer.await.unwrap();
+        };
+        append(&[
+            RequestClass::Unknown,
+            RequestClass::Unknown,
+            RequestClass::Main,
+        ])
+        .await;
+        let check = request_class_check(&cfg).unwrap();
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.detail.contains("2 of the last 3"), "{}", check.detail);
+        // Without label routes the same share is information, not a problem.
+        let plain = config("[[route]]\nmatch = {}\nmode = \"observe\"\n");
+        assert_eq!(request_class_check(&plain).unwrap().status, CheckStatus::Ok);
+        // Half is not "most".
+        append(&[RequestClass::Main]).await;
+        assert_eq!(request_class_check(&cfg).unwrap().status, CheckStatus::Ok);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

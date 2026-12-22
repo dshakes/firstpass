@@ -164,6 +164,16 @@ Leaving is `unset ANTHROPIC_BASE_URL`.
 
 Point the agent at the proxy; nothing else about the agent changes.
 
+### One opinionated starting config
+
+```bash
+firstpass onboard --preset coding-agent          # dry run
+firstpass onboard --preset coding-agent --apply
+firstpass launch claude                          # or: firstpass launch codex
+```
+
+It routes on the agent's own request labels, pins the main loop to one model per session, runs breakers in dry run and leaves the experimental features off. It **enforces**, so the ladder's model answers rather than the one you picked, and savings are not guaranteed. [The generated file and caveats](https://dshakes.github.io/firstpass/guide/quickstart.html#coding-agent).
+
 | Agent | Route it through Firstpass | Endpoint it hits |
 |---|---|---|
 | **Claude Code** | `export ANTHROPIC_BASE_URL="http://127.0.0.1:8080"` or `firstpass launch claude` | `POST /v1/messages` |
