@@ -1880,48 +1880,179 @@ const SESSION_HEADER: &str = "x-firstpass-session";
 const AGENT_HEADER: &str = "x-firstpass-agent";
 /// Header carrying the calling subagent identity.
 pub(crate) const SUBAGENT_HEADER: &str = "x-firstpass-subagent";
-/// Kick off a shadow evaluation for an observed request, detached (ADR 0009 D2).
-///
-/// Called only once the caller's response already exists, so nothing here can change what was
-/// served, how long it took, or whether it succeeded. The join handle is dropped deliberately —
-/// nothing waits on this, because a measurement must never be able to delay a served answer.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors the enforce context it evaluates; a wrapper struct would only move the list"
-)]
-fn spawn_shadow(
-    state: &AppState,
-    route: &firstpass_core::Route,
+/// A sampled control-arm request, to be scored off the hot path (ADR 0009 D2).
+struct ShadowJob {
+    state: AppState,
+    route: Route,
+    shadow: firstpass_core::rollout::Shadow,
+    /// Index of the matched route, so shadow spend is budgeted per route.
     route_ix: usize,
+    /// What the caller sent: hashed on the trace.
     body: Bytes,
+    /// `body` in the shape the ladder is routed on: itself for Anthropic and Chat, the Chat
+    /// translation for Responses and Gemini.
+    wire: Bytes,
+    /// Whose credential headers `auth` was read from.
+    dialect: Dialect,
     auth: Auth,
     features: Features,
     tenant: String,
     session_id: String,
-    api: &str,
-) {
-    let Some(shadow) = route.shadow else {
-        return;
+    api: &'static str,
+}
+
+impl ShadowJob {
+    /// The request the enforce path would have run, or `None` when it would have passed this one
+    /// through (a ladder that cannot carry it) or rejected it.
+    fn request(&self) -> Option<ModelRequest> {
+        let (route, providers) = (&self.route, &self.state.providers);
+        let structured = self
+            .state
+            .config
+            .routing
+            .as_ref()
+            .is_some_and(|r| r.escalation.enforce_structured);
+        // Gemini is routed on its Chat translation, so it is judged as Chat.
+        let shape = match self.dialect {
+            Dialect::Anthropic => Dialect::Anthropic,
+            Dialect::Openai | Dialect::Gemini => Dialect::Openai,
+        };
+        if !enforce_can_handle_route(
+            &self.features,
+            &self.wire,
+            structured,
+            route,
+            providers,
+            shape,
+        ) {
+            return None;
+        }
+        if shape == Dialect::Anthropic {
+            return parse_model_request(&self.wire);
+        }
+        if self.api == "openai.responses" {
+            let parsed = serde_json::from_slice::<Value>(&self.body).ok()?;
+            if crate::responses::native_eligible(&parsed)
+                && route_serves_responses(route, providers)
+            {
+                return Some(native_responses_request(&self.wire, parsed));
+            }
+            if crate::responses::has_untranslatable_content(&parsed) {
+                return None;
+            }
+        }
+        parse_openai_request(&self.wire, all_openai(&route.ladder, providers))
+    }
+}
+
+/// An enforce route's decision to serve this request exactly as it would be without Firstpass.
+struct Bypass(Option<Box<ShadowJob>>);
+
+impl Bypass {
+    /// Serve `passthrough`, then start the shadow evaluation if this request was sampled.
+    ///
+    /// Strictly after the response object exists: shadow cannot affect what was served, only what
+    /// we later know about what we would have served. The join handle is dropped deliberately; a
+    /// measurement must never be able to delay a served answer.
+    async fn serve(self, passthrough: impl Future<Output = Response>) -> Response {
+        let resp = passthrough.await;
+        if let Some(job) = self.0 {
+            tokio::spawn(async move {
+                let signal = evaluate_shadow(*job, 0.0).await;
+                // A shadow failure is data, not an incident: recorded, never surfaced.
+                tracing::debug!(
+                    would_pass = signal.would_pass,
+                    projected_usd = signal.projected_cost_usd,
+                    skipped = ?signal.skipped,
+                    "shadow evaluation complete"
+                );
+            });
+        }
+        resp
+    }
+}
+
+/// Whether a matched enforce route passes this request through instead: observe mode, a guardrail
+/// demotion, or the rollout's control arm. Every inbound handler asks here, so the answer cannot
+/// depend on which API the client speaks.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the request context all four handlers hold; a wrapper struct would only move the list"
+)]
+fn enforce_bypass(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &Bytes,
+    wire: &Bytes,
+    dialect: Dialect,
+    api: &'static str,
+    features: &Features,
+    route: &Route,
+    route_ix: usize,
+    routing_mode: RoutingMode,
+    session: Option<&str>,
+    tenant: &str,
+    vk: bool,
+) -> Option<Bypass> {
+    if routing_mode == RoutingMode::Observe {
+        note::ungated("mode_observe");
+        return Some(Bypass(None));
+    }
+    // Guardrail demotion (ADR 0009 D3). A route whose served-failure bound has breached serves
+    // exactly as it would without Firstpass until the cooldown lapses. Checked BEFORE rollout so
+    // a demotion cannot be partially overridden by an arm.
+    if state
+        .guardrails
+        .is_demoted(tenant, route_ix, jiff::Timestamp::now().as_second())
+    {
+        note::ungated("guardrail_demoted");
+        return Some(Bypass(None));
+    }
+    // Percentage rollout (ADR 0009 D1). Bucketing is a pure function of a STABLE key, so a
+    // conversation stays in one arm for its whole life — a per-request draw would flip a
+    // multi-turn agent mid-thread and, worse, would make the served population an unstable
+    // sample, which is exactly the population the published bound is over.
+    let rollout = route.rollout.as_ref()?;
+    let key_value = match (rollout.key, session) {
+        (firstpass_core::RolloutKey::Tenant, _) => tenant.to_owned(),
+        (firstpass_core::RolloutKey::Session, Some(s)) => s.to_owned(),
+        // No session to hold constant, so each request is bucketed independently. NOTE: unlike
+        // the session and tenant keys — whose values are recorded on the trace — this bucket is
+        // NOT recomputable by an auditor, because the input it hashes is the request body and raw
+        // prompts are deliberately never stored.
+        (firstpass_core::RolloutKey::Session | firstpass_core::RolloutKey::Request, _) => {
+            firstpass_core::rollout::request_identity(body)
+        }
     };
+    let salt = &state.config.prompt_salt;
+    if firstpass_core::rollout::decide(salt, rollout, &key_value).enforced {
+        return None;
+    }
+    note::ungated("rollout_control");
+    // Finding E: no detached, undebited shadow calls for a VK request.
+    let Some(shadow) = route.shadow.filter(|_| !vk) else {
+        return Some(Bypass(None));
+    };
+    let session_id = session.map_or_else(|| Uuid::now_v7().to_string(), str::to_owned);
     // Keyed on the session so a conversation is consistently in or out of the sample, and under
     // its own hash tag so the sample does not correlate with the rollout arm.
-    if !shadow.sampled(&state.config.prompt_salt, &session_id) {
-        return;
+    if !shadow.sampled(salt, &session_id) {
+        return Some(Bypass(None));
     }
-    let (state, route, api) = (state.clone(), route.clone(), api.to_owned());
-    tokio::spawn(async move {
-        let signal = evaluate_shadow(
-            &state, &route, shadow, route_ix, &body, auth, &features, tenant, session_id, &api, 0.0,
-        )
-        .await;
-        // A shadow failure is data, not an incident: recorded, never surfaced to the caller.
-        tracing::debug!(
-            would_pass = signal.would_pass,
-            projected_usd = signal.projected_cost_usd,
-            skipped = ?signal.skipped,
-            "shadow evaluation complete"
-        );
-    });
+    Some(Bypass(Some(Box::new(ShadowJob {
+        state: state.clone(),
+        route: route.clone(),
+        shadow,
+        route_ix,
+        body: body.clone(),
+        wire: wire.clone(),
+        dialect,
+        auth: scoped_auth(state, headers, dialect),
+        features: features.clone(),
+        tenant: tenant.to_owned(),
+        session_id,
+        api,
+    }))))
 }
 
 /// Run one shadow evaluation and return the counterfactual signal (ADR 0009 D2).
@@ -1930,23 +2061,8 @@ fn spawn_shadow(
 /// caller, so nothing here can affect what was served, its timing, or its bytes. Every failure
 /// path returns a signal describing the failure rather than propagating: a measurement must never
 /// be able to take down a request path that already succeeded.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors the enforce context; grouping them into a struct would only move the list"
-)]
-async fn evaluate_shadow(
-    state: &AppState,
-    route: &firstpass_core::Route,
-    shadow: firstpass_core::rollout::Shadow,
-    route_ix: usize,
-    body: &Bytes,
-    auth: Auth,
-    features: &Features,
-    tenant: String,
-    session_id: String,
-    api: &str,
-    actual_cost_usd: f64,
-) -> ShadowSignal {
+async fn evaluate_shadow(job: ShadowJob, actual_cost_usd: f64) -> ShadowSignal {
+    let (state, route, route_ix) = (&job.state, &job.route, job.route_ix);
     let skipped = |why: &str| ShadowSignal {
         would_serve_rung: None,
         would_pass: false,
@@ -1958,15 +2074,15 @@ async fn evaluate_shadow(
     let now = jiff::Timestamp::now();
     if !state
         .shadow_ledger
-        .may_spend(&tenant, route_ix, shadow.max_usd_per_day, now)
+        .may_spend(&job.tenant, route_ix, job.shadow.max_usd_per_day, now)
     {
         // Recorded, not silent: an operator whose projection quietly stopped tracking would keep
         // trusting a number that no longer describes their traffic.
         return skipped("budget_exhausted");
     }
 
-    let Some(base_request) = parse_model_request(body) else {
-        return skipped("unparseable_request");
+    let Some(mut base_request) = job.request() else {
+        return skipped("not_enforceable");
     };
     let gate_defs = state
         .config
@@ -1978,7 +2094,7 @@ async fn evaluate_shadow(
             &route.gates,
             gate_defs,
             &state.providers,
-            &auth,
+            &job.auth,
             &state.config.prices,
             &state.http,
         ),
@@ -1995,7 +2111,6 @@ async fn evaluate_shadow(
             )
         });
 
-    let mut base_request = base_request;
     // Prompt-cache breakpoints on the stable prefix, when the operator has opted in. Off by
     // default: a cache write costs 1.25x and only repays on reuse, which is a fact about their
     // traffic rather than something this code can infer.
@@ -2012,7 +2127,7 @@ async fn evaluate_shadow(
         health: &state.gate_health,
         base_request: &base_request,
         providers: &state.providers,
-        auth: &auth,
+        auth: &job.auth,
         prices: &state.config.prices,
         budget_per_request_usd: budget,
         on_exhausted: Default::default(),
@@ -2025,18 +2140,18 @@ async fn evaluate_shadow(
         speculation: 0,
         serve_threshold: None,
         elastic: None,
-        features: features.clone(),
+        features: job.features,
         start_rung: 0,
-        tenant_id: tenant.clone(),
-        session_id,
-        prompt_hash: prompt_hash(&state.config.prompt_salt, body),
-        api: api.to_owned(),
+        tenant_id: job.tenant.clone(),
+        session_id: job.session_id,
+        prompt_hash: prompt_hash(&state.config.prompt_salt, &job.body),
+        api: job.api.to_owned(),
         policy_id: "shadow".to_owned(),
     };
 
     let (outcome, trace) = route_enforce(ctx).await;
     let spent = trace.final_.total_cost_usd;
-    state.shadow_ledger.debit(&tenant, route_ix, spent, now);
+    state.shadow_ledger.debit(&job.tenant, route_ix, spent, now);
 
     // The served rung is recorded on the trace's final outcome; read it there rather than
     // re-deriving it from the attempts, so shadow and enforce agree by construction.
@@ -2527,99 +2642,31 @@ async fn messages(
             let route = route.clone();
             // Resolve routing-mode preset (header > route > global default).
             let routing_mode = resolve_mode(&headers, &route, &state.config);
-            // Observe mode forces the observe passthrough path — no gating, no escalation.
-            if routing_mode == RoutingMode::Observe {
-                note::ungated("mode_observe");
-                return observe_passthrough(
-                    state,
-                    headers,
-                    body,
-                    session_header,
-                    tenant,
-                    vk.clone(),
-                )
-                .await;
-            }
-            // Guardrail demotion (ADR 0009 D3). A route whose served-failure bound has breached
-            // serves exactly as it would without Firstpass until the cooldown lapses. This is
-            // checked BEFORE rollout so a demotion cannot be partially overridden by an arm.
-            if state
-                .guardrails
-                .is_demoted(&tenant, route_ix, jiff::Timestamp::now().as_second())
-            {
-                note::ungated("guardrail_demoted");
-                return observe_passthrough(
-                    state,
-                    headers,
-                    body,
-                    session_header,
-                    tenant,
-                    vk.clone(),
-                )
-                .await;
-            }
-            // Percentage rollout (ADR 0009 D1). Bucketing is a pure function of a STABLE key, so
-            // a conversation stays in one arm for its whole life — a per-request draw would flip
-            // a multi-turn agent mid-thread and, worse, would make the served population an
-            // unstable sample, which is exactly the population the published bound is over.
-            if let Some(rollout) = route.rollout.as_ref() {
-                let key_value = match rollout.key {
-                    firstpass_core::RolloutKey::Session => session_header
-                        .clone()
-                        .unwrap_or_else(|| firstpass_core::rollout::request_identity(&body)),
-                    // No session to hold constant, so each request is bucketed independently.
-                    // NOTE: unlike the session and tenant keys — whose values are recorded on the
-                    // trace — this bucket is recorded but NOT recomputable by an auditor, because
-                    // the input it hashes is the request body and raw prompts are deliberately
-                    // never stored. The recorded `bucket`/`enforced` remain authoritative.
-                    firstpass_core::RolloutKey::Request => {
-                        firstpass_core::rollout::request_identity(&body)
-                    }
-                    firstpass_core::RolloutKey::Tenant => tenant.to_string(),
-                };
-                let decision =
-                    firstpass_core::rollout::decide(&state.config.prompt_salt, rollout, &key_value);
-                if !decision.enforced {
-                    // The control arm. Served exactly as it would be without Firstpass.
-                    note::ungated("rollout_control");
-                    // Finding E: no detached, undebited shadow calls for a VK request.
-                    let shadow_ctx = route.shadow.filter(|_| vk.is_none()).map(|_| {
-                        (
-                            body.clone(),
-                            scoped_auth(&state, &headers, Dialect::Anthropic),
-                            features.clone(),
-                            tenant.clone(),
-                            session_header
-                                .clone()
-                                .unwrap_or_else(|| Uuid::now_v7().to_string()),
-                        )
-                    });
-                    let resp = observe_passthrough(
-                        state.clone(),
+            if let Some(bypass) = enforce_bypass(
+                &state,
+                &headers,
+                &body,
+                &body,
+                Dialect::Anthropic,
+                "anthropic.messages",
+                &features,
+                &route,
+                route_ix,
+                routing_mode,
+                session_header.as_deref(),
+                &tenant,
+                vk.is_some(),
+            ) {
+                return bypass
+                    .serve(observe_passthrough(
+                        state,
                         headers,
                         body,
                         session_header,
                         tenant,
-                        vk.clone(),
-                    )
+                        vk,
+                    ))
                     .await;
-                    // Strictly after the response object exists: shadow cannot affect what was
-                    // served, only what we later know about what we would have served.
-                    if let Some((b, auth, feats, ten, sess)) = shadow_ctx {
-                        spawn_shadow(
-                            &state,
-                            &route,
-                            route_ix,
-                            b,
-                            auth,
-                            feats,
-                            ten,
-                            sess,
-                            "anthropic",
-                        );
-                    }
-                    return resp;
-                }
             }
             let route = match pinned_route(&state, &headers, &body, route, Dialect::Anthropic) {
                 Ok(route) => route,
@@ -4585,15 +4632,7 @@ async fn enforce_pipeline_openai_as(
 ) -> Result<Value, ProxyError> {
     // Decide between verbatim raw-carry (all-OpenAI ladder) and translation (Anthropic ladder).
     let providers = &state.providers;
-    let all_openai_of = |ladder: &[String]| {
-        ladder.iter().all(|rung| {
-            let pid = rung.split('/').next().unwrap_or_default();
-            providers
-                .get(pid)
-                .is_some_and(|p| p.carries_structured_verbatim(Dialect::Openai))
-        })
-    };
-    let all_openai = all_openai_of(&route.ladder);
+    let carry_raw = all_openai(&route.ladder, providers);
     // The request is parsed once, for the incumbent ladder's carry mode. A challenger whose carry
     // mode differs could not be served from that parse faithfully, so such requests skip the
     // experiment (they are served by the incumbent, unrecorded). The choice depends only on the
@@ -4601,8 +4640,8 @@ async fn enforce_pipeline_openai_as(
     let allow_challenger = route
         .challenger
         .iter()
-        .all(|c| all_openai_of(&c.ladder) == all_openai);
-    let Some(base_request) = crate::loss::inbound(|| parse_openai_request(body, all_openai)) else {
+        .all(|c| all_openai(&c.ladder, providers) == carry_raw);
+    let Some(base_request) = crate::loss::inbound(|| parse_openai_request(body, carry_raw)) else {
         return Err(ProxyError::BadRequest(
             "request body is not a valid OpenAI Chat Completions request".to_owned(),
         ));
@@ -7312,18 +7351,31 @@ async fn chat_completions(
             let route = route.clone();
             // Resolve routing-mode preset (header > route > global default).
             let routing_mode = resolve_mode(&headers, &route, &state.config);
-            // Observe mode forces the observe passthrough path — no gating, no escalation.
-            if routing_mode == RoutingMode::Observe {
-                note::ungated("mode_observe");
-                return observe_passthrough_openai(
-                    state,
-                    headers,
-                    body,
-                    session_header,
-                    tenant,
-                    vk.clone(),
-                )
-                .await;
+            if let Some(bypass) = enforce_bypass(
+                &state,
+                &headers,
+                &body,
+                &body,
+                Dialect::Openai,
+                "openai.chat_completions",
+                &features,
+                &route,
+                route_ix,
+                routing_mode,
+                session_header.as_deref(),
+                &tenant,
+                vk.is_some(),
+            ) {
+                return bypass
+                    .serve(observe_passthrough_openai(
+                        state,
+                        headers,
+                        body,
+                        session_header,
+                        tenant,
+                        vk,
+                    ))
+                    .await;
             }
             let route = match pinned_route(&state, &headers, &body, route, Dialect::Openai) {
                 Ok(route) => route,
@@ -7498,25 +7550,45 @@ async fn responses(
                 .unwrap_or(0);
             let route = route.clone();
             let routing_mode = resolve_mode(&headers, &route, &state.config);
-            let route = if routing_mode == RoutingMode::Observe {
-                note::ungated("mode_observe");
-                route
-            } else {
-                match pinned_route(&state, &headers, &body, route, Dialect::Openai) {
-                    Ok(route) => route,
-                    Err(rejected) => return rejected,
-                }
+            if let Some(bypass) = enforce_bypass(
+                &state,
+                &headers,
+                &body,
+                &chat_body,
+                Dialect::Openai,
+                "openai.responses",
+                &features,
+                &route,
+                route_ix,
+                routing_mode,
+                session_header.as_deref(),
+                &tenant,
+                vk.is_some(),
+            ) {
+                return bypass
+                    .serve(observe_passthrough_openai_path(
+                        state,
+                        headers,
+                        body,
+                        session_header,
+                        tenant,
+                        crate::upstream::OPENAI_RESPONSES_PATH,
+                        vk,
+                    ))
+                    .await;
+            }
+            let route = match pinned_route(&state, &headers, &body, route, Dialect::Openai) {
+                Ok(route) => route,
+                Err(rejected) => return rejected,
             };
-            if routing_mode != RoutingMode::Observe
-                && enforce_can_handle_route(
-                    &features,
-                    &chat_body,
-                    routing.escalation.enforce_structured,
-                    &route,
-                    &state.providers,
-                    Dialect::Openai,
-                )
-            {
+            if enforce_can_handle_route(
+                &features,
+                &chat_body,
+                routing.escalation.enforce_structured,
+                &route,
+                &state.providers,
+                Dialect::Openai,
+            ) {
                 // A served call to a `custom` tool must go back as a `custom_tool_call`.
                 let custom_tools = crate::responses::custom_tool_names(&parsed);
                 // Native path: every rung serves `/v1/responses`, so the client's body goes out
@@ -7665,18 +7737,16 @@ async fn responses(
                     Err(e) => e.into_response(),
                 };
             }
-            if routing_mode != RoutingMode::Observe {
-                if note::pin().is_some() {
-                    return note::reject_pin(Dialect::Openai, PIN_UNCARRIABLE);
-                }
-                note::ungated(ungated_cause(
-                    &chat_body,
-                    routing.escalation.enforce_structured,
-                    &route,
-                    &state.providers,
-                    Dialect::Openai,
-                ));
+            if note::pin().is_some() {
+                return note::reject_pin(Dialect::Openai, PIN_UNCARRIABLE);
             }
+            note::ungated(ungated_cause(
+                &chat_body,
+                routing.escalation.enforce_structured,
+                &route,
+                &state.providers,
+                Dialect::Openai,
+            ));
         }
     }
     observe_passthrough_openai_path(
@@ -7741,6 +7811,16 @@ async fn native_fallback_value(
         .map_err(|_| ProxyError::Engine("upstream decode error".to_owned()))
 }
 
+/// Whether every rung carries an OpenAI Chat body verbatim, so the caller's own body is sent.
+fn all_openai(ladder: &[String], providers: &crate::provider::ProviderRegistry) -> bool {
+    ladder.iter().all(|rung| {
+        let pid = rung.split('/').next().unwrap_or_default();
+        providers
+            .get(pid)
+            .is_some_and(|p| p.carries_structured_verbatim(Dialect::Openai))
+    })
+}
+
 /// Whether every rung of the route — and of its challenger, so the choice is arm-independent —
 /// is a provider that serves `/v1/responses` natively.
 fn route_serves_responses(route: &Route, providers: &crate::provider::ProviderRegistry) -> bool {
@@ -7752,6 +7832,26 @@ fn route_serves_responses(route: &Route, providers: &crate::provider::ProviderRe
             })
     };
     all(&route.ladder) && route.challenger.iter().all(|c| all(&c.ladder))
+}
+
+/// The [`ModelRequest`] for a native Responses ladder; see [`enforce_pipeline_responses_native`].
+fn native_responses_request(chat_body: &Bytes, parsed: Value) -> ModelRequest {
+    // A history with nothing translatable (compaction items only, say) still runs natively; it
+    // just gives the judge/prior no text to read.
+    let mut base_request = parse_openai_request(chat_body, false).unwrap_or_else(|| ModelRequest {
+        model: String::new(),
+        system: None,
+        messages: Vec::new(),
+        max_tokens: 4096,
+        tools: Value::Null,
+        raw: Value::Null,
+        cache_prefix: false,
+        // Native rungs forward the caller's raw body, which carries its own `reasoning`.
+        reasoning_effort: None,
+    });
+    base_request.tools = crate::responses::native_gate_tools(&parsed);
+    base_request.raw = parsed;
+    base_request
 }
 
 /// Native Responses enforce: the same inner pipeline (gates, ladder, budget, receipt) as every
@@ -7778,21 +7878,7 @@ async fn enforce_pipeline_responses_native(
     routing_mode: RoutingMode,
     vk: Option<Arc<crate::vk::Grant>>,
 ) -> Result<Value, ProxyError> {
-    // A history with nothing translatable (compaction items only, say) still runs natively; it
-    // just gives the judge/prior no text to read.
-    let mut base_request = parse_openai_request(chat_body, false).unwrap_or_else(|| ModelRequest {
-        model: String::new(),
-        system: None,
-        messages: Vec::new(),
-        max_tokens: 4096,
-        tools: Value::Null,
-        raw: Value::Null,
-        cache_prefix: false,
-        // Native rungs forward the caller's raw body, which carries its own `reasoning`.
-        reasoning_effort: None,
-    });
-    base_request.tools = crate::responses::native_gate_tools(&parsed);
-    base_request.raw = parsed;
+    let base_request = native_responses_request(chat_body, parsed);
     let auth = enforce_auth(state, headers, Dialect::Openai, route, vk.as_ref())?;
     let resp = enforce_pipeline_inner(
         state,
@@ -8086,63 +8172,23 @@ async fn gemini_generate_content(
                 .unwrap_or(0);
             let route = route.clone();
             let routing_mode = resolve_mode(&headers, &route, &state.config);
-            // Observe mode forces the observe passthrough path — no gating, no escalation.
-            if routing_mode == RoutingMode::Observe {
-                note::ungated("mode_observe");
-                return observe_passthrough_gemini(
-                    state,
-                    headers,
-                    body,
-                    session_header,
-                    tenant,
-                    model_action,
-                    is_streaming,
-                    scrubbed_query,
-                    Some(model_owned.clone()),
-                    vk.clone(),
-                )
-                .await;
-            }
-            // Guardrail demotion (ADR 0009 D3). A route whose served-failure bound has
-            // breached serves exactly as it would without Firstpass until cooldown lapses.
-            if state
-                .guardrails
-                .is_demoted(&tenant, route_ix, jiff::Timestamp::now().as_second())
-            {
-                note::ungated("guardrail_demoted");
-                return observe_passthrough_gemini(
-                    state,
-                    headers,
-                    body,
-                    session_header,
-                    tenant,
-                    model_action,
-                    is_streaming,
-                    scrubbed_query,
-                    Some(model_owned.clone()),
-                    vk.clone(),
-                )
-                .await;
-            }
-            // Percentage rollout (ADR 0009 D1).
-            if let Some(rollout) = route.rollout.as_ref() {
-                let key_value = match rollout.key {
-                    firstpass_core::RolloutKey::Session => session_header
-                        .clone()
-                        .unwrap_or_else(|| firstpass_core::rollout::request_identity(&body)),
-                    firstpass_core::RolloutKey::Request => {
-                        firstpass_core::rollout::request_identity(&body)
-                    }
-                    firstpass_core::RolloutKey::Tenant => tenant.to_string(),
-                };
-                let decision =
-                    firstpass_core::rollout::decide(&state.config.prompt_salt, rollout, &key_value);
-                if !decision.enforced {
-                    // Control arm: observe passthrough. No shadow: `evaluate_shadow` reads an
-                    // Anthropic Messages body (the only handler that shadows), same as
-                    // `responses` and `chat_completions`.
-                    note::ungated("rollout_control");
-                    return observe_passthrough_gemini(
+            if let Some(bypass) = enforce_bypass(
+                &state,
+                &headers,
+                &body,
+                &chat_body,
+                Dialect::Gemini,
+                "gemini.generate_content",
+                &features,
+                &route,
+                route_ix,
+                routing_mode,
+                session_header.as_deref(),
+                &tenant,
+                vk.is_some(),
+            ) {
+                return bypass
+                    .serve(observe_passthrough_gemini(
                         state,
                         headers,
                         body,
@@ -8151,11 +8197,10 @@ async fn gemini_generate_content(
                         model_action,
                         is_streaming,
                         scrubbed_query,
-                        Some(model_owned.clone()),
-                        vk.clone(),
-                    )
+                        Some(model_owned),
+                        vk,
+                    ))
                     .await;
-                }
             }
             let route = match pinned_route(&state, &headers, &body, route, Dialect::Gemini) {
                 Ok(route) => route,
@@ -8411,20 +8456,12 @@ async fn enforce_pipeline_gemini_as(
     vk: Option<Arc<crate::vk::Grant>>,
 ) -> Result<Value, ProxyError> {
     let providers = &state.providers;
-    let all_openai_of = |ladder: &[String]| {
-        ladder.iter().all(|rung| {
-            let pid = rung.split('/').next().unwrap_or_default();
-            providers
-                .get(pid)
-                .is_some_and(|p| p.carries_structured_verbatim(Dialect::Openai))
-        })
-    };
-    let all_openai = all_openai_of(&route.ladder);
+    let carry_raw = all_openai(&route.ladder, providers);
     let allow_challenger = route
         .challenger
         .iter()
-        .all(|c| all_openai_of(&c.ladder) == all_openai);
-    let Some(base_request) = crate::loss::inbound(|| parse_openai_request(chat_body, all_openai))
+        .all(|c| all_openai(&c.ladder, providers) == carry_raw);
+    let Some(base_request) = crate::loss::inbound(|| parse_openai_request(chat_body, carry_raw))
     else {
         return Err(ProxyError::BadRequest(
             "Gemini request could not be translated to a valid Chat Completions request".to_owned(),
@@ -13973,16 +14010,20 @@ mod tests {
             max_usd_per_day: 5.0,
         };
         let signal = evaluate_shadow(
-            &state,
-            &cfg.routes[0],
-            shadow,
-            0,
-            &user_body(),
-            Auth::from_headers(&HeaderMap::new(), firstpass_core::Dialect::Anthropic),
-            &Features::new(TaskKind::Other),
-            "t".to_owned(),
-            "s".to_owned(),
-            "anthropic.messages",
+            ShadowJob {
+                route: cfg.routes[0].clone(),
+                shadow,
+                route_ix: 0,
+                body: user_body(),
+                wire: user_body(),
+                dialect: Dialect::Anthropic,
+                auth: Auth::from_headers(&HeaderMap::new(), Dialect::Anthropic),
+                features: Features::new(TaskKind::Other),
+                tenant: "t".to_owned(),
+                session_id: "s".to_owned(),
+                api: "anthropic.messages",
+                state,
+            },
             0.0,
         )
         .await;
@@ -17435,6 +17476,107 @@ mod tests {
             .await
             .expect("a trace")
             .expect("channel open")
+    }
+
+    /// [`disclosure_state`] with progressive-delivery settings on its one enforce route.
+    async fn progressive_state(
+        percent: f64,
+        shadow: Option<firstpass_core::rollout::Shadow>,
+    ) -> AppState {
+        let (mut state, rx) = disclosure_state("enforce", &[HAIKU], "\"non-empty\"", "ok").await;
+        // Nobody reads receipts here; keep the channel open without draining it.
+        std::mem::forget(rx);
+        let mut cfg = (*state.config).clone();
+        let route = &mut cfg.routing.as_mut().unwrap().routes[0];
+        route.rollout = Some(firstpass_core::Rollout {
+            percent,
+            key: firstpass_core::RolloutKey::Session,
+        });
+        route.shadow = shadow;
+        state.config = Arc::new(cfg);
+        state
+    }
+
+    #[tokio::test]
+    async fn rollout_percentage_binds_every_inbound_dialect() {
+        for (uri, body) in INBOUND {
+            let state = progressive_state(30.0, None).await;
+            let route = &state.config.routing.as_ref().unwrap().routes[0];
+            let rollout = route.rollout.clone().unwrap();
+            let mut arms = [0, 0];
+            for i in 0..20 {
+                let session = format!("s{i}");
+                let want =
+                    firstpass_core::rollout::decide(&state.config.prompt_salt, &rollout, &session)
+                        .enforced;
+                arms[usize::from(want)] += 1;
+                let resp = post(&state, uri, &[("x-firstpass-session", &session)], body).await;
+                assert_eq!(resp.status(), 200, "{uri}");
+                let why = h(&resp, "x-firstpass-ungated-reason");
+                assert_eq!(why, (!want).then_some("rollout_control"), "{uri} {session}");
+            }
+            assert!(arms[0] > 0 && arms[1] > 0, "both arms exercised: {arms:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn guardrail_breach_demotes_every_inbound_dialect() {
+        let guardrail = firstpass_core::guardrail::Guardrail {
+            alpha: 0.05,
+            delta: 0.05,
+            window: 1000,
+            min_n: 10,
+            action: Default::default(),
+        };
+        for (uri, body) in INBOUND {
+            let state = progressive_state(100.0, None).await;
+            let resp = post(&state, uri, &[], body).await;
+            assert_eq!(h(&resp, "x-firstpass-gated"), Some("true"), "{uri}");
+            let now = jiff::Timestamp::now().as_second();
+            for _ in 0..200 {
+                let _ = state
+                    .guardrails
+                    .record("default", 0, &guardrail, false, now, 3600);
+            }
+            let resp = post(&state, uri, &[], body).await;
+            assert_eq!(
+                h(&resp, "x-firstpass-ungated-reason"),
+                Some("guardrail_demoted"),
+                "{uri}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn control_arm_shadow_runs_for_every_inbound_dialect() {
+        for (uri, body) in INBOUND {
+            let state = progressive_state(
+                0.0,
+                Some(firstpass_core::rollout::Shadow {
+                    sample_rate: 1.0,
+                    max_usd_per_day: 5.0,
+                }),
+            )
+            .await;
+            let resp = post(&state, uri, &[], body).await;
+            assert_eq!(
+                h(&resp, "x-firstpass-ungated-reason"),
+                Some("rollout_control"),
+                "{uri}"
+            );
+            let spent = || {
+                state
+                    .shadow_ledger
+                    .spent_today("default", 0, jiff::Timestamp::now())
+            };
+            for _ in 0..200 {
+                if spent() > 0.0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(spent() > 0.0, "{uri}: the ladder was never run in shadow");
+        }
     }
 
     /// One route per signal under test, each with its own one-rung ladder, then a catch-all.
