@@ -2752,8 +2752,12 @@ fn agent_label(headers: &HeaderMap) -> Option<String> {
 }
 
 /// Headers coding agents set per conversation, checked after the explicit Firstpass header.
-const AGENT_SESSION_HEADERS: [&str; 3] =
-    ["x-claude-code-session-id", "session_id", "conversation_id"];
+const AGENT_SESSION_HEADERS: [&str; 4] = [
+    "x-claude-code-session-id",
+    "session-id", // Codex
+    "session_id",
+    "conversation_id",
+];
 
 /// Longest session id taken verbatim from a caller header or body field (bounds storage).
 const SESSION_MAX_BYTES: usize = 256;
@@ -3093,8 +3097,11 @@ fn openai_tool_content_looks_like_error(message: &Value) -> bool {
 }
 
 fn extract_features(headers: &HeaderMap, body: &[u8]) -> Features {
-    let (_model, tool_count, has_images) = request_features(body);
+    let (model, tool_count, has_images, turn_boundary) = request_features(body);
     let mut f = Features::new(TaskKind::Other);
+    crate::wire::WireSignals::from_headers(headers).apply(&mut f);
+    f.client_model = model.filter(|m| note::safe(m));
+    f.turn_boundary = turn_boundary;
     f.agent = agent_label(headers);
     f.subagent = header_str(headers, SUBAGENT_HEADER);
     f.tool_count = tool_count;
@@ -4881,6 +4888,7 @@ fn stream_trace_callback(
     let spill = state.spill.clone();
     let byok = state.byok.clone();
     let ungated_reason = note::ungated_reason();
+    let wire = note::wire();
     move |usage: SseUsage, reason: SseEndReason| {
         // A VK is charged its floor when a 2xx stream ends without final usage (finding 2c/3):
         // dropped or cut before the terminal event, or terminal with no usage reported.
@@ -4977,6 +4985,7 @@ fn stream_trace_callback(
         // request-borne.
         trace.tenant_id = tenant;
         trace.ungated_reason = ungated_reason;
+        wire.apply(&mut trace.request.features);
         emit_trace(&traces, spill.as_ref(), &byok, &key, trace);
     }
 }
@@ -5270,6 +5279,7 @@ fn spawn_trace(
     let spill = state.spill.clone();
     let byok = state.byok.clone();
     let ungated_reason = note::ungated_reason();
+    let wire = note::wire();
     tokio::spawn(async move {
         let mut trace = match resp_body {
             Some(resp) => build_trace(
@@ -5294,6 +5304,7 @@ fn spawn_trace(
         // Stamp the resolved tenant identity — never the config default nor anything request-borne.
         trace.tenant_id = tenant;
         trace.ungated_reason = ungated_reason;
+        wire.apply(&mut trace.request.features);
         emit_trace(&traces, spill.as_ref(), &byok, &key, trace);
     });
 }
@@ -5331,9 +5342,9 @@ fn prompt_hash(salt: &str, body: &[u8]) -> String {
 /// Best-effort request-side feature extraction: model name, tool count, and whether any
 /// message carries image content. Malformed/absent fields fall back to safe defaults rather
 /// than failing the request — this is telemetry, not the served response.
-fn request_features(body: &[u8]) -> (Option<String>, u32, bool) {
+fn request_features(body: &[u8]) -> (Option<String>, u32, bool, Option<bool>) {
     let Ok(json) = serde_json::from_slice::<Value>(body) else {
-        return (None, 0, false);
+        return (None, 0, false, None);
     };
     let model = json.get("model").and_then(Value::as_str).map(str::to_owned);
     let tool_count = json
@@ -5344,7 +5355,12 @@ fn request_features(body: &[u8]) -> (Option<String>, u32, bool) {
         .get("messages")
         .and_then(Value::as_array)
         .is_some_and(|messages| messages.iter().any(message_has_image));
-    (model, tool_count, has_images)
+    (
+        model,
+        tool_count,
+        has_images,
+        crate::wire::turn_boundary(&json),
+    )
 }
 
 /// Whether a single message's content contains an image block (`{"type": "image", ...}`).
@@ -5433,7 +5449,7 @@ fn build_trace(
     api: &str,
     model_hint: Option<&str>,
 ) -> Trace {
-    let (req_model, tool_count, has_images) = request_features(req_body);
+    let (req_model, tool_count, has_images, turn_boundary) = request_features(req_body);
     let usage = response_usage(resp_body);
     let (cache_write_tokens, cache_read_tokens) =
         (usage.cache_write_tokens, usage.cache_read_tokens);
@@ -5513,6 +5529,12 @@ fn build_trace(
     trace.request.features.prompt_token_bucket = token_bucket(in_tokens);
     trace.request.features.tool_count = tool_count;
     trace.request.features.has_images = has_images;
+    trace.request.features.turn_boundary = turn_boundary;
+    trace.request.features.client_model = req_model
+        .as_deref()
+        .or(model_hint)
+        .filter(|m| note::safe(m))
+        .map(str::to_owned);
     trace.attempts.push(attempt);
     trace.final_ = FinalOutcome {
         served_rung: Some(0),
@@ -5566,7 +5588,7 @@ fn build_stream_trace_from_usage(
     api: &str,
     model_hint: Option<&str>,
 ) -> Trace {
-    let (req_model, tool_count, has_images) = request_features(req_body);
+    let (req_model, tool_count, has_images, turn_boundary) = request_features(req_body);
     let (in_tokens, cache_write_tokens, cache_read_tokens, out_tokens) = (
         usage.in_tokens,
         usage.cache_write_tokens,
@@ -5664,6 +5686,12 @@ fn build_stream_trace_from_usage(
     trace.request.features.prompt_token_bucket = token_bucket(in_tokens);
     trace.request.features.tool_count = tool_count;
     trace.request.features.has_images = has_images;
+    trace.request.features.turn_boundary = turn_boundary;
+    trace.request.features.client_model = req_model
+        .as_deref()
+        .or(model_hint)
+        .filter(|m| note::safe(m))
+        .map(str::to_owned);
     trace.attempts.push(attempt);
     trace.final_ = FinalOutcome {
         served_rung,
@@ -5726,8 +5754,10 @@ fn build_error_trace(
     provider: &str,
     api: &str,
 ) -> Trace {
-    let (_, tool_count, has_images) = request_features(req_body);
+    let (req_model, tool_count, has_images, turn_boundary) = request_features(req_body);
     let mut trace = base_trace(config, req_body, latency_ms, session_header, api);
+    trace.request.features.turn_boundary = turn_boundary;
+    trace.request.features.client_model = req_model.filter(|m| note::safe(m));
     trace.request.features.tool_count = tool_count;
     trace.request.features.has_images = has_images;
     trace.upstream_provider = provider.to_owned();
@@ -5881,6 +5911,7 @@ fn openai_messages_have_images(body: &[u8]) -> bool {
 fn extract_openai_features(headers: &HeaderMap, body: &[u8]) -> Features {
     let Ok(json) = serde_json::from_slice::<Value>(body) else {
         let mut f = Features::new(TaskKind::Other);
+        crate::wire::WireSignals::from_headers(headers).apply(&mut f);
         f.hour_bucket = hour_bucket(jiff::Timestamp::now());
         return f;
     };
@@ -5890,6 +5921,13 @@ fn extract_openai_features(headers: &HeaderMap, body: &[u8]) -> Features {
         .map_or(0, |tools| u32::try_from(tools.len()).unwrap_or(u32::MAX));
     let has_images = openai_messages_have_images(body);
     let mut f = Features::new(TaskKind::Other);
+    crate::wire::WireSignals::from_headers(headers).apply(&mut f);
+    f.client_model = json
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|m| note::safe(m))
+        .map(str::to_owned);
+    f.turn_boundary = crate::wire::turn_boundary(&json);
     f.agent = agent_label(headers);
     f.subagent = header_str(headers, SUBAGENT_HEADER);
     f.tool_count = tool_count;
@@ -8655,7 +8693,7 @@ mod tests {
     #[test]
     fn message_with_image_block_sets_has_images() {
         let req = br#"{"messages":[{"role":"user","content":[{"type":"image"}]}]}"#;
-        let (_, _, has_images) = request_features(req);
+        let (_, _, has_images, _) = request_features(req);
         assert!(has_images);
     }
 
@@ -16197,6 +16235,118 @@ mod tests {
             .await
             .expect("a trace")
             .expect("channel open")
+    }
+
+    /// One route per signal under test, each with its own one-rung ladder, then a catch-all.
+    /// Without header extraction every request falls to the catch-all (route 4).
+    fn wire_routed_state() -> (AppState, mpsc::Receiver<Trace>) {
+        let (mut state, rx) = enforce_state(&[HAIKU], &[], vec![]);
+        let route = |m: &str, model: &str| {
+            format!("[[route]]\nmatch = {{ {m} }}\nmode = \"enforce\"\nladder = [\"{model}\"]\n")
+        };
+        let toml = [
+            route("request_class = \"auxiliary\"", HAIKU),
+            route("task_kind = \"explore\"", HAIKU),
+            route("task_kind = \"review\"", HAIKU),
+            route("client_model = \"claude-opus*\"", HAIKU),
+            route("", SONNET),
+        ]
+        .concat();
+        state.config = Arc::new(
+            ProxyConfig::from_lookup(|k| (k == "FIRSTPASS_CONFIG_TOML").then(|| toml.clone()))
+                .unwrap(),
+        );
+        let outcomes = HashMap::from([
+            (HAIKU.to_owned(), Ok(model_resp(HAIKU, "haiku"))),
+            (SONNET.to_owned(), Ok(model_resp(SONNET, "sonnet"))),
+        ]);
+        state.providers = ProviderRegistry::from_map(HashMap::from([(
+            "anthropic".to_owned(),
+            Arc::new(MockProvider::new("anthropic", outcomes)) as Arc<dyn Provider>,
+        )]));
+        (state, rx)
+    }
+
+    #[tokio::test]
+    async fn wire_headers_route_to_task_and_class_routes() {
+        let (state, mut rx) = wire_routed_state();
+        let opus = ANTHROPIC_PLAIN.replace("claude-haiku-4-5", "claude-opus-4-8");
+        for (header, body, route, model) in [
+            (
+                Some(("x-claude-code-request-class", "auxiliary")),
+                ANTHROPIC_PLAIN,
+                "0",
+                HAIKU,
+            ),
+            (
+                Some(("x-claude-code-agent-type", "Explore")),
+                ANTHROPIC_PLAIN,
+                "1",
+                HAIKU,
+            ),
+            (
+                Some(("x-openai-subagent", "review")),
+                ANTHROPIC_PLAIN,
+                "2",
+                HAIKU,
+            ),
+            (None, opus.as_str(), "3", HAIKU),
+            (None, ANTHROPIC_PLAIN, "4", SONNET),
+        ] {
+            let headers: Vec<_> = header.into_iter().collect();
+            let resp = post(&state, "/v1/messages", &headers, body).await;
+            assert_eq!(resp.status(), 200, "{header:?}");
+            assert_eq!(h(&resp, "x-firstpass-route"), Some(route), "{header:?}");
+            assert_eq!(
+                h(&resp, "x-firstpass-served-model"),
+                Some(model),
+                "{header:?}"
+            );
+            let features = next_trace(&mut rx).await.request.features;
+            assert_eq!(features.turn_boundary, Some(true), "{header:?}");
+            assert!(features.client_model.is_some(), "{header:?}");
+            if route == "1" {
+                assert_eq!(features.task_kind, TaskKind::Explore);
+                assert_eq!(
+                    features.agent_type,
+                    Some(firstpass_core::AgentType::Explore)
+                );
+            }
+        }
+    }
+
+    /// Observe receipts carry the same labels, on both passthrough trace paths.
+    #[tokio::test]
+    async fn observe_receipts_carry_the_wire_signals() {
+        let (state, mut rx) = disclosure_state("observe", &[HAIKU], "", "ok").await;
+        for stream in ["false", "true"] {
+            let body = ANTHROPIC_PLAIN.replace(
+                "\"max_tokens\"",
+                &format!("\"stream\":{stream},\"max_tokens\""),
+            );
+            let resp = post(
+                &state,
+                "/v1/messages",
+                &[("x-claude-code-agent-type", "Explore")],
+                &body,
+            )
+            .await;
+            assert_eq!(resp.status(), 200);
+            axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let features = next_trace(&mut rx).await.request.features;
+            assert_eq!(features.task_kind, TaskKind::Explore, "stream={stream}");
+            assert_eq!(features.client_model.as_deref(), Some("claude-haiku-4-5"));
+            assert_eq!(features.turn_boundary, Some(true));
+        }
+    }
+
+    #[test]
+    fn codex_session_id_header_groups_a_session() {
+        let mut headers = HeaderMap::new();
+        headers.insert("session-id", "abc".parse().unwrap());
+        assert!(header_session(&headers, "salt").is_some_and(|s| s.starts_with("agent:")));
     }
 
     #[tokio::test]

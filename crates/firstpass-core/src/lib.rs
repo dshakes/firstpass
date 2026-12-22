@@ -53,7 +53,7 @@ pub use config::{
 pub use conformal::{ConformalResult, calibrate, served_failure_rate};
 pub use cost::{ModelPrice, PriceTable};
 pub use error::{Error, Result};
-pub use features::{FEATURE_VERSION, Features, TaskKind};
+pub use features::{AgentType, FEATURE_VERSION, Features, RequestClass, TaskKind};
 pub use guardrail::{Guardrail, GuardrailAction, GuardrailVerdict};
 pub use hashchain::{Chained, GENESIS_HASH, canonical_json, record_hash, verify_chain};
 pub use ltt::{LttDiagnostic, LttResult};

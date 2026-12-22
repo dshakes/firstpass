@@ -3,7 +3,7 @@
 //! are kept here (not in the binary) so the judgment is unit-tested.
 
 use crate::config::ProxyConfig;
-use firstpass_core::{Mode, Trace};
+use firstpass_core::{AgentType, Mode, RequestClass, TaskKind, Trace};
 
 /// A single doctor check outcome.
 #[derive(Debug, PartialEq, Eq)]
@@ -104,6 +104,13 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
             format!("{enforce_routes} enforce route(s)"),
         ));
     }
+
+    checks.push(Check::new(
+        "agent-hints",
+        CheckStatus::Ok,
+        "request_class/agent_type routes need Claude Code run with \
+         CLAUDE_CODE_GATEWAY_HINT_HEADERS=1 (`firstpass launch claude` sets it)",
+    ));
 
     // A provider key in the environment. Observe uses the caller's key, so absence is a warning.
     if env("ANTHROPIC_API_KEY").is_some_and(|k| !k.is_empty()) {
@@ -569,6 +576,13 @@ pub struct RouteExplanation {
     pub trace_id: String,
     pub mode: String,
     pub policy: String,
+    /// What the router matched on: the agent's own labels for this request.
+    pub request_class: RequestClass,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<AgentType>,
+    pub task_kind: TaskKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_model: Option<String>,
     /// The model actually served, if any.
     pub served_model: Option<String>,
     pub served_rung: Option<u32>,
@@ -642,6 +656,10 @@ pub fn explain_trace(t: &Trace) -> RouteExplanation {
         }
         .to_owned(),
         policy: t.policy.id.clone(),
+        request_class: t.request.features.request_class,
+        agent_type: t.request.features.agent_type,
+        task_kind: t.request.features.task_kind,
+        client_model: t.request.features.client_model.clone(),
         served_model,
         served_rung: t.final_.served_rung,
         escalations: t.final_.escalations,

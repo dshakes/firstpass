@@ -645,6 +645,11 @@ mode  = "enforce"
 ladder = ["anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-5"]
 gates  = ["schema", "judge-diff"]
 
+[[route]]                      # side requests (titles, summaries), whatever model was asked for
+match = { request_class = "auxiliary", client_model = "claude-*" }
+mode  = "enforce"
+ladder = ["anthropic/claude-haiku-4-5"]
+
 [[route]]
 match = { task_kind = "code_edit" }
 mode  = "enforce"
@@ -674,6 +679,24 @@ window         = "30m"    # sliding window, and the idle TTL after which a promo
 probe_every    = 5        # every 5th turn, start one rung LOWER to test whether it is still needed
 max_sessions   = 10000    # hard cap on tracked sessions; oldest evicted first
 ```
+
+`match` keys are ANDed and the first matching route wins: `agent`, `subagent`, `task_kind`,
+`language`, `request_class`, `agent_type`, `client_model`.
+
+- `request_class`: `main` | `subagent` | `workflow` | `compaction` | `auxiliary` | `unknown`.
+- `agent_type`: `explore` | `plan` | `general-purpose` | `custom` | `teammate` | `fork` | `review`.
+- `client_model`: the model name the client asked for, exact or a prefix ending in `*`.
+
+These come from request headers, with no model call and no prompt inspection, in this order:
+`x-firstpass-subagent` (class `subagent`); Claude Code's `x-claude-code-request-class` and
+`x-claude-code-agent-type` (sent when the client runs with `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1`,
+which `firstpass launch claude` sets); Codex's `x-openai-subagent`; else `x-claude-code-agent-id`
+implies `subagent`; else `unknown`. `task_kind` is set only for agent type `explore` and `review`;
+nothing infers `code_edit`, `test_gen`, `extract` or `chat`, and `language` is not yet set.
+
+The headers are client claims. They choose among the routes the operator configured and nothing
+else: virtual-key allow-lists and budgets are checked against the route they select. A client can
+claim any class, so do not give a class a weaker route than you would give any caller.
 
 A ladder rung is `provider/model`, optionally suffixed `@low`, `@medium` or `@high` (pins the
 reasoning effort for that rung, replacing the caller's) and `@batch` (the provider's Batch API).
@@ -824,7 +847,8 @@ a wrong promotion costs money, never correctness — and the probe bounds even t
 
 No prompt text — only derived features:
 `task_kind` (classified: code_edit | test_gen | explore | review | extract | chat | …),
-`language`, `agent` + `subagent`, `prompt_token_bucket`, `tool_count`,
+`language`, `agent` + `subagent`, `request_class`, `agent_type`, `turn_boundary` (new user turn
+vs tool result), `prompt_id` (client UUID), `client_model`, `prompt_token_bucket`, `tool_count`,
 `has_images`, `repo_fingerprint` (salted hash), `session_failure_count`,
 `hour_bucket`, `prior_rung_clearance` (per-bucket rolling stats).
 Feature extraction is deterministic and versioned (`features@vN` recorded per trace) —

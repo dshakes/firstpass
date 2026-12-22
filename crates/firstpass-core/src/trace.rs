@@ -956,7 +956,9 @@ mod tests {
     fn key_id_none_is_absent_and_hash_neutral() {
         const PRE_CHANGE_HASH: &str =
             "f852fae7fb684dd1ae81b5e700cac7460d8a764977f64cb1e9f960380025607d";
-        let t = sample_trace(GENESIS_HASH, 1);
+        let mut t = sample_trace(GENESIS_HASH, 1);
+        // The pinned hash was taken from a v3 vector; the version is part of the record.
+        t.request.features.version = 3;
         assert!(t.key_id.is_none());
         let j = serde_json::to_string(&t).unwrap();
         assert!(!j.contains("key_id"), "None must be omitted: {j}");

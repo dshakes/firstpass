@@ -64,6 +64,7 @@ pub mod tenant_auth;
 pub mod upstream;
 pub mod verified_cache;
 pub mod vk;
+pub(crate) mod wire;
 
 pub use config::ProxyConfig;
 pub use error::ProxyError;

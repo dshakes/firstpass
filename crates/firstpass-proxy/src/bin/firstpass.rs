@@ -31,7 +31,8 @@ USAGE:
     firstpass launch <agent> [-- args…]
                                   start a coding agent already pointed here (claude, codex, gemini, or
                                   openai -- <cmd>). Refuses if no proxy is listening, so a down
-                                  proxy does not surface as the agent looking broken.
+                                  proxy does not surface as the agent looking broken. `claude` also
+                                  gets CLAUDE_CODE_GATEWAY_HINT_HEADERS=1 (request labels for routes).
     firstpass offboard            undo it: strip the rc line, stop the proxy, print the unset
     firstpass up                  start the proxy (serves until Ctrl-C)
     firstpass doctor              validate config, provider key, and gate binaries
@@ -575,6 +576,14 @@ fn cmd_explain(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 println!("{}", serde_json::to_string_pretty(&ex)?);
             } else {
                 println!("{}", ex.summary);
+                // The signals a route `match` reads, as their wire names.
+                let matched = serde_json::json!({
+                    "request_class": ex.request_class,
+                    "agent_type": ex.agent_type,
+                    "task_kind": ex.task_kind,
+                    "client_model": ex.client_model,
+                });
+                println!("  matched on {matched}");
                 for a in &ex.attempts {
                     let gates: Vec<String> =
                         a.gates.iter().map(|(g, v)| format!("{g}={v}")).collect();

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+- Routes can match `request_class`, `agent_type` and `client_model`, read from the headers Claude
+  Code and Codex already send. `task_kind` is now set for `explore` and `review` agents, so those
+  routes match. `firstpass launch claude` sets `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1`.
+  `FEATURE_VERSION` 3 -> 4; older receipts verify unchanged.
+
 ## [0.11.0] - 2026-12-18
 
 Gateway features, each opt-in or default-off. Output guard gates, a canonical cache key with

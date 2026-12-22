@@ -6,7 +6,7 @@
 //! bare `match = {}` catch-all goes last.
 
 use crate::error::{Error, Result};
-use crate::features::{Features, TaskKind};
+use crate::features::{AgentType, Features, RequestClass, TaskKind};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -885,6 +885,17 @@ pub struct Match {
     /// Require the language to be one of these (or this one, if a bare string).
     #[serde(default)]
     pub language: Option<StringOrVec>,
+    /// Require what the agent says this request is: `main`, `subagent`, `workflow`,
+    /// `compaction`, `auxiliary` or `unknown`.
+    #[serde(default)]
+    pub request_class: Option<RequestClass>,
+    /// Require a kind of spawned agent: `explore`, `plan`, `general-purpose`, `custom`,
+    /// `teammate`, `fork` or `review`.
+    #[serde(default)]
+    pub agent_type: Option<AgentType>,
+    /// Require the model name the client asked for: exact, or a prefix ending in `*`.
+    #[serde(default)]
+    pub client_model: Option<String>,
 }
 
 impl Match {
@@ -911,6 +922,28 @@ impl Match {
             match &f.language {
                 Some(l) if langs.contains(l) => {}
                 _ => return false,
+            }
+        }
+        if let Some(class) = self.request_class
+            && f.request_class != class
+        {
+            return false;
+        }
+        if let Some(kind) = self.agent_type
+            && f.agent_type != Some(kind)
+        {
+            return false;
+        }
+        if let Some(pattern) = &self.client_model {
+            let Some(model) = &f.client_model else {
+                return false;
+            };
+            let hit = match pattern.strip_suffix('*') {
+                Some(prefix) => model.starts_with(prefix),
+                None => model == pattern,
+            };
+            if !hit {
+                return false;
             }
         }
         true
@@ -1647,6 +1680,14 @@ impl Config {
             }
         }
         for (i, route) in config.routes.iter().enumerate() {
+            // A `*` anywhere else would be compared literally, so the route would never match.
+            if let Some(m) = &route.match_.client_model
+                && (m.is_empty() || m.strip_suffix('*').unwrap_or(m).contains('*'))
+            {
+                return Err(Error::InvalidConfig(format!(
+                    "route[{i}]: match.client_model must be a model name, optionally ending in one `*`"
+                )));
+            }
             // An unknown inline gate id would be skipped at runtime with only a log line, silently
             // removing a check the operator believes is enforcing (e.g. a typo in
             // `tool-args-valid`). Reject it at parse, like an unpriced rung. `deferred_gates` are
@@ -2239,6 +2280,68 @@ cmd = ["true"]
         let f3 = Features::new(TaskKind::Chat);
         let r3 = c.route_for(&f3).unwrap();
         assert_eq!(r3.mode, Mode::Observe);
+    }
+
+    #[test]
+    fn wire_signal_match_keys_are_all_required() {
+        let c = Config::parse(
+            "[[route]]\nmatch = { request_class = \"subagent\", agent_type = \"general-purpose\", \
+             client_model = \"claude-opus*\" }\nmode = \"observe\"\n",
+        )
+        .unwrap();
+        let m = &c.routes[0].match_;
+        let mut f = Features::new(TaskKind::Other);
+        f.request_class = RequestClass::Subagent;
+        f.agent_type = Some(AgentType::GeneralPurpose);
+        f.client_model = Some("claude-opus-4-8".into());
+        assert!(m.matches(&f));
+
+        type Break = fn(&mut Features);
+        let breaks: [Break; 5] = [
+            |f| f.request_class = RequestClass::Main,
+            |f| f.agent_type = Some(AgentType::Plan),
+            |f| f.agent_type = None,
+            |f| f.client_model = Some("claude-sonnet-5".into()),
+            |f| f.client_model = None,
+        ];
+        for (i, break_one) in breaks.iter().enumerate() {
+            let mut g = f.clone();
+            break_one(&mut g);
+            assert!(!m.matches(&g), "case {i}");
+        }
+    }
+
+    #[test]
+    fn client_model_is_exact_unless_it_ends_in_a_star() {
+        for (pattern, model, want) in [
+            ("claude-opus-4-8", "claude-opus-4-8", true),
+            ("claude-opus-4-8", "claude-opus-4-8-20260101", false),
+            ("claude-opus*", "claude-opus-4-8", true),
+            ("claude-opus*", "claude-opu", false),
+            ("*", "anything", true),
+        ] {
+            let m = Match {
+                client_model: Some(pattern.into()),
+                ..Match::default()
+            };
+            let mut f = Features::new(TaskKind::Other);
+            f.client_model = Some(model.into());
+            assert_eq!(m.matches(&f), want, "{pattern} vs {model}");
+        }
+    }
+
+    #[test]
+    fn a_match_value_that_could_never_match_is_rejected() {
+        for bad in [
+            "client_model = \"claude-*-5\"",
+            "client_model = \"claude**\"",
+            "client_model = \"\"",
+            "request_class = \"side\"",
+            "agent_type = \"Explore\"",
+        ] {
+            let toml = format!("[[route]]\nmatch = {{ {bad} }}\nmode = \"observe\"\n");
+            assert!(Config::parse(&toml).is_err(), "{bad}");
+        }
     }
 
     #[test]
