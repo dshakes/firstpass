@@ -117,11 +117,12 @@ gates  = [&quot;non-empty&quot;]</code></pre></div>
 <div class="tblwrap"><table>
   <thead><tr><th>Key</th><th>Type</th><th>Default</th><th>Meaning</th></tr></thead>
   <tbody>
-    <tr><td><code>match</code></td><td>table</td><td><code>{}</code> (matches all)</td><td><code>agent</code>, <code>subagent</code> (string or list), <code>task_kind</code>, <code>language</code> (string or list) — every present field is an AND-constraint.</td></tr>
+    <tr><td><code>match</code></td><td>table</td><td><code>{}</code> (matches all)</td><td><code>agent</code>, <code>subagent</code> (string or list), <code>task_kind</code>, <code>language</code> (string or list), <code>request_class</code>, <code>agent_type</code>, <code>client_model</code> (<a href="#match">below</a>). Every present field is an AND-constraint.</td></tr>
     <tr><td><code>mode</code></td><td><code>"enforce"</code> | <code>"observe"</code></td><td>—, required</td><td>Gate before serving (enforce) or forward + record only (observe).</td></tr>
     <tr><td><code>ladder</code></td><td>list of <code>provider/model</code></td><td><code>[]</code></td><td>Ordered cheapest→most capable. Firstpass always opens on entry 0. A rung may carry an effort and tier suffix (<a href="#rungs">below</a>).</td></tr>
     <tr><td><code>gates</code></td><td>list of gate ids</td><td><code>[]</code></td><td>Inline gates run before serving (enforce mode).</td></tr>
     <tr><td><code>deferred_gates</code></td><td>list of gate ids</td><td><code>[]</code></td><td>Run asynchronously after serving; verdicts are a learning signal and never block the response.</td></tr>
+    <tr><td><code>session</code></td><td><code>[route.session]</code></td><td><code>None</code></td><td>Cache-aware session pinning; see <a href="#route-session">[route.session]</a>.</td></tr>
     <tr><td><code>stream</code></td><td><code>"buffer"</code></td><td><code>"buffer"</code></td><td>How an enforced answer reaches the client: the whole answer is generated and gated first, then sent; the response carries <code>x-firstpass-stream-mode: buffer</code>. <code>"window"</code> (chunk streaming behind a held-back tail) is <b>not yet supported</b> and is rejected at parse.</td></tr>
     <tr><td><code>routing_mode</code></td><td>mode name</td><td><code>None</code></td><td>Per-route preset; see <a href="#modes">Routing modes</a>.</td></tr>
     <tr><td><code>rollout</code></td><td><code>[route.rollout]</code></td><td><code>None</code></td><td>Percentage ramp; see <a href="#progressive">Progressive delivery</a>.</td></tr>
@@ -141,13 +142,29 @@ routing_mode = &quot;quality&quot;   # optional — observe|cost|balanced|qualit
 [[route]]
 match = {}
 mode  = &quot;observe&quot;
-ladder = [&quot;anthropic/claude-opus-4-8&quot;]</code></pre></div>
+ladder = [&quot;anthropic/claude-opus-4-8&quot;]
+
+<span class="tk-c"># ids used above that are not built in need a [[gate]] block</span>
+[[gate]]
+id    = &quot;judge&quot;
+judge = { model = &quot;anthropic/claude-opus-4-8&quot;, rubric = &quot;Is the answer correct and complete?&quot;, threshold = 0.7 }</code></pre></div>
 <div class="note warn"><span class="nt">Common mistake</span> Writing <code>match = "/v1/chat/completions"</code> to scope a route to one wire endpoint. <code>match</code> is a struct of request <b>features</b> — it has no concept of a URL path. Both inbound endpoints share the same route table and are distinguished only by which wire dialect the caller used to talk to Firstpass, translated transparently either way. Scope routes by <code>agent</code> / <code>subagent</code> / <code>task_kind</code> / <code>language</code> instead.</div>
 <div class="note info"><span class="nt">Under the hood</span> An unlisted inline gate id in <code>gates</code> (misspelled, or never defined by a <code>[[gate]]</code> block) is a parse error: the proxy refuses to start and names the id. It used to be skipped at request time with only a log line, which made a silently dropped gate look identical to a passing one.</div>
+<p class="subh" id="match">Wire-signal match keys</p>
+<p>These three read what the coding agent already says about a request, from its headers, with no model call and no prompt inspection.</p>
+<div class="tblwrap"><table>
+  <thead><tr><th>Key</th><th>Values</th><th>Read from</th></tr></thead>
+  <tbody>
+    <tr><td><code>request_class</code></td><td><code>main</code>, <code>subagent</code>, <code>workflow</code>, <code>compaction</code>, <code>auxiliary</code>, <code>unknown</code></td><td>In order: <code>x-firstpass-subagent</code> (means <code>subagent</code>), Claude Code's <code>x-claude-code-request-class</code>, Codex's <code>x-openai-subagent</code>, then <code>x-claude-code-agent-id</code> (means <code>subagent</code>), else <code>unknown</code>.</td></tr>
+    <tr><td><code>agent_type</code></td><td><code>explore</code>, <code>plan</code>, <code>general-purpose</code>, <code>custom</code>, <code>teammate</code>, <code>fork</code>, <code>review</code></td><td><code>x-claude-code-agent-type</code>; <code>review</code> comes from Codex.</td></tr>
+    <tr><td><code>client_model</code></td><td>exact name, or a prefix ending in <code>*</code></td><td>The <code>model</code> the client asked for.</td></tr>
+  </tbody>
+</table></div>
+<div class="note warn"><span class="nt">Limits</span> Claude Code sends the class and agent type only with <code>CLAUDE_CODE_GATEWAY_HINT_HEADERS=1</code>, which <code>firstpass launch claude</code> sets (<a href="agents.html#signals">signals</a>). The headers are client claims: do not give a class a weaker route than you would give any caller. <code>task_kind</code> is set only for agent types <code>explore</code> and <code>review</code>, and <code>language</code> is not set.</div>
 <p class="subh" id="rungs">Effort and tier suffixes on a rung</p>
 <p>A ladder entry is <code>provider/model</code>, optionally followed by <code>@low</code>, <code>@medium</code> or <code>@high</code>, and then <code>@batch</code>: <code>provider/model[@low|@medium|@high][@batch]</code>. Only those exact suffixes are recognised, so a model id that itself contains <code>@</code> passes through as a plain model.</p>
 <ul>
-  <li><b>Effort.</b> The rung pins the reasoning effort for its call and replaces whatever reasoning the caller asked for. It is spelled for the rung's wire (<code>thinking</code> budget for Anthropic, <code>reasoning_effort</code> for OpenAI-style, <code>thinkingConfig</code> for Gemini).</li>
+  <li><b>Effort.</b> The rung pins the reasoning effort for its call and replaces whatever reasoning the caller asked for. It is spelled for the rung's wire: <code>output_config.effort</code> with adaptive thinking for current Claude models (Haiku 4.5 and older keep a <code>thinking</code> token budget), <code>reasoning_effort</code> for OpenAI-style, <code>thinkingConfig</code> for Gemini. Changing effort mid-conversation resets Anthropic's prompt cache for the conversation, so effort ladders and <a href="#route-session">session pinning</a> pull in opposite directions. The current-Claude form has not been run against the live API.</li>
   <li><b>Price.</b> A suffixed rung prices as its base model; effort bills through output tokens, not the rate. <code>@batch</code> bills at 0.5x on both input and output. A <code>[[price]]</code> block for the exact suffixed id, if you add one, wins.</li>
   <li><b>Batch.</b> An <code>@batch</code> rung runs only when the request sends <code>x-firstpass-latency</code> (<a href="api.html#headers">header</a>); otherwise it is skipped with no attempt recorded and does not count against <code>max_rungs_per_request</code>. Only the Anthropic provider has a batch path; on any other provider the rung abstains with nothing billed. A batch that does not finish inside the declared window is cancelled and the next rung is tried.</li>
 </ul>
@@ -196,34 +213,33 @@ decision = { provider = &quot;typesafe&quot;, model = &quot;jev-latest&quot;, th
 <div class="note warn"><span class="nt">NOT-RECOMMENDED (measured against OpenJev)</span> Scored on 974 served MBPP answers (111 oracle-wrong, VRBench hidden-test oracle) with <b>local OpenJev</b> as the verifier: catch rate 0.2162 [0.1441, 0.2973], collateral 0.1031 [0.0834, 0.1228], AUC 0.6310 [0.5711, 0.6886] — below the pre-registered bar (catch ≥0.30 and collateral ≤0.05). <b>Verdict: NOT-RECOMMENDED</b> at τ=0.5; treat it as an experimental cheap pre-filter, not a drop-in replacement for <code>judge</code>, and do not pair it with OpenJev as a verifier. Hosted Jev as a gate remains unmeasured. Full numbers: <a href="https://github.com/dshakes/firstpass/blob/main/docs/benchmarks/decision-gate-study.md" rel="noopener">decision-gate-study.md</a>. Two failure paths are fail-safe by design: a timeout, transport error, non-2xx response, or an unparseable reply all resolve to <b>Abstain</b>, never a fabricated pass. If <code>api_key_env</code> names an env var that is unset at startup, the gate is <b>skipped entirely with a logged warning</b> — it does not block startup and does not silently pass everything; check the logs for "decision gate API key env var is unset — skipped".</div>
 <div class="recap">Built-ins need no block; every other kind needs one field naming it, never a <code>kind</code> key. <code>decision</code> is experimental — measured NOT-RECOMMENDED against OpenJev, fail-safe to Abstain on error, skipped-with-warning if its key is missing.</div>
 
-<h2 id="route-session">[route.session] — cache-aware session pinning<a class="anchor" href="#route-session" aria-label="Link to this section">#</a></h2>
-<div class="tldr">Optional sub-table inside a <code>[[route]]</code> block. When <code>policy = "pin"</code>, Firstpass tracks which model's cache is warm for each <code>(session, agent)</code> pair and refuses switches that would rewrite more cache than the remaining session would ever save (ADR 0020).</div>
+<h2 id="route-session">[route.session]: cache-aware session pinning<a class="anchor" href="#route-session" aria-label="Link to this section">#</a></h2>
+<div class="tldr">Provider prompt caches are per model, so switching models mid-conversation re-writes the context. With <code>policy = "pin"</code> Firstpass keeps each <code>(session, agent)</code> on one model and moves down only when the list-price arithmetic says the move pays. The rules and a worked example are in <a href="routing.html#pinning">Routing</a> (design: <a href="https://github.com/dshakes/firstpass/blob/main/docs/adr/0020-cache-aware-session-pinning.md" rel="noopener">ADR 0020</a>).</div>
 <div class="tblwrap"><table>
   <thead><tr><th>Key</th><th>Type</th><th>Default</th><th>Meaning</th></tr></thead>
   <tbody>
-    <tr><td><code>policy</code></td><td><code>"pin"</code></td><td>required</td><td>Only valid value today. Enables cache-aware session pinning.</td></tr>
-    <tr><td><code>safety_margin</code></td><td>float ≥ 0</td><td><code>0.5</code></td><td>Multiply break-even calls by <code>1 + safety_margin</code> before comparing to expected remaining calls. <code>0.5</code> means the switch must pay off in ⅔ of expected remaining calls, not ½.</td></tr>
-    <tr><td><code>expected_remaining_calls</code></td><td>float &gt; 0</td><td>session-learned</td><td>Override for how many future calls are expected in this session. When absent, estimated as 3 × mean-calls-per-turn from observed turns; falls back to 20 until a turn completes.</td></tr>
-    <tr><td><code>upgrade_on</code></td><td>list</td><td><code>["gate-fail"]</code></td><td>Signals that allow an upgrade past the pin. Currently only <code>"gate-fail"</code>.</td></tr>
-    <tr><td><code>downgrade</code></td><td><code>"at-turn-boundary"</code></td><td><code>"at-turn-boundary"</code></td><td>When to consider a downgrade. <code>"at-turn-boundary"</code>: only when <code>x-firstpass-turn-boundary: 1</code> is set.</td></tr>
+    <tr><td><code>policy</code></td><td><code>"pin"</code> | <code>"per_request"</code></td><td>required</td><td><code>"pin"</code> turns pinning on. <code>"per_request"</code> is the same as no block.</td></tr>
+    <tr><td><code>safety_margin</code></td><td>float &ge; 0</td><td><code>0.5</code></td><td>A downgrade needs expected remaining calls <em>greater than</em> break-even &times; <code>(1 + safety_margin)</code>.</td></tr>
+    <tr><td><code>expected_remaining_calls</code></td><td>float &gt; 0</td><td>learned</td><td>Override the estimate. Without it: 3 &times; the session's mean calls per turn (at least 10) once a turn has completed, else 20.</td></tr>
+    <tr><td><code>upgrade_on</code></td><td>list</td><td><code>["gate_fail"]</code></td><td>Whether an escalation is recorded as an upgrade. <code>"repeat_tool_errors"</code> parses and does nothing yet.</td></tr>
+    <tr><td><code>downgrade</code></td><td><code>"at_turn_boundary"</code> | <code>"never"</code></td><td><code>"at_turn_boundary"</code></td><td>A turn boundary is read from the request body: its last item is new user text, not a tool result.</td></tr>
   </tbody>
 </table></div>
-<div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[[route]]
-match  = { prefix = &quot;/v1/messages&quot; }
+<div class="codeblock"><div class="cb-head"><span>toml</span></div><pre><code>[[route]]
+match  = {}
 mode   = &quot;enforce&quot;
 ladder = [&quot;anthropic/claude-haiku-4-5&quot;, &quot;anthropic/claude-sonnet-5&quot;]
 gates  = [&quot;non-empty&quot;]
 
 [route.session]
-policy                   = &quot;pin&quot;
-safety_margin            = 0.5
-<span class="tk-c"># expected_remaining_calls = 30.0  # optional: override the session-learned estimate</span>
-upgrade_on               = [&quot;gate-fail&quot;]
-downgrade                = &quot;at-turn-boundary&quot;</code></pre></div>
-<p>Five rules apply in order; the first one that matches wins. The rule, model before/after, and the break-even arithmetic are written into <code>trace.session_pin</code> on every request. When a switch is authorised, <code>switch.penalty_billed_usd</code> and <code>switch.penalty_delta_usd</code> are filled in after the response arrives (reconciliation). See <a href="receipts.html#optional">Receipts</a>.</p>
-<div class="note warn"><span class="nt">Mutual-exclusion constraints</span> <code>policy = "pin"</code> is incompatible with <code>[escalation.session_promotion]</code> (both are session-affinity mechanisms — use one) and with <code>escalation.speculation &gt; 0</code> (parallel arms cannot agree on a single pin). Both conflicts are rejected at <code>Config::parse</code>. <code>policy = "pin"</code> is also inactive in <code>max</code> routing mode (always-top overrides any pin) and when the request has no session id.</div>
-<div class="note info"><span class="nt">Metrics and spend</span> <code>firstpass_switch_penalty_estimated_usd_total</code> and <code>firstpass_switch_penalty_billed_usd_total</code> track cumulative penalty cost. <code>firstpass spend --switches</code> appends a <code>switches</code> section with totals and the average reconciliation delta.</div>
-<div class="recap"><code>[route.session] policy = "pin"</code> tracks cache warmth per <code>(session, agent)</code> and blocks switches that cost more than they save. Break-even arithmetic is on every receipt; <code>--switches</code> aggregates it in <code>firstpass spend</code>.</div>
+policy        = &quot;pin&quot;
+safety_margin = 0.5
+upgrade_on    = [&quot;gate_fail&quot;]
+downgrade     = &quot;at_turn_boundary&quot;
+<span class="tk-c"># expected_remaining_calls = 30.0   # optional override</span></code></pre></div>
+<div class="note warn"><span class="nt">Constraints</span> Rejected at parse with <code>[escalation.session_promotion]</code> or <code>escalation.speculation &gt; 0</code>. Not applied in <code>max</code> mode, to challenger-arm or <code>x-firstpass-model</code> requests, to <code>auxiliary</code> requests, or without a session id. Pins are in memory, per process.</div>
+<div class="note warn"><span class="nt">Effort rungs pull the other way</span> Changing effort mid-conversation resets Anthropic's prompt cache for that conversation. An <code>@low</code> &rarr; <code>@high</code> ladder escalates within one model but pays a cache rewrite when it does, and the pin arithmetic prices a rung by its model rates, not by that reset.</div>
+<div class="recap">Each pinned request carries <code>session_pin</code> on its receipt (<a href="receipts.html#optional">fields</a>); <code>firstpass spend --switches</code> totals the penalties. The savings are list-price arithmetic and have not been measured on live traffic.</div>
 
 <h2 id="guard">[guard]<a class="anchor" href="#guard" aria-label="Link to this section">#</a></h2>
 <div class="tldr">Optional table, absent by default. <code>block_on_fail</code> lists gate ids whose failure <b>withholds</b> the response. Gates not listed fail and escalate as usual but are not withheld. Nothing is redacted or rewritten.</div>
@@ -251,6 +267,8 @@ block_on_fail = [&quot;no-secrets&quot;]</code></pre></div>
   <thead><tr><th>Key</th><th>Type</th><th>Default</th><th>Meaning</th></tr></thead>
   <tbody>
     <tr><td><code>max_rungs_per_request</code></td><td>int</td><td><code>3</code></td><td>Hard ceiling on rungs climbed within one request.</td></tr>
+    <tr><td><code>rate_limit_retries</code></td><td>int</td><td><code>2</code></td><td>Same-rung retries of an upstream 429 before failing over to the next rung. <code>0</code> fails over at once. <code>@batch</code> rungs are never retried.</td></tr>
+    <tr><td><code>rate_limit_max_wait_ms</code></td><td>int</td><td><code>3000</code></td><td>Most one rung may wait between those retries (<code>retry-after</code>, else exponential backoff). A longer wait fails over.</td></tr>
     <tr><td><code>session_promotion</code></td><td><code>{ after_failures, window, probe_every?, max_sessions? }</code></td><td><code>None</code></td><td>After N failures in a sliding window, start the rest of that session higher.</td></tr>
     <tr><td><code>speculation</code></td><td>int</td><td><code>0</code> (serial)</td><td>Prefetch depth: fire this many rungs ahead concurrently.</td></tr>
     <tr><td><code>speculation_band</code></td><td><code>[low, high]</code></td><td><code>None</code></td><td>Only prefetch when the gate-pass estimate falls in this marginal zone.</td></tr>
@@ -316,19 +334,20 @@ OPENJEV_BACKEND=mlx python -m openjev
 <div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[escalation.prior]
 provider    = &quot;typesafe&quot;              <span class="tk-c"># still the only accepted value — OpenJev speaks the same wire contract</span>
 base_url    = &quot;http://127.0.0.1:8080&quot;
+rungs       = [&quot;rung 0 fully handles this request&quot;, &quot;rung 1 is needed&quot;]  <span class="tk-c"># one per ladder rung</span>
 api_key_env = &quot;TYPESAFE_API_KEY&quot;      <span class="tk-c"># the client always sends a bearer token — set any placeholder, e.g. TYPESAFE_API_KEY=local</span></code></pre></div>
 <p><code>api_key_env</code> is required even against a keyless local server — the client always attaches <code>bearer_auth</code>, so a missing env var disables the prior fail-open rather than sending an empty token (<code>crates/firstpass-proxy/src/run.rs</code>, <code>crates/firstpass-proxy/src/gate.rs</code>). Point the <code>decision</code> gate's <code>base_url</code> at the same server to use OpenJev as the verifier instead of the prior.</p>
 <div class="recap"><code>max_rungs_per_request</code> and <code>speculation</code> are the two knobs most configs touch; <code>bandit</code> and <code>prior</code> are opt-in start-rung estimators layered on top — neither ever changes what a failing gate serves. <code>prior</code>'s real-data replay (OpenJev) says PROCEED; blending a learned signal into it is BLEND-NEUTRAL; hosted Jev remains unmeasured.</div>
 
 <h2 id="budget">[budget]<a class="anchor" href="#budget" aria-label="Link to this section">#</a></h2>
-<div class="tldr">Every cap defaults to <code>None</code> — <b>uncapped</b> — until you set it. Caps are hard ceilings enforced before any upstream call; a request that would exceed one is not forwarded.</div>
+<div class="tldr">Every cap defaults to <code>None</code> — <b>uncapped</b> — until you set it. Before each upstream call, the session and day caps reserve that call's worst case (request bytes as input tokens plus the output cap, 32,768 when the request names none), so concurrent requests cannot all pass a check none has paid for.</div>
 <div class="tblwrap"><table>
   <thead><tr><th>Key</th><th>Default</th><th>Ceiling scope</th></tr></thead>
   <tbody>
     <tr><td><code>per_request_usd</code></td><td><code>None</code> (uncapped)</td><td>All rungs attempted for a single request, gate cost included</td></tr>
-    <tr><td><code>per_session_usd</code></td><td><code>None</code> (uncapped)</td><td>Cumulative spend for a session</td></tr>
-    <tr><td><code>per_day_usd</code></td><td><code>None</code> (uncapped)</td><td>Daily ceiling</td></tr>
-    <tr><td><code>on_exhausted</code></td><td><code>"serve_best_attempt"</code></td><td><code>"serve_best_attempt"</code> (default) | <code>"error"</code> — what happens when a cap is hit</td></tr>
+    <tr><td><code>per_session_usd</code></td><td><code>None</code> (uncapped)</td><td>Spend for one (tenant, session), on enforce and observe passthrough. A session idle for 24 h starts over</td></tr>
+    <tr><td><code>per_day_usd</code></td><td><code>None</code> (uncapped)</td><td>Per caller credential per UTC day, on enforce and observe passthrough (enforce requests with no credential share one budget per tenant)</td></tr>
+    <tr><td><code>on_exhausted</code></td><td><code>"serve_best_attempt"</code></td><td><code>"serve_best_attempt"</code> (default) | <code>"error"</code>: what happens when a cap stops escalation. A request refused before any attempt gets HTTP 402 either way</td></tr>
   </tbody>
 </table></div>
 <div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[budget]
@@ -336,6 +355,7 @@ per_request_usd = 0.50
 per_session_usd = 10.00
 per_day_usd     = 250.00
 on_exhausted    = &quot;serve_best_attempt&quot;   # serve_best_attempt (default) | error</code></pre></div>
+<div class="note warn"><span class="nt">What a session cap is not</span> Session budgets and session breakers key on client-supplied session and agent headers (or a hash of the conversation). They stop runaway <em>cooperating</em> agents and accidents. They do not stop a client that deliberately rotates session ids; <code>per_day_usd</code> and <a href="#virtual-keys">virtual-key</a> budgets are the hard caps. State is per process: N replicas allow up to N times each cap, and a restart forgets spend. Gate spend is not in the reservation, so a cap can be passed by the gate cost of in-flight attempts.</div>
 <div class="note warn"><span class="nt">Common mistake</span> Speculation (<code>[escalation] speculation</code>) pre-pays for the next rung on every marginal call. If most calls in the <code>speculation_band</code> end up passing the cheap rung anyway, you are paying for two model calls on each one — the latency saving is real, but so is the token cost. Profile your gate's actual flip rate in the band before enabling.</div>
 <div class="note"><span class="nt">Key idea</span> Elastic verification (<code>escalation.elastic</code>) is a separate opt-in feature — config-gated and <b>off by default</b>. It adjusts verification intensity proportional to doubt on the serving path and requires a calibrated λ. Do not enable it without reading <a href="elastic-verification.html">Elastic verification</a> first.</div>
 <p class="subh" id="byok">Per-key budgets on observe passthrough</p>
@@ -346,8 +366,8 @@ on_exhausted    = &quot;serve_best_attempt&quot;   # serve_best_attempt (default
   <li><b>Receipts.</b> Each metered response emits a structured log event (<code>byok receipt</code>, target <code>firstpass::byok</code>) carrying the key hash, trace id, model, tokens, cost, the key's running spend and <code>prev_hash</code>. The chain is per key per UTC day and re-derives like the trace chain.</li>
   <li><b>Metric.</b> Each refusal increments <code>firstpass_byok_over_budget_total</code>.</li>
 </ul>
-<div class="note warn"><span class="nt">Limits</span> The meter is in memory: a restart resets today's spend and restarts each key's receipt chain at genesis. It applies to observe passthrough only; it is not a per-key limit on enforce-mode routing.</div>
-<div class="recap">Every cap is <code>None</code> (uncapped) until you set it — the numbers above are an example, not the shipped default. A request that would exceed any set ceiling is rejected before the upstream call, not truncated after.</div>
+<div class="note warn"><span class="nt">Limits</span> The meter is in memory: a restart resets today's spend and restarts each key's receipt chain at genesis. This section describes observe passthrough; enforce-mode <code>per_day_usd</code> is the worst-case reservation above.</div>
+<div class="recap">Every cap is <code>None</code> (uncapped) until you set it — the numbers above are an example, not the shipped default. A request with nothing to serve is refused with 402 before the upstream call, never truncated after.</div>
 
 <h2 id="breaker">[breaker]<a class="anchor" href="#breaker" aria-label="Link to this section">#</a></h2>
 <div class="tldr">Non-monetary circuit breakers that stop a runaway agent before a dollar cap does. Plain rule checks, no model calls. Every key is optional and <b>off</b> until set.</div>
@@ -377,7 +397,7 @@ on_trip                  = &quot;warn&quot;</code></pre></div>
   <li><b>Refusal.</b> <code>HTTP 402</code>, error type <code>breaker_tripped</code>, header <code>x-firstpass-reason: breaker</code>, no <code>retry-after</code>. The message tells the agent to stop and report to the user.</li>
   <li><b>Record.</b> Each trip is receipted as <code>final.breaker</code> (name and action) and counted in <code>firstpass_breaker_trips_total{breaker,action}</code>.</li>
 </ul>
-<div class="note warn"><span class="nt">Limits</span> State is <b>per process</b> and in memory: N replicas allow up to N times each limit, a restart forgets it, and a session idle for 24 h starts over. It is kept across a config reload. A caller that changes its session id starts fresh.</div>
+<div class="note warn"><span class="nt">Limits</span> State is <b>per process</b> and in memory: N replicas allow up to N times each limit, a restart forgets it, and a session idle for 24 h starts over. It is kept across a config reload. Session-scoped breakers key on client-supplied session and agent headers: they stop runaway <em>cooperating</em> agents and accidents, not a client that rotates session ids. <code>per_day_usd</code> and virtual-key budgets are the hard caps.</div>
 
 <h2 id="provider">[[provider]]<a class="anchor" href="#provider" aria-label="Link to this section">#</a></h2>
 <div class="tldr">Repeatable. Each block registers a model endpoint as a named provider. Reference it in a route's ladder as <code>id/model-id</code>. Only <code>anthropic</code> and <code>openai</code> are built in — anything else (Groq, a self-hosted vLLM/Ollama, Bedrock, Vertex) needs its own <code>[[provider]]</code> block.</div>
@@ -596,7 +616,7 @@ deny_tools  = [&quot;delete_*&quot;]</code></pre></div>
 
 <nav class="pager" aria-label="Pagination"><a class="prev" href="providers.html"><span class="dir">← Previous</span><span class="t">Providers</span></a><a class="next" href="cli.html"><span class="dir">Next →</span><span class="t">CLI reference</span></a></nav>
 </main>
-<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#shape" class="">Config shape</a><a href="#route" class="">[[route]]</a><a href="#gate" class="">Gates</a><a href="#route-session" class="">[route.session]</a><a href="#guard" class="">[guard]</a><a href="#escalation" class="">[escalation]</a><a href="#budget" class="">[budget]</a><a href="#breaker" class="">[breaker]</a><a href="#provider" class="">[[provider]]</a><a href="#modes" class="">Routing modes</a><a href="#progressive" class="">Progressive delivery</a><a href="#mcp-gateway" class="">[[mcp_server]]</a><a href="#virtual-keys" class="">Virtual keys</a><a href="#reload" class="">Reloading config</a><a href="#env" class="">Environment variables</a><a href="#tenancy" class="">Multi-tenant</a></nav>
+<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#shape" class="">Config shape</a><a href="#route" class="">[[route]]</a><a href="#gate" class="">Gates</a><a href="#route-session" class="">[route.session]</a><a href="#guard" class="">[guard]</a><a href="#escalation" class="">[escalation]</a><a href="#budget" class="">[budget]</a><a href="#breaker" class="">[breaker]</a><a href="#model-alias" class="">Aliases and sunsets</a><a href="#provider" class="">[[provider]]</a><a href="#modes" class="">Routing modes</a><a href="#progressive" class="">Progressive delivery</a><a href="#mcp-gateway" class="">[[mcp_server]]</a><a href="#virtual-keys" class="">Virtual keys</a><a href="#reload" class="">Reloading config</a><a href="#env" class="">Environment variables</a><a href="#tenancy" class="">Multi-tenant</a></nav>
 </div>
 <footer class="foot"><div class="wrap">
   <div class="cols">

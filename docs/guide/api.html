@@ -87,6 +87,7 @@
     <tr><td><code>GET /v1/capabilities</code></td><td>What this instance supports — providers, gates, modes.</td></tr>
     <tr><td><code>GET /v1/receipts?limit=N</code></td><td>The tenant's newest receipts (1 to 200) plus all-time <code>summary</code> totals, including <code>truncated</code>: attempts whose answer stopped at the output-token limit (unknown, so not counted, for observe-mode streamed responses, which are relayed unbuffered). Feeds the panel; behind auth.</td></tr>
     <tr><td><code>GET /v1/experiments</code></td><td>The tenant's certified-selection experiments (<a href="#experiments">below</a>). Behind auth.</td></tr>
+    <tr><td><code>GET /v1/spend</code></td><td>The tenant's spend over its newest 2,000 receipts: <code>receipts</code>, <code>top_sessions</code>, <code>by_class</code>. No parameters; for other groupings use <a href="cli.html#spend">firstpass spend</a>. Behind auth.</td></tr>
     <tr><td><code>GET /panel</code></td><td>The operator dashboard: one self-contained page that fetches the two endpoints above. Serves no data itself, and is sent with a Content-Security-Policy that lets only its own script run and only talk to this origin.</td></tr>
     <tr><td><code>GET /healthz</code></td><td>Liveness / readiness.</td></tr>
     <tr><td><code>GET /metrics</code></td><td>Prometheus exposition.</td></tr>
@@ -166,7 +167,21 @@ curl http://localhost:8080/healthz           # 200 when ready</code></pre></div>
     <tr><td><code>x-firstpass-latency</code></td><td>How long the caller will wait, as <code>&lt;int&gt;s|m|h|d</code> (e.g. <code>24h</code>); values over 24h are clamped. Without it, <code>@batch</code> rungs are skipped. An absent, zero or unparsable value counts as absent. Only the Anthropic provider has a batch path (<a href="configuration.html#rungs">rung syntax</a>).</td></tr>
   </tbody>
 </table></div>
-<p>Response headers: <code>x-firstpass-served-model</code>, <code>x-firstpass-rung</code>, <code>x-firstpass-route</code>, <code>x-firstpass-reason</code> and <code>x-firstpass-gated</code>, plus <code>x-firstpass-ungated-reason</code> when an enforce route was bypassed or no gate reached a verdict. <code>x-firstpass-losses: kind=count,kind=count</code> appears when translating the served answer or its request dropped, rewrote or added something (<a href="providers.html#loss">what translation loses</a>). Streaming enforce responses report the outcome as an SSE comment (<code>: firstpass ...</code>) before the first event, because headers are sent before the ladder runs.</p>
+<p class="subh" id="response-headers">Response headers</p>
+<div class="tblwrap"><table>
+  <thead><tr><th>Header</th><th>Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><code>x-firstpass-served-model</code>, <code>-rung</code>, <code>-route</code></td><td>The model, ladder rung and route index that served.</td></tr>
+    <tr><td><code>x-firstpass-reason</code></td><td><code>first_pass</code>, <code>escalated_gate_fail</code>, <code>escalated_provider_error</code>, <code>pinned</code>, <code>passthrough</code>, <code>cache_hit</code>, <code>best_attempt</code>, <code>budget_stop</code>, <code>error</code>; <code>breaker</code> on a breaker refusal.</td></tr>
+    <tr><td><code>x-firstpass-gated</code></td><td><code>true</code> or <code>false</code>.</td></tr>
+    <tr><td><code>x-firstpass-ungated-reason</code></td><td>Present when an enforce route was bypassed or no gate reached a verdict.</td></tr>
+    <tr><td><code>x-firstpass-losses</code></td><td><code>kind=count,kind=count</code> when translation dropped, rewrote or added something (<a href="providers.html#loss">table</a>).</td></tr>
+    <tr><td><code>x-firstpass-model-sunset</code></td><td>The served model's configured <code>sunset</code> date, once inside the warning horizon (<a href="configuration.html#model-alias">config</a>).</td></tr>
+    <tr><td><code>x-firstpass-stream-mode</code></td><td><code>buffer</code> on enforced responses: the whole answer is gated before it is sent.</td></tr>
+  </tbody>
+</table></div>
+<p>Streaming enforce responses send headers before the ladder runs, so the same facts arrive as an SSE comment (<code>: firstpass ...</code>) before the first event.</p>
+<p>The proxy also reads the headers coding agents already send (<a href="agents.html#signals">signals</a>).</p>
 <div class="note"><span class="nt">Key idea</span> The mode header is useful for <strong>testing and pinning</strong>: set <code>x-firstpass-mode: observe</code> on a request to run it as a byte-passthrough without touching routing logic, or <code>quality</code> to force the strong rung for a specific call. See <a href="routing.html#precedence">routing precedence</a> for the full override order. Mode headers are not forwarded to the upstream provider — they are consumed by Firstpass and stripped before the call goes out.</div>
 <div class="recap"><code>x-firstpass-mode</code> overrides routing for <b>one request</b> and takes highest precedence — useful for testing, pinning, or bypassing the cascade entirely with <code>observe</code>.</div>
 

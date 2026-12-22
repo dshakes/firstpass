@@ -196,6 +196,20 @@
   <div class="row"><div class="k">key_id</div><div class="v">The virtual key that made the request, as <code>vk_&lt;16 hex&gt;</code> (<a href="#key-id">details</a>). A top-level field of the trace, omitted for every request that did not use a virtual key.</div></div>
 </div>
 
+<p class="subh" id="routing-fields">Routing, cost and latency fields</p>
+<p>All omitted when absent, so older receipts re-derive the same hash.</p>
+<div class="defs">
+  <div class="row"><div class="k">session_pin</div><div class="v">On pinned routes: <code>rule</code> (<code>cold</code>, <code>pinned_tool_loop</code>, <code>stay</code>, <code>downgrade</code>, <code>upgrade_gate_fail</code>), <code>pinned_before</code>, <code>pinned_after</code>, and <code>switch</code> (the <a href="routing.html#breakeven">break-even inputs and result</a>, plus <code>penalty_billed_usd</code> and <code>penalty_delta_usd</code> after a switch). <code>upgrade_gate_fail</code> also covers an escalation caused by a provider error.</div></div>
+  <div class="row"><div class="k">skipped_rungs</div><div class="v">Rungs not called because the request could not fit their <code>context_window</code>: <code>rung</code>, <code>model</code>, <code>reason</code>. Not attempts: nothing was sent or billed.</div></div>
+  <div class="row"><div class="k">attempts[].losses</div><div class="v">What translation dropped, rewrote or added: <code>kind</code>, <code>direction</code>, <code>count</code> and a fixed-vocabulary <code>detail</code>. Never content (<a href="providers.html#loss">table</a>).</div></div>
+  <div class="row"><div class="k">attempts[].gate_ms</div><div class="v">Wall time of that attempt's gates. They run concurrently, so it is not the sum of each gate's <code>ms</code>.</div></div>
+  <div class="row"><div class="k">final.ttfb_ms</div><div class="v">Time from the request reaching the proxy to the gated answer being ready to send. Enforce path only.</div></div>
+  <div class="row"><div class="k">attempts[].rate_limit_retries</div><div class="v">429s retried on that rung before the recorded outcome.</div></div>
+  <div class="row"><div class="k">ungated_reason</div><div class="v">Why an answer on an enforce route was not gated (for example <code>mode_observe</code>, <code>ladder_dialect_mismatch</code>), or <code>no_gate_ran</code> when no gate reached a verdict.</div></div>
+  <div class="row"><div class="k">final.budget_stop</div><div class="v">The <code>[budget]</code> cap that stopped escalation or refused the request.</div></div>
+  <div class="row"><div class="k">final.breaker</div><div class="v">The <code>[breaker]</code> that tripped: <code>name</code> and <code>action</code> (<code>refuse</code> or <code>warn</code>).</div></div>
+</div>
+
 <p class="subh" id="key-id">Virtual-key receipts (experimental)</p>
 <p>With the experimental, default-off <a href="configuration.html#virtual-keys">virtual keys</a>, each receipt of a request that used one carries <code>key_id</code>. It is an identifier of the spender, not a secret, and it does not authenticate anything. It sits inside the hash, so an auditor can see which key spent; a trace without it hashes exactly as before, so receipts of anyone who never enables the feature, and the chain across the switch-over, are unchanged. The <code>/v1/receipts</code> response does not list <code>key_id</code> yet; the stored trace has it, and <code>firstpass key list</code> shows each key's spend today from those receipts.</p>
 <div class="note warn"><span class="nt">The daily ledger can exceed the sum of receipts</span> A receipt records the measured cost. The cap, though, is enforced against a ledger that charges a <a href="configuration.html#vk-floor">floor</a> (a worst-case estimate) whenever the response did not prove its own usage: a cut stream, a 5xx, a timeout. So a key can be refused at a cap its receipts do not add up to. The gauge <code>firstpass_vk_floor_surcharge_usd_total</code> reports the difference, and a warning in the log names the key id, the receipt cost and the surcharge. A restart re-seeds the ledger from receipts only, so the surcharge is forgotten then.</div>
@@ -254,6 +268,14 @@ firstpass verify --file receipts.jsonl</code></pre></div>
 <div class="note"><span class="nt">Independent by design</span> The whole point is that verification needs nothing from Firstpass. Hand the JSONL to a third party; they run <code>firstpass verify</code> (or reimplement the check — it is just SHA-256 over a documented record) and get the same yes/no. The proxy could be offline, compromised, or gone.</div>
 <div class="recap">Export to JSONL, hand the file to any auditor with <code>firstpass verify</code>, and the math alone delivers the verdict — no proxy, no database required.</div>
 
+<h2 id="checkpoints">Checkpoints: what the chain proves and what it does not<a class="anchor" href="#checkpoints" aria-label="Link to this section">#</a></h2>
+<div class="tldr">The chain shows that what is there was not edited piecemeal. It cannot show that whoever holds the database did not rewrite or cut all of it. A checkpoint you publish elsewhere can.</div>
+<div class="codeblock"><div class="cb-head"><span>bash</span></div><pre><code>firstpass checkpoint
+<span class="tk-c"># firstpass-checkpoint v1 &lt;chain&gt; &lt;records&gt; &lt;head_hash&gt;</span>
+<span class="tk-c"># later, against the line you stored somewhere else:</span>
+firstpass verify --checkpoint checkpoints.txt</code></pre></div>
+<p><code>verify</code> exits <code>1</code> for a broken chain, <code>2</code> when it could not check, <code>3</code> for truncation and <code>4</code> for a rewrite. A checkpoint covers records up to its position and nothing after. A receipt records what Firstpass observed and what the provider <em>reported</em> serving, not which model ran.</p>
+
 <h2 id="tool-receipts">MCP tool-call receipts (experimental)<a class="anchor" href="#tool-receipts" aria-label="Link to this section">#</a></h2>
 <div class="tldr">When the experimental <a href="configuration.html#mcp-gateway">MCP gateway</a> is on, every <code>tools/call</code> it forwards or denies by policy gets a record in a <b>second hash chain</b>, separate from the trace chain above. Traces and <code>firstpass verify</code> output are unchanged for anyone who never enables the gateway.</div>
 <div class="note warn"><span class="nt">Status</span> Experimental and <b>default-off</b> behind <code>FIRSTPASS_MCP_GATEWAY=1</code>. It is pending external security review and is not yet recommended for production use with untrusted tenants.</div>
@@ -296,7 +318,7 @@ firstpass verify --file receipts.jsonl</code></pre></div>
 
 <nav class="pager" aria-label="Pagination"><a class="prev" href="guarantee.html"><span class="dir">← Previous</span><span class="t">The guarantee</span></a><a class="next" href="providers.html"><span class="dir">Next →</span><span class="t">Providers</span></a></nav>
 </main>
-<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#why" class="">Why receipts</a><a href="#chain" class="">The hash chain</a><a href="#record" class="">A real receipt</a><a href="#export" class="">Export &amp; verify</a><a href="#tool-receipts" class="">MCP tool receipts</a><a href="#durable" class="">Durable never-drop</a><a href="#compliance" class="">Compliance</a></nav>
+<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#why" class="">Why receipts</a><a href="#chain" class="">The hash chain</a><a href="#record" class="">A real receipt</a><a href="#export" class="">Export &amp; verify</a><a href="#checkpoints" class="">Checkpoints</a><a href="#tool-receipts" class="">MCP tool receipts</a><a href="#durable" class="">Durable never-drop</a><a href="#compliance" class="">Compliance</a></nav>
 </div>
 <footer class="foot"><div class="wrap">
   <div class="cols">

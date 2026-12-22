@@ -151,6 +151,42 @@
 <div class="note"><span class="nt">Key idea</span> The gate-first design is what makes cheapest-first safe. The cheap model is not selected because a classifier predicted it would pass — it is selected first, then its output is <em>proved</em>. No prediction commits before the output exists. Escalation fires on evidence of failure, not on suspicion.</div>
 <div class="recap">The cascade always terminates with a real served answer. The green (pass) path handles the majority of traffic; the red (escalate) path fires only on proved gate failure.</div>
 
+<h2 id="request-path">The request path, step by step<a class="anchor" href="#request-path" aria-label="Link to this section">#</a></h2>
+<p>What happens to one enforce request, in order. The sections around this one cover route, prove and escalate in depth.</p>
+<div class="figure"><svg class="fp-svg" viewBox="0 0 1000 150" role="img" aria-labelledby="rpHT">
+<title id="rpHT">The request path in order: wire signals, route match, budget and breaker check, session pin, context fit, rung call, concurrent gates, escalate or serve, receipt with translation losses, spend views and OpenTelemetry.</title>
+<defs><marker id="rpHA" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="var(--d-stroke)"/></marker></defs>
+<rect x="20" y="10" width="170" height="52" rx="10" class="n-fill n-stroke" stroke-width="1.5"/><text x="105" y="33" text-anchor="middle" class="ink" font-size="13" font-weight="620">Wire signals</text><text x="105" y="51" text-anchor="middle" class="ink-mut m" font-size="10">request class, agent</text>
+<line x1="190" y1="36" x2="215" y2="36" class="n-stroke" stroke-width="1.5" marker-end="url(#rpHA)"/>
+<rect x="218" y="10" width="170" height="52" rx="10" class="n-fill n-stroke" stroke-width="1.5"/><text x="303" y="33" text-anchor="middle" class="ink" font-size="13" font-weight="620">Route match</text><text x="303" y="51" text-anchor="middle" class="ink-mut m" font-size="10">first match wins</text>
+<line x1="388" y1="36" x2="413" y2="36" class="n-stroke" stroke-width="1.5" marker-end="url(#rpHA)"/>
+<rect x="416" y="10" width="170" height="52" rx="10" class="n-fill n-stroke" stroke-width="1.5"/><text x="501" y="33" text-anchor="middle" class="ink" font-size="13" font-weight="620">Budget / breaker</text><text x="501" y="51" text-anchor="middle" class="ink-mut m" font-size="10">may refuse: 402</text>
+<line x1="586" y1="36" x2="611" y2="36" class="n-stroke" stroke-width="1.5" marker-end="url(#rpHA)"/>
+<rect x="614" y="10" width="170" height="52" rx="10" class="n-fill n-stroke" stroke-width="1.5"/><text x="699" y="33" text-anchor="middle" class="ink" font-size="13" font-weight="620">Session pin</text><text x="699" y="51" text-anchor="middle" class="ink-mut m" font-size="10">keep the warm model</text>
+<line x1="784" y1="36" x2="809" y2="36" class="n-stroke" stroke-width="1.5" marker-end="url(#rpHA)"/>
+<rect x="812" y="10" width="170" height="52" rx="10" class="n-fill n-stroke" stroke-width="1.5"/><text x="897" y="33" text-anchor="middle" class="ink" font-size="13" font-weight="620">Context fit</text><text x="897" y="51" text-anchor="middle" class="ink-mut m" font-size="10">skip too-small rungs</text>
+<rect x="20" y="88" width="170" height="52" rx="10" class="n-fill n-stroke" stroke-width="1.5"/><text x="105" y="111" text-anchor="middle" class="ink" font-size="13" font-weight="620">Rung call</text><text x="105" y="129" text-anchor="middle" class="ink-mut m" font-size="10">429: retry, then next</text>
+<line x1="190" y1="114" x2="215" y2="114" class="n-stroke" stroke-width="1.5" marker-end="url(#rpHA)"/>
+<rect x="218" y="88" width="170" height="52" rx="10" class="n-fill accent-s" stroke-width="1.5"/><text x="303" y="111" text-anchor="middle" class="ink" font-size="13" font-weight="620">Gates</text><text x="303" y="129" text-anchor="middle" class="ink-mut m" font-size="10">run concurrently</text>
+<line x1="388" y1="114" x2="413" y2="114" class="n-stroke" stroke-width="1.5" marker-end="url(#rpHA)"/>
+<rect x="416" y="88" width="170" height="52" rx="10" class="n-fill n-stroke" stroke-width="1.5"/><text x="501" y="111" text-anchor="middle" class="ink" font-size="13" font-weight="620">Escalate / serve</text><text x="501" y="129" text-anchor="middle" class="ink-mut m" font-size="10">+1 only on fail</text>
+<line x1="586" y1="114" x2="611" y2="114" class="n-stroke" stroke-width="1.5" marker-end="url(#rpHA)"/>
+<rect x="614" y="88" width="170" height="52" rx="10" class="n-fill n-stroke" stroke-width="1.5"/><text x="699" y="111" text-anchor="middle" class="ink" font-size="13" font-weight="620">Receipt</text><text x="699" y="129" text-anchor="middle" class="ink-mut m" font-size="10">chained, with losses</text>
+<line x1="784" y1="114" x2="809" y2="114" class="n-stroke" stroke-width="1.5" marker-end="url(#rpHA)"/>
+<rect x="812" y="88" width="170" height="52" rx="10" class="n-fill n-stroke" stroke-width="1.5"/><text x="897" y="111" text-anchor="middle" class="ink" font-size="13" font-weight="620">Spend / OTel</text><text x="897" y="129" text-anchor="middle" class="ink-mut m" font-size="10">by session and class</text>
+<path d="M897 62 L897 75 L105 75 L105 85" fill="none" class="n-stroke" stroke-width="1.4" marker-end="url(#rpHA)"/>
+</svg><figcaption>Top row happens before any model call. Each optional piece is off until you configure it.</figcaption></div>
+<div class="tblwrap"><table>
+  <thead><tr><th>Step</th><th>What it does</th><th>Docs</th></tr></thead>
+  <tbody>
+    <tr><td>Wire signals, route match</td><td>Read the agent's headers and pick the first matching route.</td><td><a href="routing.html#classes">class routes</a></td></tr>
+    <tr><td>Budget, breaker</td><td>Refuse a runaway or over-cap request before anything is sent.</td><td><a href="configuration.html#budget">[budget]</a>, <a href="configuration.html#breaker">[breaker]</a></td></tr>
+    <tr><td>Session pin, context fit</td><td>Choose the start rung; skip rungs the request cannot fit.</td><td><a href="routing.html#pinning">pinning</a>, <a href="configuration.html#provider">context_window</a></td></tr>
+    <tr><td>Rung call, gates</td><td>Retry a 429 on the same rung, then fail over; run gates concurrently.</td><td><a href="gates.html">gates</a></td></tr>
+    <tr><td>Receipt, spend, OTel</td><td>Seal the decision; group cost; export spans if an endpoint is set.</td><td><a href="receipts.html#routing-fields">receipt fields</a>, <a href="cli.html#spend">spend</a></td></tr>
+  </tbody>
+</table></div>
+
 <h2 id="route">1 · Route<a class="anchor" href="#route" aria-label="Link to this section">#</a></h2>
 <div class="tldr">Every request opens on the <b>cheapest rung</b> — the first entry in <code>rungs</code>. There is no per-prompt classifier deciding which model should answer before any output exists. The cheap model takes every first pass. An optional <b>learned start-rung bandit</b> can shift where the cascade <em>begins</em> for traffic classes it has seen escalate repeatedly, but it never changes what gets <em>served</em> — only the gate decides that.</div>
 <p>The request opens on the <strong>start rung</strong> — by default the cheapest model in the ladder. Rungs are ordered cheap-to-capable and named <code>provider/model</code>:</p>
@@ -245,7 +281,7 @@ gates  = [&quot;non-empty&quot;]</code></pre></div>
 
 <nav class="pager" aria-label="Pagination"><a class="prev" href="requests-101.html"><span class="dir">← Previous</span><span class="t">Requests 101</span></a><a class="next" href="request-flow.html"><span class="dir">Next →</span><span class="t">Every scenario, end to end</span></a></nav>
 </main>
-<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#flow" class="">The request flow</a><a href="#route" class="">1 · Route</a><a href="#prove" class="">2 · Prove</a><a href="#escalate" class="">3 · Escalate</a><a href="#learn" class="">4 · Learn</a><a href="#observe" class="">Observe vs enforce</a><a href="#anatomy" class="">Anatomy of a decision</a></nav>
+<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#flow" class="">The request flow</a><a href="#request-path" class="">Request path</a><a href="#route" class="">1 · Route</a><a href="#prove" class="">2 · Prove</a><a href="#escalate" class="">3 · Escalate</a><a href="#learn" class="">4 · Learn</a><a href="#observe" class="">Observe vs enforce</a><a href="#anatomy" class="">Anatomy of a decision</a></nav>
 </div>
 <footer class="foot"><div class="wrap">
   <div class="cols">

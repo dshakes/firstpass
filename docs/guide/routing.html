@@ -149,6 +149,60 @@ max_rungs_per_request = 3          # hard cap on the climb</code></pre></div>
 <div class="note warn"><span class="nt">Common mistake</span> Setting <code>max_rungs_per_request</code> too high "just in case." Every escalation costs real tokens on the higher rung. If the quality bar is set by the gate (it should be), a longer ladder only adds spend on requests that would have passed earlier — it does not improve quality above the gate's threshold.</div>
 <div class="recap">The ladder is cheapest-first; <b>the gate decides every climb</b> — no gate failure, no escalation, no extra cost.</div>
 
+<h2 id="classes">Class routes<a class="anchor" href="#classes" aria-label="Link to this section">#</a></h2>
+<div class="tldr">Coding agents label their own calls. A route can match <code>request_class</code>, <code>agent_type</code> or <code>client_model</code>, so a title generator, a compaction and the main loop get different ladders with no classifier model.</div>
+<div class="codeblock"><div class="cb-head"><span>toml</span></div><pre><code>[[route]]
+match  = { request_class = &quot;auxiliary&quot;, client_model = &quot;claude-haiku*&quot; }
+mode   = &quot;enforce&quot;
+ladder = [&quot;anthropic/claude-haiku-4-5&quot;]
+gates  = [&quot;non-empty&quot;]
+
+[[route]]                      <span class="tk-c"># everything else; first match wins</span>
+match  = {}
+mode   = &quot;enforce&quot;
+ladder = [&quot;anthropic/claude-sonnet-5&quot;, &quot;anthropic/claude-opus-4-8&quot;]
+gates  = [&quot;non-empty&quot;, &quot;tool-args-valid&quot;]</code></pre></div>
+<p>Where each value comes from: <a href="configuration.html#match">match keys</a>. To start from a commented file, use the <a href="quickstart.html#coding-agent">coding-agent preset</a>.</p>
+<div class="note warn"><span class="nt">Limit</span> The labels are client claims. They pick among routes you configured; they are not authentication.</div>
+
+<h2 id="pinning">Session pinning<a class="anchor" href="#pinning" aria-label="Link to this section">#</a></h2>
+<div class="tldr">A cheaper model with a cold cache can cost more than the model you are on with a warm one. <code>[route.session] policy = "pin"</code> keeps a session on one model and moves down only when the arithmetic says so (<a href="configuration.html#route-session">config</a>).</div>
+<div class="figure"><svg class="fp-svg" viewBox="0 0 1000 350" role="img" aria-labelledby="pinT">
+<title id="pinT">The five session-pin rules: cold, tool loop, downgrade, upgrade, stay, with what each does.</title>
+<defs><marker id="pinA" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="var(--d-stroke)"/></marker></defs>
+<rect x="20" y="10" width="420" height="52" rx="10" class="n-fill accent-s" stroke-width="1.5"/><text x="230" y="34" text-anchor="middle" class="ink m" font-size="12.5" font-weight="600">1 &middot; Cold</text><text x="230" y="52" text-anchor="middle" class="ink-mut" font-size="10.5">no pin for (session, agent)?</text>
+<line x1="440" y1="36" x2="516" y2="36" class="n-stroke" stroke-width="1.5" marker-end="url(#pinA)"/>
+<rect x="520" y="10" width="460" height="52" rx="10" class="n-fill-2 n-stroke" stroke-width="1.3"/><text x="750" y="41" text-anchor="middle" class="ink-mut" font-size="12">start at the normal start rung, then pin what served</text>
+<rect x="20" y="78" width="420" height="52" rx="10" class="n-fill n-stroke" stroke-width="1.5"/><text x="230" y="102" text-anchor="middle" class="ink m" font-size="12.5" font-weight="600">2 &middot; Tool loop</text><text x="230" y="120" text-anchor="middle" class="ink-mut" font-size="10.5">last item is a tool result?</text>
+<line x1="440" y1="104" x2="516" y2="104" class="n-stroke" stroke-width="1.5" marker-end="url(#pinA)"/>
+<rect x="520" y="78" width="460" height="52" rx="10" class="n-fill-2 n-stroke" stroke-width="1.3"/><text x="750" y="109" text-anchor="middle" class="ink-mut" font-size="12">stay: the cache is warm</text>
+<rect x="20" y="146" width="420" height="52" rx="10" class="n-fill n-stroke" stroke-width="1.5"/><text x="230" y="170" text-anchor="middle" class="ink m" font-size="12.5" font-weight="600">3 &middot; Downgrade</text><text x="230" y="188" text-anchor="middle" class="ink-mut" font-size="10.5">new user turn, and the arithmetic pays?</text>
+<line x1="440" y1="172" x2="516" y2="172" class="n-stroke" stroke-width="1.5" marker-end="url(#pinA)"/>
+<rect x="520" y="146" width="460" height="52" rx="10" class="n-fill-2 n-stroke" stroke-width="1.3"/><text x="750" y="177" text-anchor="middle" class="ink-mut" font-size="12">move down one or more rungs</text>
+<rect x="20" y="214" width="420" height="52" rx="10" class="n-fill n-stroke" stroke-width="1.5"/><text x="230" y="238" text-anchor="middle" class="ink m" font-size="12.5" font-weight="600">4 &middot; Upgrade</text><text x="230" y="256" text-anchor="middle" class="ink-mut" font-size="10.5">served above the start rung?</text>
+<line x1="440" y1="240" x2="516" y2="240" class="n-stroke" stroke-width="1.5" marker-end="url(#pinA)"/>
+<rect x="520" y="214" width="460" height="52" rx="10" class="n-fill-2 n-stroke" stroke-width="1.3"/><text x="750" y="245" text-anchor="middle" class="ink-mut" font-size="12">re-pin to what served; no later downgrade</text>
+<rect x="20" y="282" width="420" height="52" rx="10" class="n-fill n-stroke" stroke-width="1.5"/><text x="230" y="306" text-anchor="middle" class="ink m" font-size="12.5" font-weight="600">5 &middot; Stay</text><text x="230" y="324" text-anchor="middle" class="ink-mut" font-size="10.5">none of the above</text>
+<line x1="440" y1="308" x2="516" y2="308" class="n-stroke" stroke-width="1.5" marker-end="url(#pinA)"/>
+<rect x="520" y="282" width="460" height="52" rx="10" class="n-fill-2 n-stroke" stroke-width="1.3"/><text x="750" y="313" text-anchor="middle" class="ink-mut" font-size="12">keep the pinned rung</text>
+</svg><figcaption>Rules 1, 2, 3 and 5 choose where the ladder starts. Rule 4 is decided after the gates run. Gates and escalation apply to pinned requests as usual.</figcaption></div>
+<p>After an escalation the session is not sent back down for the saving, until the pin resets (24 h idle, a restart, or a ladder change). <code>auxiliary</code> requests neither read nor move the pin. A provider that reports no cached tokens gives no protection: the penalty is zero and any positive saving authorises a downgrade. A cache size that is unknown keeps the pin.</p>
+<p class="subh" id="breakeven">The break-even, worked</p>
+<p>With <code>L</code> cached tokens, <code>d</code> new input tokens and <code>o</code> output tokens per call, and per-token cache-write, cache-read and output prices <code>w</code>, <code>r</code>, <code>q</code>:</p>
+<pre><code>penalty  = L &times; (w_to &minus; r_to)          # one-off, when the target cache is cold
+saving   = (L&middot;r_from + d&middot;w_from + o&middot;q_from) &minus; (L&middot;r_to + d&middot;w_to + o&middot;q_to)
+n*       = penalty / saving
+switch   if expected_remaining_calls &gt; n* &times; (1 + safety_margin)</code></pre>
+<p>A session pinned on <code>claude-sonnet-5</code> ($3 / $15 per million input / output), considering <code>claude-haiku-4-5</code> ($1 / $5), with cache reads at 0.1&times; and writes at 1.25&times; of input, and <code>L</code> = 40,000, <code>d</code> = 1,000, <code>o</code> = 500:</p>
+<pre><code>penalty        = 40,000 &times; (1.25 &minus; 0.10) / 1e6                        = $0.04600
+sonnet, a call = (40,000&times;0.30 + 1,000&times;3.75 + 500&times;15) / 1e6          = $0.02325
+haiku, a call  = (40,000&times;0.10 + 1,000&times;1.25 + 500&times;5) / 1e6           = $0.00775
+saving         = 0.02325 &minus; 0.00775                                   = $0.01550
+n*             = 0.04600 / 0.01550                                     = 2.97 calls
+with margin    = 2.97 &times; 1.5                                             = 4.45 calls</code></pre>
+<p>With 20 calls expected (the default before a turn completes) it switches. With <code>expected_remaining_calls = 4</code> it stays. <code>L</code> is held constant, and these are list prices (built in, or your <code>[[price]]</code>). The arithmetic has not been measured on live traffic.</p>
+<div class="recap">The numbers behind every switch or stay are on the receipt, so you can redo this sum from the record.</div>
+
 <h2 id="startrung">Learned start-rung<a class="anchor" href="#startrung" aria-label="Link to this section">#</a></h2>
 <div class="tldr">The bandit predicts the <b>best start rung</b> for a traffic class — but only changes the <em>entry point</em>. The gate still verifies every output that ships. A wrong prediction wastes one rung's compute; it never changes what is served.</div>
 <p>Always starting at rung 0 is wasteful when a class of traffic reliably escalates. An optional bandit learns a better <strong>start rung</strong> — where to <em>begin</em> the cascade. The gate still decides what to serve, so a mis-predicted start only changes the entry point, never correctness. This is the "predict-to-start, verify-to-serve" split.</p>
@@ -161,9 +215,8 @@ max_rungs_per_request = 3          # hard cap on the climb</code></pre></div>
     <tr><td><code>thompson</code></td><td>Beta posteriors with discounting for drift; Monte-Carlo propensities for clean off-policy evaluation.</td><td>Traffic shifts over time and you want the sampler to track it, with propensities OPE can trust.</td></tr>
   </tbody>
 </table></div>
-<div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[bandit]
-enabled = false            # default-off
-algo    = &quot;ucb1&quot;           # or &quot;thompson&quot;</code></pre></div>
+<div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[escalation.bandit]        <span class="tk-c"># absent = off</span>
+algorithm = &quot;ucb1&quot;         # or &quot;thompson&quot;</code></pre></div>
 <div class="figure"><svg class="fp-svg" viewBox="0 0 1000 300" role="img" aria-labelledby="banditT">
 <title id="banditT">The learned start-rung bandit: each rung has a posterior over how often its first pass clears the gate. The sampler draws from each posterior and starts the cascade at the cheapest rung likely to clear — here rung 1 — while the gate still decides what is actually served.</title>
 <text x="80" y="34" class="ink" font-size="13" font-weight="640">Sample each rung's posterior · start at the cheapest likely to clear</text>
@@ -199,9 +252,8 @@ algo    = &quot;ucb1&quot;           # or &quot;thompson&quot;</code></pre></div
 <p>When an escalation is likely, waiting for the gate to fail before starting the next rung pays serial latency. Speculation prefetches <code>k</code> rungs ahead in parallel, serves the first that passes, and discards the rest. The served bytes are <strong>byte-identical</strong> to the serial path — speculation changes latency, never output.</p>
 <p class="subh">The speculation band</p>
 <p>To avoid speculating on requests that will obviously pass or obviously fail, a <code>speculation_band</code> fires the prefetch only in the marginal gate-pass zone:</p>
-<div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[speculation]
-enabled = true
-lookahead = 1              # prefetch 1 rung ahead
+<div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[escalation]
+speculation      = 1              # prefetch 1 rung ahead
 speculation_band = [0.35, 0.65]   # only speculate when the pass-signal is marginal</code></pre></div>
 <div class="figure"><svg class="fp-svg" viewBox="0 0 1000 280" role="img" aria-labelledby="specT">
 <title id="specT">Speculative escalation: in the marginal zone, rung 0 and rung 1 fire in parallel. Rung 0's gate resolves first and its output is served; the speculative rung 1, already in flight, is aborted and discarded. The served bytes are byte-identical to the serial path.</title>
@@ -246,8 +298,8 @@ speculation_band = [0.35, 0.65]   # only speculate when the pass-signal is margi
 <div class="recap">Speculation trades higher-rung compute for lower latency on likely escalations — <b>output is byte-identical</b>, only the timing changes.</div>
 
 <h2 id="failover">Failover &amp; budgets<a class="anchor" href="#failover" aria-label="Link to this section">#</a></h2>
-<div class="tldr">A transport error or provider 5xx triggers <b>automatic cross-provider failover</b> — the next rung fires exactly as it would on a gate failure. Budget caps bound spend at three levels (per request, per session, per day). Cap exhaustion serves the best attempt on hand, <b>never a router error</b>.</div>
-<p>Escalation doubles as resilience. A transport error or a 5xx from a provider triggers <strong>cross-provider failover</strong> — the next rung may be a different vendor, so one provider's outage degrades gracefully instead of failing the request.</p>
+<div class="tldr">A transport error or provider 5xx triggers <b>automatic cross-provider failover</b> — the next rung fires exactly as it would on a gate failure. Budget caps bound spend at three levels (per request, per session, per day). Cap exhaustion serves the best attempt on hand by default; a request refused before any attempt gets HTTP 402.</div>
+<p>Escalation doubles as resilience. An upstream 429 is first retried on the same rung (<a href="configuration.html#escalation">retry keys</a>). A transport error or a 5xx from a provider triggers <strong>cross-provider failover</strong> — the next rung may be a different vendor, so one provider's outage degrades gracefully instead of failing the request.</p>
 <div class="note"><span class="nt">Key idea</span> Failover and escalation use the same mechanism at different triggers. Gate failure &rarr; climb one rung. Transport error or provider 5xx &rarr; climb one rung. The served-failure guarantee holds in both cases: Firstpass never returns a router error in place of a completion.</div>
 <p class="subh">Budget caps</p>
 <p>Spend is bounded at three levels, plus the rung cap:</p>
@@ -319,7 +371,7 @@ curl localhost:8080/v1/messages \
 
 <nav class="pager" aria-label="Pagination"><a class="prev" href="gates.html"><span class="dir">← Previous</span><span class="t">Gates</span></a><a class="next" href="guarantee.html"><span class="dir">Next →</span><span class="t">The guarantee</span></a></nav>
 </main>
-<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#ladder" class="">The ladder</a><a href="#startrung" class="">Learned start-rung</a><a href="#speculation" class="">Speculative escalation</a><a href="#failover" class="">Failover &amp; budgets</a><a href="#modes" class="">Modes</a><a href="#precedence" class="">Mode precedence</a></nav>
+<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#ladder" class="">The ladder</a><a href="#classes" class="">Class routes</a><a href="#pinning" class="">Session pinning</a><a href="#startrung" class="">Learned start-rung</a><a href="#speculation" class="">Speculative escalation</a><a href="#failover" class="">Failover &amp; budgets</a><a href="#modes" class="">Modes</a><a href="#precedence" class="">Mode precedence</a></nav>
 </div>
 <footer class="foot"><div class="wrap">
   <div class="cols">
