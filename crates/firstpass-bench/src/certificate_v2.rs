@@ -281,11 +281,10 @@ mod tests {
         );
     }
 
-    /// Mutation test for the cert-fold independence property:
-    /// If the split is disabled (cert fold = same fold), the false-adopt rate should match
-    /// the same-data rate (both inflated), confirming the split is what controls FWER.
+    /// Baseline: with one challenger there is no selection, so no split is needed and the
+    /// false-adopt rate stays at or under α. The inflation above comes from choosing among K.
     #[test]
-    fn without_split_cert_fold_is_also_inflated() {
+    fn a_single_challenger_is_controlled_without_a_split() {
         let n_reps = 500;
         let n_pairs = 2_000;
         let seed = 0xABCD_EF01_2345_6789;

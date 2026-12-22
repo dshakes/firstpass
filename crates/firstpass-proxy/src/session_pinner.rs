@@ -1160,6 +1160,74 @@ mod tests {
         assert_eq!(ctx.rule, PinRule::Stay);
     }
 
+    /// Two requests of one session overlap. The one that read the pin first finishes last and
+    /// must not write back its pre-escalation snapshot.
+    #[test]
+    fn a_slower_overlapping_request_does_not_undo_an_escalation() {
+        let sessions = SessionMeter::default();
+        let cfg = SessionConfig {
+            expected_remaining_calls: Some(10.0),
+            ..test_cfg()
+        };
+        let ladder = ladder();
+        let prices = PriceTable::defaults();
+        let now = Instant::now();
+        let haiku = "anthropic/claude-haiku-4-5";
+        pin_to(
+            &sessions, &cfg, "t", "s", None, haiku, 0, &ladder, &prices, now,
+        );
+        let read = || {
+            decide(
+                &sessions,
+                &cfg,
+                "t",
+                "s",
+                None,
+                &features_with_boundary(None),
+                &ladder,
+                &prices,
+                0,
+                now,
+            )
+            .1
+        };
+        let (slow, fast) = (read(), read());
+        // Fast: haiku fails its gate, sonnet serves.
+        update_after_serve(
+            &sessions,
+            fast,
+            Some(1),
+            Some("anthropic/claude-sonnet-5"),
+            true,
+            0,
+            1000,
+            500,
+            None,
+            &prices,
+            now,
+        );
+        // Slow: haiku passed, and it lands afterwards.
+        update_after_serve(
+            &sessions,
+            slow,
+            Some(0),
+            Some(haiku),
+            false,
+            0,
+            1000,
+            500,
+            None,
+            &prices,
+            now,
+        );
+        let ctx = read();
+        assert!(ctx.entry.escalated);
+        assert_eq!(
+            ctx.entry.pinned_rung.as_deref(),
+            Some("anthropic/claude-sonnet-5")
+        );
+    }
+
     /// A failover past a provider error or rate limit is not a verdict on the pinned model.
     #[test]
     fn failover_without_a_gate_failure_leaves_the_pin() {

@@ -747,7 +747,8 @@ switch to cheaper rung), **UpgradeGateFail** (a rung below the served one failed
 a failover past a provider error, rate limit or context skip leaves the pin).
 
 A switch is authorised when `expected_remaining_calls > n* × (1 + safety_margin)`, with
-`n* = L(w_B − r_B) / (cost per call on A − cost per call on B)` and a call costing
+`n* = (L − L_warm_B)(w_B − r_B) / (cost per call on A − cost per call on B)`, where `L_warm_B` is what
+B already holds cached, and a call costing
 `L·r + d·w + o·q` (cached `L`, new input `d`, output `o`; cache-read, cache-write and output
 prices). After an escalation the session is not downgraded until the pin resets (24 h idle, restart
 or ladder change). `auxiliary`, challenger-arm, `x-firstpass-model` and `max`-mode requests do not

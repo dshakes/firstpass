@@ -300,7 +300,16 @@ impl SessionMeter {
         if is_new && s.pins.len() >= MAX_TRACKED_AGENTS as usize {
             return;
         }
-        *s.pin_entry(agent) = entry;
+        let slot = s.pin_entry(agent);
+        let mut entry = entry;
+        // `entry` was read before the upstream call. A request that finished meanwhile may have
+        // escalated the session; this older snapshot must not undo that.
+        // ponytail: token counters stay last-write-wins, they only feed an estimate.
+        if slot.escalated && !entry.escalated && slot.ladder_fp == entry.ladder_fp {
+            entry.escalated = true;
+            entry.pinned_rung.clone_from(&slot.pinned_rung);
+        }
+        *slot = entry;
     }
 
     fn settle(&self, key: &str, reserved: f64, cost: f64, now: Instant) {

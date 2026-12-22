@@ -92,6 +92,10 @@
 - **`/healthz` is outside the concurrency limit,** so a saturated proxy still answers its liveness probe.
 - **Session pinning** no longer treats a failover past a provider error, rate limit or context skip
   as a gate failure.
+- **Session pinning: overlapping requests.** A request that read the pin before another request
+  escalated the session could write its older snapshot back and undo the escalation.
+- **`final.total_latency_ms` doc comment corrected.** It is, and always was, the sum of the attempts'
+  model-call latencies. The stored value is unchanged; the caller-facing figure is the new `final.ttfb_ms`.
 - **Effort rungs on current Claude models.** An `@low|@medium|@high` rung, or an effort crossing
   from another dialect, was sent to Anthropic as `thinking.budget_tokens`, which Claude 4.7 and
   later reject with a 400. It is now `output_config.effort` with adaptive thinking; Haiku 4.5 and
