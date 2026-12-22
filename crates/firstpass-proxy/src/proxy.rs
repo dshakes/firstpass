@@ -222,6 +222,7 @@ fn cache_hit_trace(
         key_id: None,
         ungated_reason: None,
         skipped_rungs: Vec::new(),
+        session_pin: None,
     }
 }
 
@@ -3689,6 +3690,41 @@ async fn enforce_pipeline_inner(
         .filter(|_| !on_challenger)
         .map(|_| (tenant.clone(), session_id.clone()));
 
+    // Cache-aware session pin (ADR 0020): when the route has `policy = "pin"`, override
+    // start_rung with the pinned rung. Skipped when:
+    //   • a per-request `x-firstpass-model` pin takes precedence,
+    //   • `start_at_top` (Max mode) will override anyway — session pin is inactive in Max mode,
+    //   • the request has no session id (can't pin per session),
+    //   • this is a challenger arm (challenger skips all session-affinity learning).
+    let pin_ctx: Option<crate::session_pinner::PinCtx>;
+    let start_rung = if !preset.start_at_top
+        && pin.is_none()
+        && has_session
+        && !on_challenger
+        && let Some(cfg) = route
+            .session
+            .as_ref()
+            .filter(|s| s.policy == firstpass_core::SessionPolicy::Pin)
+    {
+        let (pinned_start, ctx) = crate::session_pinner::decide(
+            &state.sessions,
+            cfg,
+            &tenant,
+            &session_id,
+            features.agent_id.as_deref(),
+            &features,
+            ladder,
+            &state.config.prices,
+            start_rung,
+            std::time::Instant::now(),
+        );
+        pin_ctx = Some(ctx);
+        pinned_start
+    } else {
+        pin_ctx = None;
+        start_rung
+    };
+
     // Apply start_at_top mode override: Max mode skips bandit/epsilon and jumps to top rung.
     // ponytail: if ladder is empty start_rung stays 0 (saturating_sub handles it).
     let start_rung = if preset.start_at_top && pin.is_none() {
@@ -4280,6 +4316,34 @@ async fn enforce_pipeline_inner(
                 state.config.routing.as_ref().map(|r| &r.cache_ttl_secs),
                 Instant::now(),
             );
+        }
+        // Session pin receipt (ADR 0020): update state and stamp the receipt AFTER the cache
+        // ledger has recorded the new warmth — reconciliation reads the served attempt's tokens.
+        if let Some(ctx) = pin_ctx {
+            let served_attempt = trace
+                .final_
+                .served_rung
+                .and_then(|r| trace.attempts.iter().find(|a| a.rung == r));
+            let (cw_tokens, in_tokens, out_tokens) = served_attempt
+                .map(|a| (a.cache_write_tokens, a.in_tokens, a.out_tokens))
+                .unwrap_or_default();
+            let pin_decision = crate::session_pinner::update_after_serve(
+                &state.sessions,
+                ctx,
+                trace.final_.served_rung,
+                trace
+                    .final_
+                    .served_rung
+                    .and_then(|r| ladder.get(r as usize))
+                    .map(String::as_str),
+                cw_tokens,
+                in_tokens,
+                out_tokens,
+                trace.request.features.turn_boundary,
+                &state.config.prices,
+                Instant::now(),
+            );
+            trace.session_pin = Some(pin_decision);
         }
         offer_trace(&state.traces, state.spill.as_ref(), trace);
     }
@@ -6072,6 +6136,7 @@ fn base_trace(
         key_id: None,
         ungated_reason: None,
         skipped_rungs: Vec::new(),
+        session_pin: None,
     }
 }
 
@@ -9400,6 +9465,7 @@ mod tests {
             rollout: None,
             shadow: None,
             challenger: None,
+            session: None,
         }
     }
 

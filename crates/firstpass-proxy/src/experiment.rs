@@ -2043,6 +2043,7 @@ mod tests {
             key_id: None,
             ungated_reason: None,
             skipped_rungs: Vec::new(),
+            session_pin: None,
         }
     }
 

@@ -638,6 +638,12 @@ pub struct PriceDef {
     /// is skipped before it is called. Omit when unsure: unknown is never skipped.
     #[serde(default)]
     pub context_window: Option<u64>,
+    /// When `true`, changing only the effort tier (`@low`/`@medium`/`@high`) keeps the prompt
+    /// cache on this model (e.g. Anthropic models share one cache across effort tiers). When
+    /// absent or `false`, an effort change is treated as a cold switch in session-pin cache
+    /// arithmetic.
+    #[serde(default)]
+    pub effort_keeps_cache: Option<bool>,
 }
 /// Gate ids the proxy provides without a `[[gate]]` block. Any other id in a route's `gates` or in
 /// `escalation.elastic.expensive_gates` must be defined by a `[[gate]]` block, or
@@ -882,6 +888,10 @@ pub struct Route {
     /// Absent (the default) leaves the route exactly as it was.
     #[serde(default)]
     pub challenger: Option<crate::rollout::Challenger>,
+    /// Cache-aware session pinning (ADR 0020). `None` (default) = today's per-request routing,
+    /// byte-identical receipts for existing configs.
+    #[serde(default)]
+    pub session: Option<SessionConfig>,
 }
 
 /// Predicate over a request's [`Features`]. Every present field is an AND-constraint; absent
@@ -964,6 +974,79 @@ impl Match {
         }
         true
     }
+}
+
+/// Per-route cache-aware session pinning policy (ADR 0020).
+///
+/// Absent (the default) = today's per-request routing: every request independently selects
+/// a start rung through the bandit/prior/promotion chain. Byte-identical receipts for
+/// existing configs — the `session_pin` field on [`crate::trace::Trace`] is `None` unless
+/// a `[route.session]` block is present and `policy = "pin"`.
+///
+/// # Config constraint
+/// `policy = "pin"` on a route is incompatible with:
+/// - `[escalation.session_promotion]` (they are two independent session-affinity mechanisms)
+/// - `[escalation.speculation] > 0` (parallel arms cannot agree on a single pin)
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionConfig {
+    /// Routing policy for this route's sessions.
+    pub policy: SessionPolicy,
+    /// Safety margin applied to the break-even calls estimate. `0.5` means the session must have
+    /// 50% more calls remaining than break-even before a switch is authorised. Must be ≥ 0.
+    /// Default `0.5`.
+    #[serde(default = "default_session_safety_margin")]
+    pub safety_margin: f64,
+    /// Override for the expected remaining calls. When absent, the pinner estimates it from a
+    /// running mean of calls-per-turn for this session.
+    #[serde(default)]
+    pub expected_remaining_calls: Option<f64>,
+    /// Which events trigger a rung upgrade mid-session. Default `["gate_fail"]`.
+    #[serde(default = "default_upgrade_on")]
+    pub upgrade_on: Vec<UpgradeSignal>,
+    /// When to consider a rung downgrade. Default `at_turn_boundary`.
+    #[serde(default)]
+    pub downgrade: DowngradePolicy,
+}
+
+fn default_session_safety_margin() -> f64 {
+    0.5
+}
+fn default_upgrade_on() -> Vec<UpgradeSignal> {
+    vec![UpgradeSignal::GateFail]
+}
+
+/// High-level session routing policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionPolicy {
+    /// Re-evaluate the cheapest rung on every request (the default when no `[route.session]`
+    /// block is present).
+    PerRequest,
+    /// Latch to the first rung that passes gates; switch only when cache arithmetic authorises it.
+    Pin,
+}
+
+/// When to consider downgrading to a cheaper rung.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DowngradePolicy {
+    /// Consider a downgrade only at a detected turn boundary (`turn_boundary = true` feature).
+    #[default]
+    AtTurnBoundary,
+    /// Never downgrade; pin is strictly non-decreasing.
+    Never,
+}
+
+/// Signals that authorise raising the pinned rung.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpgradeSignal {
+    /// A gate failure on the pinned rung triggers an escalation; the session re-pins to the rung
+    /// that passed.
+    GateFail,
+    /// (future) Repeated tool-call errors trigger an upgrade.
+    RepeatToolErrors,
 }
 
 /// A field that accepts either a single string or a list of strings in TOML/JSON.
@@ -1852,6 +1935,38 @@ impl Config {
                              a pass-everything gate makes gate-pass non-inferiority meaningless"
                         )));
                     }
+                }
+            }
+            // Session pin validation (ADR 0020).
+            if let Some(sc) = &route.session
+                && sc.policy == SessionPolicy::Pin
+            {
+                if !sc.safety_margin.is_finite() || sc.safety_margin < 0.0 {
+                    return Err(Error::InvalidConfig(format!(
+                        "route[{i}]: session.safety_margin must be a finite number >= 0"
+                    )));
+                }
+                if sc
+                    .expected_remaining_calls
+                    .is_some_and(|v| !v.is_finite() || v <= 0.0)
+                {
+                    return Err(Error::InvalidConfig(format!(
+                        "route[{i}]: session.expected_remaining_calls must be > 0"
+                    )));
+                }
+                if config.escalation.speculation > 0 {
+                    return Err(Error::InvalidConfig(format!(
+                        "route[{i}]: session.policy = \"pin\" is incompatible with \
+                         escalation.speculation > 0 — parallel arms cannot agree on a \
+                         single session pin; set speculation = 0 or remove the session block"
+                    )));
+                }
+                if config.escalation.session_promotion.is_some() {
+                    return Err(Error::InvalidConfig(format!(
+                        "route[{i}]: session.policy = \"pin\" is incompatible with \
+                         [escalation.session_promotion] — both are session-affinity mechanisms; \
+                         use one or the other"
+                    )));
                 }
             }
         }

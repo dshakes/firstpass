@@ -458,6 +458,8 @@ pub struct Options {
     pub tenant: Option<String>,
     /// Drain thresholds.
     pub rule: DrainRule,
+    /// Include a session-pin switch-penalty summary (ADR 0020).
+    pub switches: bool,
 }
 
 impl Options {
@@ -478,7 +480,7 @@ impl Options {
                 "--drain-multiple",
                 "--drain-floor",
             ],
-            &["--json"],
+            &["--json", "--switches"],
         )
         .map_err(|e| e.to_string())?;
         if let Some(extra) = pos.first() {
@@ -536,8 +538,25 @@ impl Options {
             json: flags.contains_key("--json"),
             tenant: flags.get("--tenant").map(|s| (*s).to_owned()),
             rule,
+            switches: flags.contains_key("--switches"),
         })
     }
+}
+
+/// Aggregated session-pin switch-penalty data for the `--switches` section (ADR 0020).
+#[derive(Debug, Default, Serialize)]
+pub struct SwitchSummary {
+    /// Total requests where a switch was authorised.
+    pub switch_count: u64,
+    /// Sum of estimated switch penalties (USD).
+    pub estimated_penalty_usd: f64,
+    /// Sum of actually-billed switch penalties (USD), only for requests with reconciliation data.
+    pub billed_penalty_usd: f64,
+    /// Number of receipts that have reconciliation data.
+    pub reconciled_count: u64,
+    /// Average delta (billed − estimated), only when at least one reconciliation exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_delta_usd: Option<f64>,
 }
 
 /// A spend report: groups or a tree, plus the total over every receipt in the window.
@@ -555,6 +574,9 @@ pub struct Report {
     pub omitted: usize,
     /// Every receipt in the window.
     pub total: SpendRow,
+    /// Session-pin switch-penalty summary (ADR 0020). Present only when `opts.switches = true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switches: Option<SwitchSummary>,
 }
 
 /// Build the report `opts` asks for from a tenant's receipts, oldest first.
@@ -577,6 +599,7 @@ pub fn report(mut traces: Vec<Trace>, opts: &Options) -> Report {
     let omitted = groups.len().saturating_sub(top) + rows.len().saturating_sub(top);
     groups.truncate(top);
     rows.truncate(top);
+    let switches = opts.switches.then(|| switch_summary(&traces));
     Report {
         by,
         session: opts.session.clone(),
@@ -584,7 +607,36 @@ pub fn report(mut traces: Vec<Trace>, opts: &Options) -> Report {
         tree: rows,
         omitted,
         total: total(&traces),
+        switches,
     }
+}
+
+/// Build the switch-penalty summary from traces.
+fn switch_summary(traces: &[Trace]) -> SwitchSummary {
+    let mut s = SwitchSummary::default();
+    let mut total_delta = 0.0f64;
+    for t in traces {
+        let Some(pin) = &t.session_pin else {
+            continue;
+        };
+        let Some(sw) = &pin.switch else {
+            continue;
+        };
+        if !sw.decided_switch {
+            continue;
+        }
+        s.switch_count += 1;
+        s.estimated_penalty_usd += sw.penalty_usd;
+        if let Some(billed) = sw.penalty_billed_usd {
+            s.billed_penalty_usd += billed;
+            s.reconciled_count += 1;
+            total_delta += sw.penalty_delta_usd.unwrap_or(0.0);
+        }
+    }
+    if s.reconciled_count > 0 {
+        s.avg_delta_usd = Some(total_delta / s.reconciled_count as f64);
+    }
+    s
 }
 
 /// Session ids and labels are caller-supplied; keep them from driving the terminal.

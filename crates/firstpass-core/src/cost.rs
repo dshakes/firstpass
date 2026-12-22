@@ -108,6 +108,8 @@ pub struct PriceTable {
     /// Context window (input plus output tokens) per model, from `[[price]] context_window`.
     /// No built-in entries: an absent model means "unknown", which is never acted on.
     windows: HashMap<String, u64>,
+    /// Models that keep their prompt cache when only the effort tier changes (ADR 0020).
+    effort_keeps_cache: HashMap<String, bool>,
 }
 
 impl PriceTable {
@@ -157,6 +159,7 @@ impl PriceTable {
         Self {
             prices,
             windows: HashMap::new(),
+            effort_keeps_cache: HashMap::new(),
         }
     }
 
@@ -288,6 +291,27 @@ impl PriceTable {
     /// Returns [`Error::UnknownModel`] if `top_model` has no price entry.
     pub fn baseline_usd(&self, top_model: &str, input: u64, output: u64) -> Result<f64> {
         self.cost_usd(top_model, input, output)
+    }
+
+    /// Mark that this model keeps its prompt cache when only the effort tier changes.
+    ///
+    /// When set, `effort_keeps_cache` returns `true` for any rung of this base model, so the
+    /// session pin skips the write-penalty arithmetic for `@low`→`@high` upgrades.
+    #[must_use]
+    pub fn with_effort_keeps_cache(mut self, model: &str, v: bool) -> Self {
+        let (base, _, _) = split_rung(model);
+        self.effort_keeps_cache.insert(base.to_owned(), v);
+        self
+    }
+
+    /// Whether this model keeps its prompt cache when only the effort tier changes (ADR 0020).
+    ///
+    /// Returns `true` only when explicitly set via [`with_effort_keeps_cache`]; defaults to
+    /// `false` (treat effort changes as cold switches in cache arithmetic).
+    #[must_use]
+    pub fn effort_keeps_cache(&self, model: &str) -> bool {
+        let (base, _, _) = split_rung(model);
+        self.effort_keeps_cache.get(base).copied().unwrap_or(false)
     }
 }
 
