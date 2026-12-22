@@ -47,7 +47,7 @@ pub mod trace;
 pub mod verdict;
 
 pub use config::{
-    AbstainPolicy, AuthScheme, BanditAlgorithm, BanditConfig, Breaker, Budget, Config,
+    AbstainPolicy, AuditConfig, AuthScheme, BanditAlgorithm, BanditConfig, Breaker, Budget, Config,
     ConsistencyDef, DecisionDef, Dialect, DowngradePolicy, Escalation, GateDef, JudgeDef,
     McpServerDef, Mode, ModePreset, ModelRef, OnExhausted, PredictorConfig, PriceDef, PriorConfig,
     ProbeConfig, ProviderDef, Route, RoutingMode, SessionConfig, SessionPolicy, SessionPromotion,
@@ -64,13 +64,15 @@ pub use predictor::PassPredictor;
 pub use prior::cumulative_pass;
 pub use rollout::{Challenger, Rollout, RolloutDecision, RolloutKey};
 pub use select::{
-    Arm, Experiment, Fold, GuaranteeDescriptor, OutcomeSource, Report as ExperimentReport,
-    Status as ExperimentStatus, e_holm_reject, split_fold,
+    Arm, DeliveredErrorEstimate, Experiment, Fold, GuaranteeDescriptor,
+    MIN_LABELLED_FOR_REPORTABLE, OutcomeSource, Report as ExperimentReport,
+    Status as ExperimentStatus, e_holm_reject, estimate_delivered_error, split_fold,
 };
 pub use switch::{BreakEven, SwitchCost, SwitchDecision, SwitchTraffic, switch_cost};
 pub use trace::{
-    Attempt, BreakerAction, BreakerKind, BreakerTrip, BudgetCap, DeferredVerdict, ElasticAction,
-    ElasticDecision, ExperimentRecord, FinalOutcome, PinRule, PolicyRef, ProbeRegime, ProbeSignal,
-    RequestInfo, ServedFrom, SessionPinDecision, SkippedRung, SwitchArithmetic, Trace,
+    Attempt, AuditSignal, BreakerAction, BreakerKind, BreakerTrip, BudgetCap, DeferredVerdict,
+    ElasticAction, ElasticDecision, ExperimentRecord, FinalOutcome, PinRule, PolicyRef,
+    ProbeRegime, ProbeSignal, RequestInfo, ServedFrom, SessionPinDecision, SkippedRung,
+    SwitchArithmetic, Trace,
 };
 pub use verdict::{GateResult, Score, Verdict};
