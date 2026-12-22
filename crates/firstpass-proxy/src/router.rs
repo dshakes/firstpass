@@ -13,8 +13,8 @@ use firstpass_core::config::OnExhausted;
 use firstpass_core::verdict::reason;
 use firstpass_core::{
     Attempt, BudgetCap, ElasticAction, ElasticDecision, Features, FinalOutcome, GENESIS_HASH,
-    GateResult, Mode, ModelRef, PolicyRef, PriceTable, RequestInfo, ServedFrom, SkippedRung, Trace,
-    Verdict,
+    GateResult, LossEntry, Mode, ModelRef, PolicyRef, PriceTable, RequestInfo, ServedFrom,
+    SkippedRung, Trace, Verdict,
 };
 use jiff::Timestamp;
 use std::collections::HashMap;
@@ -173,6 +173,31 @@ async fn run_ladder(ctx: &EnforceCtx<'_>) -> LadderRun {
         start_rung: (ctx.ladder.len().saturating_sub(1)) as u32,
     };
     let mut retry = Box::pin(run_ladder(&retry_ctx)).await;
+    // The retry is rebuilt from the normalized fields, without the middle of the history.
+    let ((), condensed) = crate::loss::collect(|| {
+        crate::loss::record(crate::loss::Kind::HistoryCondensed, c.dropped, None);
+        if let Some(raw) = ctx.base_request.raw.as_object() {
+            crate::loss::dropped_fields(
+                raw,
+                &[
+                    "model",
+                    "messages",
+                    "input",
+                    "instructions",
+                    "system",
+                    "tools",
+                    "max_tokens",
+                    "max_completion_tokens",
+                    "max_output_tokens",
+                ],
+            );
+            let markers = crate::loss::cache_markers(&ctx.base_request.raw);
+            crate::loss::record(crate::loss::Kind::CacheControlDropped, markers, None);
+        }
+    });
+    for a in &mut retry.attempts {
+        crate::loss::merge(&mut a.losses, condensed.iter().cloned());
+    }
     // Keep the overflow attempts on the receipt: they are WHY the answer is condensed, and a
     // record that hid them would show a served response with no explanation for the elision.
     let mut merged = run.attempts;
@@ -493,6 +518,7 @@ pub async fn regate_cached(ctx: &EnforceCtx<'_>, resp: &ModelResponse) -> Regate
             verdict,
             truncated: false,
             rate_limit_retries: 0,
+            losses: Vec::new(),
             reported_model: resp.reported_model(),
         },
         gate_cost_usd,
@@ -502,7 +528,29 @@ pub async fn regate_cached(ctx: &EnforceCtx<'_>, resp: &ModelResponse) -> Regate
 
 /// Serial engine: one rung at a time — call, gate, serve the first pass, escalate on fail. This is
 /// the original, proven loop; `speculation == 0` routes here unchanged.
+/// Put what each dispatched rung lost on its attempt: its own wire losses, plus the inbound
+/// translation's unless the rung was sent the client's native Responses body.
+fn attach_losses(
+    ctx: &EnforceCtx<'_>,
+    attempts: &mut [Attempt],
+    mut lost: HashMap<u32, Vec<LossEntry>>,
+) {
+    let native = crate::responses::is_responses_body(&ctx.base_request.raw);
+    let inbound = if native {
+        Vec::new()
+    } else {
+        crate::note::inbound_losses()
+    };
+    for a in attempts {
+        if let Some(wire) = lost.remove(&a.rung) {
+            crate::loss::merge(&mut a.losses, inbound.iter().cloned());
+            crate::loss::merge(&mut a.losses, wire);
+        }
+    }
+}
+
 async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
+    let mut lost: HashMap<u32, Vec<LossEntry>> = HashMap::new();
     let mut attempts: Vec<Attempt> = Vec::new();
     let mut spent = 0.0_f64;
     let mut gate_cost_total = 0.0_f64;
@@ -549,7 +597,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
         let mut req = ctx.base_request.clone();
         req.model = model_str.clone();
 
-        let (called, retries) = call_rung(
+        let (called, retries, losses) = call_rung(
             provider.as_ref(),
             &req,
             ctx.auth,
@@ -557,6 +605,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
             ctx.rate_limit_max_wait,
         )
         .await;
+        lost.insert(idx, losses);
         match called {
             Err(err) if err.is_failover_eligible() => {
                 // Transport / 429 / 5xx: abstain and fail over to the next rung.
@@ -686,6 +735,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                     };
                 last_elastic = elastic_decision;
                 attempts.push(Attempt {
+                    losses: Vec::new(),
                     reported_model: resp.reported_model(),
                     rung: idx,
                     model: model_str.clone(),
@@ -722,6 +772,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
         }
     }
 
+    attach_losses(ctx, &mut attempts, lost);
     LadderRun {
         attempts,
         spent,
@@ -741,6 +792,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
 /// byte-identical to [`run_serial`] — only latency (prefetched rungs are already in flight) and
 /// honest wasted spend (speculative calls that completed but weren't served) differ.
 async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
+    let mut lost: HashMap<u32, Vec<LossEntry>> = HashMap::new();
     let mut attempts: Vec<Attempt> = Vec::new();
     let mut spent = 0.0_f64;
     let mut gate_cost_total = 0.0_f64;
@@ -827,7 +879,10 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
         let joined = handle.await;
         let ms = elapsed_ms(t0);
         let (joined, retries) = match joined {
-            Ok((called, retries)) => (Ok(called), retries),
+            Ok((called, retries, losses)) => {
+                lost.insert(idx as u32, losses);
+                (Ok(called), retries)
+            }
             Err(e) => (Err(e), 0),
         };
 
@@ -931,6 +986,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                 let blocked = is_blocked(ctx, &gate_results);
                 let serve = !blocked && should_serve(ctx.serve_threshold, &gate_results, verdict);
                 attempts.push(Attempt {
+                    losses: Vec::new(),
                     reported_model: resp.reported_model(),
                     rung: idx as u32,
                     model: model_str.clone(),
@@ -972,7 +1028,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
     // dropped uncounted; exact wasted-spend under cancellation is unknowable, don't fabricate it.
     for (j, handle) in inflight.drain() {
         if handle.is_finished() {
-            if let Ok((Ok(resp), _)) = handle.await {
+            if let Ok((Ok(resp), ..)) = handle.await {
                 // Cache-aware for the same reason the gated path is: this is real, already-billed
                 // spend feeding `spent`, which the budget cap reads. A speculative call against a
                 // cached prompt bills mostly through the cache counters, so pricing it on
@@ -994,6 +1050,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
         }
     }
 
+    attach_losses(ctx, &mut attempts, lost);
     LadderRun {
         attempts,
         spent,
@@ -1132,7 +1189,8 @@ fn batch_ineligible(ctx: &EnforceCtx<'_>, rung: &str) -> bool {
 }
 
 /// A rung call's final result and how many 429s were retried to get it.
-type RungCall = (Result<ModelResponse, ProviderError>, u32);
+/// and what building its wire request lost.
+type RungCall = (Result<ModelResponse, ProviderError>, u32, Vec<LossEntry>);
 
 /// [`call_once`], retrying a 429 on the same rung up to `max_retries` times while the waits fit
 /// in `max_wait`. `@batch` rungs are never retried: resubmitting a batch could bill it twice.
@@ -1147,18 +1205,19 @@ async fn call_rung(
     let mut waited = Duration::ZERO;
     let mut retries = 0;
     loop {
-        let out = call_once(provider, req, auth).await;
+        // Each try builds the same body, so the last one's losses stand for the rung.
+        let (out, losses) = crate::loss::collect_async(call_once(provider, req, auth)).await;
         let Err(ProviderError::Http {
             status: 429,
             retry_after,
             ..
         }) = &out
         else {
-            return (out, retries);
+            return (out, retries, losses);
         };
         let delay = retry_after.unwrap_or_else(|| backoff(retries));
         if batch || retries >= max_retries || delay > max_wait.saturating_sub(waited) {
-            return (out, retries);
+            return (out, retries, losses);
         }
         tokio::time::sleep(delay).await;
         waited += delay;
@@ -1224,6 +1283,7 @@ fn abstain_attempt(rung: u32, model: &str, provider: &str, reason: &str, ms: u64
         verdict: Verdict::Abstain,
         truncated: false,
         rate_limit_retries: 0,
+        losses: Vec::new(),
     }
 }
 

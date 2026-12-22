@@ -382,6 +382,7 @@ mod tests {
             Verdict::Fail
         };
         let attempt = Attempt {
+            losses: Vec::new(),
             reported_model: None,
             rung: 0,
             model: "claude-haiku-4-5".to_owned(),

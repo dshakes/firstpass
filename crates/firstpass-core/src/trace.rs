@@ -478,6 +478,104 @@ pub struct Attempt {
     /// receipt written before this field existed still re-derives the same hash.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub rate_limit_retries: u32,
+    /// What translation dropped, rewrote or synthesized for this rung: its request, and for the
+    /// served rung the rendered response. Kinds and counts only, never content. Skipped when
+    /// empty, so a receipt written before this field existed still re-derives the same hash.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub losses: Vec<LossEntry>,
+}
+
+/// Which way the element was travelling when it was lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LossDirection {
+    /// Client request to upstream.
+    Request,
+    /// Upstream response to client.
+    Response,
+}
+
+impl LossDirection {
+    /// The wire token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Request => "request",
+            Self::Response => "response",
+        }
+    }
+}
+
+macro_rules! loss_kinds {
+    ($($variant:ident => $token:literal, $plain:literal;)*) => {
+        /// What translation did to an element. The tokens are the audit, header and metric
+        /// contract: add kinds, never rename them.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+        pub enum LossKind {
+            $(#[doc = $plain] #[serde(rename = $token)] $variant,)*
+        }
+
+        impl LossKind {
+            /// The stable snake_case token.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $token,)* }
+            }
+
+            /// The same thing in plain words, for `firstpass explain`.
+            #[must_use]
+            pub const fn describe(self) -> &'static str {
+                match self { $(Self::$variant => $plain,)* }
+            }
+        }
+    };
+}
+
+loss_kinds! {
+    ThinkingDropped => "thinking_dropped", "thinking or reasoning content removed";
+    ThinkingSignatureDropped => "thinking_signature_dropped", "thought signature removed";
+    ReasoningItemDropped => "reasoning_item_dropped", "reasoning item removed";
+    SignatureSynthesized => "signature_synthesized", "placeholder thought signature added";
+    ToolIdRewritten => "tool_id_rewritten", "tool call id replaced";
+    ToolIdSynthesized => "tool_id_synthesized", "tool call id made up";
+    ToolIdDropped => "tool_id_dropped", "tool call id removed";
+    ToolArgumentsRewritten => "tool_arguments_rewritten", "unparseable tool arguments replaced with {}";
+    ToolRewritten => "tool_rewritten", "freeform tool re-declared as a function tool";
+    ToolChoiceDropped => "tool_choice_dropped", "tool_choice removed";
+    SystemRelocated => "system_relocated", "system prompt moved or merged";
+    MessageDropped => "message_dropped", "message removed";
+    ContentPartDropped => "content_part_dropped", "content part removed";
+    ImageDropped => "image_dropped", "image removed";
+    CacheControlDropped => "cache_control_dropped", "cache marker removed";
+    CacheControlSynthesized => "cache_control_synthesized", "cache marker added";
+    EffortRewritten => "effort_rewritten", "reasoning effort re-spelled";
+    EffortDropped => "effort_dropped", "reasoning request removed";
+    SamplingDropped => "sampling_dropped", "sampling parameter removed";
+    StopSequencesDropped => "stop_sequences_dropped", "stop sequences removed";
+    ResponseFormatDropped => "response_format_dropped", "response format constraint removed";
+    MetadataDropped => "metadata_dropped", "request metadata removed";
+    FieldDropped => "field_dropped", "field removed";
+    MaxTokensSynthesized => "max_tokens_synthesized", "output token cap made up";
+    HistoryCondensed => "history_condensed", "middle of the conversation removed";
+    StopReasonMapped => "stop_reason_mapped", "stop reason collapsed to another value";
+    CitationsDropped => "citations_dropped", "citations removed";
+    SafetyRatingsDropped => "safety_ratings_dropped", "safety ratings removed";
+    RefusalDropped => "refusal_dropped", "refusal text removed";
+    UsageDetailDropped => "usage_detail_dropped", "token usage detail removed";
+}
+
+/// One kind of loss, how often it happened, and at most a short fixed token naming the field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LossEntry {
+    /// What happened.
+    pub kind: LossKind,
+    /// Request or response.
+    pub direction: LossDirection,
+    /// How many elements.
+    pub count: u32,
+    /// A field or block name from a fixed vocabulary; never client content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if passes a reference
@@ -821,6 +919,7 @@ mod tests {
                     verdict: Verdict::Fail,
                     truncated: false,
                     rate_limit_retries: 0,
+                    losses: Vec::new(),
                 },
                 Attempt {
                     reported_model: None,
@@ -837,6 +936,7 @@ mod tests {
                     verdict: Verdict::Pass,
                     truncated: false,
                     rate_limit_retries: 0,
+                    losses: Vec::new(),
                 },
             ],
             deferred: vec![],
@@ -937,6 +1037,36 @@ mod tests {
         let rt: Trace = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
         assert_eq!(rt.upstream_provider, "openai");
         assert_eq!(rt.hash().unwrap(), with.hash().unwrap());
+    }
+
+    /// An attempt with no losses serializes without `losses` and hashes exactly as a receipt
+    /// written before the field existed; a lossy one carries it inside the chain.
+    #[test]
+    fn empty_losses_are_absent_and_hash_neutral() {
+        let t = sample_trace(GENESIS_HASH, 1);
+        let j = serde_json::to_string(&t).unwrap();
+        assert!(!j.contains("losses"), "empty must be omitted: {j}");
+        let back: Trace = serde_json::from_str(&j).unwrap();
+        assert!(back.attempts[0].losses.is_empty());
+        assert_eq!(back.hash().unwrap(), t.hash().unwrap());
+
+        let mut lossy = t.clone();
+        lossy.attempts[0].losses = vec![LossEntry {
+            kind: LossKind::ThinkingDropped,
+            direction: LossDirection::Response,
+            count: 2,
+            detail: None,
+        }];
+        assert_ne!(lossy.hash().unwrap(), t.hash().unwrap());
+        let jl = serde_json::to_string(&lossy).unwrap();
+        assert!(
+            jl.contains(
+                r#""losses":[{"kind":"thinking_dropped","direction":"response","count":2}]"#
+            ),
+            "{jl}"
+        );
+        let rt: Trace = serde_json::from_str(&jl).unwrap();
+        assert_eq!(rt.hash().unwrap(), lossy.hash().unwrap());
     }
 
     /// An attempt that was not cut off serializes without `truncated` and hashes exactly as a

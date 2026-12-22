@@ -628,6 +628,22 @@ pub struct AttemptExplanation {
     pub verdict: String,
     /// gate_id → verdict, for every gate that ran on this attempt.
     pub gates: Vec<(String, String)>,
+    /// What translation dropped, rewrote or added on this attempt, in plain words.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub losses: Vec<String>,
+}
+
+fn loss_sentence(l: &firstpass_core::LossEntry) -> String {
+    let detail = l
+        .detail
+        .as_ref()
+        .map_or_else(String::new, |d| format!(" ({d})"));
+    format!(
+        "{}: {}{detail}, {} time(s)",
+        l.direction.as_str(),
+        l.kind.describe(),
+        l.count
+    )
 }
 
 fn verdict_str(v: firstpass_core::Verdict) -> &'static str {
@@ -654,6 +670,7 @@ pub fn explain_trace(t: &Trace) -> RouteExplanation {
                 .iter()
                 .map(|g| (g.gate_id.clone(), verdict_str(g.verdict).to_owned()))
                 .collect(),
+            losses: a.losses.iter().map(loss_sentence).collect(),
         })
         .collect();
     let served_model = t
@@ -1823,6 +1840,7 @@ mod tests {
                 cache_key: None,
             },
             attempts: vec![Attempt {
+                losses: Vec::new(),
                 reported_model: None,
                 rung: 0,
                 model: "anthropic/claude-haiku-4-5".to_owned(),
@@ -1945,6 +1963,7 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(i, (model_ms, gate_ms))| Attempt {
+                    losses: Vec::new(),
                     reported_model: None,
                     rung: i as u32,
                     model: "anthropic/claude-haiku-4-5".to_owned(),
@@ -2083,6 +2102,7 @@ mod tests {
                 cache_key: None,
             },
             attempts: vec![Attempt {
+                losses: Vec::new(),
                 reported_model: None,
                 rung: 1,
                 model: "anthropic/claude-sonnet-5".to_owned(),
@@ -2176,6 +2196,7 @@ mod tests {
             },
             attempts: vec![
                 Attempt {
+                    losses: Vec::new(),
                     reported_model: None,
                     rung: 0,
                     model: "anthropic/claude-haiku-4-5".to_owned(),
@@ -2192,6 +2213,7 @@ mod tests {
                     rate_limit_retries: 0,
                 },
                 Attempt {
+                    losses: Vec::new(),
                     reported_model: None,
                     rung: 1,
                     model: "anthropic/claude-sonnet-5".to_owned(),
