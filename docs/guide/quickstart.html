@@ -86,21 +86,21 @@
 
 <h2 id="receipt">2 · Read the receipt<a class="anchor" href="#receipt" aria-label="Link to this section">#</a></h2>
 <div class="tldr">The receipt is Firstpass's proof artifact — a <b>hash-chained record</b> of every rung tried, each gate verdict, cost, and counterfactual. Not a log line: the complete, auditable account of one decision. Read it top to bottom and you've read the architecture.</div>
-<p>The demo prints a receipt like the one below. It is the whole decision, in one record: which rungs were tried, how each gate voted, what it cost against the always-expensive counterfactual, and the hash link that makes the log tamper-evident. This artifact — not a prediction, not a log line — is what Firstpass produces for <em>every</em> request.</p>
-<div class="codeblock"><div class="cb-head"><span>json · one receipt</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>{
-  "seq": 1,
-  "mode": "balanced",
-  "attempts": [
-    { "rung": 0, "model": "mock/cheap",  "gate": "json-valid", "verdict": "fail" },
-    { "rung": 1, "model": "mock/strong", "gate": "json-valid", "verdict": "pass", "served": true }
+<p>The demo prints a summary of the decision. The stored record (see <code>firstpass export</code>) is JSON. The sample below is from a run against a local mock model with the gate <code>json-valid</code>, with fields trimmed.</p>
+<div class="codeblock"><div class="cb-head"><span>json · one receipt, trimmed</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>{
+  &quot;prev_hash&quot;: &quot;0000000000000000000000000000000000000000000000000000000000000000&quot;,
+  &quot;mode&quot;: &quot;enforce&quot;,
+  &quot;attempts&quot;: [
+    { &quot;rung&quot;: 0, &quot;model&quot;: &quot;anthropic/claude-haiku-4-5&quot;, &quot;cost_usd&quot;: 0.000732,
+      &quot;gates&quot;: [{ &quot;gate_id&quot;: &quot;json-valid&quot;, &quot;verdict&quot;: &quot;fail&quot; }], &quot;verdict&quot;: &quot;fail&quot; },
+    { &quot;rung&quot;: 1, &quot;model&quot;: &quot;anthropic/claude-sonnet-5&quot;, &quot;cost_usd&quot;: 0.002196,
+      &quot;gates&quot;: [{ &quot;gate_id&quot;: &quot;json-valid&quot;, &quot;verdict&quot;: &quot;pass&quot; }], &quot;verdict&quot;: &quot;pass&quot; }
   ],
-  "served_rung": 1,
-  "cost_usd": 0.0004,
-  "counterfactual_usd": 0.0011,
-  "prev_hash": "genesis",
-  "hash": "b9c4…b1a7"
+  &quot;final&quot;: { &quot;served_rung&quot;: 1, &quot;served_from&quot;: &quot;attempt&quot;, &quot;escalations&quot;: 1,
+             &quot;total_cost_usd&quot;: 0.002928,
+             &quot;counterfactual_baseline_usd&quot;: 0.002196, &quot;savings_usd&quot;: -0.000732 }
 }</code></pre></div>
-<p>Read it top to bottom and you've read the product: rung&nbsp;0 answered, the gate rejected it, so Firstpass escalated to rung&nbsp;1, which passed and was served. <code>seq&nbsp;1</code> and <code>prev_hash&nbsp;"genesis"</code> mark this as the first link in the chain; the next receipt will carry this <code>hash</code> as its <code>prev_hash</code>, and so on — which is what lets <a href="cli.html#audit"><code>firstpass verify</code></a> re-derive the entire history from scratch and catch any edit. <a href="receipts.html">Receipts &amp; audit</a> takes the record apart field by field.</p>
+<p>Rung&nbsp;0 answered, the gate rejected it, so Firstpass escalated to rung&nbsp;1, which passed and was served. The all-zero <code>prev_hash</code> marks the first link in the chain, which <a href="cli.html#audit"><code>firstpass verify</code></a> re-derives. The saving is negative because this request paid for both rungs. <a href="receipts.html">Receipts &amp; audit</a> takes the record apart.</p>
 <div class="recap">Every request produces one receipt: <b>attempts, verdicts, cost vs counterfactual</b>, and a hash link that lets <code>firstpass verify</code> re-derive the full chain from scratch and catch any edit.</div>
 
 <h2 id="what-happened">3 · What just happened<a class="anchor" href="#what-happened" aria-label="Link to this section">#</a></h2>
@@ -109,7 +109,7 @@
 <div class="defs">
   <div class="row"><div class="k">Route</div><div class="v">Open the cheapest rung in your ladder. No classifier guesses from the prompt — the cheap model simply takes the first pass. <a href="routing.html">Routing &amp; escalation →</a></div></div>
   <div class="row"><div class="k">Prove</div><div class="v">Gate the <em>real</em> output. In the demo that's <code>json-valid</code>; in production it's your schema, your test suite, an LLM judge, or self-consistency. <a href="gates.html">Gates →</a></div></div>
-  <div class="row"><div class="k">Escalate</div><div class="v">One rung up on gate failure — budget-capped, with cross-provider failover on transport or 5xx errors. The strong model is spent only when the cheap one provably isn't enough. <a href="routing.html#escalation">How escalation is bounded →</a></div></div>
+  <div class="row"><div class="k">Escalate</div><div class="v">One rung up on gate failure — budget-capped, with cross-provider failover on transport or 5xx errors. The strong model is spent only when the cheap one provably isn't enough. <a href="routing.html#ladder">How escalation is bounded →</a></div></div>
   <div class="row"><div class="k">Learn</div><div class="v">Outcomes feed back through <code>/v1/feedback</code> and move the serve threshold, so the served-failure rate stays bounded even as traffic drifts. <a href="guarantee.html">The guarantee →</a></div></div>
 </div>
 <p><a href="how-it-works.html">How it works</a> follows a single request through all four in detail, and <a href="request-flow.html">Every scenario, end to end</a> traces a real one hop by hop.</p>
@@ -146,7 +146,7 @@ pip install firstpass    # or install it</code></pre></div></div>
 <div class="codeblock"><div class="cb-head"><span>bash</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>firstpass onboard          # dry run — shows every change
 firstpass onboard --apply  # wire it in
 firstpass doctor           # confirm config, keys, connectivity</code></pre></div>
-<div class="note"><span class="nt">Safe by default</span> Fresh installs start in <strong>observe</strong> mode: every request is forwarded to your provider <em>unchanged</em> and a receipt is written off the hot path. Zero behavior change — you get the audit trail and the savings estimate before you let Firstpass route a single request. When the shadow numbers convince you, switch to <strong>enforce</strong> and it starts serving from the cheap rung. <a href="how-it-works.html#modes">Observe vs enforce →</a></div>
+<div class="note"><span class="nt">Safe by default</span> Fresh installs start in <strong>observe</strong> mode: every request is forwarded to your provider <em>unchanged</em> and a receipt is written off the hot path. Zero behavior change — you get the audit trail and the savings estimate before you let Firstpass route a single request. When the shadow numbers convince you, switch to <strong>enforce</strong> and it starts serving from the cheap rung. <a href="how-it-works.html#observe">Observe vs enforce →</a></div>
 <div class="note"><span class="nt">Key idea</span> Observe mode is a <b>byte-identical passthrough on the wire</b> — Firstpass forwards your request body verbatim, swapping nothing, and writes the receipt asynchronously. Your agent sees the same response it would have gotten from the provider directly. There is no behavior difference until you explicitly switch to enforce.</div>
 <div class="note warn"><span class="nt">Common mistake</span> Jumping straight to <code>enforce</code> before reading the observe-mode receipts. Spend a session or two in observe first — the shadow data shows exactly how often the cheap rung would have cleared the gate on its own, so you know what to expect before any real traffic routes differently.</div>
 <p class="subh">Configure your ladder</p>
@@ -259,6 +259,7 @@ on_trip                  = "warn"
 <p>Measure with <code>firstpass spend</code> and <code>firstpass savings</code>; certify a change with <a href="experiments.html">a challenger</a>. Undo with <code>unset ANTHROPIC_BASE_URL</code> (<code>OPENAI_BASE_URL</code> for Codex) or <code>firstpass offboard</code>.</p>
 
 <h2 id="kubernetes">Deploying on Kubernetes<a class="anchor" href="#kubernetes" aria-label="Link to this section">#</a></h2>
+<div class="figure"><img src="../assets/diagrams/deployment.svg" alt="Clients call the Firstpass proxy, which calls providers, stores receipts and exports telemetry." style="width:100%;height:auto" loading="lazy"><figcaption>Deployment view. The chart runs one replica.</figcaption></div>
 <p>A Helm chart lives in <a href="https://github.com/dshakes/firstpass/tree/main/deploy/helm/firstpass" rel="noopener"><code>deploy/helm/firstpass</code></a> (install it from a checkout). With no values it runs in observe mode and keeps receipts on a 5&nbsp;Gi volume. Create the Secret yourself; the chart only references it by name.</p>
 <div class="codeblock"><div class="cb-head"><span>bash</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>kubectl create secret generic firstpass-keys \
   --from-literal=ANTHROPIC_API_KEY=... --from-literal=FIRSTPASS_PROMPT_SALT=...

@@ -187,6 +187,7 @@ gates  = [&quot;non-empty&quot;, &quot;tool-args-valid&quot;]</code></pre></div>
 <rect x="520" y="282" width="460" height="52" rx="10" class="n-fill-2 n-stroke" stroke-width="1.3"/><text x="750" y="313" text-anchor="middle" class="ink-mut" font-size="12">keep the pinned rung</text>
 </svg><figcaption>Rules 1, 2, 3 and 5 choose where the ladder starts. Rule 4 is decided after the gates run. Gates and escalation apply to pinned requests as usual.</figcaption></div>
 <p>After a gate failure moves the session up, it is not sent back down for the saving, until the pin resets (24 h idle, a restart, or a ladder change). <code>auxiliary</code> requests neither read nor move the pin. A provider that reports no cached tokens gives no protection: the penalty is zero and any positive saving authorises a downgrade. A cache size that is unknown keeps the pin.</p>
+<div class="figure"><img src="../assets/diagrams/session-pinning.svg" alt="Worked break-even example: the session stays on its pinned model." style="width:100%;height:auto" loading="lazy"><figcaption>Worked example with list prices; not measured on live traffic.</figcaption></div>
 <p class="subh" id="breakeven">The break-even, worked</p>
 <p>With <code>L</code> cached tokens, <code>d</code> new input tokens and <code>o</code> output tokens per call, and per-token cache-write, cache-read and output prices <code>w</code>, <code>r</code>, <code>q</code>:</p>
 <pre><code>penalty  = L &times; (w_to &minus; r_to)          # one-off, when the target cache is cold

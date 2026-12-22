@@ -129,6 +129,7 @@
     <h2 id="h-how">Decide after the output exists, by checking it.</h2>
     <p class="lede">The question “is this good enough to serve?” can only be answered once there is an answer. So Firstpass gets one cheaply, then <b>checks it</b>.</p>
   </div>
+<div class="figure"><img src="assets/diagrams/request-path.svg" alt="The enforce request path, from classify to calibrate." style="width:100%;height:auto" loading="lazy"><figcaption>One enforce request, in order.</figcaption></div>
   <div class="how">
     <ol class="steps">
       <li><div><h3>Cheapest model first</h3><p>Every request opens on the least expensive rung of the model ladder you configure. No classifier picks the model. A rung can also pin a reasoning effort or the provider’s batch tier: <code>provider/model[@low|@medium|@high][@batch]</code>.</p></div></li>
@@ -137,7 +138,7 @@
       <li><div><h3>Escalate only on failure</h3><p>Pass, and the answer is served. Fail, and Firstpass climbs exactly one rung and gates again. The expensive model is spent only when the cheap one is shown not to be enough.</p></div></li>
     </ol>
     <div class="receipt">
-      <div class="codeblock"><div class="cb-head"><span>receipt · example</span><button class="copy-btn" type="button" aria-label="Copy receipt example"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>{
+      <div class="codeblock"><div class="cb-head"><span>receipt · illustrative, trimmed</span><button class="copy-btn" type="button" aria-label="Copy receipt example"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>{
   <span class="tk-k">"prev_hash"</span>: <span class="tk-s">"9f2c…a1b7"</span>,  <span class="tk-c">// links to the decision before</span>
   <span class="tk-k">"attempts"</span>: [
     { <span class="tk-k">"rung"</span>: <span class="tk-n">0</span>, <span class="tk-k">"model"</span>: <span class="tk-s">"claude-haiku-4-5"</span>,
@@ -145,8 +146,7 @@
     { <span class="tk-k">"rung"</span>: <span class="tk-n">1</span>, <span class="tk-k">"model"</span>: <span class="tk-s">"claude-sonnet-5"</span>,
       <span class="tk-k">"gates"</span>: [{ <span class="tk-k">"gate_id"</span>: <span class="tk-s">"tests"</span>, <span class="tk-k">"verdict"</span>: <span class="tk-s">"pass"</span> }] }
   ],
-  <span class="tk-k">"final"</span>: { <span class="tk-k">"served_rung"</span>: <span class="tk-n">1</span> },
-  <span class="tk-k">"hash"</span>: <span class="tk-s">"5c02…a91f"</span>
+  <span class="tk-k">"final"</span>: { <span class="tk-k">"served_rung"</span>: <span class="tk-n">1</span> }
 }</code></pre></div>
       <p class="rc-note"><b>Every decision is hash-chained.</b> <code>firstpass export</code> writes the log; <code>firstpass verify</code> re-derives the chain on your own machine, with no proxy or database. Alter or reorder one record and it fails at that record. <a href="guide/receipts.html">Receipts &amp; audit →</a></p>
     </div>
