@@ -1210,4 +1210,92 @@ mod tests {
         assert_eq!(loaded[1].request.features.agent_id.as_deref(), Some("a1"));
         verify_chain(&loaded, GENESIS_HASH).unwrap();
     }
+
+    // ── switch_summary tests (ADR 0020) ──────────────────────────────────────────────────────
+
+    /// Helper: build a trace with a `session_pin` carrying decided switch arithmetic.
+    fn pin_receipt(
+        session: &str,
+        decided_switch: bool,
+        penalty_usd: f64,
+        billed_usd: Option<f64>,
+    ) -> Trace {
+        use firstpass_core::switch::BreakEven;
+        use firstpass_core::trace::{PinRule, SessionPinDecision, SwitchArithmetic};
+        let mut t = receipt(session, json!({}), &[call(HAIKU, 0.1)], 0.0);
+        t.session_pin = Some(SessionPinDecision {
+            rule: if decided_switch {
+                PinRule::Downgrade
+            } else {
+                PinRule::Stay
+            },
+            pinned_before: Some(OPUS.to_owned()),
+            pinned_after: HAIKU.to_owned(),
+            switch: Some(SwitchArithmetic {
+                cached_tokens: 50_000.0,
+                new_tokens_per_call: 1_000.0,
+                output_tokens_per_call: 500.0,
+                from_input_per_mtok: 15.0,
+                to_input_per_mtok: 1.0,
+                penalty_usd,
+                per_call_saving_usd: 0.01,
+                break_even_calls: BreakEven::After(5.0),
+                expected_remaining_calls: 10.0,
+                expected_remaining_calls_basis: "config_override".to_owned(),
+                safety_margin: 0.5,
+                decided_switch,
+                penalty_billed_usd: billed_usd,
+                penalty_delta_usd: billed_usd.map(|b| b - penalty_usd),
+            }),
+        });
+        t
+    }
+
+    /// `switch_summary` counts only `decided_switch = true` entries.
+    #[test]
+    fn switch_summary_counts_only_decided_switches() {
+        let traces = vec![
+            pin_receipt("s1", true, 0.01, None),
+            pin_receipt("s1", true, 0.02, None),
+            pin_receipt("s2", false, 0.03, None), // stay — must not be counted
+            receipt("s3", json!({}), &[call(HAIKU, 0.1)], 0.0), // no session_pin at all
+        ];
+        let opts = Options::parse(&["--switches".into()], jiff::Timestamp::now()).unwrap();
+        let r = report(traces, &opts);
+        let sw = r.switches.expect("--switches must produce a SwitchSummary");
+        assert_eq!(sw.switch_count, 2, "only decided switches count");
+        assert!((sw.estimated_penalty_usd - 0.03).abs() < 1e-12);
+        assert_eq!(sw.reconciled_count, 0, "no billed data");
+        assert!(sw.avg_delta_usd.is_none(), "no avg when no reconciliation");
+    }
+
+    /// `switch_summary` computes reconciliation correctly from billed data.
+    #[test]
+    fn switch_summary_reconciles_billed_vs_estimated() {
+        let traces = vec![
+            pin_receipt("s1", true, 0.010, Some(0.012)), // delta = +0.002
+            pin_receipt("s1", true, 0.020, Some(0.018)), // delta = -0.002
+        ];
+        let opts = Options::parse(&["--switches".into()], jiff::Timestamp::now()).unwrap();
+        let r = report(traces, &opts);
+        let sw = r.switches.unwrap();
+        assert_eq!(sw.switch_count, 2);
+        assert!((sw.estimated_penalty_usd - 0.030).abs() < 1e-12);
+        assert!((sw.billed_penalty_usd - 0.030).abs() < 1e-12);
+        assert_eq!(sw.reconciled_count, 2);
+        // avg_delta = (0.002 + (-0.002)) / 2 = 0.0
+        assert!(
+            sw.avg_delta_usd.is_some_and(|d| d.abs() < 1e-12),
+            "avg_delta must be 0"
+        );
+    }
+
+    /// `--switches` absent → `report.switches` is `None`.
+    #[test]
+    fn switch_summary_absent_without_flag() {
+        let traces = vec![pin_receipt("s1", true, 0.01, None)];
+        let opts = Options::parse(&[], jiff::Timestamp::now()).unwrap();
+        let r = report(traces, &opts);
+        assert!(r.switches.is_none(), "--switches absent → None");
+    }
 }
