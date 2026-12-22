@@ -96,6 +96,8 @@
   on the old config; a refused file changes nothing. Logged and counted in `/metrics`.
 
 ### Changed
+- **A rejected provider credential is named in the error.** When every rung fails because the
+  provider answered 401 or 403, the `engine_error` message says the credential was rejected.
 - The proxy shuts down gracefully on SIGTERM as well as Ctrl-C. It used to ignore SIGTERM, so
   `docker stop` and Kubernetes waited out the grace period and killed it.
 - With `FIRSTPASS_CONFIG` set, SIGHUP no longer terminates the proxy.

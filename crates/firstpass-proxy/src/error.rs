@@ -119,6 +119,13 @@ impl ProxyError {
             ProxyError::BadRequest(m) | ProxyError::NotFound(m) => m.clone(),
             ProxyError::BadRequestBody => "failed to read request body".to_owned(),
             ProxyError::Upstream(_) => "upstream request failed".to_owned(),
+            // The status class alone names no host and echoes no body, and it is the one thing
+            // the caller can act on: without it a rejected key reads as a broken router.
+            ProxyError::Engine(d) if d == "upstream http 401" || d == "upstream http 403" => {
+                "no rung could serve a valid response: the model provider rejected the \
+                 credential. Check the API key this request was sent with."
+                    .to_owned()
+            }
             ProxyError::Engine(_) => "no rung could serve a valid response".to_owned(),
             ProxyError::Unauthorized => "unauthorized".to_owned(),
             ProxyError::Internal(_) => "internal error".to_owned(),
@@ -224,6 +231,14 @@ mod tests {
             .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["error"]["type"], "bad_request");
+    }
+
+    #[test]
+    fn a_rejected_credential_is_named_to_the_caller() {
+        let msg = ProxyError::Engine("upstream http 401".to_owned()).client_message();
+        assert!(msg.contains("rejected the credential"), "{msg}");
+        let other = ProxyError::Engine("upstream http 500".to_owned()).client_message();
+        assert_eq!(other, "no rung could serve a valid response");
     }
 
     #[tokio::test]
