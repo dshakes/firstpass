@@ -3,6 +3,10 @@
 ## [Unreleased]
 
 ### Added
+- **`firstpass onboard --preset coding-agent`:** one commented `firstpass.toml` for Claude Code or
+  Codex with request-class routes, session pinning on the main loop, breakers in warn mode and
+  budgets left commented out. `firstpass doctor` now reports the share of recent requests that
+  carried no request class. Proxy defaults are unchanged.
 - **Helm chart** (`deploy/helm/firstpass`): single-replica Deployment with a persistent receipt
   store, non-root read-only-root security context, referenced (never templated) key Secret and an
   optional ServiceMonitor.

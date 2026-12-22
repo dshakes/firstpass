@@ -294,6 +294,192 @@ pub fn render_config(choice: &LadderChoice) -> String {
     out
 }
 
+/// The `--preset` id for [`render_coding_agent`].
+pub const CODING_AGENT_PRESET: &str = "coding-agent";
+
+/// Which provider the coding-agent preset is generated for: an explicit `--provider`, else the one
+/// whose API key variable is set (presence only, the value is never kept), else Anthropic, which
+/// is what Claude Code speaks with or without a key in the environment.
+///
+/// # Errors
+/// When `flag` names a provider the preset does not cover.
+pub fn coding_agent_provider(
+    flag: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Provider, String> {
+    let has = |key: &str| env(key).is_some_and(|v| !v.is_empty());
+    match flag {
+        Some("anthropic") => Ok(Provider::Anthropic),
+        Some("openai") => Ok(Provider::OpenAi),
+        Some(other) => Err(format!(
+            "--preset {CODING_AGENT_PRESET} supports --provider anthropic or openai, not {other:?}"
+        )),
+        None if !has("ANTHROPIC_API_KEY") && has("OPENAI_API_KEY") => Ok(Provider::OpenAi),
+        None => Ok(Provider::Anthropic),
+    }
+}
+
+/// What differs between the providers in the coding-agent preset.
+struct AgentRoutes {
+    /// Header lines saying which agent the file is for.
+    scope: &'static str,
+    base_url_var: &'static str,
+    /// Extra `match` keys on the cheap routes, and the comment explaining them.
+    cheap_match: &'static str,
+    cheap_why: &'static str,
+    cheap: &'static str,
+    strongest: &'static str,
+    main: &'static str,
+    main_why: &'static str,
+}
+
+const ANTHROPIC_ROUTES: AgentRoutes = AgentRoutes {
+    scope: "# For Claude Code (Anthropic). Every ladder is Anthropic-only: a mixed-provider ladder\n\
+            # cannot gate tool turns.\n",
+    base_url_var: "ANTHROPIC_BASE_URL",
+    cheap_match: ", client_model = \"claude-haiku*\"",
+    cheap_why: "# client_model: the body is forwarded as your agent built it. Haiku 4.5 rejects the\n\
+                # adaptive thinking and effort fields sent for larger models, and a 400 does NOT\n\
+                # escalate. So this route takes only calls already shaped for Haiku; the rest fall\n\
+                # through to the last route.\n",
+    cheap: "\"anthropic/claude-haiku-4-5\", \"anthropic/claude-sonnet-5\"",
+    strongest: "\"anthropic/claude-opus-4-8\"",
+    main: "\"anthropic/claude-sonnet-5\", \"anthropic/claude-opus-4-8\"",
+    main_why: "# No @low/@high effort rungs here: an effort rung is sent to Anthropic as\n\
+               # thinking.budget_tokens, which Claude 4.7 and later reject with a 400.\n",
+};
+
+const OPENAI_ROUTES: AgentRoutes = AgentRoutes {
+    scope: "# For Codex and other OpenAI-compatible agents. Every ladder is OpenAI-only. Claude Code\n\
+            # tool turns sent here are NOT gated (they pass through), so do not point it at this file.\n",
+    base_url_var: "OPENAI_BASE_URL",
+    cheap_match: "",
+    cheap_why: "# A /v1/responses call the cheap model cannot accept climbs to the next rung. On\n\
+                # /v1/chat/completions a 400 does not escalate: if your client sends\n\
+                # reasoning_effort, check `firstpass trace` for errors on this rung.\n",
+    cheap: "\"openai/gpt-4.1-mini\", \"openai/gpt-5.5\"",
+    strongest: "\"openai/gpt-5.5\"",
+    main: "\"openai/gpt-5.5@low\", \"openai/gpt-5.5@high\"",
+    main_why: "# Same model, more effort on a gate failure. The rung REPLACES the effort your agent\n\
+               # asked for, and these gates only catch empty replies and malformed tool calls, so\n\
+               # most turns will run at low effort. Untested on your work: use @medium if unsure.\n\
+               # Some OpenAI models refuse reasoning_effort with tools on /v1/chat/completions.\n",
+};
+
+/// Render the opinionated starting config for a coding agent: routes on the agent's own request
+/// labels, session pinning on the main loop, breakers in dry-run, and nothing experimental.
+/// `provider` comes from [`coding_agent_provider`]; anything but OpenAI renders Anthropic.
+#[must_use]
+pub fn render_coding_agent(provider: Provider, mode: firstpass_core::Mode) -> String {
+    let r = if provider == Provider::OpenAi {
+        OPENAI_ROUTES
+    } else {
+        ANTHROPIC_ROUTES
+    };
+    let AgentRoutes {
+        scope,
+        base_url_var,
+        cheap_match,
+        cheap_why,
+        cheap,
+        strongest,
+        main,
+        main_why,
+    } = r;
+    let mode = if mode == firstpass_core::Mode::Enforce {
+        "enforce"
+    } else {
+        "observe"
+    };
+    format!(
+        r#"# firstpass.toml: coding-agent preset, written by `firstpass onboard --preset coding-agent`.
+#   FIRSTPASS_CONFIG=./firstpass.toml firstpass up     (inert unless FIRSTPASS_CONFIG names it)
+#
+{scope}#
+# ON:  routing by request class, session pinning on the main loop, gates on every routed call,
+#      circuit breakers in dry-run.
+# OFF: bandit, predictor, speculation, cache, shadow, virtual keys, MCP gateway.
+#
+# mode = "enforce" means the ladder's model answers, NOT the model you picked in your agent.
+# Savings are not guaranteed. Measure them: `firstpass spend`, `firstpass savings` (compares with
+# the top rung of each ladder, not with the model your agent asked for), and for a certified
+# comparison add a [route.challenger] and read `firstpass experiment`.
+#
+# Undo: unset {base_url_var}. Your agent talks to the provider directly again.
+#
+# Routes match top to bottom; the first match wins. The request_class and agent_type keys need
+# Claude Code started with `firstpass launch claude` (or CLAUDE_CODE_GATEWAY_HINT_HEADERS=1);
+# without them every call takes the last route. `firstpass doctor` reports the unlabelled share.
+
+# Titles, classifiers, summaries: cold, low-stakes side calls, so cheapest first.
+{cheap_why}[[route]]
+match  = {{ request_class = "auxiliary"{cheap_match} }}
+mode   = "{mode}"
+ladder = [{cheap}]
+gates  = ["non-empty"]
+
+# Compaction: its quality shapes everything after it, and nothing shows it can be done cheaply.
+# One rung, the strongest. It does not share the main loop's prompt cache unless it is the same
+# model. To leave compaction on your agent's own model, set mode = "observe".
+[[route]]
+match  = {{ request_class = "compaction" }}
+mode   = "{mode}"
+ladder = [{strongest}]
+gates  = ["non-empty"]
+
+# Explore subagents. A starting hypothesis to certify with [route.challenger], not a measured
+# recommendation: reading code is not automatically cheap work. Same client_model rule as above.
+[[route]]
+match  = {{ request_class = "subagent", agent_type = "explore"{cheap_match} }}
+mode   = "{mode}"
+ladder = [{cheap}]
+gates  = ["non-empty", "tool-args-valid"]
+
+# Everything else, including the main loop: stay on one model per session so its prompt cache
+# stays warm.
+{main_why}[[route]]
+match  = {{}}
+mode   = "{mode}"
+ladder = [{main}]
+gates  = ["non-empty", "tool-args-valid"]
+
+[route.session]
+policy = "pin"
+
+[escalation]
+max_rungs_per_request = 2
+
+# Runaway-agent breakers, in DRY RUN: a trip is recorded on the receipt and the request still goes
+# through. Once the recorded trips look right to you, set on_trip = "refuse" to block them.
+[breaker]
+max_requests_per_session = 1000
+max_agents_per_session   = 50
+max_agent_depth          = 4
+max_repeat_tool_calls    = 5
+on_trip                  = "warn"
+
+# Money caps, off until you choose numbers. Each call is reserved at its worst case before it is
+# sent: the request's bytes as input plus max_tokens of output, or 32,768 output tokens when the
+# request names no max_tokens. A small cap therefore refuses calls that would have cost far less.
+# [budget]
+# per_session_usd = 20.0
+# per_day_usd     = 100.0
+"#
+    )
+}
+
+/// Whether any planned config enforces, so the plan never says "observe" about one that does.
+fn enforces(steps: &[Step]) -> bool {
+    steps.iter().any(|s| match s {
+        Step::WriteConfig { toml, .. } => firstpass_core::Config::parse(toml).is_ok_and(|c| {
+            c.routes
+                .iter()
+                .any(|r| r.mode == firstpass_core::Mode::Enforce)
+        }),
+        _ => false,
+    })
+}
+
 /// Render every answer combination as a JavaScript asset for the documentation site.
 ///
 /// The docs used to carry their own copy of this template in `docs/assets/docs.js`. Two
@@ -436,6 +622,8 @@ pub struct ConfigPlan {
     pub path: PathBuf,
     /// The three answers.
     pub choice: LadderChoice,
+    /// Write [`render_coding_agent`] instead; `choice.shape` is then unused.
+    pub coding_agent: bool,
 }
 
 /// Build the ordered plan for this environment. `rc_already_wired` is whether the rc file already
@@ -453,7 +641,11 @@ pub fn plan(
     if let Some(c) = config {
         steps.push(Step::WriteConfig {
             path: c.path.clone(),
-            toml: render_config(&c.choice),
+            toml: if c.coding_agent {
+                render_coding_agent(c.choice.provider, c.choice.mode)
+            } else {
+                render_config(&c.choice)
+            },
         });
     }
     if env.proxy_running {
@@ -494,8 +686,13 @@ pub fn render(env: &Environment, steps: &[Step], apply: bool) -> String {
                 }
             }
             Step::StartProxy { config } => {
+                let what = if enforces(steps) {
+                    "enforce routes: the ladder answers, not the model you asked for"
+                } else {
+                    "observe mode: watches, changes nothing"
+                };
                 out.push_str(&format!(
-                    "{n}. start the proxy — `firstpass up` (observe mode: watches, changes nothing), log → firstpass-proxy.log\n"
+                    "{n}. start the proxy — `firstpass up` ({what}), log → firstpass-proxy.log\n"
                 ));
                 if let Some(c) = config {
                     out.push_str(&format!(
@@ -572,8 +769,13 @@ pub fn execute(env: &Environment, steps: &[Step]) -> Result<String, std::io::Err
                     Ok(c) => {
                         // Pidfile makes `firstpass offboard` able to stop what onboard started.
                         let _ = std::fs::write("firstpass-proxy.pid", c.id().to_string());
+                        let mode = if enforces(steps) {
+                            "enforce"
+                        } else {
+                            "observe"
+                        };
                         out.push_str(&format!(
-                            "✓ proxy started (pid {}, observe mode) — log: firstpass-proxy.log\n",
+                            "✓ proxy started (pid {}, {mode} mode) — log: firstpass-proxy.log\n",
                             c.id()
                         ));
                     }
@@ -1029,6 +1231,7 @@ mod tests {
         let cfg = ConfigPlan {
             path: PathBuf::from("firstpass.toml"),
             choice: LadderChoice::default(),
+            coding_agent: false,
         };
         let steps = plan(&env, home, false, Some(&cfg));
         assert!(
@@ -1095,6 +1298,7 @@ mod tests {
                 shape: Shape::Code,
                 mode: firstpass_core::Mode::Enforce,
             },
+            coding_agent: false,
         };
         let text = render(&env, &plan(&env, home, false, Some(&cfg)), false);
         assert!(text.contains("write firstpass.toml"));
@@ -1105,6 +1309,162 @@ mod tests {
             "explains how the proxy finds it"
         );
         assert!(text.contains("dry run — nothing changed"));
+    }
+
+    const AGENT_PROVIDERS: [Provider; 2] = [Provider::Anthropic, Provider::OpenAi];
+
+    fn agent_config(provider: Provider) -> firstpass_core::Config {
+        let toml = render_coding_agent(provider, firstpass_core::Mode::Enforce);
+        firstpass_core::Config::parse(&toml).unwrap_or_else(|e| panic!("{e}\n{toml}"))
+    }
+
+    #[test]
+    fn coding_agent_preset_parses_with_priced_single_provider_ladders() {
+        use firstpass_core::Mode;
+        for provider in AGENT_PROVIDERS {
+            let cfg = agent_config(provider);
+            assert_eq!(cfg.routes.len(), 4);
+            let prices = cfg.price_table();
+            let prefix = format!("{}/", provider.id());
+            for route in &cfg.routes {
+                assert_eq!(route.mode, Mode::Enforce);
+                for rung in &route.ladder {
+                    assert!(rung.starts_with(&prefix), "mixed ladder: {rung}");
+                    assert!(
+                        prices.cost_usd(rung, 1000, 1000).is_ok_and(|c| c > 0.0),
+                        "unpriced: {rung}"
+                    );
+                }
+                assert!(route.gates.iter().all(|g| g != "json-valid"));
+            }
+            let observe = render_coding_agent(provider, Mode::Observe);
+            let cfg = firstpass_core::Config::parse(&observe).unwrap();
+            assert!(cfg.routes.iter().all(|r| r.mode == Mode::Observe));
+        }
+    }
+
+    /// Regression guard against routes that parse and never match: each class must land on its own
+    /// route, and a body shaped for a large model must never reach the Haiku routes.
+    #[test]
+    fn coding_agent_preset_routes_match_their_traffic() {
+        use firstpass_core::{AgentType, Features, RequestClass, TaskKind};
+        for provider in AGENT_PROVIDERS {
+            let cfg = agent_config(provider);
+            let ix = |class, kind, model: &str| {
+                let mut f = Features::new(TaskKind::Other);
+                f.request_class = class;
+                f.agent_type = kind;
+                f.client_model = Some(model.to_owned());
+                let hit = cfg.route_for(&f).unwrap();
+                cfg.routes.iter().position(|r| std::ptr::eq(r, hit))
+            };
+            let haiku = "claude-haiku-4-5";
+            let explore = Some(AgentType::Explore);
+            assert_eq!(ix(RequestClass::Auxiliary, None, haiku), Some(0));
+            assert_eq!(ix(RequestClass::Compaction, None, haiku), Some(1));
+            assert_eq!(ix(RequestClass::Subagent, explore, haiku), Some(2));
+            assert_eq!(ix(RequestClass::Main, None, haiku), Some(3));
+            assert_eq!(ix(RequestClass::Unknown, None, haiku), Some(3));
+            assert_eq!(
+                ix(RequestClass::Subagent, Some(AgentType::Plan), haiku),
+                Some(3)
+            );
+            // Large-model bodies: Anthropic keeps them off Haiku, OpenAI has no such limit.
+            let big = "claude-opus-4-8";
+            let (aux, sub) = if provider == Provider::Anthropic {
+                (Some(3), Some(3))
+            } else {
+                (Some(0), Some(2))
+            };
+            assert_eq!(ix(RequestClass::Auxiliary, None, big), aux);
+            assert_eq!(ix(RequestClass::Subagent, explore, big), sub);
+        }
+    }
+
+    #[test]
+    fn coding_agent_preset_pins_only_the_catch_all_and_keeps_experiments_off() {
+        use firstpass_core::{BreakerAction, SessionPolicy};
+        for provider in AGENT_PROVIDERS {
+            let cfg = agent_config(provider);
+            let pinned: Vec<bool> = cfg
+                .routes
+                .iter()
+                .map(|r| {
+                    r.session
+                        .as_ref()
+                        .is_some_and(|s| s.policy == SessionPolicy::Pin)
+                })
+                .collect();
+            assert_eq!(pinned, [false, false, false, true]);
+            assert_eq!(cfg.escalation.speculation, 0);
+            assert!(cfg.escalation.session_promotion.is_none());
+            assert_eq!(cfg.routes[1].ladder.len(), 1);
+            assert!(cfg.breaker.any());
+            assert_eq!(cfg.breaker.on_trip, BreakerAction::Warn);
+            assert!(cfg.budget.per_session_usd.is_none() && cfg.budget.per_day_usd.is_none());
+            assert!(
+                cfg.routes
+                    .iter()
+                    .all(|r| r.shadow.is_none() && r.challenger.is_none() && r.rollout.is_none())
+            );
+        }
+        // Anthropic effort rungs are rejected upstream by current models; OpenAI gets them.
+        let effort = |p| {
+            agent_config(p).routes[3]
+                .ladder
+                .iter()
+                .any(|r| r.contains('@'))
+        };
+        assert!(!effort(Provider::Anthropic));
+        assert!(effort(Provider::OpenAi));
+    }
+
+    #[test]
+    fn coding_agent_provider_follows_key_presence_and_never_emits_a_key() {
+        let both = [
+            ("ANTHROPIC_API_KEY", "sk-PLANTED-a"),
+            ("OPENAI_API_KEY", "sk-PLANTED-o"),
+        ];
+        let openai = [("OPENAI_API_KEY", "sk-PLANTED-o")];
+        let pick = |flag, pairs: &[(&str, &str)]| coding_agent_provider(flag, env_of(pairs));
+        assert_eq!(pick(None, &both), Ok(Provider::Anthropic));
+        assert_eq!(pick(None, &openai), Ok(Provider::OpenAi));
+        assert_eq!(pick(None, &[]), Ok(Provider::Anthropic));
+        assert_eq!(
+            pick(None, &[("OPENAI_API_KEY", "")]),
+            Ok(Provider::Anthropic)
+        );
+        assert_eq!(pick(Some("openai"), &both), Ok(Provider::OpenAi));
+        assert!(pick(Some("google"), &both).is_err());
+        assert!(pick(Some("local"), &both).is_err());
+
+        for pairs in [&both[..], &openai[..]] {
+            let env = detect(env_of(pairs), |_| true, || false);
+            let cfg = ConfigPlan {
+                path: PathBuf::from("firstpass.toml"),
+                choice: LadderChoice {
+                    provider: coding_agent_provider(None, env_of(pairs)).unwrap(),
+                    mode: firstpass_core::Mode::Enforce,
+                    ..LadderChoice::default()
+                },
+                coding_agent: true,
+            };
+            let steps = plan(&env, std::path::Path::new("/home/u"), false, Some(&cfg));
+            let text = render(&env, &steps, false);
+            assert!(text.contains("coding-agent preset"));
+            assert!(text.contains("enforce routes"), "must not claim observe");
+            assert!(!text.contains("PLANTED"));
+        }
+    }
+
+    #[test]
+    fn quickstart_shows_the_current_coding_agent_preset() {
+        let html = include_str!("../../../docs/guide/quickstart.html").replace("\r\n", "\n");
+        let toml = render_coding_agent(Provider::Anthropic, firstpass_core::Mode::Enforce)
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        assert!(html.contains(&toml), "docs/guide/quickstart.html is stale");
     }
 
     /// The documentation site must not carry a second implementation of the config format.

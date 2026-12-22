@@ -28,6 +28,8 @@ USAGE:
         [--provider anthropic|openai|google|local] [--shape json|code|prose|mixed]
         [--mode observe|enforce]  answer non-interactively (an agent piping input never blocks)
         [--yes] [--no-config]     take the defaults / skip config generation entirely
+        [--preset coding-agent]   one config for Claude Code or Codex: class routes, session
+                                  pinning, breakers in dry run (anthropic or openai)
     firstpass launch <agent> [-- args…]
                                   start a coding agent already pointed here (claude, codex, gemini, or
                                   openai -- <cmd>). Refuses if no proxy is listening, so a down
@@ -180,6 +182,10 @@ fn cmd_key(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 /// Pure: reads no config and touches no store. Useful as a quick reference before setting
 /// FIRSTPASS_MODE_PROFILE, route-level routing_mode, or x-firstpass-mode.
 fn cmd_modes() -> Result<(), Box<dyn std::error::Error>> {
+    println!(
+        "Coding agent? `firstpass onboard --preset coding-agent` writes a starting config \
+         (a config preset, not one of these profiles).\n"
+    );
     println!(
         "Routing-mode profiles — set via x-firstpass-mode header, \
          route `routing_mode`, or FIRSTPASS_MODE_PROFILE env var.\n"
@@ -377,6 +383,73 @@ fn resolve_choice(
     )
 }
 
+/// The value following `name` in `args`.
+fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str)
+}
+
+/// `--preset coding-agent`, or the answer to the preset question on a terminal. The question is
+/// skipped when any ladder flag already says what the caller wants. Usage errors exit 2.
+fn wants_coding_agent(args: &[String], interactive: bool) -> bool {
+    use firstpass_proxy::onboard::CODING_AGENT_PRESET;
+    if args.iter().any(|a| a == "--preset") {
+        if flag_value(args, "--preset") != Some(CODING_AGENT_PRESET) {
+            eprintln!("firstpass onboard: the only --preset is {CODING_AGENT_PRESET}");
+            std::process::exit(2);
+        }
+        return true;
+    }
+    let answered = ["--provider", "--shape", "--mode", "--yes", "-y"];
+    interactive
+        && !args.iter().any(|a| answered.contains(&a.as_str()))
+        && ask(
+            "Is this for a coding agent (Claude Code, Codex)?",
+            &[
+                (false, "no", "answer three questions about your requests"),
+                (
+                    true,
+                    CODING_AGENT_PRESET,
+                    "preset: routes by request class, enforcing",
+                ),
+            ],
+            0,
+        )
+}
+
+/// The coding-agent preset. It enforces unless `--mode observe` says otherwise.
+fn coding_agent_plan(
+    args: &[String],
+    path: std::path::PathBuf,
+) -> firstpass_proxy::onboard::ConfigPlan {
+    use firstpass_proxy::onboard::{ConfigPlan, LadderChoice, coding_agent_provider};
+    let provider =
+        match coding_agent_provider(flag_value(args, "--provider"), |k| std::env::var(k).ok()) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("firstpass onboard: {e}");
+                std::process::exit(2);
+            }
+        };
+    let mode = if flag_value(args, "--mode") == Some("observe") {
+        firstpass_core::Mode::Observe
+    } else {
+        firstpass_core::Mode::Enforce
+    };
+    println!("config: preset=coding-agent provider={}\n", provider.id());
+    ConfigPlan {
+        path,
+        choice: LadderChoice {
+            provider,
+            mode,
+            ..LadderChoice::default()
+        },
+        coding_agent: true,
+    }
+}
+
 /// `firstpass onboard [--apply]` — agentic setup: detect the environment, ask the three questions
 /// that decide a starting ladder, plan the exact steps, execute them under `--apply` (dry run
 /// otherwise), and verify end-to-end.
@@ -411,30 +484,57 @@ fn cmd_onboard(apply: bool) -> Result<(), Box<dyn std::error::Error>> {
         None
     } else {
         let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin());
-        let (choice, asked) = resolve_choice(&args, interactive);
-        if !asked {
-            println!(
-                "config: provider={} shape={} mode={} \
+        if wants_coding_agent(&args, interactive) {
+            Some(coding_agent_plan(&args, cfg_path))
+        } else {
+            let (choice, asked) = resolve_choice(&args, interactive);
+            if !asked {
+                println!(
+                    "config: provider={} shape={} mode={} \
                  (set with --provider/--shape/--mode; asked interactively on a terminal)\n",
-                choice.provider.id(),
-                choice.shape.id(),
-                if choice.mode == firstpass_core::Mode::Enforce {
-                    "enforce"
-                } else {
-                    "observe"
-                },
-            );
+                    choice.provider.id(),
+                    choice.shape.id(),
+                    if choice.mode == firstpass_core::Mode::Enforce {
+                        "enforce"
+                    } else {
+                        "observe"
+                    },
+                );
+            }
+            Some(onboard::ConfigPlan {
+                path: cfg_path,
+                choice,
+                coding_agent: false,
+            })
         }
-        Some(onboard::ConfigPlan {
-            path: cfg_path,
-            choice,
-        })
     };
 
-    let steps = onboard::plan(&env, &home, onboard::rc_wired(&rc), config.as_ref());
+    let mut steps = onboard::plan(&env, &home, onboard::rc_wired(&rc), config.as_ref());
+    let agent = config.as_ref().filter(|c| c.coding_agent);
+    let openai =
+        agent.is_some_and(|c| c.choice.provider == firstpass_proxy::onboard::Provider::OpenAi);
+    if openai {
+        // The OpenAI file is not for Claude Code, so do not point it at the proxy.
+        steps.retain(|s| !matches!(s, onboard::Step::WireShell { .. }));
+    }
     print!("{}", onboard::render(&env, &steps, apply));
     if apply {
         print!("\n{}", onboard::execute(&env, &steps)?);
+    }
+    if agent.is_some() {
+        if openai {
+            println!(
+                "\nnext: start your agent with `firstpass launch codex`. If a proxy was already \
+                 running,\n      restart it with FIRSTPASS_CONFIG=./firstpass.toml."
+            );
+        } else {
+            println!(
+                "\nnext: start your agent with `firstpass launch claude`. The request-class routes \
+                 only\n      match when launched that way (or with CLAUDE_CODE_GATEWAY_HINT_HEADERS=1 \
+                 exported).\n      If a proxy was already running, restart it with \
+                 FIRSTPASS_CONFIG=./firstpass.toml."
+            );
+        }
     }
     // The code gate ships as a placeholder on purpose (see `Shape::gate_block`), so say plainly
     // that one step remains rather than letting `doctor` be the first to mention it.

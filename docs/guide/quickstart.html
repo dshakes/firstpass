@@ -167,6 +167,97 @@ firstpass doctor           # confirm config, keys, connectivity</code></pre></di
 <div class="codeblock"><div class="cb-head"><span>bash</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>firstpass offboard   # or just: unset ANTHROPIC_BASE_URL</code></pre></div>
 <div class="recap">Install → onboard → <b>observe first</b> (byte-identical, receipts off the hot path) → enforce when ready. One env var to leave, ever.</div>
 
+<h2 id="coding-agent">Coding agents in one command<a class="anchor" href="#coding-agent" aria-label="Link to this section">#</a></h2>
+<div class="tldr">One preset for Claude Code or Codex: routes on the agent's own request labels, pins the main loop to one model per session, runs the breakers in dry run, and leaves everything experimental off.</div>
+<div class="codeblock"><div class="cb-head"><span>bash</span></div><pre><code>firstpass onboard --preset coding-agent          # dry run: prints the file and the plan
+firstpass onboard --preset coding-agent --apply  # write it, start the proxy
+firstpass launch claude                          # or: firstpass launch codex</code></pre></div>
+<p><code>--provider anthropic|openai</code> picks the ladders; without it the preset uses whichever of <code>ANTHROPIC_API_KEY</code> / <code>OPENAI_API_KEY</code> is set (Anthropic if both or neither). <code>--mode observe</code> writes the same routes without enforcing. An existing <code>firstpass.toml</code> is never overwritten.</p>
+<div class="note warn"><span class="nt">Read before you apply</span> This preset <b>enforces</b>: the ladder's model answers, not the one you picked in your agent. Savings are not guaranteed, and the ladders are a starting hypothesis, not a measured recommendation. Request-class routes match only when Claude Code is started with <code>firstpass launch claude</code> or with <code>CLAUDE_CODE_GATEWAY_HINT_HEADERS=1</code>; <code>firstpass doctor</code> reports the unlabelled share. On Anthropic, a call built for a larger model is never sent to Haiku, because Haiku rejects some of its fields and a 400 does not escalate.</div>
+<p>The Anthropic file:</p>
+<div class="codeblock"><div class="cb-head"><span>toml · firstpass.toml</span></div><pre><code># firstpass.toml: coding-agent preset, written by `firstpass onboard --preset coding-agent`.
+#   FIRSTPASS_CONFIG=./firstpass.toml firstpass up     (inert unless FIRSTPASS_CONFIG names it)
+#
+# For Claude Code (Anthropic). Every ladder is Anthropic-only: a mixed-provider ladder
+# cannot gate tool turns.
+#
+# ON:  routing by request class, session pinning on the main loop, gates on every routed call,
+#      circuit breakers in dry-run.
+# OFF: bandit, predictor, speculation, cache, shadow, virtual keys, MCP gateway.
+#
+# mode = "enforce" means the ladder's model answers, NOT the model you picked in your agent.
+# Savings are not guaranteed. Measure them: `firstpass spend`, `firstpass savings` (compares with
+# the top rung of each ladder, not with the model your agent asked for), and for a certified
+# comparison add a [route.challenger] and read `firstpass experiment`.
+#
+# Undo: unset ANTHROPIC_BASE_URL. Your agent talks to the provider directly again.
+#
+# Routes match top to bottom; the first match wins. The request_class and agent_type keys need
+# Claude Code started with `firstpass launch claude` (or CLAUDE_CODE_GATEWAY_HINT_HEADERS=1);
+# without them every call takes the last route. `firstpass doctor` reports the unlabelled share.
+
+# Titles, classifiers, summaries: cold, low-stakes side calls, so cheapest first.
+# client_model: the body is forwarded as your agent built it. Haiku 4.5 rejects the
+# adaptive thinking and effort fields sent for larger models, and a 400 does NOT
+# escalate. So this route takes only calls already shaped for Haiku; the rest fall
+# through to the last route.
+[[route]]
+match  = { request_class = "auxiliary", client_model = "claude-haiku*" }
+mode   = "enforce"
+ladder = ["anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-5"]
+gates  = ["non-empty"]
+
+# Compaction: its quality shapes everything after it, and nothing shows it can be done cheaply.
+# One rung, the strongest. It does not share the main loop's prompt cache unless it is the same
+# model. To leave compaction on your agent's own model, set mode = "observe".
+[[route]]
+match  = { request_class = "compaction" }
+mode   = "enforce"
+ladder = ["anthropic/claude-opus-4-8"]
+gates  = ["non-empty"]
+
+# Explore subagents. A starting hypothesis to certify with [route.challenger], not a measured
+# recommendation: reading code is not automatically cheap work. Same client_model rule as above.
+[[route]]
+match  = { request_class = "subagent", agent_type = "explore", client_model = "claude-haiku*" }
+mode   = "enforce"
+ladder = ["anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-5"]
+gates  = ["non-empty", "tool-args-valid"]
+
+# Everything else, including the main loop: stay on one model per session so its prompt cache
+# stays warm.
+# No @low/@high effort rungs here: an effort rung is sent to Anthropic as
+# thinking.budget_tokens, which Claude 4.7 and later reject with a 400.
+[[route]]
+match  = {}
+mode   = "enforce"
+ladder = ["anthropic/claude-sonnet-5", "anthropic/claude-opus-4-8"]
+gates  = ["non-empty", "tool-args-valid"]
+
+[route.session]
+policy = "pin"
+
+[escalation]
+max_rungs_per_request = 2
+
+# Runaway-agent breakers, in DRY RUN: a trip is recorded on the receipt and the request still goes
+# through. Once the recorded trips look right to you, set on_trip = "refuse" to block them.
+[breaker]
+max_requests_per_session = 1000
+max_agents_per_session   = 50
+max_agent_depth          = 4
+max_repeat_tool_calls    = 5
+on_trip                  = "warn"
+
+# Money caps, off until you choose numbers. Each call is reserved at its worst case before it is
+# sent: the request's bytes as input plus max_tokens of output, or 32,768 output tokens when the
+# request names no max_tokens. A small cap therefore refuses calls that would have cost far less.
+# [budget]
+# per_session_usd = 20.0
+# per_day_usd     = 100.0
+</code></pre></div>
+<p>Measure with <code>firstpass spend</code> and <code>firstpass savings</code>; certify a change with <a href="experiments.html">a challenger</a>. Undo with <code>unset ANTHROPIC_BASE_URL</code> (<code>OPENAI_BASE_URL</code> for Codex) or <code>firstpass offboard</code>.</p>
+
 <h2 id="kubernetes">Deploying on Kubernetes<a class="anchor" href="#kubernetes" aria-label="Link to this section">#</a></h2>
 <p>A Helm chart lives in <a href="https://github.com/dshakes/firstpass/tree/main/deploy/helm/firstpass" rel="noopener"><code>deploy/helm/firstpass</code></a> (install it from a checkout). With no values it runs in observe mode and keeps receipts on a 5&nbsp;Gi volume. Create the Secret yourself; the chart only references it by name.</p>
 <div class="codeblock"><div class="cb-head"><span>bash</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>kubectl create secret generic firstpass-keys \
