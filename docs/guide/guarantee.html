@@ -212,6 +212,13 @@
 <div class="note warn"><span class="nt">Common mistake</span> Alerting only when <code>firstpass_realized_served_failure</code> <em>crosses</em> your target rather than approaching it. By the time the realized rate crosses <code>α</code>, the threshold has been serving at risk for some window. Alert at 80–90% of your target to give the feedback loop time to respond.</div>
 <div class="recap">Two Prometheus gauges give real-time visibility: the adaptive threshold and the realized failure rate — watch both, alert before the rate hits target.</div>
 
+<h2 id="false-accept">Measuring what the gate lets through<a class="anchor" href="#false-accept" aria-label="Link to this section">#</a></h2>
+<div class="tldr">A bound built on gate verdicts is a bound on the gate's opinion. <code>firstpass evals</code> compares that opinion with the downstream outcomes you post to <code>/v1/feedback</code> (or that deferred gates report).</div>
+<pre><code>gate false accepts: K of N gate-passed answers failed downstream = P% (95% exact interval L-H%)
+  over the answers that got an outcome, which is not a random sample of all answers</code></pre>
+<p>With no outcomes it prints <code>unmeasured</code>, never zero. The interval (Clopper-Pearson) is valid for the labelled answers only; a rate for all traffic would need a randomized audit slice, which is not built.</p>
+<p>The <a href="experiments.html#certificate">experiment certificate</a> states separately which kind of outcome it rests on.</p>
+
 <h2 id="repro">Reproduce it<a class="anchor" href="#repro" aria-label="Link to this section">#</a></h2>
 <div class="tldr">Every published number regenerates from a committed command. Run the same harness against the same 974-row <code>mbpp.jsonl</code> to recompute the conformal bound from your own live gate/oracle outcomes with the same pre-registered <code>α/δ</code>.</div>
 <p class="subh">What the harness does</p>
@@ -225,7 +232,7 @@ FIRSTPASS_CODING_DATASET=./mbpp.jsonl \
 
 <nav class="pager" aria-label="Pagination"><a class="prev" href="routing.html"><span class="dir">← Previous</span><span class="t">Routing & escalation</span></a><a class="next" href="receipts.html"><span class="dir">Next →</span><span class="t">Receipts & audit</span></a></nav>
 </main>
-<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#delivery" class="">The delivery guarantee</a><a href="#headline" class="">The headline</a><a href="#chart" class="">The live result</a><a href="#conformal" class="">Split-conformal</a><a href="#ltt" class="">Learn-then-Test / RCPS</a><a href="#adaptive" class="">Adaptive conformal</a><a href="#gauges" class="">The two gauges</a><a href="#repro" class="">Reproduce it</a></nav>
+<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#delivery" class="">The delivery guarantee</a><a href="#headline" class="">The headline</a><a href="#chart" class="">The live result</a><a href="#conformal" class="">Split-conformal</a><a href="#ltt" class="">Learn-then-Test / RCPS</a><a href="#adaptive" class="">Adaptive conformal</a><a href="#gauges" class="">The two gauges</a><a href="#false-accept" class="">Gate false accepts</a><a href="#repro" class="">Reproduce it</a></nav>
 </div>
 <footer class="foot"><div class="wrap">
   <div class="cols">

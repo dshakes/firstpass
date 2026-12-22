@@ -62,10 +62,23 @@ warning, not an OOM.
 
 | STRIDE | Risk | Mitigation in place | Residual risk |
 | --- | --- | --- | --- |
-| Tampering | Operator (or an attacker with disk access) edits a past trace row | Hash chain makes any edit detectable by re-deriving the chain (`firstpass trace` / `verify`) | Detection, not prevention — nothing stops the file from being edited or replaced wholesale (e.g. truncated and re-genesis'd) if an attacker controls the filesystem; there's no off-host, append-only mirror |
-| Repudiation | Operator denies a decision was made | Hash-chained trace is designed to make this costly to fake | No third-party notarization/anchoring (e.g. periodic external timestamp) exists yet — a sufficiently privileged attacker with time could regenerate a self-consistent forged chain from genesis |
+| Tampering | Operator (or an attacker with disk access) edits a past trace row | `firstpass verify` detects an edit by anyone who does not recompute the later hashes; `verify --checkpoint` also detects rewrites and truncation up to a published checkpoint | Detection, not prevention. Without a checkpoint held elsewhere, whoever controls the file can rewrite or truncate the chain undetected (see below) |
+| Repudiation | Operator denies a decision was made | Hash-chained trace is designed to make this costly to fake | Anchoring is manual (`firstpass checkpoint`, published by the operator); records after the last checkpoint can still be forged |
 | Denial of service | Trace writer starved (disk full, DB locked) blocks or crashes request serving | Bounded channel + load-shedding (`proxy.rs:66-69`) decouples the hot path; writer failures are logged, not fatal to serving | If the writer thread dies (`store.rs:107`, "trace writer: failed to load chain head, stopping"), traces silently stop being written until restart — no alert wired to that condition yet (see SOC2 monitoring gap) |
 | Information disclosure | Trace DB contains full request/response content (potentially sensitive prompts/candidates) | File lives on the operator's own disk under the operator's own permissions — no network exposure by Firstpass | No at-rest encryption of the trace DB; operator must supply disk-level encryption if required |
+
+#### What the chain proves and what it does not
+
+- The chain alone detects accidental corruption, and edits by anyone who cannot
+  (or did not) recompute the hashes after them. It does not cover an edit to the
+  newest record, because nothing links to it yet.
+- It does **not** stop the database holder from rewriting or truncating everything.
+  Such a chain still verifies.
+- A checkpoint (`firstpass checkpoint`) published somewhere the operator does not
+  control alone closes that gap for everything up to the checkpoint. Check it with
+  `firstpass verify --checkpoint '<line>'`. Nothing after it is covered.
+- A receipt proves what Firstpass observed and what the provider **reported**
+  serving, not which model the provider actually ran.
 
 ### 3. Untrusted model-generated code (bench sandbox)
 

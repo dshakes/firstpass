@@ -68,7 +68,18 @@
 
 <h2 id="config">1. Configure a challenger<a class="anchor" href="#config" aria-label="Link to this section">#</a></h2>
 <p>Put the challenger on an <code>enforce</code> route. Every rung of both ladders must resolve to a provider and a price. Restart the proxy after editing.</p>
-<div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[[route]]
+<div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code><span class="tk-c"># neither model has a built-in price: put your providers' real rates here</span>
+[[price]]
+model           = &quot;anthropic/claude-opus-4-5&quot;
+input_per_mtok  = 5.0
+output_per_mtok = 25.0
+
+[[price]]
+model           = &quot;openrouter/minimax-m2.5&quot;
+input_per_mtok  = 0.3
+output_per_mtok = 1.2
+
+[[route]]
 mode   = &quot;enforce&quot;
 ladder = [&quot;anthropic/claude-opus-4-5&quot;]     # what you run today (the control)
 gates  = [&quot;non-empty&quot;]
@@ -123,6 +134,25 @@ open http://localhost:8080/panel#experiments</code></pre></div>
 <p>The panel also shows <b>unavailable</b> when the receipt history could not be read at startup. Firstpass then cannot know whether the challenger was already halted, so it fails closed and serves only your ladder.</p>
 <p>To adopt a certified challenger, replace the route's <code>ladder</code> with the challenger's and remove <code>[route.challenger]</code>. The report and the panel print the exact line.</p>
 
+<h2 id="certificate">What the certificate says<a class="anchor" href="#certificate" aria-label="Link to this section">#</a></h2>
+<div class="tldr"><code>firstpass experiment</code> prints one line under each experiment naming what the test is about: the margin, the kind of outcome, the unit and the error level (<a href="https://github.com/dshakes/firstpass/blob/main/docs/adr/0019-certificate-v2.md" rel="noopener">ADR 0019</a>).</div>
+<pre><code>certificate: non-inferior within 5.0pp on deferred operator feedback, session as unit, anytime-valid at &alpha;=0.05
+certificate: non-inferior within 5.0pp on gate verdicts (not independently labelled), first pair per session as unit, anytime-valid at &alpha;=0.05</code></pre>
+<p>The line describes the test; the status above it (certified, halted, undecided) says how the test stands.</p>
+<ul>
+  <li><b>Session as unit.</b> Requests inside one session are related, so counting each as independent evidence overstates it. Live mode takes the first outcome per session; paired mode now takes the first pair per session. Later pairs still count toward cost and health.</li>
+  <li><b>Gate verdicts are not task outcomes.</b> A paired certificate says the challenger passes your gates about as often. If the gate passes bad answers, the certificate inherits that. Live mode uses the outcomes you post.</li>
+  <li><b>Measure the gate.</b> <code>firstpass evals</code> counts served, gate-passed answers that later failed downstream, with an exact 95% interval, and prints <code>unmeasured</code> when there are no outcomes (<a href="guarantee.html#false-accept">details</a>).</li>
+</ul>
+<div class="note warn"><span class="nt">Not built</span> One challenger per route. Testing several, or tuning margin or alpha on experiment data, needs separate selection and certification folds and a family-wise correction, and neither is implemented. A randomized audit slice is designed but not built. Workload shift after certification is not covered.</div>
+
+<h2 id="retirement">Preparing for a model retirement<a class="anchor" href="#retirement" aria-label="Link to this section">#</a></h2>
+<ol>
+  <li>Name the model through a <a href="configuration.html#model-alias"><code>[[model_alias]]</code></a> and put the announced date on its <code>[[price]]</code> block as <code>sunset</code>.</li>
+  <li>Well before that date, add the replacement as a <code>[route.challenger]</code> on the routes that use it, and post task outcomes until the verdict is <b>certified</b> or <b>halted</b>. An undecided test certifies nothing, so start early enough to collect the sessions.</li>
+  <li>If certified, point the alias at the replacement and remove the challenger. If halted, try another replacement while there is still time.</li>
+</ol>
+
 <h2 id="paired">Paired mode: single-turn routes, no feedback call<a class="anchor" href="#paired" aria-label="Link to this section">#</a></h2>
 <p>On a route where every request stands alone and your gate is a real check, set <code>mode = &quot;paired&quot;</code>. After each sampled request is answered by your ladder, the challenger runs on the <b>same request</b> off the hot path and both answers are graded by your gates. No caller is ever served by the challenger and there is nothing to post to <code>/v1/feedback</code>. Because both models see the same task, the test decides 3 to 4 times faster than live mode in the <a href="https://github.com/dshakes/firstpass/blob/main/docs/benchmarks/certified-selection.md">MBPP replay</a>.</p>
 <div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[route.challenger]
@@ -161,7 +191,7 @@ max_usd_per_day = 5.0    # required: the challenger makes real calls</code></pre
 
 <nav class="pager" aria-label="Pagination"><a class="prev" href="benchmarks.html"><span class="dir">← Previous</span><span class="t">Benchmarks</span></a><a class="next" href="agents.html"><span class="dir">Next →</span><span class="t">Coding agents</span></a></nav>
 </main>
-<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#why" class="">What and why</a><a href="#config" class="">1. Configure</a><a href="#feedback" class="">2. Post outcomes</a><a href="#read" class="">3. Read the result</a><a href="#states" class="">The three states</a><a href="#paired" class="">Paired mode</a><a href="#time" class="">How long it takes</a><a href="#limits" class="">Limits</a></nav>
+<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#why" class="">What and why</a><a href="#config" class="">1. Configure</a><a href="#feedback" class="">2. Post outcomes</a><a href="#read" class="">3. Read the result</a><a href="#states" class="">The three states</a><a href="#certificate" class="">The certificate</a><a href="#paired" class="">Paired mode</a><a href="#time" class="">How long it takes</a><a href="#limits" class="">Limits</a></nav>
 </div>
 <footer class="foot"><div class="wrap">
   <div class="cols">

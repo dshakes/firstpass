@@ -232,7 +232,7 @@
 <p class="subh">Shadow mode — the recommended first step</p>
 <p>The serving path is merged and <strong>config-gated, default-off</strong>: set <span class="mono">escalation.elastic</span> with a calibrated <span class="mono">λ</span> and the expensive gates to skip, and elastic verification takes effect; leave it unset and behavior is byte-identical to today. The recommended first move is <strong>shadow measurement</strong> — compute the probe signal on live traffic and record it on the receipt <em>without acting on it</em> — so you confirm the three regimes hold on your own distribution before any skip logic touches what you serve. Measure, then enable.</p>
 
-<div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code><span class="tk-c"># firstpass.toml</span>
+<div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code><span class="tk-c"># firstpass.toml (the [escalation.elastic] part; keep your routes)</span>
 <span class="tk-c"># Step 1 — shadow: record the probe signal on receipts without acting on it.</span>
 <span class="tk-c"># Leave escalation.elastic absent. Run traffic. Inspect your regime splits.</span>
 <span class="tk-c">#</span>
@@ -240,7 +240,12 @@
 <span class="tk-c"># supply a calibrated λ to activate the skip path.</span>
 
 [escalation.elastic]
-lambda = 0.9      <span class="tk-c"># example — calibrate this on YOUR distribution's shadow data</span></code></pre></div>
+lambda = 0.9      <span class="tk-c"># example — calibrate this on YOUR distribution's shadow data</span>
+expensive_gates = [&quot;tests&quot;]   <span class="tk-c"># required: the gates the probe may skip</span>
+
+[[gate]]
+id  = &quot;tests&quot;
+cmd = [&quot;python&quot;, &quot;run_tests.py&quot;]</code></pre></div>
 
 <div class="note info"><span class="nt">Under the hood</span> "Config-gated, default-off" means exactly that: the serving path code is compiled in and present; when <code>escalation.elastic</code> is absent from the config, the router skips the elastic branch entirely and falls through to uniform verification as if the branch does not exist. Byte-for-byte identical behavior. Setting <code>escalation.elastic</code> activates the probe on every request for that escalation tier, runs k cheap samples in parallel, and routes by visible-pass count. The probe result is also written to the receipt so you can audit which requests were skipped, which were escalated, and which ran the full gate.</div>
 

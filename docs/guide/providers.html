@@ -167,6 +167,54 @@ auth     = &quot;api_key&quot;       # api_key (default) | aws_sigv4 | gcp_oauth
 <div class="note info"><span class="nt">Under the hood</span> Firstpass forwards the request body verbatim to same-dialect endpoints, swapping <em>only</em> the <code>model</code> field. Cross-dialect translation — for example, an Anthropic-style inbound request routed to an OpenAI-compatible outbound provider — happens at the proxy layer. The model always receives the format it expects; your client never needs to change.</div>
 <div class="recap">Set <code>dialect</code> to match the <b>endpoint's wire format</b>; Firstpass handles inbound translation so your client doesn't need to change.</div>
 
+<h2 id="loss">What translation loses<a class="anchor" href="#loss" aria-label="Link to this section">#</a></h2>
+<div class="tldr">Translation never loses silently. Every element dropped, rewritten or added is counted on the receipt attempt (<code>losses</code>), shown by <code>firstpass explain</code>, sent as <code>x-firstpass-losses</code> for the served answer and counted in <code>firstpass_translation_losses_total{kind,direction}</code>. Only kinds, counts and fixed field names are recorded, never content.</div>
+<p>A same-dialect rung gets your body with only <code>model</code> swapped (and <code>stream</code> removed): <code>messages</code>, <code>system</code>, <code>tools</code>, thinking blocks and unknown fields go through, in your key order. JSON is re-serialized, so whitespace and string escapes may differ. A native Responses rung loses nothing.</p>
+<p class="subh">Request</p>
+<div class="tblwrap"><table>
+  <thead><tr><th>Direction</th><th>Element</th><th>What happens</th><th>Loss token</th></tr></thead>
+  <tbody>
+    <tr><td>Responses → Chat</td><td><code>reasoning</code> input items</td><td>removed</td><td><code>reasoning_item_dropped</code></td></tr>
+    <tr><td>Responses → Chat</td><td><code>custom</code> (freeform) tools</td><td>re-declared as a one-string function tool</td><td><code>tool_rewritten</code></td></tr>
+    <tr><td>Responses → Chat</td><td><code>prompt_cache_key</code>, <code>service_tier</code>, <code>client_metadata</code>, <code>include</code>, <code>store: true</code>, <code>reasoning.summary</code>, <code>text.verbosity</code>, image <code>detail</code></td><td>removed</td><td><code>field_dropped</code></td></tr>
+    <tr><td>Gemini → Chat</td><td><code>thoughtSignature</code> on a text part</td><td>removed</td><td><code>thinking_signature_dropped</code></td></tr>
+    <tr><td>Gemini → Chat</td><td>function calls</td><td>given a positional id <code>call_{turn}_{index}</code>, replacing Gemini's own id if it sent one</td><td><code>tool_id_synthesized</code>, <code>tool_id_rewritten</code></td></tr>
+    <tr><td>Gemini → Chat</td><td><code>thinkingBudget</code></td><td>bucketed into an effort word</td><td><code>effort_rewritten</code></td></tr>
+    <tr><td>Gemini → Chat</td><td>extra <code>functionDeclarations</code> fields (<code>response</code>, ...)</td><td>removed</td><td><code>field_dropped</code></td></tr>
+    <tr><td>Chat → rebuilt body (Anthropic or Gemini rung, or a mixed ladder)</td><td>several or late <code>system</code>/<code>developer</code> messages</td><td>merged into the system prompt</td><td><code>system_relocated</code></td></tr>
+    <tr><td>Chat → rebuilt body</td><td><code>tool_choice</code> other than <code>auto</code></td><td>removed</td><td><code>tool_choice_dropped</code></td></tr>
+    <tr><td>Chat → rebuilt body</td><td><code>temperature</code>, <code>top_p</code>, <code>seed</code>, penalties; <code>stop</code>; <code>response_format</code>; <code>metadata</code>/<code>user</code>; every other top-level field</td><td>removed</td><td><code>sampling_dropped</code>, <code>stop_sequences_dropped</code>, <code>response_format_dropped</code>, <code>metadata_dropped</code>, <code>field_dropped</code></td></tr>
+    <tr><td>Chat → rebuilt body</td><td>no <code>max_tokens</code></td><td>4096 is used</td><td><code>max_tokens_synthesized</code></td></tr>
+    <tr><td>Chat → rebuilt body</td><td>audio, file and other parts; non-text system parts; content parts beside <code>tool_calls</code></td><td>removed</td><td><code>content_part_dropped</code></td></tr>
+    <tr><td>Chat → rebuilt body</td><td><code>cache_control</code> on parts</td><td>removed</td><td><code>cache_control_dropped</code></td></tr>
+    <tr><td>Chat → rebuilt body</td><td>image <code>detail</code>, <code>strict</code> tools, assistant <code>name</code>/<code>audio</code>/<code>function_call</code></td><td>removed</td><td><code>field_dropped</code></td></tr>
+    <tr><td>Chat → rebuilt body</td><td>assistant <code>reasoning_content</code>, <code>refusal</code></td><td>removed</td><td><code>thinking_dropped</code>, <code>refusal_dropped</code></td></tr>
+    <tr><td>Chat → rebuilt body</td><td>unparseable tool arguments; unknown roles (legacy <code>function</code>)</td><td><code>{}</code>; message removed</td><td><code>tool_arguments_rewritten</code>, <code>message_dropped</code></td></tr>
+    <tr><td>Any → Gemini rung</td><td>tool call ids</td><td>removed: calls and results pair by name and order</td><td><code>tool_id_dropped</code></td></tr>
+    <tr><td>Any → Gemini rung</td><td>a model turn's first call with no signature</td><td>Google's placeholder signature added</td><td><code>signature_synthesized</code></td></tr>
+    <tr><td>Any → Gemini rung</td><td><code>thinking</code> blocks; non-base64 images; documents and other blocks; <code>cache_control</code>; Anthropic <code>top_k</code>, <code>stop_sequences</code>, ...</td><td>removed</td><td><code>thinking_dropped</code>, <code>image_dropped</code>, <code>content_part_dropped</code>, <code>cache_control_dropped</code></td></tr>
+    <tr><td>Anthropic → OpenAI rung (mixed ladder, text only)</td><td><code>system</code></td><td>becomes a leading system message; <code>stop_sequences</code> is renamed <code>stop</code></td><td><code>system_relocated</code>, <code>cache_control_dropped</code></td></tr>
+    <tr><td>Any → non-Gemini rung</td><td><code>extra_content</code> thought signatures</td><td>removed</td><td><code>thinking_signature_dropped</code></td></tr>
+    <tr><td>Any → rung</td><td>reasoning effort spelled for another API, or a rung's pinned <code>@effort</code></td><td>re-spelled, or removed when it cannot fit <code>max_tokens</code>; enabling Anthropic thinking removes <code>temperature</code>/<code>top_p</code></td><td><code>effort_rewritten</code>, <code>effort_dropped</code>, <code>sampling_dropped</code></td></tr>
+    <tr><td>Any → Anthropic rung with <code>prompt_cache</code></td><td>cache breakpoints</td><td>added</td><td><code>cache_control_synthesized</code></td></tr>
+    <tr><td>Condensed retry</td><td>the middle of the history, plus everything the rebuild drops</td><td>removed</td><td><code>history_condensed</code></td></tr>
+  </tbody>
+</table></div>
+<p class="subh">Response</p>
+<div class="tblwrap"><table>
+  <thead><tr><th>Direction</th><th>Element</th><th>What happens</th><th>Loss token</th></tr></thead>
+  <tbody>
+    <tr><td>Anthropic answer → any client</td><td>envelope: <code>id</code> is always new</td><td><code>container</code>, <code>context_management</code>, server-tool and 1-hour cache usage are not copied</td><td><code>field_dropped</code>, <code>usage_detail_dropped</code></td></tr>
+    <tr><td>Anthropic answer → OpenAI or Gemini client</td><td>thinking blocks, citations, server-tool blocks, <code>refusal</code>/<code>pause_turn</code> stop reasons, cache usage detail</td><td>removed or collapsed</td><td><code>thinking_dropped</code>, <code>citations_dropped</code>, <code>content_part_dropped</code>, <code>stop_reason_mapped</code>, <code>usage_detail_dropped</code></td></tr>
+    <tr><td>OpenAI answer → any client</td><td><code>refusal</code>, <code>reasoning_content</code>, annotations, audio, logprobs, extra choices, <code>content_filter</code>, reasoning token detail</td><td>removed or collapsed</td><td><code>refusal_dropped</code>, <code>thinking_dropped</code>, <code>citations_dropped</code>, <code>content_part_dropped</code>, <code>field_dropped</code>, <code>stop_reason_mapped</code>, <code>usage_detail_dropped</code></td></tr>
+    <tr><td>OpenAI answer → Anthropic client</td><td>tool calls with no id, unparseable arguments, signatures</td><td>id made up, arguments become <code>{}</code>, signature removed</td><td><code>tool_id_synthesized</code>, <code>tool_arguments_rewritten</code>, <code>thinking_signature_dropped</code></td></tr>
+    <tr><td>Gemini answer → any client</td><td>safety ratings, citations and grounding, media parts, extra candidates, thought tokens, call ids</td><td>removed, or made up when Gemini sent none</td><td><code>safety_ratings_dropped</code>, <code>citations_dropped</code>, <code>content_part_dropped</code>, <code>field_dropped</code>, <code>usage_detail_dropped</code>, <code>tool_id_synthesized</code>, <code>stop_reason_mapped</code>, <code>thinking_signature_dropped</code></td></tr>
+    <tr><td>Any answer → Gemini client</td><td>tool call ids</td><td>removed</td><td><code>tool_id_dropped</code></td></tr>
+  </tbody>
+</table></div>
+<p class="subh">Not translated at all</p>
+<p>These are relayed to your own provider without gating, and the receipt says why in <code>ungated_reason</code>: hosted tools, <code>previous_response_id</code>, structured <code>text.format</code>, Gemini inline data, <code>safetySettings</code> or <code>toolConfig</code> (<code>untranslatable_content</code>); <code>http(s)</code> image URLs toward a rebuilt body (<code>image_url_untranslatable</code>); tool or image traffic on a ladder that cannot carry it (<code>ladder_dialect_mismatch</code>, <code>structured_disabled</code>).</p>
+
 <h2 id="auth">Auth modes<a class="anchor" href="#auth" aria-label="Link to this section">#</a></h2>
 <div class="tldr"><code>auth</code> tells Firstpass how to sign the outbound request. <b><code>api_key</code></b> covers standard bearer-token endpoints. <b><code>aws_sigv4</code></b> covers Bedrock. <b><code>gcp_oauth</code></b> covers Vertex. The mode is a property of the endpoint, not the model.</div>
 <p>Custom providers pick an auth mode to match the endpoint — including the cloud-managed model services:</p>
@@ -199,7 +247,7 @@ auth     = &quot;api_key&quot;       # api_key (default) | aws_sigv4 | gcp_oauth
 
 <nav class="pager" aria-label="Pagination"><a class="prev" href="receipts.html"><span class="dir">← Previous</span><span class="t">Receipts & audit</span></a><a class="next" href="configuration.html"><span class="dir">Next →</span><span class="t">Configuration</span></a></nav>
 </main>
-<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#model" class="">The provider model</a><a href="#builtin" class="">Built-in providers</a><a href="#custom" class="">Custom providers</a><a href="#dialects" class="">Wire dialects</a><a href="#auth" class="">Auth modes</a><a href="#verify" class="">Verification status</a></nav>
+<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#model" class="">The provider model</a><a href="#builtin" class="">Built-in providers</a><a href="#custom" class="">Custom providers</a><a href="#dialects" class="">Wire dialects</a><a href="#loss" class="">What translation loses</a><a href="#auth" class="">Auth modes</a><a href="#verify" class="">Verification status</a></nav>
 </div>
 <footer class="foot"><div class="wrap">
   <div class="cols">

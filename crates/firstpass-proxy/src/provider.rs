@@ -13,6 +13,8 @@ use firstpass_core::config::BUILTIN_OPENAI_COMPATIBLE;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::loss::Kind;
+
 /// One message in a normalized chat conversation. `content` is either a plain string (the common
 /// case — serializes byte-identically to a text message) OR the original array of content blocks
 /// (`text` / `tool_use` / `tool_result` / `image`), forwarded verbatim so tool and multimodal turns
@@ -498,16 +500,18 @@ fn strip_extra_content(messages: Option<&mut Value>) {
     let Some(Value::Array(messages)) = messages else {
         return;
     };
+    let mut removed = 0;
     for m in messages.iter_mut().filter_map(Value::as_object_mut) {
-        m.remove("extra_content");
+        removed += usize::from(m.remove("extra_content").is_some());
         for key in ["tool_calls", "content"] {
             if let Some(Value::Array(items)) = m.get_mut(key) {
                 for item in items.iter_mut().filter_map(Value::as_object_mut) {
-                    item.remove("extra_content");
+                    removed += usize::from(item.remove("extra_content").is_some());
                 }
             }
         }
     }
+    crate::loss::record(Kind::ThinkingSignatureDropped, removed, None);
 }
 
 /// Strip the `provider/` prefix from a ladder model id for the provider's wire API — Anthropic and
@@ -546,19 +550,62 @@ fn native_responses_body(raw: &serde_json::Map<String, Value>, model: &str) -> V
     body
 }
 
+/// Claude models that spell reasoning as `thinking.budget_tokens`. From Claude 4.6 on it is
+/// `output_config.effort` with adaptive thinking, and from 4.7 on a budget is a 400.
+/// An unnamed model keeps the budget spelling.
+fn anthropic_takes_budget(model: &str) -> bool {
+    model.is_empty()
+        || [
+            "claude-3",
+            "-4-0",
+            "-4-1",
+            "-4-5",
+            "claude-opus-4-2",
+            "claude-sonnet-4-2",
+        ]
+        .iter()
+        .any(|old| model.contains(old))
+}
+
+fn set_anthropic_effort(body: &mut serde_json::Map<String, Value>, effort: Effort) {
+    if let Some(cfg) = body
+        .entry("output_config")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()))
+        .as_object_mut()
+    {
+        cfg.insert("effort".to_owned(), Value::from(effort.as_str()));
+    }
+}
+
 /// Apply a rung's pinned effort to a wire body, replacing whatever reasoning the caller asked
 /// for and spelling it the way `wire` expects. No-op for a rung without an effort suffix.
 fn pin_effort(body: &mut serde_json::Map<String, Value>, model: &str, wire: Wire) {
     let Some(effort) = rung_effort(model) else {
         return;
     };
+    let asked = read_effort(body);
+    crate::loss::record(
+        Kind::EffortRewritten,
+        usize::from(asked.is_some_and(|a| a != effort)),
+        None,
+    );
+    // The caller already thinks adaptively: only the effort word changes, so their `display`
+    // setting survives.
+    if wire == Wire::Anthropic
+        && !anthropic_takes_budget(wire_model(model))
+        && body.get("thinking").and_then(|t| t.get("type")) == Some(&Value::from("adaptive"))
+    {
+        set_anthropic_effort(body, effort);
+        return;
+    }
     body.remove("thinking");
     body.remove("thinkingConfig");
     body.insert(
         "reasoning_effort".to_owned(),
         Value::String(effort.as_str().to_owned()),
     );
-    normalize_reasoning(body, wire);
+    // The pin replaced the caller's request above; only what the wire cannot take is left to lose.
+    respell_reasoning(body, wire);
 }
 
 /// Resolve the API key for a provider call.
@@ -1009,6 +1056,7 @@ pub fn openai_wire_body(req: &ModelRequest) -> Value {
         );
         body.remove("stream");
         strip_extra_content(body.get_mut("messages"));
+        hoist_anthropic_fields(&mut body);
         pin_effort(&mut body, &req.model, Wire::OpenAi);
         normalize_reasoning(&mut body, Wire::OpenAi);
         return Value::Object(body);
@@ -1037,6 +1085,42 @@ pub fn openai_wire_body(req: &ModelRequest) -> Value {
         pin_effort(map, &req.model, Wire::OpenAi);
     }
     body
+}
+
+/// A mixed ladder sends an Anthropic client's text-only body to an OpenAI rung. Chat has no
+/// top-level `system` or `stop_sequences`: strict hosts 400 them and lenient ones ignore them,
+/// serving the turn without the system prompt. Move both to Chat's spelling.
+fn hoist_anthropic_fields(body: &mut serde_json::Map<String, Value>) {
+    if let Some(system) = body.remove("system") {
+        crate::loss::record(
+            Kind::CacheControlDropped,
+            crate::loss::cache_markers(&system),
+            None,
+        );
+        let text = system_text(&system);
+        if let (Some(text), Some(Value::Array(messages))) = (text, body.get_mut("messages")) {
+            messages.insert(0, serde_json::json!({ "role": "system", "content": text }));
+            crate::loss::record(Kind::SystemRelocated, 1, None);
+        }
+    }
+    if let Some(stop) = body.remove("stop_sequences") {
+        body.insert("stop".to_owned(), stop);
+    }
+}
+
+/// The text of an Anthropic `system`: a string, or its text blocks joined.
+pub(crate) fn system_text(system: &Value) -> Option<String> {
+    match system {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(blocks) => {
+            let parts: Vec<&str> = blocks
+                .iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect();
+            (!parts.is_empty()).then(|| parts.join("\n\n"))
+        }
+        _ => None,
+    }
 }
 
 /// Re-spell the request's reasoning effort for `wire` on a body rebuilt from normalized fields
@@ -1190,12 +1274,32 @@ pub fn normalize_reasoning(body: &mut serde_json::Map<String, Value>, target: Wi
     if body.contains_key(native) {
         return;
     }
+    let foreign = ["reasoning_effort", "thinking", "thinkingConfig"]
+        .iter()
+        .any(|k| body.contains_key(*k));
+    if respell_reasoning(body, target) {
+        crate::loss::record(Kind::EffortRewritten, usize::from(foreign), None);
+    } else {
+        crate::loss::record(Kind::EffortDropped, usize::from(foreign), None);
+    }
+}
+
+/// The rewrite behind [`normalize_reasoning`]; `false` when no reasoning request survived it.
+fn respell_reasoning(body: &mut serde_json::Map<String, Value>, target: Wire) -> bool {
+    let native = match target {
+        Wire::OpenAi => "reasoning_effort",
+        Wire::Anthropic => "thinking",
+        Wire::Gemini => "thinkingConfig",
+    };
+    if body.contains_key(native) {
+        return true;
+    }
     let effort = read_effort(body);
     // Strip every dialect first, so nothing foreign survives the crossing.
     body.remove("reasoning_effort");
     body.remove("thinking");
     body.remove("thinkingConfig");
-    let Some(effort) = effort else { return };
+    let Some(effort) = effort else { return false };
 
     match target {
         Wire::OpenAi => {
@@ -1203,6 +1307,19 @@ pub fn normalize_reasoning(body: &mut serde_json::Map<String, Value>, target: Wi
                 "reasoning_effort".to_owned(),
                 Value::String(effort.as_str().to_owned()),
             );
+        }
+        Wire::Anthropic
+            if !anthropic_takes_budget(
+                body.get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            ) =>
+        {
+            body.insert(
+                "thinking".to_owned(),
+                serde_json::json!({ "type": "adaptive" }),
+            );
+            set_anthropic_effort(body, effort);
         }
         Wire::Anthropic => {
             // Anthropic requires `max_tokens > budget_tokens`, and a budget of at least 1024.
@@ -1217,8 +1334,13 @@ pub fn normalize_reasoning(body: &mut serde_json::Map<String, Value>, target: Wi
                 );
                 // Extended thinking rejects any temperature but the default; the caller's value
                 // was chosen without knowing the router would enable thinking.
-                body.remove("temperature");
-                body.remove("top_p");
+                for k in ["temperature", "top_p"] {
+                    if body.remove(k).is_some() {
+                        crate::loss::record(Kind::SamplingDropped, 1, Some(k));
+                    }
+                }
+            } else {
+                return false;
             }
         }
         Wire::Gemini => {
@@ -1234,6 +1356,7 @@ pub fn normalize_reasoning(body: &mut serde_json::Map<String, Value>, target: Wi
                 });
         }
     }
+    true
 }
 
 /// Insert Anthropic prompt-cache breakpoints on the stable prefix of a request.
@@ -1260,6 +1383,15 @@ pub fn normalize_reasoning(body: &mut serde_json::Map<String, Value>, target: Wi
 const MIN_CACHEABLE_PREFIX_CHARS: usize = 3000;
 
 pub fn add_cache_breakpoints(body: &mut serde_json::Map<String, Value>) {
+    let had = body_has_cache_control(body);
+    insert_cache_breakpoints(body);
+    if !had {
+        let added: usize = body.values().map(crate::loss::cache_markers).sum();
+        crate::loss::record(Kind::CacheControlSynthesized, added, None);
+    }
+}
+
+fn insert_cache_breakpoints(body: &mut serde_json::Map<String, Value>) {
     if body_has_cache_control(body) {
         return;
     }
@@ -1410,19 +1542,25 @@ impl Provider for OpenAiProvider {
             .unwrap_or("")
             .to_owned();
 
+        // `prompt_tokens` includes cached tokens: price that part as a cache read, as observe does.
+        let cache_read_tokens = json
+            .pointer("/usage/prompt_tokens_details/cached_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let in_tokens = json
             .pointer("/usage/prompt_tokens")
             .and_then(Value::as_u64)
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .saturating_sub(cache_read_tokens);
         let out_tokens = json
             .pointer("/usage/completion_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(0);
 
         Ok(ModelResponse {
-            // This provider reports no prompt-cache split.
+            // Chat Completions reports no cache writes.
             cache_write_tokens: 0,
-            cache_read_tokens: 0,
+            cache_read_tokens,
             model: req.model.clone(),
             text,
             in_tokens,
@@ -1461,6 +1599,11 @@ fn gemini_request_body(req: &ModelRequest) -> Value {
     // tool_use id → name: a tool_result carries only the id, a functionResponse needs the name.
     let mut call_names: HashMap<String, String> = HashMap::new();
     let mut contents: Vec<Value> = Vec::with_capacity(req.messages.len());
+    if let Value::Object(raw) = &req.raw {
+        crate::loss::dropped_fields(raw, &["model", "messages", "system", "tools", "max_tokens"]);
+        let system = raw.get("system").map_or(0, crate::loss::cache_markers);
+        crate::loss::record(Kind::CacheControlDropped, system, None);
+    }
     for m in &req.messages {
         let role = if m.role == "assistant" {
             "model"
@@ -1470,6 +1613,11 @@ fn gemini_request_body(req: &ModelRequest) -> Value {
         let mut parts: Vec<Value> = Vec::new();
         if let Value::Array(blocks) = &m.content {
             for b in blocks {
+                crate::loss::record(
+                    Kind::CacheControlDropped,
+                    crate::loss::cache_markers(b),
+                    None,
+                );
                 match b.get("type").and_then(Value::as_str) {
                     Some("text") => {
                         parts.push(serde_json::json!({ "text": str_at(b, "text") }));
@@ -1477,6 +1625,8 @@ fn gemini_request_body(req: &ModelRequest) -> Value {
                     Some("tool_use") => {
                         let name = str_at(b, "name");
                         call_names.insert(str_at(b, "id"), name.clone());
+                        // functionCall / functionResponse pair by name and order.
+                        crate::loss::record(Kind::ToolIdDropped, 1, None);
                         let args = b
                             .get("input")
                             .cloned()
@@ -1496,6 +1646,13 @@ fn gemini_request_body(req: &ModelRequest) -> Value {
                             .get(&str_at(b, "tool_use_id"))
                             .cloned()
                             .unwrap_or_default();
+                        for inner in b
+                            .get("content")
+                            .and_then(Value::as_array)
+                            .map_or(&[][..], Vec::as_slice)
+                        {
+                            record_unsendable_block(inner, true);
+                        }
                         parts.push(serde_json::json!({ "functionResponse": {
                             "name": name,
                             "response": gemini_function_response(b.get("content")),
@@ -1507,7 +1664,7 @@ fn gemini_request_body(req: &ModelRequest) -> Value {
                             "data": b.pointer("/source/data").cloned().unwrap_or(Value::Null),
                         } }));
                     }
-                    _ => {}
+                    _ => record_unsendable_block(b, false),
                 }
             }
         }
@@ -1532,6 +1689,7 @@ fn gemini_request_body(req: &ModelRequest) -> Value {
             && first_call.get("thoughtSignature").is_none()
         {
             first_call["thoughtSignature"] = Value::from(SYNTHETIC_THOUGHT_SIGNATURE);
+            crate::loss::record(Kind::SignatureSynthesized, 1, None);
         }
     }
     let mut body = serde_json::json!({
@@ -1583,6 +1741,21 @@ fn gemini_request_body(req: &ModelRequest) -> Value {
         );
     }
     body
+}
+
+/// Record a content block the Gemini builder has no part for. `in_result`: inside a
+/// `tool_result`, where only text survives.
+fn record_unsendable_block(block: &Value, in_result: bool) {
+    let (kind, detail) = match block.get("type").and_then(Value::as_str) {
+        Some("text") => return,
+        Some("thinking" | "redacted_thinking") => (Kind::ThinkingDropped, None),
+        Some("image" | "image_url") => (Kind::ImageDropped, None),
+        Some("document" | "file") => (Kind::ContentPartDropped, Some("document")),
+        Some("input_audio") => (Kind::ContentPartDropped, Some("audio")),
+        _ if in_result => (Kind::ContentPartDropped, Some("tool_result")),
+        _ => (Kind::ContentPartDropped, Some("other")),
+    };
+    crate::loss::record(kind, 1, detail);
 }
 
 /// A `tool_result` block's content as a Gemini `functionResponse.response`, which must be an
@@ -2359,7 +2532,7 @@ mod tests {
         // set `reasoning_effort` gets escalated onto an Anthropic rung. Forwarded verbatim that
         // is a 400 on a request the caller wrote correctly.
         let mut body = obj(serde_json::json!({
-            "model": "claude-sonnet-5", "max_tokens": 8192, "reasoning_effort": "high",
+            "model": "claude-haiku-4-5", "max_tokens": 8192, "reasoning_effort": "high",
         }));
 
         normalize_reasoning(&mut body, Wire::Anthropic);
@@ -2393,7 +2566,7 @@ mod tests {
         // effort with max_tokens=500 cannot have both; sending it anyway is a 400. Serving
         // without extended thinking is the answer the caller can actually use.
         let mut body = obj(serde_json::json!({
-            "model": "claude-sonnet-5", "max_tokens": 500, "reasoning_effort": "high",
+            "model": "claude-haiku-4-5", "max_tokens": 500, "reasoning_effort": "high",
         }));
 
         normalize_reasoning(&mut body, Wire::Anthropic);
@@ -2410,7 +2583,7 @@ mod tests {
         // Extended thinking rejects any temperature but the default. The caller set it before the
         // router decided to enable thinking, so keeping it would 400.
         let mut body = obj(serde_json::json!({
-            "model": "claude-sonnet-5", "max_tokens": 8192,
+            "model": "claude-haiku-4-5", "max_tokens": 8192,
             "reasoning_effort": "medium", "temperature": 0.2, "top_p": 0.9,
         }));
 
@@ -3608,7 +3781,8 @@ mod tests {
             Some("interleaved-thinking-2025-05-14")
         );
         assert_eq!(auth.anthropic_version.as_deref(), Some("2024-01-01"));
-        assert!(auth.openai_key.is_none());
+        // Not `is_none()`: the operator's ambient OPENAI_API_KEY may legitimately fill it.
+        assert_ne!(auth.openai_key.as_deref(), Some("sk-ant-key"));
         assert!(auth.anthropic_bearer.is_none());
     }
 
@@ -3624,8 +3798,9 @@ mod tests {
         );
         let auth = Auth::from_headers(&h, Dialect::Anthropic);
         assert!(auth.anthropic_key.is_none(), "no x-api-key header");
-        assert!(
-            auth.openai_key.is_none(),
+        assert_ne!(
+            auth.openai_key.as_deref(),
+            Some("claude-oauth-token"),
             "Bearer on Anthropic path must NOT populate openai_key"
         );
         assert_eq!(
@@ -3774,8 +3949,23 @@ mod tests {
         };
         let a = anthropic_wire_body(&req);
         assert_eq!(a["model"], "claude-sonnet-5");
-        assert_eq!(a["thinking"]["budget_tokens"], 16384, "rung effort wins");
+        // Claude 4.7+ rejects `budget_tokens`: effort is a word beside adaptive thinking.
+        assert_eq!(a["output_config"]["effort"], "high", "rung effort wins");
+        assert_eq!(a["thinking"], serde_json::json!({"type": "adaptive"}));
         assert!(a.get("reasoning_effort").is_none());
+        // A caller already on adaptive thinking keeps its `display`.
+        req.raw["thinking"] = serde_json::json!({"type": "adaptive", "display": "summarized"});
+        req.raw["output_config"] = serde_json::json!({"effort": "low", "format": {"type": "x"}});
+        let a = anthropic_wire_body(&req);
+        assert_eq!(a["thinking"]["display"], "summarized");
+        assert_eq!(a["output_config"]["effort"], "high");
+        assert_eq!(a["output_config"]["format"]["type"], "x");
+        // Haiku 4.5 still takes a budget, and rejects `effort`.
+        req.model = "anthropic/claude-haiku-4-5@high".to_owned();
+        req.raw = serde_json::json!({"messages": [], "max_tokens": 32_000});
+        let a = anthropic_wire_body(&req);
+        assert_eq!(a["thinking"]["budget_tokens"], 16384);
+        assert!(a.get("output_config").is_none());
 
         req.model = "openai/gpt-5.5@low".to_owned();
         req.raw = serde_json::json!({"messages": [], "reasoning_effort": "high"});
@@ -4406,7 +4596,7 @@ mod tests {
             "reasoning": { "effort": "high" }
         }));
         let (anthropic, openai) = rung_bodies(&chat);
-        assert_eq!(anthropic["thinking"]["budget_tokens"], 16384, "{anthropic}");
+        assert_eq!(anthropic["output_config"]["effort"], "high", "{anthropic}");
         assert!(anthropic.get("reasoning_effort").is_none(), "{anthropic}");
         assert_eq!(openai["reasoning_effort"], "high", "{openai}");
     }

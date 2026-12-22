@@ -77,6 +77,26 @@
 <p><b>Observe</b> forwards byte-identical and writes receipts. It also relays the upstream's <code>retry-after</code>, <code>request-id</code>, <code>x-request-id</code>, <code>anthropic-ratelimit-*</code> and <code>x-ratelimit-*</code> response headers, so an agent backs off correctly on a 429. <code>POST /v1/messages/count_tokens</code> and <code>POST /v1beta/models/{m}:countTokens</code> are passed through and write no receipt: they carry no routing decision, so no ladder runs.</p>
 <p><b>Gemini credentials</b> — the <code>x-goog-api-key</code> header is relayed to the Gemini upstream only. It is never sent to Anthropic or OpenAI rungs. An escalation ladder mixing Gemini and OpenAI rungs uses the two keys independently.</p>
 
+<h2 id="signals">What the agent already tells the proxy<a class="anchor" href="#signals" aria-label="Link to this section">#</a></h2>
+<div class="tldr">Claude Code and Codex label calls in headers. Firstpass turns those into <code>request_class</code> and <code>agent_type</code> for <a href="routing.html#classes">class routes</a>, spend grouping and receipts.</div>
+<div class="tblwrap"><table>
+  <thead><tr><th>Client header</th><th>Gives</th></tr></thead>
+  <tbody>
+    <tr><td><code>x-claude-code-request-class</code></td><td><code>main</code>, <code>subagent</code>, <code>workflow</code>, <code>compaction</code>, <code>auxiliary</code></td></tr>
+    <tr><td><code>x-claude-code-agent-type</code></td><td><code>explore</code>, <code>plan</code>, <code>general-purpose</code>, <code>custom</code>, <code>teammate</code>, <code>fork</code></td></tr>
+    <tr><td><code>x-claude-code-agent-id</code>, <code>-parent-agent-id</code></td><td>The agent tree in <a href="cli.html#spend">spend</a> and the breaker's agent limits</td></tr>
+    <tr><td><code>x-openai-subagent</code> (Codex)</td><td><code>compact</code> &rarr; compaction, <code>memory_consolidation</code> &rarr; auxiliary, <code>review</code> &rarr; subagent of type review, other &rarr; subagent</td></tr>
+  </tbody>
+</table></div>
+<p><b>The hint headers are opt-in in Claude Code.</b> Set <code>CLAUDE_CODE_GATEWAY_HINT_HEADERS=1</code>, or start it with <code>firstpass launch claude</code>, which does. Without them class and agent-type routes do not match and calls take your catch-all. <code>firstpass doctor</code> says how often that happened:</p>
+<pre><code>N of the last M requests (P%) have request_class = unknown</code></pre>
+<p>It warns when more than half are unlabelled and a route matches on the labels.</p>
+<p class="subh" id="preset">One starting config</p>
+<div class="codeblock"><div class="cb-head"><span>bash</span></div><pre><code>firstpass onboard --preset coding-agent          <span class="tk-c"># dry run</span>
+firstpass onboard --preset coding-agent --apply
+firstpass launch claude</code></pre></div>
+<p>It writes class routes, session pinning on the main loop, breakers in warn mode and commented-out budgets, and it <b>enforces</b>: the ladder's model answers, not the one you picked. <code>--provider anthropic|openai</code> chooses the ladders. <a href="quickstart.html#coding-agent">The generated file</a>.</p>
+
 <h2 id="sessions">2. Sessions without a header<a class="anchor" href="#sessions" aria-label="Link to this section">#</a></h2>
 <p>Session promotion (a session that had to escalate starts there next turn) and per-session experiments need to know which requests belong together. Firstpass picks the first of these that is present:</p>
 <div class="tblwrap"><table>
@@ -199,7 +219,7 @@ cloudflared tunnel --config cloudflared.yml run</code></pre></div>
 
 <nav class="pager" aria-label="Pagination"><a class="prev" href="experiments.html"><span class="dir">← Previous</span><span class="t">Choose by proof</span></a></nav>
 </main>
-<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#setup" class="">1. Setup</a><a href="#sessions" class="">2. Sessions</a><a href="#tools" class="">3. Tool turns</a><a href="#config" class="">4. Route config</a><a href="#granularity" class="">5. Granularity</a><a href="#compat" class="">6. Tested</a><a href="#cursor" class="">7. Cursor</a><a href="#limits" class="">Limits</a></nav>
+<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#setup" class="">1. Setup</a><a href="#signals" class="">Agent signals</a><a href="#sessions" class="">2. Sessions</a><a href="#tools" class="">3. Tool turns</a><a href="#config" class="">4. Route config</a><a href="#granularity" class="">5. Granularity</a><a href="#compat" class="">6. Tested</a><a href="#cursor" class="">7. Cursor</a><a href="#limits" class="">Limits</a></nav>
 </div>
 <footer class="foot"><div class="wrap">
   <div class="cols">

@@ -51,7 +51,49 @@
 
 use std::collections::VecDeque;
 
+use crate::ltt::binomial_cdf;
+
 use serde::{Deserialize, Serialize};
+
+// ── Certificate-v2 types (ADR 0019) ───────────────────────────────────────────
+
+/// What kind of outcomes fed the e-process — determines the strength of the certificate
+/// (ADR 0019 §C).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutcomeSource {
+    /// Gate verdict on the served response (paired shadow mode). The certificate is "gate-pass
+    /// non-inferiority", not task-outcome non-inferiority.
+    GateVerdict,
+    /// Deferred feedback from `/v1/feedback` (live mode with operator-posted outcomes).
+    DeferredFeedback,
+    /// Independent labels from an audit slice (ADR 0019 §D/E — not yet implemented).
+    AuditLabel,
+    /// Both gate verdicts and deferred feedback are present. If they disagree, the conservative
+    /// recommendation applies (see ADR 0019 §C).
+    Mixed,
+}
+
+/// A human-readable, machine-parseable description of what an experiment certificate covers
+/// (ADR 0019 §C).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GuaranteeDescriptor {
+    /// One-line plain-English statement of what was certified, e.g.:
+    /// "non-inferior within 5.0pp on gate verdicts (not independently labelled),
+    ///  session as unit, anytime-valid at α=0.05"
+    pub statement: String,
+    /// The exchangeable unit used for the test: `"session"` (live) or
+    /// `"first pair per session"` (paired mode after ADR 0019 §B fix).
+    pub exchangeable_unit: String,
+    /// Whether the bound holds anytime (Ville's inequality). Always `true` for this module.
+    pub anytime_valid: bool,
+    /// Non-inferiority margin `m` the test was run at.
+    pub margin: f64,
+    /// Error rate `alpha` for each conclusion.
+    pub alpha: f64,
+    /// What kind of outcomes were used.
+    pub outcome_source: OutcomeSource,
+}
 
 /// Fractions of `λ_max` the mixture bets at. Spread from timid to aggressive so the mixture grows
 /// near the best fixed bet for whatever the true effect turns out to be.
@@ -183,6 +225,13 @@ pub struct Report {
     pub incumbent: ArmStats,
     /// Challenger arm totals.
     pub challenger: ArmStats,
+    /// What kind of outcomes fed this experiment (ADR 0019 §C). Absent on reports reconstructed
+    /// from pre-v2 data; callers that do not set this should treat it as unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome_source: Option<OutcomeSource>,
+    /// Plain-English guarantee descriptor (ADR 0019 §C). Absent on pre-v2 reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guarantee: Option<GuaranteeDescriptor>,
 }
 
 /// A sequential non-inferiority experiment between two arms. Pure and deterministic: the same
@@ -328,6 +377,9 @@ impl Experiment {
     }
 
     /// A summary of the experiment as it stands.
+    ///
+    /// `outcome_source` and `guarantee` are `None` here; callers with more context (e.g.
+    /// [`ExperimentMonitor`]) should set them on the returned report before surfacing it.
     #[must_use]
     pub fn report(&self) -> Report {
         Report {
@@ -340,6 +392,8 @@ impl Experiment {
             e_halt: self.halt.e_value(),
             incumbent: self.incumbent,
             challenger: self.challenger,
+            outcome_source: None,
+            guarantee: None,
         }
     }
 
@@ -349,6 +403,51 @@ impl Experiment {
             Arm::Challenger => &mut self.challenger,
         }
     }
+}
+
+/// Exact 95% Clopper-Pearson interval for `k` failures out of `n` trials.
+///
+/// Returns `(lower, upper)`. Computed by bisecting the binomial CDF:
+/// - `lower = p` such that `P(X ≤ k-1 | Bin(n,p)) = 0.975` (or 0.0 if k=0)
+/// - `upper = p` such that `P(X ≤ k | Bin(n,p)) = 0.025` (or 1.0 if k=n)
+#[must_use]
+pub fn clopper_pearson_95(k: usize, n: usize) -> (f64, f64) {
+    if n == 0 {
+        return (0.0, 1.0);
+    }
+    // Lower: p_lo such that P(X ≤ k-1 | Bin(n, p_lo)) = 1 - 0.025 = 0.975
+    // binomial_cdf(n, k-1, p) is decreasing in p from 1 to 0.
+    // For k=0, the lower is exactly 0 (no failures → lower CI is 0).
+    let lo = if k == 0 {
+        0.0
+    } else {
+        bisect_binomial_cdf(n, k - 1, 1.0 - 0.025)
+    };
+
+    // Upper: p_hi such that P(X ≤ k | Bin(n, p_hi)) = 0.025
+    // For k=n, the upper is exactly 1.
+    let hi = if k == n {
+        1.0
+    } else {
+        bisect_binomial_cdf(n, k, 0.025)
+    };
+    (lo, hi)
+}
+
+/// Find `p` in `[0, 1]` such that `binomial_cdf(n, k, p) ≈ target` by bisection.
+/// `binomial_cdf` is decreasing in `p`, so we bisect to find the crossing.
+fn bisect_binomial_cdf(n: usize, k: usize, target: f64) -> f64 {
+    let mut lo = 0.0_f64;
+    let mut hi = 1.0_f64;
+    for _ in 0..64 {
+        let mid = (lo + hi) / 2.0;
+        if binomial_cdf(n, k, mid) > target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (lo + hi) / 2.0
 }
 
 #[cfg(test)]
@@ -606,5 +705,213 @@ mod tests {
         assert_eq!(back.incumbent, r.incumbent);
         assert!((back.e_certify - r.e_certify).abs() < 1e-12);
         assert!((back.e_halt - r.e_halt).abs() < 1e-12);
+    }
+
+    // ── Certificate-v2 tests (ADR 0019) ───────────────────────────────────────
+
+    // ── Session-clustered vs request-level type-I error (ADR 0019 §B) ─────────
+
+    /// **Core B-claim evidence.**
+    ///
+    /// Design: **perfect within-session correlation** via double-counting.  The same (x_inc, x_ch)
+    /// draw is fed TWICE to the request-level analysis, once to the session-level analysis.
+    ///
+    /// At the certification null boundary (p_ch = p_inc − margin):
+    /// * Session-level (1 pair per session): iid draws → anytime-valid guarantee holds →
+    ///   P(false certify) ≤ α.
+    /// * Request-level (same pair counted twice): each session's update is f(d)² instead of f(d).
+    ///   Because E[f(d)²] = 1 + λ² Var(d) > 1, the e-process is a super-martingale — it grows in
+    ///   expectation — so the anytime-valid bound is violated and P(certify) can exceed α.
+    ///
+    /// Tolerance: 500 replays × 2000 sessions → binomial std dev ≈ 0.010 at p = 0.05.
+    /// Assertions: session_level ≤ α + 3σ ≈ 0.079; request_level > α.
+    #[test]
+    fn session_clustered_holds_nominal_request_level_does_not() {
+        // Null boundary: challenger is exactly `margin` worse than incumbent.
+        // P(false certify | iid session pairs) ≤ α by the anytime-valid guarantee.
+        let p_inc = 0.76_f64;
+        let p_ch = p_inc - DEFAULT_MARGIN; // 0.71 — the certification null boundary
+
+        let n_sessions = 2_000u64;
+        let n_reps = 500u64;
+        let alpha = DEFAULT_ALPHA;
+        let margin = DEFAULT_MARGIN;
+
+        let mut req_certify = 0u64; // request-level: same pair counted twice per session
+        let mut ses_certify = 0u64; // session-level: first (and only) pair per session
+
+        for rep in 0..n_reps {
+            let mut rng = Rng(0xDEAD_C0DE_CAFE ^ rep.wrapping_mul(6_364_136_223_846_793_005));
+            let mut exp_req = Experiment::new(margin, alpha).expect("valid");
+            let mut exp_ses = Experiment::new(margin, alpha).expect("valid");
+
+            for _ in 0..n_sessions {
+                // ONE draw per session shared by both analyses.  This models the extreme case of
+                // 100 % within-session correlation: two requests in the same session have identical
+                // outcomes (e.g. the user asks the same question twice).
+                let x_inc = rng.bern(p_inc);
+                let x_ch = rng.bern(p_ch);
+
+                // Request-level: count the pair TWICE (double-counts within-session evidence).
+                exp_req.observe_pair(x_inc, x_ch);
+                exp_req.observe_pair(x_inc, x_ch);
+
+                // Session-level: count it ONCE.
+                exp_ses.observe_pair(x_inc, x_ch);
+
+                if exp_req.status() != Status::Undecided && exp_ses.status() != Status::Undecided {
+                    break;
+                }
+            }
+            if exp_req.status() == Status::Certified {
+                req_certify += 1;
+            }
+            if exp_ses.status() == Status::Certified {
+                ses_certify += 1;
+            }
+        }
+
+        #[expect(clippy::cast_precision_loss, reason = "small counts")]
+        let req_rate = req_certify as f64 / n_reps as f64;
+        #[expect(clippy::cast_precision_loss, reason = "small counts")]
+        let ses_rate = ses_certify as f64 / n_reps as f64;
+
+        // The session-level analysis MUST stay at or below alpha + tolerance.
+        // The anytime-valid e-process guarantee holds for iid session pairs → P(certify) ≤ alpha.
+        let tolerance = 3.0 * (alpha * (1.0 - alpha) / n_reps as f64).sqrt(); // ±3σ
+        assert!(
+            ses_rate <= alpha + tolerance,
+            "session-clustered analysis must hold nominal level: rate {ses_rate:.3}, \
+             limit {:.3} (alpha={alpha} + {tolerance:.3} tolerance)",
+            alpha + tolerance
+        );
+        // The request-level analysis MUST breach alpha: each session's pair is counted twice, so
+        // the e-process updates as f(d)² (a super-martingale), violating the martingale condition.
+        assert!(
+            req_rate > alpha,
+            "request-level analysis must be anti-conservative when within-session pairs are \
+             identical (rate {req_rate:.3} should exceed alpha={alpha}); if this fails the \
+             simulation is not adversarial and the double-counting effect is undetectable"
+        );
+    }
+
+    // ── GuaranteeDescriptor format tests (ADR 0019 §C) ────────────────────────
+
+    /// A `GuaranteeDescriptor` must round-trip through serde.
+    #[test]
+    fn guarantee_descriptor_round_trips() {
+        let g = GuaranteeDescriptor {
+            statement: "non-inferior within 5.0pp on gate verdicts (not independently labelled), \
+                        session as unit, anytime-valid at α=0.05"
+                .to_owned(),
+            exchangeable_unit: "first pair per session".to_owned(),
+            anytime_valid: true,
+            margin: 0.05,
+            alpha: 0.05,
+            outcome_source: OutcomeSource::GateVerdict,
+        };
+        let json = serde_json::to_string(&g).expect("serialize");
+        let back: GuaranteeDescriptor = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, g);
+    }
+
+    /// A report with new optional fields round-trips and old JSON (without them) deserializes.
+    #[test]
+    fn report_new_fields_are_backward_compatible() {
+        let mut exp = Experiment::new(0.05, 0.05).expect("valid");
+        exp.observe_outcome(Arm::Incumbent, 1.0);
+        exp.observe_outcome(Arm::Challenger, 1.0);
+        let r = exp.report();
+        // Report from pure Experiment has no optional fields set.
+        assert!(r.outcome_source.is_none());
+        assert!(r.guarantee.is_none());
+
+        // Serialize: neither field should appear.
+        let json = serde_json::to_string(&r).expect("ser");
+        assert!(
+            !json.contains("outcome_source"),
+            "absent field must not appear: {json}"
+        );
+        assert!(
+            !json.contains("guarantee"),
+            "absent field must not appear: {json}"
+        );
+
+        // Deserialize a JSON without the new fields (simulates old records): must succeed.
+        let old_json = r#"{"status":"undecided","margin":0.05,"alpha":0.05,"pairs":1,
+                           "decided_at_pair":null,"e_certify":1.0,"e_halt":1.0,
+                           "incumbent":{"outcomes":1,"outcome_sum":1.0,"requests":0,"cost_usd":0.0},
+                           "challenger":{"outcomes":1,"outcome_sum":1.0,"requests":0,"cost_usd":0.0}}"#;
+        let old: Report = serde_json::from_str(old_json).expect("old report must deserialize");
+        assert!(old.outcome_source.is_none(), "absent → None");
+        assert!(old.guarantee.is_none(), "absent → None");
+    }
+
+    // ── Backward compatibility: old LogRecord::Pair records with session_hash=0 ─
+
+    /// Demonstrates that session_hash=0 (old records) does NOT collapse all old pairs into one
+    /// session: accept_paired_session returns true immediately for hash=0, so all old pairs are
+    /// counted. This is the backward-compat invariant ADR 0019 §B depends on.
+    #[test]
+    fn zero_session_hash_always_accepted_no_collapse() {
+        // Simulate the proxy behavior: ExperimentMonitor.accept_paired_session for hash=0
+        // should always return true. We test this via the select.rs Experiment directly
+        // (session_hash dedup lives in proxy, not in Experiment), confirming the DESIGN is
+        // that old pairs (hash=0) are always counted.
+        //
+        // The proxy's accept_paired_session fn has a unit test in experiment.rs. Here we
+        // verify the select-level contract: an experiment receiving N pairs all processes them.
+        let mut exp = Experiment::new(DEFAULT_MARGIN, DEFAULT_ALPHA).expect("valid");
+        // 10 pairs from "the same session" if dedup were applied — but Experiment itself does
+        // NOT dedup; dedup is at the ExperimentMonitor layer. All 10 must be counted.
+        for _ in 0..10 {
+            assert!(exp.observe_pair(0.76, 0.71), "pair must be accepted");
+        }
+        assert_eq!(
+            exp.report().pairs,
+            10,
+            "all 10 pairs counted (no dedup at Experiment level)"
+        );
+    }
+
+    // ── Delivered-error estimator (ADR 0019 §E) ───────────────────────────────
+
+    /// Clopper-Pearson 95% CI must contain the true p for every boundary case.
+    #[test]
+    fn clopper_pearson_boundaries() {
+        // 0 failures out of n: lower = 0.
+        let (lo, hi) = clopper_pearson_95(0, 100);
+        assert_eq!(lo, 0.0, "0 failures → lower = 0");
+        assert!(
+            hi > 0.0 && hi < 0.1,
+            "0 failures out of 100 → upper ≈ 0.036 (near 0)"
+        );
+
+        // All failures: upper = 1.
+        let (lo2, hi2) = clopper_pearson_95(50, 50);
+        assert!(lo2 > 0.9, "all failures → lower near 1.0");
+        assert_eq!(hi2, 1.0, "all failures → upper = 1");
+
+        // n=0: returns (0, 1).
+        let (lo3, hi3) = clopper_pearson_95(0, 0);
+        assert_eq!((lo3, hi3), (0.0, 1.0));
+    }
+
+    /// For k/n = 0.1, the 95% CI should contain 0.1 and have correct width.
+    #[test]
+    fn clopper_pearson_coverage_check() {
+        // 10 failures out of 100: 95% CI should contain 0.1.
+        let (lo, hi) = clopper_pearson_95(10, 100);
+        assert!(lo < 0.10, "lower CI {lo:.4} should be below 0.10");
+        assert!(hi > 0.10, "upper CI {hi:.4} should be above 0.10");
+        // The exact CI is approximately (0.0487, 0.1763) from standard tables.
+        assert!(
+            lo > 0.03 && lo < 0.07,
+            "lower CI {lo:.4} should be near 0.049"
+        );
+        assert!(
+            hi > 0.14 && hi < 0.22,
+            "upper CI {hi:.4} should be near 0.176"
+        );
     }
 }

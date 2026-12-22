@@ -116,6 +116,8 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
          CLAUDE_CODE_GATEWAY_HINT_HEADERS=1 (`firstpass launch claude` sets it)",
     ));
 
+    checks.extend(request_class_check(config));
+
     // A provider key in the environment. Observe uses the caller's key, so absence is a warning.
     if env("ANTHROPIC_API_KEY").is_some_and(|k| !k.is_empty()) {
         checks.push(Check::new("anthropic-key", CheckStatus::Ok, "present"));
@@ -152,6 +154,26 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
             CheckStatus::Fail,
             format!("{key_env} not set — a rung on `{prov}` will fail at the first request"),
         ));
+    }
+
+    // A rung with no known window is only found too small from the provider's error, a round trip
+    // later. Informational: there are no built-in windows, so a warning would fire everywhere.
+    if let Some(routing) = config.routing.as_ref() {
+        let prices = routing.price_table();
+        let unknown: std::collections::BTreeSet<&str> = routing
+            .routes
+            .iter()
+            .flat_map(|r| r.ladder.iter().map(String::as_str))
+            .filter(|m| prices.context_window(m).is_none())
+            .collect();
+        if !unknown.is_empty() {
+            let list = unknown.into_iter().collect::<Vec<_>>().join(", ");
+            checks.push(Check::new(
+                "context-window",
+                CheckStatus::Ok,
+                format!("unknown for {list} (no pre-flight skip; set [[price]] context_window)"),
+            ));
+        }
     }
 
     // Every configured gate command must resolve, or that gate silently abstains at runtime.
@@ -249,6 +271,21 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
         }
     }
 
+    if let Some(routing) = config.routing.as_ref() {
+        for s in crate::sunset::sunsets(routing, crate::sunset::today()) {
+            let status = if s.due(routing.sunset_horizon_days) {
+                CheckStatus::Warn
+            } else {
+                CheckStatus::Ok
+            };
+            checks.push(Check::new(
+                format!("sunset:{}", s.model),
+                status,
+                format!("{} days remaining ({})", s.days, s.date),
+            ));
+        }
+    }
+
     // The trace store must be writable, or we'd trade the audit trail (or availability) for it.
     if can_write_db(&config.db_path) {
         checks.push(Check::new(
@@ -265,6 +302,51 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
     }
 
     DoctorReport { checks }
+}
+
+/// Receipts `doctor` samples for [`request_class_check`]: one indexed page, so it stays cheap.
+const CLASS_SAMPLE: usize = 200;
+
+/// The share of recent receipts with no request class. When routes match on the agent's labels and
+/// most requests carry none, those routes are dead. `None` without a readable store or receipts.
+fn request_class_check(config: &ProxyConfig) -> Option<Check> {
+    // Opening a missing database would create it.
+    if !std::path::Path::new(&config.db_path).is_file() {
+        return None;
+    }
+    let recent =
+        crate::store::load_recent_tenant_traces(&config.db_path, &config.tenant_id, CLASS_SAMPLE)
+            .ok()?;
+    let total = recent.len();
+    if total == 0 {
+        return None;
+    }
+    let unknown = recent
+        .iter()
+        .filter(|t| t.request.features.request_class.is_unknown())
+        .count();
+    let routed_on_labels = config.routing.as_ref().is_some_and(|c| {
+        c.routes
+            .iter()
+            .any(|r| r.match_.request_class.is_some() || r.match_.agent_type.is_some())
+    });
+    let dead = routed_on_labels && unknown * 2 > total;
+    let mut detail = format!(
+        "{unknown} of the last {total} requests ({}%) have request_class = unknown",
+        unknown * 100 / total
+    );
+    if dead {
+        detail.push_str(
+            " — the class routes are not matching them. Start Claude Code with `firstpass launch \
+             claude`; other clients may send no class",
+        );
+    }
+    let status = if dead {
+        CheckStatus::Warn
+    } else {
+        CheckStatus::Ok
+    };
+    Some(Check::new("request-class", status, detail))
 }
 
 /// Whether a `host:port` bind address is loopback-only. An unparseable host other than
@@ -451,6 +533,9 @@ pub struct EvalsSummary {
     pub gates: std::collections::BTreeMap<String, (u64, u64, u64)>,
     /// rung index → times an attempt at that rung was the served one.
     pub served_by_rung: std::collections::BTreeMap<u32, u64>,
+    /// Served, gate-passed answers that later got a downstream Pass/Fail (`/v1/feedback` or a
+    /// deferred gate): `(labelled, failed)`. The only measure here the gate did not grade itself.
+    pub gate_passed_labelled: (u64, u64),
 }
 
 /// Aggregate gate verdicts + routing behavior over `traces` (enforce only).
@@ -528,6 +613,7 @@ pub fn summarize_evals(traces: &[Trace]) -> EvalsSummary {
         escalations: 0,
         gates: std::collections::BTreeMap::new(),
         served_by_rung: std::collections::BTreeMap::new(),
+        gate_passed_labelled: (0, 0),
     };
     for t in traces {
         if t.mode != Mode::Enforce {
@@ -537,6 +623,23 @@ pub fn summarize_evals(traces: &[Trace]) -> EvalsSummary {
         s.escalations += u64::from(t.final_.escalations);
         if let Some(rung) = t.final_.served_rung {
             *s.served_by_rung.entry(rung).or_insert(0) += 1;
+            let gate_passed = t
+                .attempts
+                .iter()
+                .any(|a| a.rung == rung && a.verdict == firstpass_core::Verdict::Pass);
+            // Any downstream Fail counts as a failure; Abstain is not a label.
+            let failed = t
+                .deferred
+                .iter()
+                .any(|d| d.verdict == firstpass_core::Verdict::Fail);
+            let passed = t
+                .deferred
+                .iter()
+                .any(|d| d.verdict == firstpass_core::Verdict::Pass);
+            if gate_passed && (failed || passed) {
+                s.gate_passed_labelled.0 += 1;
+                s.gate_passed_labelled.1 += u64::from(failed);
+            }
         }
         for attempt in &t.attempts {
             for g in &attempt.gates {
@@ -569,6 +672,22 @@ pub fn format_evals(s: &EvalsSummary) -> String {
     out.push_str("served by rung:\n");
     for (rung, n) in &s.served_by_rung {
         out.push_str(&format!("  rung {rung:<2} {n:>6}\n"));
+    }
+    let (n, k) = s.gate_passed_labelled;
+    if n == 0 {
+        out.push_str(
+            "gate false accepts: unmeasured (no downstream outcomes; post them to /v1/feedback)\n",
+        );
+    } else {
+        let (lo, hi) = firstpass_core::clopper_pearson_95(k as usize, n as usize);
+        out.push_str(&format!(
+            "gate false accepts: {k} of {n} gate-passed answers failed downstream = {:.1}% \
+             (95% exact interval {:.1}-{:.1}%)\n  \
+             over the answers that got an outcome, which is not a random sample of all answers\n",
+            100.0 * k as f64 / n as f64,
+            100.0 * lo,
+            100.0 * hi,
+        ));
     }
     out.trim_end().to_owned()
 }
@@ -608,6 +727,22 @@ pub struct AttemptExplanation {
     pub verdict: String,
     /// gate_id → verdict, for every gate that ran on this attempt.
     pub gates: Vec<(String, String)>,
+    /// What translation dropped, rewrote or added on this attempt, in plain words.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub losses: Vec<String>,
+}
+
+fn loss_sentence(l: &firstpass_core::LossEntry) -> String {
+    let detail = l
+        .detail
+        .as_ref()
+        .map_or_else(String::new, |d| format!(" ({d})"));
+    format!(
+        "{}: {}{detail}, {} time(s)",
+        l.direction.as_str(),
+        l.kind.describe(),
+        l.count
+    )
 }
 
 fn verdict_str(v: firstpass_core::Verdict) -> &'static str {
@@ -634,6 +769,7 @@ pub fn explain_trace(t: &Trace) -> RouteExplanation {
                 .iter()
                 .map(|g| (g.gate_id.clone(), verdict_str(g.verdict).to_owned()))
                 .collect(),
+            losses: a.losses.iter().map(loss_sentence).collect(),
         })
         .collect();
     let served_model = t
@@ -879,6 +1015,100 @@ pub struct OverheadSummary {
     pub p95_ms: u64,
     pub p99_ms: u64,
     pub max_ms: u64,
+    /// The four-way split for enforce receipts, one entry per route.
+    pub routes: Vec<RouteLatency>,
+}
+
+/// p50 / p95, nearest rank, in whole milliseconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct P50P95 {
+    pub p50_ms: u64,
+    pub p95_ms: u64,
+}
+
+/// Where one route's latency goes.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RouteLatency {
+    /// Index of the route in the config; `None` for receipts written before it was recorded.
+    pub route: Option<u32>,
+    pub requests: usize,
+    /// Time added beyond upstream calls and gates.
+    pub proxy_overhead: P50P95,
+    /// Gate wall time per request.
+    pub gates: P50P95,
+    /// Time to the first byte of the answer. Enforce calls upstream non-streaming, so upstream
+    /// first-byte time is unknown: this is the whole wait, an upper bound on what buffering adds.
+    pub ttfb: P50P95,
+    /// Share of requests that escalated.
+    pub escalated_share: f64,
+    /// Mean upstream time spent on answers that were not served, over escalated requests.
+    pub mean_extra_upstream_ms: f64,
+    /// `escalated_share * mean_extra_upstream_ms`: the mean cost of escalation per request.
+    pub escalation_tax_ms: f64,
+}
+
+/// Nearest-rank percentile of sorted `v`; 0 when empty.
+fn nearest_rank(v: &[u64], p: f64) -> u64 {
+    if v.is_empty() {
+        return 0;
+    }
+    let rank = (p * v.len() as f64).ceil() as usize;
+    v[rank.clamp(1, v.len()) - 1]
+}
+
+fn p50_p95(mut v: Vec<u64>) -> P50P95 {
+    v.sort_unstable();
+    P50P95 {
+        p50_ms: nearest_rank(&v, 0.50),
+        p95_ms: nearest_rank(&v, 0.95),
+    }
+}
+
+fn route_latencies(traces: &[Trace]) -> Vec<RouteLatency> {
+    let mut by_route: std::collections::BTreeMap<Option<u32>, Vec<&Trace>> = Default::default();
+    for t in traces.iter().filter(|t| t.mode == Mode::Enforce) {
+        by_route.entry(t.route_ix).or_default().push(t);
+    }
+    by_route
+        .into_iter()
+        .map(|(route, ts)| {
+            let extra: Vec<u64> = ts
+                .iter()
+                .filter(|t| t.final_.escalations > 0)
+                .map(|t| {
+                    // The attempt that answered (else the last one tried) was not wasted.
+                    let kept = t
+                        .final_
+                        .served_rung
+                        .and_then(|r| t.attempts.iter().rev().find(|a| a.rung == r))
+                        .or(t.attempts.last())
+                        .map_or(0, |a| a.latency_ms);
+                    let all: u64 = t.attempts.iter().map(|a| a.latency_ms).sum();
+                    all.saturating_sub(kept)
+                })
+                .collect();
+            let share = extra.len() as f64 / ts.len() as f64;
+            let mean = extra.iter().sum::<u64>() as f64 / extra.len().max(1) as f64;
+            RouteLatency {
+                route,
+                requests: ts.len(),
+                proxy_overhead: p50_p95(ts.iter().filter_map(|t| t.overhead_ms()).collect()),
+                gates: p50_p95(
+                    ts.iter()
+                        .map(|t| t.attempts.iter().map(|a| a.gate_wall_ms()).sum())
+                        .collect(),
+                ),
+                ttfb: p50_p95(
+                    ts.iter()
+                        .map(|t| t.final_.ttfb_ms.unwrap_or(t.final_.total_latency_ms))
+                        .collect(),
+                ),
+                escalated_share: share,
+                mean_extra_upstream_ms: mean,
+                escalation_tax_ms: share * mean,
+            }
+        })
+        .collect()
 }
 
 /// Summarize proxy overhead across `traces`.
@@ -895,13 +1125,7 @@ pub fn summarize_overhead(traces: &[Trace]) -> OverheadSummary {
     v.sort_unstable();
     // Nearest-rank percentile: with a handful of receipts an interpolated one invents a value
     // between two real measurements, and every number here should be one we actually observed.
-    let pct = |p: f64| -> u64 {
-        if v.is_empty() {
-            return 0;
-        }
-        let rank = (p * v.len() as f64).ceil() as usize;
-        v[rank.clamp(1, v.len()) - 1]
-    };
+    let pct = |p: f64| nearest_rank(&v, p);
     OverheadSummary {
         n: v.len(),
         skipped_concurrent: skipped,
@@ -909,6 +1133,7 @@ pub fn summarize_overhead(traces: &[Trace]) -> OverheadSummary {
         p95_ms: pct(0.95),
         p99_ms: pct(0.99),
         max_ms: v.last().copied().unwrap_or(0),
+        routes: route_latencies(traces),
     }
 }
 
@@ -953,6 +1178,35 @@ pub fn format_overhead(s: &OverheadSummary) -> String {
         lines.push(
             "  work from wall-clock is meaningless there — excluded, not floored to 0.".to_owned(),
         );
+    }
+    for r in &s.routes {
+        let route = r.route.map_or_else(|| "?".to_owned(), |i| i.to_string());
+        let row = |name: &str, v: P50P95| {
+            format!(
+                "  {name:<28} p50 {:>6} ms   p95 {:>6} ms",
+                v.p50_ms, v.p95_ms
+            )
+        };
+        lines.push(String::new());
+        lines.push(format!("route {route} ({} request(s))", r.requests));
+        lines.push(row("proxy overhead", r.proxy_overhead));
+        lines.push(row("gate time", r.gates));
+        lines.push(row("time to first byte", r.ttfb));
+        lines.push(format!(
+            "  {:<28} {:.1}% escalated x {:.0} ms extra upstream = {:.0} ms/request",
+            "escalation tax",
+            r.escalated_share * 100.0,
+            r.mean_extra_upstream_ms,
+            r.escalation_tax_ms
+        ));
+    }
+    if !s.routes.is_empty() {
+        lines.push(String::new());
+        lines.push(
+            "time to first byte is the whole buffered wait: upstream first-byte time is not"
+                .to_owned(),
+        );
+        lines.push("recorded (enforce calls upstream non-streaming).".to_owned());
     }
     lines.push(String::new());
     lines.join("\n")
@@ -1562,6 +1816,56 @@ mod tests {
         assert_eq!(key.status, CheckStatus::Warn);
     }
 
+    #[tokio::test]
+    async fn doctor_reports_the_share_of_unlabelled_requests() {
+        let dir = std::env::temp_dir().join(format!("fp-class-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("fp.db");
+        let labelled =
+            crate::onboard::render_coding_agent(crate::onboard::Provider::Anthropic, Mode::Enforce);
+        let config = |toml: &str| {
+            let db = db.to_string_lossy().into_owned();
+            let toml = toml.to_owned();
+            ProxyConfig::from_lookup(move |k| match k {
+                "FIRSTPASS_DB" => Some(db.clone()),
+                "FIRSTPASS_CONFIG_TOML" => Some(toml.clone()),
+                _ => None,
+            })
+            .unwrap()
+        };
+        let cfg = config(&labelled);
+        assert!(request_class_check(&cfg).is_none(), "no store yet");
+        assert!(!db.exists(), "doctor must not create the store");
+
+        let append = async |classes: &[RequestClass]| {
+            let (tx, writer) = crate::store::open(&db).unwrap();
+            for class in classes {
+                let mut t = trace_with_timing(1, &[]);
+                t.tenant_id.clone_from(&cfg.tenant_id);
+                t.request.features.request_class = *class;
+                tx.send(t).await.unwrap();
+            }
+            drop(tx);
+            writer.await.unwrap();
+        };
+        append(&[
+            RequestClass::Unknown,
+            RequestClass::Unknown,
+            RequestClass::Main,
+        ])
+        .await;
+        let check = request_class_check(&cfg).unwrap();
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.detail.contains("2 of the last 3"), "{}", check.detail);
+        // Without label routes the same share is information, not a problem.
+        let plain = config("[[route]]\nmatch = {}\nmode = \"observe\"\n");
+        assert_eq!(request_class_check(&plain).unwrap().status, CheckStatus::Ok);
+        // Half is not "most".
+        append(&[RequestClass::Main]).await;
+        assert_eq!(request_class_check(&cfg).unwrap().status, CheckStatus::Ok);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn doctor_is_healthy_for_a_plain_observe_setup() {
         let db = std::env::temp_dir().join("firstpass-doctor-ok.db");
@@ -1608,6 +1912,21 @@ mod tests {
 
     fn named<'a>(r: &'a DoctorReport, name: &str) -> Option<&'a Check> {
         r.checks.iter().find(|c| c.name == name)
+    }
+
+    #[test]
+    fn doctor_lists_configured_sunsets_with_days_remaining() {
+        let toml = "[[price]]\nmodel = \"anthropic/m\"\ninput_per_mtok = 1.0\n\
+                    output_per_mtok = 1.0\nsunset = \"2020-01-01\"\n[[route]]\nmatch = {}\n\
+                    mode = \"enforce\"\nladder = [\"anthropic/m\"]\ngates = [\"non-empty\"]\n";
+        let r = mcp_doctor(toml, &[], &[]);
+        let c = named(&r, "sunset:anthropic/m").unwrap();
+        assert_eq!(c.status, CheckStatus::Warn);
+        assert!(
+            c.detail.contains("days remaining (2020-01-01)"),
+            "{}",
+            c.detail
+        );
     }
 
     #[test]
@@ -1803,6 +2122,8 @@ mod tests {
                 cache_key: None,
             },
             attempts: vec![Attempt {
+                gate_ms: None,
+                losses: Vec::new(),
                 reported_model: None,
                 rung: 0,
                 model: "anthropic/claude-haiku-4-5".to_owned(),
@@ -1820,6 +2141,7 @@ mod tests {
             }],
             deferred: Vec::new(),
             final_: FinalOutcome {
+                ttfb_ms: None,
                 served_rung: Some(0),
                 served_from: ServedFrom::Attempt,
                 total_cost_usd: 0.001,
@@ -1845,6 +2167,8 @@ mod tests {
             upstream_provider: String::new(),
             key_id: None,
             ungated_reason: None,
+            skipped_rungs: Vec::new(),
+            session_pin: None,
         };
         let t0 = mk(GENESIS_HASH, "s0");
         let t1 = mk(&t0.hash().unwrap(), "s1");
@@ -1895,6 +2219,42 @@ mod tests {
         );
     }
 
+    /// The gate's false-accept count comes from downstream outcomes, never from the gate itself.
+    #[test]
+    fn evals_counts_gate_passed_answers_that_failed_downstream() {
+        let labelled = |v: firstpass_core::Verdict| {
+            let mut t = trace_with_timing(1, &[(1, 0)]);
+            t.deferred.push(firstpass_core::DeferredVerdict {
+                gate_id: "feedback:ci".to_owned(),
+                verdict: v,
+                score: None,
+                reported_at: jiff::Timestamp::UNIX_EPOCH,
+                reporter: "ci".to_owned(),
+            });
+            t
+        };
+        use firstpass_core::Verdict::{Abstain, Fail, Pass};
+        let mut gate_failed = labelled(Fail);
+        gate_failed.attempts[0].verdict = Fail;
+        let traces = [
+            labelled(Pass),
+            labelled(Pass),
+            labelled(Fail),
+            labelled(Abstain),               // not a label
+            trace_with_timing(1, &[(1, 0)]), // no outcome
+            gate_failed,                     // served best-effort, not a gate pass
+        ];
+        let s = summarize_evals(&traces);
+        assert_eq!(s.gate_passed_labelled, (3, 1));
+        let out = format_evals(&s);
+        assert!(
+            out.contains("1 of 3 gate-passed answers failed downstream"),
+            "{out}"
+        );
+        assert!(out.contains("not a random sample"), "{out}");
+        assert!(format_evals(&summarize_evals(&traces[4..5])).contains("unmeasured"));
+    }
+
     fn trace_with_timing(total_ms: u64, attempts: &[(u64, u64)]) -> Trace {
         use firstpass_core::{
             Attempt, Features, FinalOutcome, GENESIS_HASH, GateResult, PolicyRef, RequestInfo,
@@ -1923,6 +2283,8 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(i, (model_ms, gate_ms))| Attempt {
+                    gate_ms: None,
+                    losses: Vec::new(),
                     reported_model: None,
                     rung: i as u32,
                     model: "anthropic/claude-haiku-4-5".to_owned(),
@@ -1944,6 +2306,7 @@ mod tests {
                 })
                 .collect(),
             final_: FinalOutcome {
+                ttfb_ms: None,
                 served_rung: Some(0),
                 served_from: ServedFrom::Attempt,
                 total_cost_usd: 0.0,
@@ -1970,6 +2333,8 @@ mod tests {
             upstream_provider: String::new(),
             key_id: None,
             ungated_reason: None,
+            skipped_rungs: Vec::new(),
+            session_pin: None,
         }
     }
 
@@ -1999,6 +2364,39 @@ mod tests {
             "and the skip is reported, not hidden"
         );
         assert_eq!(s.p50_ms, 40);
+    }
+
+    #[test]
+    fn latency_splits_four_ways_per_route() {
+        let mut plain = trace_with_timing(500, &[(400, 60)]);
+        plain.route_ix = Some(0);
+        plain.mode = Mode::Enforce;
+        plain.final_.ttfb_ms = Some(470);
+        let mut escalated = trace_with_timing(900, &[(300, 10), (500, 20)]);
+        escalated.route_ix = Some(0);
+        escalated.mode = Mode::Enforce;
+        escalated.final_.escalations = 1;
+        escalated.final_.served_rung = Some(1);
+        escalated.attempts[1].rung = 1;
+        escalated.final_.ttfb_ms = Some(850);
+        let mut other = trace_with_timing(100, &[(90, 1)]);
+        other.route_ix = Some(1);
+        other.mode = Mode::Enforce;
+
+        let s = summarize_overhead(&[plain, escalated, other]);
+        assert_eq!(s.routes.len(), 2);
+        let r = &s.routes[0];
+        assert_eq!((r.route, r.requests), (Some(0), 2));
+        assert_eq!((r.proxy_overhead.p50_ms, r.proxy_overhead.p95_ms), (10, 20));
+        assert_eq!((r.gates.p50_ms, r.gates.p95_ms), (30, 60));
+        assert_eq!((r.ttfb.p50_ms, r.ttfb.p95_ms), (470, 850));
+        assert!((r.escalated_share - 0.5).abs() < 1e-9);
+        assert!((r.escalation_tax_ms - 150.0).abs() < 1e-9);
+        // No `ttfb_ms` (older receipt): the total stands in.
+        assert_eq!(s.routes[1].ttfb.p50_ms, 100);
+        let text = format_overhead(&s);
+        assert!(text.contains("route 0 (2 request(s))"), "{text}");
+        assert!(text.contains("escalation tax"), "{text}");
     }
 
     #[test]
@@ -2059,6 +2457,8 @@ mod tests {
                 cache_key: None,
             },
             attempts: vec![Attempt {
+                gate_ms: None,
+                losses: Vec::new(),
                 reported_model: None,
                 rung: 1,
                 model: "anthropic/claude-sonnet-5".to_owned(),
@@ -2075,6 +2475,7 @@ mod tests {
                 rate_limit_retries: 0,
             }],
             final_: FinalOutcome {
+                ttfb_ms: None,
                 served_rung: Some(1),
                 served_from: ServedFrom::Attempt,
                 total_cost_usd: 0.004,
@@ -2101,6 +2502,8 @@ mod tests {
             upstream_provider: String::new(),
             key_id: None,
             ungated_reason: None,
+            skipped_rungs: Vec::new(),
+            session_pin: None,
         };
 
         let rows = export_training_jsonl(&[mk(Some(0.25), true), mk(None, false)]);
@@ -2150,6 +2553,8 @@ mod tests {
             },
             attempts: vec![
                 Attempt {
+                    gate_ms: None,
+                    losses: Vec::new(),
                     reported_model: None,
                     rung: 0,
                     model: "anthropic/claude-haiku-4-5".to_owned(),
@@ -2166,6 +2571,8 @@ mod tests {
                     rate_limit_retries: 0,
                 },
                 Attempt {
+                    gate_ms: None,
+                    losses: Vec::new(),
                     reported_model: None,
                     rung: 1,
                     model: "anthropic/claude-sonnet-5".to_owned(),
@@ -2184,6 +2591,7 @@ mod tests {
             ],
             deferred: Vec::new(),
             final_: FinalOutcome {
+                ttfb_ms: None,
                 served_rung: Some(1),
                 served_from: ServedFrom::Attempt,
                 total_cost_usd: 0.011,
@@ -2209,6 +2617,8 @@ mod tests {
             upstream_provider: String::new(),
             key_id: None,
             ungated_reason: None,
+            skipped_rungs: Vec::new(),
+            session_pin: None,
         };
         let ex = explain_trace(&t);
         assert_eq!(

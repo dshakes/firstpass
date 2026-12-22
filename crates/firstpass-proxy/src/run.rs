@@ -167,6 +167,9 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
             );
         }
     }
+    if let Some(routing) = config.routing.as_ref() {
+        crate::sunset::announce(None, routing);
+    }
     let adaptive = build_adaptive(&config);
     let tenant_rate_limiter = crate::proxy::build_tenant_rate_limiter(&config);
 
@@ -308,6 +311,9 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
         vk,
     };
 
+    let otel_config = crate::otel::OtelConfig::from_lookup(|k| std::env::var(k).ok());
+    let prompt_salt = state.config.prompt_salt.clone();
+
     // Config reload (SIGHUP) is wired only when the routing config came from a file; otherwise
     // there is nothing to re-read and SIGHUP keeps its default action.
     let config_path = state
@@ -324,6 +330,15 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
         }
         None => app(state)?,
     };
+    // Opt-in OTLP trace export. Off (no `OTEL_EXPORTER_OTLP*_ENDPOINT`): nothing is built.
+    let (router, otel) = match otel_config {
+        Some(c) => {
+            let (exporter, worker) = crate::otel::start(c, &prompt_salt)?;
+            tracing::info!("OTLP trace export on");
+            (router.layer(axum::Extension(exporter)), Some(worker))
+        }
+        None => (router, None),
+    };
 
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     tracing::info!(%bind, "firstpass listening");
@@ -333,16 +348,40 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 
+    if let Some(worker) = otel {
+        worker.shutdown(std::time::Duration::from_secs(3)).await;
+    }
+
     // Dropping `traces` (via `state`, already out of scope) closes the channel; wait for the
     // writer to flush and exit before the process ends.
     drop(writer);
     Ok(())
 }
 
+/// Resolves on Ctrl-C or, on unix, SIGTERM: what `docker stop` and a Kubernetes pod termination
+/// send. Without it the process ignores the request and is killed when the grace period ends.
 async fn shutdown_signal() {
-    if let Err(err) = tokio::signal::ctrl_c().await {
-        tracing::warn!(%err, "failed to install Ctrl-C handler; shutting down anyway");
+    let ctrl_c = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::warn!(%err, "failed to install Ctrl-C handler; shutting down anyway");
+        }
+    };
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => tokio::select! {
+                () = ctrl_c => {}
+                _ = term.recv() => {}
+            },
+            Err(err) => {
+                tracing::warn!(%err, "failed to install SIGTERM handler; Ctrl-C still works");
+                ctrl_c.await;
+            }
+        }
     }
+    #[cfg(not(unix))]
+    ctrl_c.await;
 }
 
 #[cfg(test)]

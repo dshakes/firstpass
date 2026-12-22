@@ -257,6 +257,94 @@ pub struct Trace {
     /// before this field existed still deserializes and re-derives the same hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ungated_reason: Option<String>,
+    /// Rungs passed over without an upstream call because the request could not fit them. Not
+    /// attempts: nothing was sent or billed. Absent when empty, so earlier receipts re-derive the
+    /// same hash.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_rungs: Vec<SkippedRung>,
+    /// Cache-aware session pin decision (ADR 0020). Absent when no `[route.session]` is configured
+    /// or the route's `policy` is not `pin` — byte-identical to earlier traces and hash-chain
+    /// compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_pin: Option<SessionPinDecision>,
+}
+
+/// A rung the router did not call (see [`Trace::skipped_rungs`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkippedRung {
+    /// Ladder rung (0 = cheapest).
+    pub rung: u32,
+    /// `provider/model`.
+    pub model: String,
+    /// Why, e.g. [`crate::verdict::reason::CONTEXT_OVERFLOW`].
+    pub reason: String,
+}
+
+/// Which rule the session pinner applied for this request (ADR 0020).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinRule {
+    /// No prior pin in this session; set the pin to whatever rung served this request.
+    Cold,
+    /// Mid-turn tool-loop: stay on the pinned rung.
+    PinnedToolLoop,
+    /// Arithmetic did not authorise a switch; stay on the pinned rung.
+    Stay,
+    /// Cache arithmetic authorised a downgrade to a cheaper rung.
+    Downgrade,
+    /// A gate failure on the pinned rung triggered an escalation; re-pinned to the rung that passed.
+    UpgradeGateFail,
+}
+
+/// The session pin decision written to the receipt for this request (ADR 0020).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionPinDecision {
+    /// Which of the five rules fired.
+    pub rule: PinRule,
+    /// Rung the session was pinned to entering this request (absent if cold start).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_before: Option<String>,
+    /// Rung the session is pinned to leaving this request.
+    pub pinned_after: String,
+    /// Arithmetic when a switch was considered (downgrade, upgrade, or cold with an alternative).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch: Option<SwitchArithmetic>,
+}
+
+/// The numbers behind a switch/stay decision (ADR 0020).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwitchArithmetic {
+    /// `L`: cached tokens on the current (from) rung.
+    pub cached_tokens: f64,
+    /// `d`: estimated new uncached input tokens per call.
+    pub new_tokens_per_call: f64,
+    /// `o`: estimated output tokens per call.
+    pub output_tokens_per_call: f64,
+    /// USD / 1M input tokens of the current (from) rung.
+    pub from_input_per_mtok: f64,
+    /// USD / 1M input tokens of the candidate (to) rung.
+    pub to_input_per_mtok: f64,
+    /// One-off cache re-write penalty in USD.
+    pub penalty_usd: f64,
+    /// USD saved per call once warm on the target rung.
+    pub per_call_saving_usd: f64,
+    /// Calls to repay the penalty.
+    pub break_even_calls: crate::switch::BreakEven,
+    /// Estimate of remaining calls the pinner used.
+    pub expected_remaining_calls: f64,
+    /// How that estimate was derived (`"config_override"`, `"session_mean"`, or `"default"`).
+    pub expected_remaining_calls_basis: String,
+    /// Safety margin applied to `break_even_calls`.
+    pub safety_margin: f64,
+    /// Whether the arithmetic authorised the switch.
+    pub decided_switch: bool,
+    /// Actual cache write cost billed on the first call after the switch (reconciliation). Absent
+    /// when no model switch occurred on this request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub penalty_billed_usd: Option<f64>,
+    /// `penalty_billed_usd − penalty_usd` (reconciliation delta). Absent when no switch occurred.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub penalty_delta_usd: Option<f64>,
 }
 
 /// Which controller supplied the serve threshold. Precedence is e-process > ACI > fixed
@@ -366,6 +454,11 @@ pub struct Attempt {
     pub cost_usd: f64,
     /// Wall-clock latency of the model call.
     pub latency_ms: u64,
+    /// Wall-clock time spent evaluating this attempt's gates. Gates run concurrently, so this is
+    /// not the sum of each [`GateResult::ms`]. Absent when no gate ran, and on receipts written
+    /// before the field existed, which re-derive the same hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_ms: Option<u64>,
     /// Gate verdicts for this attempt's output.
     pub gates: Vec<GateResult>,
     /// The attempt's overall verdict (the aggregate that drove escalate-or-serve).
@@ -388,6 +481,104 @@ pub struct Attempt {
     /// receipt written before this field existed still re-derives the same hash.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub rate_limit_retries: u32,
+    /// What translation dropped, rewrote or synthesized for this rung: its request, and for the
+    /// served rung the rendered response. Kinds and counts only, never content. Skipped when
+    /// empty, so a receipt written before this field existed still re-derives the same hash.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub losses: Vec<LossEntry>,
+}
+
+/// Which way the element was travelling when it was lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LossDirection {
+    /// Client request to upstream.
+    Request,
+    /// Upstream response to client.
+    Response,
+}
+
+impl LossDirection {
+    /// The wire token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Request => "request",
+            Self::Response => "response",
+        }
+    }
+}
+
+macro_rules! loss_kinds {
+    ($($variant:ident => $token:literal, $plain:literal;)*) => {
+        /// What translation did to an element. The tokens are the audit, header and metric
+        /// contract: add kinds, never rename them.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+        pub enum LossKind {
+            $(#[doc = $plain] #[serde(rename = $token)] $variant,)*
+        }
+
+        impl LossKind {
+            /// The stable snake_case token.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $token,)* }
+            }
+
+            /// The same thing in plain words, for `firstpass explain`.
+            #[must_use]
+            pub const fn describe(self) -> &'static str {
+                match self { $(Self::$variant => $plain,)* }
+            }
+        }
+    };
+}
+
+loss_kinds! {
+    ThinkingDropped => "thinking_dropped", "thinking or reasoning content removed";
+    ThinkingSignatureDropped => "thinking_signature_dropped", "thought signature removed";
+    ReasoningItemDropped => "reasoning_item_dropped", "reasoning item removed";
+    SignatureSynthesized => "signature_synthesized", "placeholder thought signature added";
+    ToolIdRewritten => "tool_id_rewritten", "tool call id replaced";
+    ToolIdSynthesized => "tool_id_synthesized", "tool call id made up";
+    ToolIdDropped => "tool_id_dropped", "tool call id removed";
+    ToolArgumentsRewritten => "tool_arguments_rewritten", "unparseable tool arguments replaced with {}";
+    ToolRewritten => "tool_rewritten", "freeform tool re-declared as a function tool";
+    ToolChoiceDropped => "tool_choice_dropped", "tool_choice removed";
+    SystemRelocated => "system_relocated", "system prompt moved or merged";
+    MessageDropped => "message_dropped", "message removed";
+    ContentPartDropped => "content_part_dropped", "content part removed";
+    ImageDropped => "image_dropped", "image removed";
+    CacheControlDropped => "cache_control_dropped", "cache marker removed";
+    CacheControlSynthesized => "cache_control_synthesized", "cache marker added";
+    EffortRewritten => "effort_rewritten", "reasoning effort re-spelled";
+    EffortDropped => "effort_dropped", "reasoning request removed";
+    SamplingDropped => "sampling_dropped", "sampling parameter removed";
+    StopSequencesDropped => "stop_sequences_dropped", "stop sequences removed";
+    ResponseFormatDropped => "response_format_dropped", "response format constraint removed";
+    MetadataDropped => "metadata_dropped", "request metadata removed";
+    FieldDropped => "field_dropped", "field removed";
+    MaxTokensSynthesized => "max_tokens_synthesized", "output token cap made up";
+    HistoryCondensed => "history_condensed", "middle of the conversation removed";
+    StopReasonMapped => "stop_reason_mapped", "stop reason collapsed to another value";
+    CitationsDropped => "citations_dropped", "citations removed";
+    SafetyRatingsDropped => "safety_ratings_dropped", "safety ratings removed";
+    RefusalDropped => "refusal_dropped", "refusal text removed";
+    UsageDetailDropped => "usage_detail_dropped", "token usage detail removed";
+}
+
+/// One kind of loss, how often it happened, and at most a short fixed token naming the field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LossEntry {
+    /// What happened.
+    pub kind: LossKind,
+    /// Request or response.
+    pub direction: LossDirection,
+    /// How many elements.
+    pub count: u32,
+    /// A field or block name from a fixed vocabulary; never client content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if passes a reference
@@ -416,19 +607,33 @@ impl Trace {
     /// timings beside it, and this way an auditor recomputes it from the same numbers we do.
     #[must_use]
     pub fn overhead_ms(&self) -> Option<u64> {
+        // A cache replay called no model: its attempt's latency is the re-gate itself.
+        let called_model = self.final_.served_from != ServedFrom::Cache;
         let dispatched: u64 = self
             .attempts
             .iter()
             .map(|a| {
-                a.latency_ms
-                    .saturating_add(a.gates.iter().map(|g| g.ms).sum::<u64>())
+                let upstream = if called_model { a.latency_ms } else { 0 };
+                upstream.saturating_add(a.gate_wall_ms())
             })
             .sum();
-        self.final_.total_latency_ms.checked_sub(dispatched)
+        // Receipts without `ttfb_ms` keep the figure they always had.
+        self.final_
+            .ttfb_ms
+            .unwrap_or(self.final_.total_latency_ms)
+            .checked_sub(dispatched)
     }
 }
 
 impl Attempt {
+    /// Wall-clock gate time. Receipts without `gate_ms` ran gates one at a time, so for them it
+    /// is the sum of the per-gate timings.
+    #[must_use]
+    pub fn gate_wall_ms(&self) -> u64 {
+        self.gate_ms
+            .unwrap_or_else(|| self.gates.iter().map(|g| g.ms).sum())
+    }
+
     /// Whether the provider-reported model disagrees with the requested one.
     ///
     /// Compares the requested model (`self.model` without its `provider/` prefix, rung suffix and
@@ -614,8 +819,13 @@ pub struct FinalOutcome {
     pub total_cost_usd: f64,
     /// USD portion spent on gates alone.
     pub gate_cost_usd: f64,
-    /// Total wall-clock latency the caller experienced.
+    /// Sum of the attempts' model-call latencies (gates and proxy time excluded).
     pub total_latency_ms: u64,
+    /// Time from the request reaching the proxy to the gated answer being ready to send: the
+    /// time-to-first-byte of the answer (SSE keepalive comments do not count). Absent outside
+    /// the enforce serving path and on older receipts, which re-derive the same hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttfb_ms: Option<u64>,
     /// Number of rung escalations taken.
     pub escalations: u32,
     /// What always calling the top rung would have cost (§9.1 counterfactual).
@@ -717,6 +927,7 @@ mod tests {
             },
             attempts: vec![
                 Attempt {
+                    gate_ms: None,
                     reported_model: None,
                     rung: 0,
                     model: "anthropic/claude-haiku-4-5".into(),
@@ -731,8 +942,10 @@ mod tests {
                     verdict: Verdict::Fail,
                     truncated: false,
                     rate_limit_retries: 0,
+                    losses: Vec::new(),
                 },
                 Attempt {
+                    gate_ms: None,
                     reported_model: None,
                     rung: 1,
                     model: "anthropic/claude-sonnet-5".into(),
@@ -747,10 +960,12 @@ mod tests {
                     verdict: Verdict::Pass,
                     truncated: false,
                     rate_limit_retries: 0,
+                    losses: Vec::new(),
                 },
             ],
             deferred: vec![],
             final_: FinalOutcome {
+                ttfb_ms: None,
                 served_rung: Some(1),
                 served_from: ServedFrom::Attempt,
                 total_cost_usd: 0.0128,
@@ -776,6 +991,8 @@ mod tests {
             upstream_provider: String::new(),
             key_id: None,
             ungated_reason: None,
+            skipped_rungs: Vec::new(),
+            session_pin: None,
         };
         t.recompute_savings();
         t
@@ -845,6 +1062,36 @@ mod tests {
         let rt: Trace = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
         assert_eq!(rt.upstream_provider, "openai");
         assert_eq!(rt.hash().unwrap(), with.hash().unwrap());
+    }
+
+    /// An attempt with no losses serializes without `losses` and hashes exactly as a receipt
+    /// written before the field existed; a lossy one carries it inside the chain.
+    #[test]
+    fn empty_losses_are_absent_and_hash_neutral() {
+        let t = sample_trace(GENESIS_HASH, 1);
+        let j = serde_json::to_string(&t).unwrap();
+        assert!(!j.contains("losses"), "empty must be omitted: {j}");
+        let back: Trace = serde_json::from_str(&j).unwrap();
+        assert!(back.attempts[0].losses.is_empty());
+        assert_eq!(back.hash().unwrap(), t.hash().unwrap());
+
+        let mut lossy = t.clone();
+        lossy.attempts[0].losses = vec![LossEntry {
+            kind: LossKind::ThinkingDropped,
+            direction: LossDirection::Response,
+            count: 2,
+            detail: None,
+        }];
+        assert_ne!(lossy.hash().unwrap(), t.hash().unwrap());
+        let jl = serde_json::to_string(&lossy).unwrap();
+        assert!(
+            jl.contains(
+                r#""losses":[{"kind":"thinking_dropped","direction":"response","count":2}]"#
+            ),
+            "{jl}"
+        );
+        let rt: Trace = serde_json::from_str(&jl).unwrap();
+        assert_eq!(rt.hash().unwrap(), lossy.hash().unwrap());
     }
 
     /// An attempt that was not cut off serializes without `truncated` and hashes exactly as a
@@ -967,6 +1214,20 @@ mod tests {
     /// chain.
     #[test]
     fn ungated_reason_none_is_absent_and_some_is_chained() {
+        // Same contract for `skipped_rungs`: empty is absent, recorded is chained.
+        let mut t = sample_trace(GENESIS_HASH, 7);
+        let json = serde_json::to_string(&t).unwrap();
+        assert!(!json.contains("skipped_rungs"));
+        let back: Trace = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.hash().unwrap(), t.hash().unwrap());
+        let plain = t.hash().unwrap();
+        t.skipped_rungs.push(SkippedRung {
+            rung: 0,
+            model: "a/b".to_owned(),
+            reason: crate::verdict::reason::CONTEXT_OVERFLOW.to_owned(),
+        });
+        assert_ne!(t.hash().unwrap(), plain);
+
         let old = sample_trace(GENESIS_HASH, 1);
         let j = serde_json::to_string(&old).unwrap();
         assert!(!j.contains("ungated_reason"), "None must be omitted: {j}");
@@ -1378,5 +1639,42 @@ mod tests {
                 .breaker,
             None
         );
+    }
+
+    #[test]
+    fn latency_fields_are_additive() {
+        let mut t = sample_trace(crate::GENESIS_HASH, 1);
+        let without = serde_json::to_value(&t).unwrap();
+        assert!(without["attempts"][0].get("gate_ms").is_none());
+        assert!(without["final"].get("ttfb_ms").is_none());
+        // A receipt without them reads back identical, so it re-derives the same hash.
+        let back: Trace = serde_json::from_value(without).unwrap();
+        assert_eq!(back.hash().unwrap(), t.hash().unwrap());
+
+        let before = t.hash().unwrap();
+        t.attempts[0].gate_ms = Some(7);
+        t.final_.ttfb_ms = Some(900);
+        let with = serde_json::to_value(&t).unwrap();
+        assert_eq!(with["attempts"][0]["gate_ms"], 7);
+        assert_eq!(with["final"]["ttfb_ms"], 900);
+        assert_ne!(t.hash().unwrap(), before, "both are inside the hash chain");
+    }
+
+    #[test]
+    fn overhead_uses_gate_wall_time_and_ttfb_when_recorded() {
+        let mut t = sample_trace(crate::GENESIS_HASH, 1);
+        t.attempts.truncate(1);
+        t.attempts[0].latency_ms = 400;
+        let gate = |ms| GateResult::deterministic("g", Verdict::Pass, ms);
+        t.attempts[0].gates = vec![gate(50), gate(60)];
+        t.final_.total_latency_ms = 400;
+        t.final_.ttfb_ms = Some(465);
+        // Concurrent gates: 60 ms of wall time, not 110 ms of summed gate time.
+        t.attempts[0].gate_ms = Some(60);
+        assert_eq!(t.overhead_ms(), Some(5));
+        // A cache replay called no model; its attempt latency is the re-gate itself.
+        t.final_.served_from = ServedFrom::Cache;
+        t.attempts[0].latency_ms = 60;
+        assert_eq!(t.overhead_ms(), Some(405));
     }
 }

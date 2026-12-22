@@ -194,12 +194,25 @@ pub struct Config {
     /// operator can pin THEIR prices. Declared as `[[price]]` sections in TOML.
     #[serde(rename = "price", default)]
     pub price_defs: Vec<PriceDef>,
+    /// Names a ladder (or a judge / consistency gate) may use instead of a concrete
+    /// `provider/model`, so one line retargets every use. Declared as `[[model_alias]]`. Resolved
+    /// by [`Config::parse`]: nothing downstream, receipts included, ever sees the alias.
+    #[serde(rename = "model_alias", default)]
+    pub model_aliases: Vec<ModelAlias>,
+    /// How many days ahead of a `[[price]] sunset` date the proxy starts warning.
+    #[serde(default = "default_sunset_horizon_days")]
+    pub sunset_horizon_days: u32,
     /// Extra model providers a ladder can route to, beyond the built-in `anthropic` / `openai`.
     /// Any OpenAI-compatible endpoint (Groq, Together, Fireworks, DeepSeek, Mistral, xAI,
     /// OpenRouter, Ollama, vLLM, Azure, …) is one `[[provider]]` entry — no rebuild. Declared as
     /// `[[provider]]` sections; a ladder rung is then `<id>/<model>`.
     #[serde(rename = "provider", default)]
     pub providers: Vec<ProviderDef>,
+    /// `[cache_ttl_secs]`: how long each provider id's prompt cache is assumed to stay warm after
+    /// a response, in seconds (e.g. `openai = 600`). Unlisted providers use 300. Only the
+    /// per-session cache ledger reads it; it changes no routing.
+    #[serde(default)]
+    pub cache_ttl_secs: std::collections::HashMap<String, u64>,
     /// Upstream MCP servers for the (default-off) MCP gateway, ADR 0018 D7. Declared as
     /// `[[mcp_server]]` sections. Parsed and validated here; nothing reads them at request time
     /// until the gateway lands, so an absent table changes no behaviour.
@@ -625,6 +638,32 @@ pub struct PriceDef {
     /// built-in value (0.1, or 0.25 for Gemini 2.5).
     #[serde(default)]
     pub cache_read_multiplier: Option<f64>,
+    /// Fraction of the input rate billed for prompt-cache writes. Omit to keep the model's
+    /// built-in value (1.25); set 1.0 for a provider that charges no write premium.
+    #[serde(default)]
+    pub cache_write_multiplier: Option<f64>,
+    /// Context window in tokens (input plus output). A rung whose window the request cannot fit
+    /// is skipped before it is called. Omit when unsure: unknown is never skipped.
+    #[serde(default)]
+    pub context_window: Option<u64>,
+    /// The date (`YYYY-MM-DD`) the provider retires this model, as announced to YOU. Never
+    /// built in: an invented retirement date is worse than none.
+    #[serde(default)]
+    pub sunset: Option<jiff::civil::Date>,
+}
+
+/// `[[model_alias]]`: a stable name for a model.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelAlias {
+    /// The name used in ladders. No `/` or `@`, so it can never shadow a `provider/model` id.
+    pub alias: String,
+    /// `provider/model` (optionally with `@effort` / `@batch`), or another alias.
+    pub target: String,
+}
+
+const fn default_sunset_horizon_days() -> u32 {
+    30
 }
 /// Gate ids the proxy provides without a `[[gate]]` block. Any other id in a route's `gates` or in
 /// `escalation.elastic.expensive_gates` must be defined by a `[[gate]]` block, or
@@ -869,6 +908,26 @@ pub struct Route {
     /// Absent (the default) leaves the route exactly as it was.
     #[serde(default)]
     pub challenger: Option<crate::rollout::Challenger>,
+    /// Cache-aware session pinning (ADR 0020). `None` (default) = today's per-request routing,
+    /// byte-identical receipts for existing configs.
+    #[serde(default)]
+    pub session: Option<SessionConfig>,
+    /// How an enforced answer reaches a streaming client. Absent = `buffer`.
+    #[serde(default)]
+    pub stream: StreamMode,
+}
+
+/// A route's `stream` key: how an enforced answer reaches a streaming client.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamMode {
+    /// Generate the whole answer, gate it, then send it (escalation stays possible).
+    #[default]
+    Buffer,
+    /// Forward chunks as they arrive behind a held-back tail. Reserved: rejected by
+    /// [`Config::parse`] because the enforce path has no streaming upstream call yet, and
+    /// silently buffering a route that asked for it would be a downgrade.
+    Window,
 }
 
 /// Predicate over a request's [`Features`]. Every present field is an AND-constraint; absent
@@ -951,6 +1010,79 @@ impl Match {
         }
         true
     }
+}
+
+/// Per-route cache-aware session pinning policy (ADR 0020).
+///
+/// Absent (the default) = today's per-request routing: every request independently selects
+/// a start rung through the bandit/prior/promotion chain. Byte-identical receipts for
+/// existing configs — the `session_pin` field on [`crate::trace::Trace`] is `None` unless
+/// a `[route.session]` block is present and `policy = "pin"`.
+///
+/// # Config constraint
+/// `policy = "pin"` on a route is incompatible with:
+/// - `[escalation.session_promotion]` (they are two independent session-affinity mechanisms)
+/// - `[escalation.speculation] > 0` (parallel arms cannot agree on a single pin)
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionConfig {
+    /// Routing policy for this route's sessions.
+    pub policy: SessionPolicy,
+    /// Safety margin applied to the break-even calls estimate. `0.5` means the session must have
+    /// 50% more calls remaining than break-even before a switch is authorised. Must be ≥ 0.
+    /// Default `0.5`.
+    #[serde(default = "default_session_safety_margin")]
+    pub safety_margin: f64,
+    /// Override for the expected remaining calls. When absent, the pinner estimates it from a
+    /// running mean of calls-per-turn for this session.
+    #[serde(default)]
+    pub expected_remaining_calls: Option<f64>,
+    /// Which events trigger a rung upgrade mid-session. Default `["gate_fail"]`.
+    #[serde(default = "default_upgrade_on")]
+    pub upgrade_on: Vec<UpgradeSignal>,
+    /// When to consider a rung downgrade. Default `at_turn_boundary`.
+    #[serde(default)]
+    pub downgrade: DowngradePolicy,
+}
+
+fn default_session_safety_margin() -> f64 {
+    0.5
+}
+fn default_upgrade_on() -> Vec<UpgradeSignal> {
+    vec![UpgradeSignal::GateFail]
+}
+
+/// High-level session routing policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionPolicy {
+    /// Re-evaluate the cheapest rung on every request (the default when no `[route.session]`
+    /// block is present).
+    PerRequest,
+    /// Latch to the first rung that passes gates; switch only when cache arithmetic authorises it.
+    Pin,
+}
+
+/// When to consider downgrading to a cheaper rung.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DowngradePolicy {
+    /// Consider a downgrade only at a detected turn boundary (`turn_boundary = true` feature).
+    #[default]
+    AtTurnBoundary,
+    /// Never downgrade; pin is strictly non-decreasing.
+    Never,
+}
+
+/// Signals that authorise raising the pinned rung.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpgradeSignal {
+    /// A gate failure on the pinned rung triggers an escalation; the session re-pins to the rung
+    /// that passed.
+    GateFail,
+    /// (future) Repeated tool-call errors trigger an upgrade.
+    RepeatToolErrors,
 }
 
 /// A field that accepts either a single string or a list of strings in TOML/JSON.
@@ -1761,7 +1893,9 @@ impl Config {
     /// an invalid gate definition (not exactly one of `cmd`/`judge`, a judge threshold outside
     /// `[0,1]`, or a duplicate/blank `id`).
     pub fn parse(toml_str: &str) -> Result<Self> {
-        let config: Self = toml::from_str(toml_str)?;
+        let mut config: Self = toml::from_str(toml_str)?;
+        // First, so every check below sees concrete models.
+        config.resolve_aliases()?;
         // A nonsensical rollout percent must fail loudly at parse: silently clamping it would
         // ramp a different amount of traffic than the operator asked for, and they would only
         // notice via a savings figure that never moved.
@@ -1780,6 +1914,12 @@ impl Config {
         }
         config.breaker.validate()?;
         for (i, route) in config.routes.iter().enumerate() {
+            if route.stream == StreamMode::Window {
+                return Err(Error::InvalidConfig(format!(
+                    "route[{i}]: stream = \"window\" is not yet supported (enforce mode has no \
+                     streaming upstream call); remove the key or set \"buffer\""
+                )));
+            }
             // A `*` anywhere else would be compared literally, so the route would never match.
             if let Some(m) = &route.match_.client_model
                 && (m.is_empty() || m.strip_suffix('*').unwrap_or(m).contains('*'))
@@ -1839,6 +1979,38 @@ impl Config {
                              a pass-everything gate makes gate-pass non-inferiority meaningless"
                         )));
                     }
+                }
+            }
+            // Session pin validation (ADR 0020).
+            if let Some(sc) = &route.session
+                && sc.policy == SessionPolicy::Pin
+            {
+                if !sc.safety_margin.is_finite() || sc.safety_margin < 0.0 {
+                    return Err(Error::InvalidConfig(format!(
+                        "route[{i}]: session.safety_margin must be a finite number >= 0"
+                    )));
+                }
+                if sc
+                    .expected_remaining_calls
+                    .is_some_and(|v| !v.is_finite() || v <= 0.0)
+                {
+                    return Err(Error::InvalidConfig(format!(
+                        "route[{i}]: session.expected_remaining_calls must be > 0"
+                    )));
+                }
+                if config.escalation.speculation > 0 {
+                    return Err(Error::InvalidConfig(format!(
+                        "route[{i}]: session.policy = \"pin\" is incompatible with \
+                         escalation.speculation > 0 — parallel arms cannot agree on a \
+                         single session pin; set speculation = 0 or remove the session block"
+                    )));
+                }
+                if config.escalation.session_promotion.is_some() {
+                    return Err(Error::InvalidConfig(format!(
+                        "route[{i}]: session.policy = \"pin\" is incompatible with \
+                         [escalation.session_promotion] — both are session-affinity mechanisms; \
+                         use one or the other"
+                    )));
                 }
             }
         }
@@ -2002,6 +2174,15 @@ impl Config {
                 )));
             }
         }
+        if let Some((id, secs)) = config
+            .cache_ttl_secs
+            .iter()
+            .find(|(_, secs)| !(1..=86_400).contains(*secs))
+        {
+            return Err(Error::InvalidConfig(format!(
+                "[cache_ttl_secs] {id}: {secs} must be between 1 and 86400"
+            )));
+        }
         for price in &config.price_defs {
             if price.model.trim().is_empty() {
                 return Err(Error::InvalidConfig(
@@ -2012,12 +2193,23 @@ impl Config {
             if !ok(price.input_per_mtok)
                 || !ok(price.output_per_mtok)
                 || !price.cache_read_multiplier.is_none_or(ok)
+                || !price.cache_write_multiplier.is_none_or(ok)
             {
                 return Err(Error::InvalidConfig(format!(
                     "price for {:?} must be finite and >= 0",
                     price.model
                 )));
             }
+        }
+        if let Some(p) = config
+            .price_defs
+            .iter()
+            .find(|p| p.context_window == Some(0))
+        {
+            return Err(Error::InvalidConfig(format!(
+                "price for {:?}: context_window must be greater than 0",
+                p.model
+            )));
         }
         config.validate_ladders_are_priced()?;
         config.validate_challenger_ladders()?;
@@ -2191,6 +2383,112 @@ impl Config {
         Ok(config)
     }
 
+    /// Replace every alias reference with its concrete `provider/model`. Rejects malformed or
+    /// duplicate names, cycles, and an alias whose final target is not a priced model (used or
+    /// not: a dormant broken alias is a failed reload waiting for the day it is needed).
+    fn resolve_aliases(&mut self) -> Result<()> {
+        let bad = |m: String| Error::InvalidConfig(m);
+        let mut targets = std::collections::BTreeMap::new();
+        for a in &self.model_aliases {
+            if a.alias.is_empty()
+                || a.alias
+                    .chars()
+                    .any(|c| c == '/' || c == '@' || c.is_whitespace())
+            {
+                return Err(bad(format!(
+                    "model_alias {:?}: a name must be non-empty with no `/`, `@` or spaces (it \
+                     would shadow a `provider/model` id)",
+                    a.alias
+                )));
+            }
+            if targets.insert(a.alias.clone(), a.target.clone()).is_some() {
+                return Err(bad(format!("duplicate model_alias {:?}", a.alias)));
+            }
+        }
+        let prices = self.price_table();
+        let mut resolved = std::collections::BTreeMap::new();
+        for (name, first) in &targets {
+            let mut target = first;
+            // A chain longer than the number of aliases has revisited one.
+            for _ in 0..targets.len() {
+                match targets.get(target) {
+                    Some(next) => target = next,
+                    None => break,
+                }
+            }
+            if targets.contains_key(target) {
+                return Err(bad(format!("model_alias {name:?} is part of a cycle")));
+            }
+            if ModelRef::parse(target).is_err() {
+                return Err(bad(format!(
+                    "model_alias {name:?}: target {target:?} is neither a `provider/model` nor an \
+                     alias"
+                )));
+            }
+            if prices.get(target).is_none() {
+                return Err(bad(format!(
+                    "model_alias {name:?}: target {target:?} has no price; add a [[price]] block"
+                )));
+            }
+            resolved.insert(name.clone(), target.clone());
+        }
+        let swap = |model: &mut String| {
+            if let Some(target) = resolved.get(model.as_str()) {
+                model.clone_from(target);
+            }
+        };
+        for route in &mut self.routes {
+            route.ladder.iter_mut().for_each(swap);
+            if let Some(ch) = &mut route.challenger {
+                ch.ladder.iter_mut().for_each(swap);
+            }
+        }
+        for gate in &mut self.gate_defs {
+            if let Some(j) = &mut gate.judge {
+                swap(&mut j.model);
+            }
+            if let Some(c) = &mut gate.consistency {
+                swap(&mut c.model);
+            }
+        }
+        Ok(())
+    }
+
+    /// The operator's retirement date for `model` (a ladder rung; suffixes fall back to the base
+    /// model's `[[price]]`).
+    #[must_use]
+    pub fn sunset_of(&self, model: &str) -> Option<jiff::civil::Date> {
+        let find = |id: &str| {
+            self.price_defs
+                .iter()
+                .rev()
+                .find_map(|p| p.sunset.filter(|_| p.model == id))
+        };
+        find(model).or_else(|| find(crate::cost::split_rung(model).0))
+    }
+
+    /// Every model this config can call (route and challenger rungs, judge and consistency gates)
+    /// that has a sunset date, keyed by base model id.
+    #[must_use]
+    pub fn configured_sunsets(&self) -> std::collections::BTreeMap<String, jiff::civil::Date> {
+        let rungs = self.routes.iter().flat_map(|r| {
+            r.ladder
+                .iter()
+                .chain(r.challenger.iter().flat_map(|c| &c.ladder))
+        });
+        let gates = self.gate_defs.iter().flat_map(|g| {
+            let judge = g.judge.iter().map(|j| &j.model);
+            judge.chain(g.consistency.iter().map(|c| &c.model))
+        });
+        rungs
+            .chain(gates)
+            .filter_map(|m| {
+                let base = crate::cost::split_rung(m).0.to_owned();
+                self.sunset_of(m).map(|d| (base, d))
+            })
+            .collect()
+    }
+
     /// The first route whose match claims `f`, or `None` if no route matches.
     #[must_use]
     pub fn route_for(&self, f: &Features) -> Option<&Route> {
@@ -2203,12 +2501,15 @@ impl Config {
         self.price_defs
             .iter()
             .fold(crate::cost::PriceTable::defaults(), |table, p| {
-                table.with_rates(
-                    &p.model,
-                    p.input_per_mtok,
-                    p.output_per_mtok,
-                    p.cache_read_multiplier,
-                )
+                table
+                    .with_rates(
+                        &p.model,
+                        p.input_per_mtok,
+                        p.output_per_mtok,
+                        p.cache_read_multiplier,
+                    )
+                    .with_cache_write_multiplier(&p.model, p.cache_write_multiplier)
+                    .with_context_window(&p.model, p.context_window)
             })
     }
 
@@ -3189,7 +3490,31 @@ decision = { provider = "typesafe", timeout_ms = 0 }
     }
 
     #[test]
+    fn cache_ttl_and_write_multiplier_parse_and_are_validated() {
+        let price = "[[price]]\nmodel = \"x/y\"\ninput_per_mtok = 1.0\noutput_per_mtok = 1.0\n";
+        let c = Config::parse(&format!(
+            "{price}cache_write_multiplier = 1.0\n[cache_ttl_secs]\nopenai = 600\n"
+        ))
+        .expect("valid");
+        assert_eq!(c.cache_ttl_secs.get("openai"), Some(&600));
+        let p = c.price_table().get("x/y").expect("priced");
+        assert!((p.cache_write_multiplier - 1.0).abs() < 1e-12);
+        assert!(Config::parse(&format!("{price}cache_write_multiplier = -1.0\n")).is_err());
+        assert!(Config::parse("[cache_ttl_secs]\nopenai = 0\n").is_err());
+        assert!(Config::parse("[cache_ttl_secs]\nopenai = 86401\n").is_err());
+    }
+
+    #[test]
     fn price_cache_read_multiplier_is_optional_and_validated() {
+        let block = "[[price]]\nmodel = \"a/b\"\ninput_per_mtok = 1.0\noutput_per_mtok = 1.0\n";
+        let none = Config::parse(block).expect("no window");
+        assert_eq!(none.price_table().context_window("a/b"), None);
+        let set = Config::parse(&format!("{block}context_window = 1000\n")).expect("window");
+        assert_eq!(
+            set.price_table().context_window("a/b@low@batch"),
+            Some(1000)
+        );
+        assert!(Config::parse(&format!("{block}context_window = 0\n")).is_err());
         let toml = r#"
 [[route]]
 match = {}
@@ -4052,5 +4377,86 @@ discount = 0.98
         let e: Escalation =
             toml::from_str("rate_limit_retries = 0\nrate_limit_max_wait_ms = 10").unwrap();
         assert_eq!((e.rate_limit_retries, e.rate_limit_max_wait_ms), (0, 10));
+    }
+
+    #[test]
+    fn stream_mode_defaults_to_buffer_and_window_is_rejected() {
+        let toml = |key: &str| {
+            format!(
+                "[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"anthropic/claude-haiku-4-5\"]\ngates = [\"non-empty\"]\n{key}\n"
+            )
+        };
+        for key in ["", "stream = \"buffer\""] {
+            let cfg = Config::parse(&toml(key)).unwrap();
+            assert_eq!(cfg.routes[0].stream, StreamMode::Buffer, "{key}");
+        }
+        let err = Config::parse(&toml("stream = \"window\"")).unwrap_err();
+        assert!(err.to_string().contains("not yet supported"), "{err}");
+        assert!(Config::parse(&toml("stream = \"tail\"")).is_err());
+    }
+
+    const ALIASED: &str = r#"
+[[model_alias]]
+alias = "fast"
+target = "cheap"
+[[model_alias]]
+alias = "cheap"
+target = "anthropic/claude-haiku-4-5"
+[[price]]
+model = "anthropic/claude-haiku-4-5"
+input_per_mtok = 1.0
+output_per_mtok = 5.0
+sunset = "2027-03-01"
+[[gate]]
+id = "grader"
+judge = { model = "fast" }
+[[route]]
+match = {}
+mode = "enforce"
+ladder = ["fast", "anthropic/claude-sonnet-5"]
+gates = ["grader"]
+"#;
+
+    #[test]
+    fn aliases_resolve_to_concrete_models_everywhere() {
+        let c = Config::parse(ALIASED).unwrap();
+        assert_eq!(c.routes[0].ladder[0], "anthropic/claude-haiku-4-5");
+        assert_eq!(
+            c.gate_defs[0].judge.as_ref().unwrap().model,
+            "anthropic/claude-haiku-4-5"
+        );
+        assert_eq!(c.sunset_horizon_days, 30);
+        let date: jiff::civil::Date = "2027-03-01".parse().unwrap();
+        assert_eq!(c.sunset_of("anthropic/claude-haiku-4-5@low"), Some(date));
+        assert_eq!(c.sunset_of("anthropic/claude-sonnet-5"), None);
+        assert_eq!(
+            c.configured_sunsets().into_iter().collect::<Vec<_>>(),
+            [("anthropic/claude-haiku-4-5".to_owned(), date)]
+        );
+    }
+
+    #[test]
+    fn bad_aliases_are_rejected_at_parse() {
+        let with = |name: &str, target: &str| {
+            format!("[[model_alias]]\nalias = {name:?}\ntarget = {target:?}\n")
+        };
+        let haiku = "anthropic/claude-haiku-4-5";
+        for (toml, needle) in [
+            (with("a", "a"), "cycle"),
+            (with("a", "b") + &with("b", "a"), "cycle"),
+            (with("a", "b") + &with("b", "c") + &with("c", "b"), "cycle"),
+            (with("anthropic/claude-sonnet-5", haiku), "shadow"),
+            (with("a b", haiku), "shadow"),
+            (with("a", haiku) + &with("a", haiku), "duplicate"),
+            (with("a", "nothing"), "neither"),
+            (with("a", "groq/unpriced"), "no price"),
+        ] {
+            let err = Config::parse(&toml).unwrap_err().to_string();
+            assert!(err.contains(needle), "{toml}: {err}");
+        }
+        assert!(
+            Config::parse("[[price]]\nmodel = \"a/b\"\ninput_per_mtok = 1.0\noutput_per_mtok = 1.0\nsunset = \"2027-13-01\"\n")
+                .is_err()
+        );
     }
 }

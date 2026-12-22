@@ -1275,6 +1275,8 @@ mod tests {
 
     fn sample_trace(tenant: &str, session: &str) -> Trace {
         let attempt = Attempt {
+            gate_ms: None,
+            losses: Vec::new(),
             reported_model: None,
             rung: 0,
             model: "claude-haiku-4-5".to_owned(),
@@ -1312,6 +1314,7 @@ mod tests {
             attempts: vec![attempt],
             deferred: Vec::new(),
             final_: FinalOutcome {
+                ttfb_ms: None,
                 served_rung: Some(0),
                 served_from: ServedFrom::Attempt,
                 total_cost_usd: 0.001,
@@ -1337,6 +1340,8 @@ mod tests {
             upstream_provider: String::new(),
             key_id: None,
             ungated_reason: None,
+            skipped_rungs: Vec::new(),
+            session_pin: None,
         };
         trace.recompute_savings();
         trace

@@ -45,6 +45,19 @@ groups:
         annotations:
           summary: "Serve threshold pinned at maximum — no headroom left to hold the bound"
 
+      # Advisory: the gate pass rate of one (route, model) moved away from its own reference.
+      # Silent provider model changes show up here; so does a change in the workload mix.
+      - alert: FirstpassGatePassRateDrift
+        expr: firstpass_gate_drift_alarm == 1
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Gate pass rate drifted on route {{ $labels.route }}, model {{ $labels.model }}"
+          description: >-
+            Compare firstpass_gate_pass_rate window="reference" and "recent", then check whether
+            the traffic changed before concluding the model did. Routing is unchanged.
+
   - name: firstpass-integrity
     rules:
       # Sev-1 in the runbook. Receipts are the audit record; if the writer dies the hash chain

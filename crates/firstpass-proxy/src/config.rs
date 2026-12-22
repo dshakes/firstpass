@@ -359,6 +359,8 @@ fn price_table(routing: Option<&RoutingConfig>) -> PriceTable {
             p.output_per_mtok,
             p.cache_read_multiplier,
         );
+        prices = prices.with_cache_write_multiplier(&p.model, p.cache_write_multiplier);
+        prices = prices.with_context_window(&p.model, p.context_window);
     }
     prices
 }

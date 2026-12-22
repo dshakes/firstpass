@@ -7,9 +7,10 @@
 
 use std::future::Future;
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use axum::Json;
-use axum::extract::Request;
+use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -25,6 +26,8 @@ pub(crate) struct Served {
     pub rung: Option<u32>,
     pub reason: &'static str,
     pub gated: bool,
+    /// `x-firstpass-losses` for the served answer, if translation lost anything.
+    pub losses: Option<String>,
 }
 
 /// The facts gathered about one request. Each is set at most once.
@@ -40,8 +43,16 @@ pub(crate) struct Note {
     served: OnceLock<Served>,
     /// A `[breaker]` in warn mode tripped: stamped on this request's receipt.
     breaker: OnceLock<firstpass_core::BreakerTrip>,
+    /// What inbound translation lost, for every rung sent the translated form.
+    inbound_losses: std::sync::Mutex<Vec<firstpass_core::LossEntry>>,
+    /// The config this request is served with, for `x-firstpass-model-sunset`.
+    config: Option<Arc<crate::ProxyConfig>>,
     /// Header signals, so observe traces carry what enforce traces carry.
     wire: crate::wire::WireSignals,
+    /// Set only when trace export is on: where to send this request's spans, and its parent.
+    otel: Option<(crate::otel::Exporter, Option<crate::otel::TraceParent>)>,
+    /// When the request reached the proxy.
+    started: Option<Instant>,
 }
 
 tokio::task_local! {
@@ -49,9 +60,23 @@ tokio::task_local! {
 }
 
 /// Middleware: open a note for the request and stamp what it learned on the response.
-pub(crate) async fn disclose(request: Request, next: Next) -> Response {
+pub(crate) async fn disclose(
+    State(config): State<Arc<crate::ProxyConfig>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let otel = request
+        .extensions()
+        .get::<crate::otel::Exporter>()
+        .map(|e| {
+            let parent = crate::otel::TraceParent::from_headers(request.headers());
+            (e.clone(), parent)
+        });
     let note = Arc::new(Note {
         wire: crate::wire::WireSignals::from_headers(request.headers()),
+        otel,
+        started: Some(Instant::now()),
+        config: Some(config),
         ..Note::default()
     });
     let mut response = NOTE.scope(note.clone(), next.run(request)).await;
@@ -68,6 +93,25 @@ pub(crate) fn carry<F: Future>(f: F) -> impl Future<Output = F::Output> {
 
 pub(crate) fn current() -> Option<Arc<Note>> {
     NOTE.try_with(Arc::clone).ok()
+}
+
+/// Run `f` under a note captured earlier, for a callback that fires outside its request's scope.
+pub(crate) fn within<T>(note: Option<Arc<Note>>, f: impl FnOnce() -> T) -> T {
+    match note {
+        Some(note) => NOTE.sync_scope(note, f),
+        None => f(),
+    }
+}
+
+/// Offer a finished receipt to the trace exporter, if one is on.
+pub(crate) fn export_span(trace: &firstpass_core::Trace) {
+    with(|n| {
+        if let Some((exporter, parent)) = &n.otel {
+            let passthrough = || n.passthrough.get().map(|_| "passthrough");
+            let reason = n.served.get().map(|s| s.reason).or_else(passthrough);
+            exporter.export(trace, *parent, reason, n.route_ix.get().copied());
+        }
+    });
 }
 
 fn with(f: impl FnOnce(&Note)) {
@@ -102,6 +146,12 @@ pub(crate) fn breaker() -> Option<firstpass_core::BreakerTrip> {
     NOTE.try_with(|n| n.breaker.get().copied()).ok().flatten()
 }
 
+/// Milliseconds since this request reached the proxy; `None` outside a request scope.
+pub(crate) fn elapsed_ms() -> Option<u64> {
+    let started = NOTE.try_with(|n| n.started).ok().flatten()?;
+    Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
+}
+
 pub(crate) fn wire() -> crate::wire::WireSignals {
     NOTE.try_with(|n| n.wire.clone()).unwrap_or_default()
 }
@@ -126,6 +176,24 @@ pub(crate) fn served(served: Served) {
     with(|n| {
         let _ = n.served.set(served);
     });
+}
+
+pub(crate) fn add_inbound_losses(losses: Vec<firstpass_core::LossEntry>) {
+    with(|n| {
+        if let Ok(mut l) = n.inbound_losses.lock() {
+            crate::loss::merge(&mut l, losses);
+        }
+    });
+}
+
+pub(crate) fn inbound_losses() -> Vec<firstpass_core::LossEntry> {
+    NOTE.try_with(|n| {
+        n.inbound_losses
+            .lock()
+            .map(|l| l.clone())
+            .unwrap_or_default()
+    })
+    .unwrap_or_default()
 }
 
 /// The pinned rung index (into the matched route's configured ladder), if this request is pinned.
@@ -226,6 +294,10 @@ impl Note {
             }
         }
         if let Some(m) = model.filter(|m| safe(m)) {
+            let routing = self.config.as_ref().and_then(|c| c.routing.as_ref());
+            if let Some(date) = routing.and_then(|r| r.sunset_of(&m)) {
+                out.push(("x-firstpass-model-sunset", date.to_string()));
+            }
             out.push(("x-firstpass-served-model", m));
         }
         if let Some(r) = rung {
@@ -234,6 +306,9 @@ impl Note {
         if let Some(r) = reason {
             out.push(("x-firstpass-reason", r.to_owned()));
         }
+        if let Some(l) = self.served.get().and_then(|s| s.losses.clone()) {
+            out.push(("x-firstpass-losses", l));
+        }
         if let Some(ix) = self.route_ix.get() {
             out.push(("x-firstpass-route", ix.to_string()));
         }
@@ -241,6 +316,16 @@ impl Note {
     }
 
     fn stamp(&self, headers: &mut HeaderMap, success: bool) {
+        // Every request the enforce pipeline takes is buffered: `stream = "window"` is rejected
+        // at config parse until there is a streaming enforce path.
+        if self.passthrough.get().is_none()
+            && (self.served.get().is_some() || (success && self.engaged.get().is_some()))
+        {
+            headers.insert(
+                HeaderName::from_static("x-firstpass-stream-mode"),
+                HeaderValue::from_static("buffer"),
+            );
+        }
         for (name, value) in self.fields(success) {
             if let Ok(value) = HeaderValue::from_str(&value) {
                 headers.insert(HeaderName::from_static(name), value);

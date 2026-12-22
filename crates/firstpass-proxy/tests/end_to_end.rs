@@ -2115,12 +2115,12 @@ async fn translated_inbound_effort_reaches_the_anthropic_rung() {
         "both must be enforced, not passed through: {bodies:?}"
     );
     assert_eq!(
-        bodies[0]["thinking"]["budget_tokens"], 16384,
+        bodies[0]["output_config"]["effort"], "high",
         "{}",
         bodies[0]
     );
     assert_eq!(
-        bodies[1]["thinking"]["budget_tokens"], 4096,
+        bodies[1]["output_config"]["effort"], "medium",
         "{}",
         bodies[1]
     );
@@ -2451,4 +2451,117 @@ async fn blocking_guard_gate_withholds_a_leaking_response_over_real_http() {
     let served: Value = resp.json().await.unwrap();
     assert_eq!(served["content"][0]["text"], "fn main() {} // compiles");
     let _ = std::fs::remove_file(&db);
+}
+
+/// Poll until the async trace writer has persisted `n` receipts.
+async fn receipts(db: &std::path::Path, n: usize) -> Vec<firstpass_core::Trace> {
+    for _ in 0..200 {
+        let traces = store::load_tenant_traces(db, "default").unwrap_or_default();
+        if traces.len() >= n {
+            return traces;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("fewer than {n} receipts were persisted");
+}
+
+#[tokio::test]
+async fn enforce_response_and_receipt_disclose_stream_mode_and_latency() {
+    let upstream = spawn_upstream().await;
+    let (proxy, db) = spawn_proxy(
+        &upstream,
+        &["anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-5"],
+        "",
+    )
+    .await;
+    for stream in [false, true] {
+        let resp = reqwest::Client::new()
+            .post(format!("{proxy}/v1/messages"))
+            .header("x-api-key", "test")
+            .json(
+                &json!({ "model": "claude-haiku-4-5", "max_tokens": 64, "stream": stream,
+                           "messages": [{ "role": "user", "content": "hi" }] }),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.headers()["x-firstpass-stream-mode"], "buffer");
+        resp.bytes().await.unwrap();
+    }
+    for t in receipts(&db, 2).await {
+        assert!(t.final_.ttfb_ms.is_some());
+        assert!(t.attempts.iter().all(|a| a.gate_ms.is_some()));
+        assert!(
+            t.overhead_ms().is_some(),
+            "serial serving is always measurable"
+        );
+    }
+}
+
+/// Proxy overhead against an in-process mock upstream. Run with:
+/// `cargo test --release -p firstpass-proxy --test end_to_end proxy_overhead_benchmark -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "benchmark: run in --release with --nocapture"]
+async fn proxy_overhead_benchmark() {
+    const WARMUP: usize = 100;
+    const SAMPLES: usize = 2000;
+    const BODY_BYTES: usize = 4096;
+
+    let router = Router::new().route(
+        "/v1/messages",
+        post(|_: Bytes| async {
+            Json(json!({
+                "id": "msg_bench", "type": "message", "role": "assistant",
+                "model": "claude-sonnet-5",
+                "content": [{ "type": "text", "text": "y".repeat(BODY_BYTES) }],
+                "usage": { "input_tokens": 1000, "output_tokens": 1000 },
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (proxy, db) = spawn_proxy(&upstream, &["anthropic/claude-sonnet-5"], "").await;
+
+    let client = reqwest::Client::new();
+    let body = json!({ "model": "claude-sonnet-5", "max_tokens": 1024,
+                       "messages": [{ "role": "user", "content": "x".repeat(BODY_BYTES) }] });
+    let (mut direct, mut proxied) = (Vec::new(), Vec::new());
+    // Interleaved, so drift in machine load lands on both sides equally.
+    for i in 0..WARMUP + SAMPLES {
+        for (base, out) in [(&upstream, &mut direct), (&proxy, &mut proxied)] {
+            let t0 = std::time::Instant::now();
+            let resp = client
+                .post(format!("{base}/v1/messages"))
+                .header("x-api-key", "test")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert!(resp.status().is_success());
+            resp.bytes().await.unwrap();
+            if i >= WARMUP {
+                out.push(t0.elapsed().as_micros());
+            }
+        }
+    }
+    direct.sort_unstable();
+    proxied.sort_unstable();
+    println!(
+        "mock upstream, loopback, {BODY_BYTES}-byte prompt and {BODY_BYTES}-byte answer, \
+         non-streaming, gates = [non-empty], {SAMPLES} sequential samples after {WARMUP} warmup"
+    );
+    for (name, q) in [("p50", 0.50), ("p95", 0.95), ("p99", 0.99)] {
+        let at = |v: &[u128]| v[((q * v.len() as f64).ceil() as usize) - 1];
+        let (d, p) = (at(&direct), at(&proxied));
+        println!(
+            "  {name}: direct {d} us, via proxy {p} us, difference {} us",
+            p.saturating_sub(d)
+        );
+    }
+    let traces = receipts(&db, WARMUP + SAMPLES).await;
+    println!(
+        "\n{}",
+        firstpass_proxy::cli::format_overhead(&firstpass_proxy::cli::summarize_overhead(&traces))
+    );
 }

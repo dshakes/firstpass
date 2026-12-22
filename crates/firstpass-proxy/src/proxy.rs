@@ -14,6 +14,8 @@ use axum::{Extension, Json, Router};
 use bytes::Bytes;
 use firstpass_core::features::{hour_bucket, token_bucket};
 use firstpass_core::hashchain::sha256_hex;
+
+use crate::loss::Kind;
 use firstpass_core::{
     Attempt, DeferredVerdict, Dialect, FEATURE_VERSION, Features, FinalOutcome, GENESIS_HASH, Mode,
     ModelRef, PolicyRef, ProbeRegime, ProbeSignal, RequestInfo, RoutingMode, Score, ServedFrom,
@@ -192,6 +194,7 @@ fn cache_hit_trace(
         },
         attempts: Vec::new(),
         final_: FinalOutcome {
+            ttfb_ms: None,
             served_rung: None,
             served_from: ServedFrom::Cache,
             // A replay spends nothing. The counterfactual is what this request WOULD have cost,
@@ -221,6 +224,8 @@ fn cache_hit_trace(
         upstream_provider: String::new(),
         key_id: None,
         ungated_reason: None,
+        skipped_rungs: Vec::new(),
+        session_pin: None,
     }
 }
 
@@ -472,9 +477,15 @@ impl std::fmt::Debug for AppState {
 /// ponytail: the spill write holds `Mutex<File>` across a `sync_data` call on the calling tokio
 /// task — fine for the slow backpressure path; use `spawn_blocking` if disk latency at p99 under
 /// sustained overload is measurable.
-fn offer_trace(traces: &store::TraceSender, spill: Option<&store::SpillHandle>, trace: Trace) {
+pub(crate) fn offer_trace(
+    traces: &store::TraceSender,
+    spill: Option<&store::SpillHandle>,
+    trace: Trace,
+) {
     record_trace_metrics(&trace);
     crate::spend::record_live(&trace);
+    crate::drift::record(&trace);
+    note::export_span(&trace);
     match traces.try_send(trace) {
         Ok(()) => {}
         Err(TrySendError::Full(t)) => {
@@ -880,12 +891,31 @@ fn risk_certificate(
 }
 
 fn record_trace_metrics(trace: &Trace) {
+    for s in &trace.skipped_rungs {
+        metrics::counter!("firstpass_preflight_skips_total", "reason" => s.reason.clone())
+            .increment(1);
+    }
+    for l in trace.attempts.iter().flat_map(|a| &a.losses) {
+        metrics::counter!(
+            "firstpass_translation_losses_total",
+            "kind" => l.kind.as_str(),
+            "direction" => l.direction.as_str(),
+        )
+        .increment(u64::from(l.count));
+    }
     if let Some(reason) = &trace.ungated_reason {
         metrics::counter!("firstpass_ungated_total", "reason" => reason.clone()).increment(1);
     }
     if trace.mode == Mode::Enforce {
         metrics::histogram!("firstpass_enforce_latency_ms")
             .record(trace.final_.total_latency_ms as f64);
+        if trace.final_.ttfb_ms.is_some() {
+            metrics::histogram!("firstpass_gate_wall_ms")
+                .record(trace.attempts.iter().map(|a| a.gate_wall_ms()).sum::<u64>() as f64);
+            if let Some(ms) = trace.overhead_ms() {
+                metrics::histogram!("firstpass_proxy_overhead_ms").record(ms as f64);
+            }
+        }
         if trace.final_.escalations > 0 {
             metrics::counter!("firstpass_escalations_total")
                 .increment(u64::from(trace.final_.escalations));
@@ -1111,7 +1141,10 @@ pub(crate) fn app_with_limit(
             state.clone(),
             tenant_rate_limit_middleware,
         ))
-        .layer(axum::middleware::from_fn(note::disclose))
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state.config),
+            note::disclose,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -1119,8 +1152,16 @@ pub(crate) fn app_with_limit(
 
     Ok(Router::new()
         .merge(business)
-        .route("/healthz", get(healthz))
-        .route("/metrics", get(crate::metrics::handler))
+        .route(
+            "/metrics",
+            get(|State(state): State<AppState>| async move {
+                // Recomputed per scrape: "days remaining" moves without a reload.
+                if let Some(routing) = state.config.routing.as_ref() {
+                    crate::sunset::publish(routing, crate::sunset::today());
+                }
+                crate::metrics::handler().await
+            }),
+        )
         // Static markup only — it carries no receipt data of its own, it fetches `/v1/receipts`,
         // which stays behind auth. So serving the page unauthenticated leaks nothing.
         .route("/panel", get(panel))
@@ -1129,6 +1170,9 @@ pub(crate) fn app_with_limit(
         // Concurrency load-shed: cap in-flight requests under the cap rather than falling over.
         // Deliberately NOT a request timeout — that would sever in-flight SSE streams.
         .layer(limit)
+        // After the limit, so outside it: a liveness probe that queues behind in-flight requests
+        // gets a busy pod killed, and the restart drops them and zeroes every in-memory cap.
+        .route("/healthz", get(healthz))
         .with_state(state))
 }
 
@@ -2254,6 +2298,8 @@ fn spawn_paired_challenger(
                 pair_ts.as_second(),
                 ch_trace.trace_id,
                 incumbent_trace_id,
+                // ADR 0019 §B: pass session hash for first-pair-per-session dedup.
+                crate::experiment::session_hash(&session_id),
             )
             .await;
 
@@ -2301,6 +2347,8 @@ fn spawn_paired_challenger(
                         x_ch,
                         challenger_cost,
                         ch_trace.trace_id,
+                        // ADR 0019 §B: session-level dedup.
+                        crate::experiment::session_hash(&session_id),
                     );
                 }
                 Err(e) => {
@@ -2554,7 +2602,7 @@ async fn messages(
                     return resp;
                 }
             }
-            let route = match pinned_route(&headers, route, Dialect::Anthropic) {
+            let route = match pinned_route(&state, &headers, &body, route, Dialect::Anthropic) {
                 Ok(route) => route,
                 Err(rejected) => return rejected,
             };
@@ -2779,11 +2827,32 @@ fn note_route(routing: &firstpass_core::config::Config, features: &Features) {
 const PIN_UNCARRIABLE: &str =
     "the model named by x-firstpass-model cannot carry this request's content faithfully";
 
-/// [`note::apply_pin`] with the latency declaration read the way the providers read it.
+/// [`note::apply_pin`] with the latency declaration read the way the providers read it. A pinned
+/// rung the request cannot fit is a 400 too, unless `condense` could still shrink the request.
 #[allow(clippy::result_large_err)]
-fn pinned_route(headers: &HeaderMap, route: Route, dialect: Dialect) -> Result<Route, Response> {
+fn pinned_route(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &[u8],
+    route: Route,
+    dialect: Dialect,
+) -> Result<Route, Response> {
     let has_latency = Auth::from_headers(headers, dialect).latency.is_some();
-    note::apply_pin(headers, route, dialect, has_latency)
+    let route = note::apply_pin(headers, route, dialect, has_latency)?;
+    if headers.contains_key(note::PIN_HEADER)
+        && routing_cfg_condense(state).is_none()
+        && let Some(window) = route
+            .ladder
+            .first()
+            .and_then(|m| state.config.prices.context_window(m))
+        && serde_json::from_slice(body).is_ok_and(|b| crate::router::min_body_tokens(&b) > window)
+    {
+        return Err(note::reject_pin(
+            dialect,
+            "x-firstpass-model names a rung whose context window cannot fit this request",
+        ));
+    }
+    Ok(route)
 }
 
 /// For the branches that leave before routing is resolved: record why an enforce route is being
@@ -2815,7 +2884,8 @@ fn served_note(trace: &Trace, budget: Option<f64>, rungs: usize) -> note::Served
     let served = trace
         .final_
         .served_rung
-        .and_then(|rung| trace.attempts.iter().find(|a| a.rung == rung));
+        // Last: a condensed retry repeats a rung index, and the retry is what served.
+        .and_then(|rung| trace.attempts.iter().rfind(|a| a.rung == rung));
     // Capped out with rungs left unattempted is the only way the budget changes the outcome.
     let budget_stop = trace.final_.budget_stop.is_some()
         || (budget.is_some_and(|cap| trace.final_.total_cost_usd >= cap)
@@ -2841,6 +2911,7 @@ fn served_note(trace: &Trace, budget: Option<f64>, rungs: usize) -> note::Served
         }
     };
     note::Served {
+        losses: served.and_then(|a| crate::loss::header_value(&a.losses)),
         model: served.map(|a| a.model.clone()),
         rung: trace.final_.served_rung,
         reason,
@@ -3056,14 +3127,18 @@ fn body_session(json: &Value, salt: &str) -> Option<String> {
                         .filter_map(|p| p.get("text").and_then(Value::as_str))
                         .collect::<Vec<_>>()
                         .join("\n"),
-                    _ => first.to_string(),
+                    // Canonical, so the id does not depend on the client's key order.
+                    _ => {
+                        firstpass_core::canonical_json(first).unwrap_or_else(|_| first.to_string())
+                    }
                 };
                 (role, text)
             }
         };
         prefix.push(serde_json::json!([role, text]));
     }
-    let bytes = serde_json::to_vec(&prefix).ok()?;
+    // Canonical (sorted) keys: the derived id must not depend on the client's key order.
+    let bytes = firstpass_core::canonical_json(&prefix).ok()?.into_bytes();
     let h = prompt_hash(salt, &bytes);
     Some(format!("conv:{}", h.get(..16)?))
 }
@@ -3192,7 +3267,7 @@ fn tool_call_fingerprint(name: &str, args: Option<&Value>) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     name.hash(&mut h);
     // `to_string` on a serde_json::Value with sorted keys would be ideal; serde_json preserves
-    // input order by default, so two logically-identical calls with different key order hash
+    // input order, so two logically-identical calls with different key order hash
     // differently. That direction is safe: it under-reports repetition rather than inventing it,
     // and an agent retrying a call almost always re-emits it byte-identically.
     if let Some(a) = args {
@@ -3663,6 +3738,43 @@ async fn enforce_pipeline_inner(
         .filter(|_| !on_challenger)
         .map(|_| (tenant.clone(), session_id.clone()));
 
+    // Cache-aware session pin (ADR 0020): when the route has `policy = "pin"`, override
+    // start_rung with the pinned rung. Skipped when:
+    //   • a per-request `x-firstpass-model` pin takes precedence,
+    //   • `start_at_top` (Max mode) will override anyway — session pin is inactive in Max mode,
+    //   • the request has no session id (can't pin per session),
+    //   • this is a challenger arm (challenger skips all session-affinity learning).
+    let pin_ctx: Option<crate::session_pinner::PinCtx>;
+    let start_rung = if !preset.start_at_top
+        && pin.is_none()
+        && has_session
+        && !on_challenger
+        // Titles, classifiers and other side calls share the session id but not its cache.
+        && features.request_class != firstpass_core::RequestClass::Auxiliary
+        && let Some(cfg) = route
+            .session
+            .as_ref()
+            .filter(|s| s.policy == firstpass_core::SessionPolicy::Pin)
+    {
+        let (pinned_start, ctx) = crate::session_pinner::decide(
+            &state.sessions,
+            cfg,
+            &tenant,
+            &session_id,
+            features.agent_id.as_deref(),
+            &features,
+            ladder,
+            &state.config.prices,
+            start_rung,
+            std::time::Instant::now(),
+        );
+        pin_ctx = Some(ctx);
+        pinned_start
+    } else {
+        pin_ctx = None;
+        start_rung
+    };
+
     // Apply start_at_top mode override: Max mode skips bandit/epsilon and jumps to top rung.
     // ponytail: if ladder is empty start_rung stays 0 (saturating_sub handles it).
     let start_rung = if preset.start_at_top && pin.is_none() {
@@ -3728,7 +3840,12 @@ async fn enforce_pipeline_inner(
     let hold = state.config.routing.as_ref().and_then(|cfg| {
         // A virtual key has its own day caps, as on observe passthrough.
         let day_key = (cfg.budget.per_day_usd.is_some() && vk.is_none()).then(|| {
-            crate::byok::key_hash(headers, creds).unwrap_or_else(|| format!("anon:{tenant}"))
+            // Bucket by the caller's key only when that key is what pays. When an operator key
+            // pays, the header is free text: a new value per request would be a new cap each time.
+            Some(())
+                .filter(|()| ladder_spends_caller_key(&cfg.providers, ladder, api))
+                .and_then(|()| crate::byok::key_hash(headers, creds))
+                .unwrap_or_else(|| format!("anon:{tenant}"))
         });
         crate::budget::Hold::new(
             &cfg.budget,
@@ -3902,7 +4019,11 @@ async fn enforce_pipeline_inner(
         if let Some(hold) = &hold {
             hold.settle(&trace);
         }
+        if let Some(a) = trace.attempts.first_mut() {
+            a.losses = crate::loss::response(&entry.response.raw, api);
+        }
         note::served(note::Served {
+            losses: crate::loss::header_value(&crate::loss::response(&entry.response.raw, api)),
             model: Some(entry.response.model.clone()),
             rung: ladder
                 .iter()
@@ -3912,12 +4033,15 @@ async fn enforce_pipeline_inner(
             gated: true,
         });
         trace.final_.breaker = note::breaker();
+        trace.final_.ttfb_ms = note::elapsed_ms();
         offer_trace(&state.traces, state.spill.as_ref(), trace);
         return Ok(entry.response);
     }
 
     let (outcome, mut trace) = route_enforce(ctx).await;
     trace.request.cache_key = cache_key;
+    // The gated answer exists from here; what follows is bookkeeping measured in microseconds.
+    trace.final_.ttfb_ms = note::elapsed_ms();
     let budget_stop = trace.final_.budget_stop;
     if let Some(cap) = budget_stop {
         crate::budget::count_stop(cap);
@@ -4101,16 +4225,14 @@ async fn enforce_pipeline_inner(
 
                     // Run gates — READ-ONLY: deliberately no gate_health.record() calls so the
                     // shadow probe never trips error budgets or mutates registry state.
-                    let mut probe_gate_results = Vec::with_capacity(gates.len());
-                    for g in &gates {
-                        // Respect disabled status (read; no write) so a sick gate isn't re-probed.
-                        if !state.gate_health.enabled(&trace.tenant_id, g.id()) {
-                            continue;
-                        }
-                        let r = g.evaluate(&probe_gate_req, &probe_resp).await;
-                        // NOTE: gate_health.record() intentionally NOT called here.
-                        probe_gate_results.push(r);
-                    }
+                    // Respect disabled status (read; no write) so a sick gate isn't re-probed.
+                    let active: Vec<&dyn crate::gate::Gate> = gates
+                        .iter()
+                        .map(AsRef::as_ref)
+                        .filter(|g| state.gate_health.enabled(&trace.tenant_id, g.id()))
+                        .collect();
+                    let probe_gate_results =
+                        crate::gate::evaluate_all(&active, &probe_gate_req, &probe_resp).await;
 
                     let fail_closed_refs: std::collections::HashSet<&str> =
                         fail_closed_owned.iter().map(|s| s.as_str()).collect();
@@ -4232,6 +4354,13 @@ async fn enforce_pipeline_inner(
     let shape_fallback = pin.is_none()
         && matches!(&outcome, EngineOutcome::Failed(m) if m == crate::router::RESPONSES_SHAPE_UNSUPPORTED);
     if !shape_fallback {
+        // Only the served rung's answer is rendered back to the client.
+        if let EngineOutcome::Served(resp) = &outcome
+            && let Some(rung) = trace.final_.served_rung
+            && let Some(a) = trace.attempts.iter_mut().rev().find(|a| a.rung == rung)
+        {
+            crate::loss::merge(&mut a.losses, crate::loss::response(&resp.raw, api));
+        }
         let served = served_note(&trace, budget, ladder.len());
         if !served.gated && served.model.is_some() {
             trace.ungated_reason = Some(note::NO_GATE_RAN.to_owned());
@@ -4246,6 +4375,47 @@ async fn enforce_pipeline_inner(
     }
     if !shape_fallback {
         trace.final_.breaker = note::breaker();
+        if has_session {
+            crate::cache_ledger::record_trace(
+                &state.sessions,
+                &trace,
+                body,
+                state.config.routing.as_ref().map(|r| &r.cache_ttl_secs),
+                Instant::now(),
+            );
+        }
+        // Session pin receipt (ADR 0020): update state and stamp the receipt AFTER the cache
+        // ledger has recorded the new warmth — reconciliation reads the served attempt's tokens.
+        if let Some(ctx) = pin_ctx {
+            let served_attempt = trace
+                .final_
+                .served_rung
+                .and_then(|r| trace.attempts.iter().find(|a| a.rung == r));
+            let (cw_tokens, in_tokens, out_tokens) = served_attempt
+                .map(|a| (a.cache_write_tokens, a.in_tokens, a.out_tokens))
+                .unwrap_or_default();
+            let pin_decision = crate::session_pinner::update_after_serve(
+                &state.sessions,
+                ctx,
+                trace.final_.served_rung,
+                trace
+                    .final_
+                    .served_rung
+                    .and_then(|r| ladder.get(r as usize))
+                    .map(String::as_str),
+                trace.attempts.iter().any(|a| {
+                    a.verdict == firstpass_core::Verdict::Fail
+                        && trace.final_.served_rung.is_some_and(|r| a.rung < r)
+                }),
+                cw_tokens,
+                in_tokens,
+                out_tokens,
+                trace.request.features.turn_boundary,
+                &state.config.prices,
+                Instant::now(),
+            );
+            trace.session_pin = Some(pin_decision);
+        }
         offer_trace(&state.traces, state.spill.as_ref(), trace);
     }
 
@@ -4390,7 +4560,7 @@ async fn enforce_pipeline_openai_as(
         .challenger
         .as_ref()
         .is_none_or(|c| all_openai_of(&c.ladder) == all_openai);
-    let Some(base_request) = parse_openai_request(body, all_openai) else {
+    let Some(base_request) = crate::loss::inbound(|| parse_openai_request(body, all_openai)) else {
         return Err(ProxyError::BadRequest(
             "request body is not a valid OpenAI Chat Completions request".to_owned(),
         ));
@@ -4539,10 +4709,8 @@ fn parse_model_request(body: &[u8]) -> Option<ModelRequest> {
                 .unwrap_or_else(|| Value::String(String::new())),
         })
         .collect();
-    let system = json
-        .get("system")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    // Blocks too: a rung that rebuilds the body (Gemini, condensed retry) has only this.
+    let system = json.get("system").and_then(crate::provider::system_text);
     let max_tokens = json
         .get("max_tokens")
         .and_then(Value::as_u64)
@@ -4828,8 +4996,18 @@ fn anthropic_sse_from_message(message: &Value) -> String {
                 );
                 // No delta events — fall through to content_block_stop below.
             }
+            // Server-tool and newer block types: whole in `content_block_start`. Rendering them
+            // as empty text would lose them without a trace.
+            Some(t) if t != "text" => {
+                sse_event(
+                    &mut out,
+                    "content_block_start",
+                    &serde_json::json!({ "type": "content_block_start", "index": i,
+                        "content_block": block }),
+                );
+            }
             _ => {
-                // text (and any other text-bearing block): start empty, stream the text as one delta.
+                // text: start empty, stream the text as one delta.
                 let text = block.get("text").and_then(Value::as_str).unwrap_or("");
                 sse_event(
                     &mut out,
@@ -4843,6 +5021,18 @@ fn anthropic_sse_from_message(message: &Value) -> String {
                     &serde_json::json!({ "type": "content_block_delta", "index": i,
                         "delta": { "type": "text_delta", "text": text } }),
                 );
+                for citation in block
+                    .get("citations")
+                    .and_then(Value::as_array)
+                    .map_or(&[][..], Vec::as_slice)
+                {
+                    sse_event(
+                        &mut out,
+                        "content_block_delta",
+                        &serde_json::json!({ "type": "content_block_delta", "index": i,
+                            "delta": { "type": "citations_delta", "citation": citation } }),
+                    );
+                }
             }
         }
         sse_event(
@@ -5056,6 +5246,8 @@ fn stream_trace_callback(
     let ungated_reason = note::ungated_reason();
     let breaker = note::breaker();
     let wire = note::wire();
+    let request_note = note::current();
+    let sessions = state.sessions.clone();
     move |usage: SseUsage, reason: SseEndReason| {
         // A VK is charged its floor when a 2xx stream ends without final usage (finding 2c/3):
         // dropped or cut before the terminal event, or terminal with no usage reported.
@@ -5154,7 +5346,19 @@ fn stream_trace_callback(
         trace.ungated_reason = ungated_reason;
         trace.final_.breaker = breaker;
         wire.apply(&mut trace.request.features);
-        emit_trace(&traces, spill.as_ref(), &byok, &key, trace);
+        // A receipt with no session header carries its own trace id: nothing to look up again.
+        if session_header.is_some() {
+            crate::cache_ledger::record_trace(
+                &sessions,
+                &trace,
+                &req_body,
+                config.routing.as_ref().map(|r| &r.cache_ttl_secs),
+                Instant::now(),
+            );
+        }
+        note::within(request_note, || {
+            emit_trace(&traces, spill.as_ref(), &byok, &key, trace);
+        });
     }
 }
 
@@ -5449,6 +5653,8 @@ fn spawn_trace(
     let ungated_reason = note::ungated_reason();
     let breaker = note::breaker();
     let wire = note::wire();
+    let request_note = note::current();
+    let sessions = state.sessions.clone();
     tokio::spawn(async move {
         let mut trace = match resp_body {
             Some(resp) => build_trace(
@@ -5475,8 +5681,39 @@ fn spawn_trace(
         trace.ungated_reason = ungated_reason;
         trace.final_.breaker = breaker;
         wire.apply(&mut trace.request.features);
-        emit_trace(&traces, spill.as_ref(), &byok, &key, trace);
+        // A receipt with no session header carries its own trace id: nothing to look up again.
+        if session_header.is_some() {
+            crate::cache_ledger::record_trace(
+                &sessions,
+                &trace,
+                &req_body,
+                config.routing.as_ref().map(|r| &r.cache_ttl_secs),
+                Instant::now(),
+            );
+        }
+        note::within(request_note, || {
+            emit_trace(&traces, spill.as_ref(), &byok, &key, trace);
+        });
     });
+}
+
+/// Whether every rung is paid with the credential the caller sent: the built-in provider of the
+/// inbound dialect, with no operator `[[provider]]` block replacing it.
+fn ladder_spends_caller_key(
+    providers: &[firstpass_core::config::ProviderDef],
+    ladder: &[String],
+    api: &str,
+) -> bool {
+    let Some(native) = ["anthropic", "openai"]
+        .into_iter()
+        .find(|p| api.starts_with(p))
+    else {
+        return false;
+    };
+    !providers.iter().any(|d| d.id == native)
+        && ladder
+            .iter()
+            .all(|r| r.split_once('/').is_some_and(|(p, _)| p == native))
 }
 
 /// [`crate::byok::gate`] against this deployment's `[budget] per_day_usd`, applied per BYOK key.
@@ -5594,11 +5831,14 @@ fn response_usage(body: &[u8]) -> ResponseUsage {
             out_tokens: u("/usage/completion_tokens"),
         };
     }
+    // Responses also reports `input_tokens` INCLUDING cached tokens; Anthropic's excludes them and
+    // has no `input_tokens_details`.
+    let cached = u("/usage/input_tokens_details/cached_tokens");
     ResponseUsage {
         model,
-        in_tokens: u("/usage/input_tokens"),
+        in_tokens: u("/usage/input_tokens").saturating_sub(cached),
         cache_write_tokens: u("/usage/cache_creation_input_tokens"),
-        cache_read_tokens: u("/usage/cache_read_input_tokens"),
+        cache_read_tokens: u("/usage/cache_read_input_tokens") + cached,
         out_tokens: u("/usage/output_tokens"),
     }
 }
@@ -5678,6 +5918,8 @@ fn build_trace(
         .unwrap_or(0.0);
 
     let attempt = Attempt {
+        gate_ms: None,
+        losses: Vec::new(),
         reported_model: None,
         rung: 0,
         model,
@@ -5707,6 +5949,7 @@ fn build_trace(
         .map(str::to_owned);
     trace.attempts.push(attempt);
     trace.final_ = FinalOutcome {
+        ttfb_ms: None,
         served_rung: Some(0),
         served_from: ServedFrom::Attempt,
         total_cost_usd: cost_usd,
@@ -5837,6 +6080,8 @@ fn build_stream_trace_from_usage(
     };
 
     let attempt = Attempt {
+        gate_ms: None,
+        losses: Vec::new(),
         reported_model: None,
         rung: 0,
         model,
@@ -5865,6 +6110,7 @@ fn build_stream_trace_from_usage(
         .map(str::to_owned);
     trace.attempts.push(attempt);
     trace.final_ = FinalOutcome {
+        ttfb_ms: None,
         served_rung,
         served_from,
         total_cost_usd: cost_usd,
@@ -5898,7 +6144,7 @@ fn is_snapshot_of(resp_model: &str, req_model: &str) -> bool {
 
 /// Returns `true` when `s` looks like a date/version suffix produced by model snapshot
 /// naming conventions: 8 consecutive ASCII digits (`YYYYMMDD`) or `YYYY-MM-DD`.
-fn is_date_version_suffix(s: &str) -> bool {
+pub(crate) fn is_date_version_suffix(s: &str) -> bool {
     // 8 digits: YYYYMMDD
     if s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit()) {
         return true;
@@ -5934,6 +6180,7 @@ fn build_error_trace(
     trace.request.features.has_images = has_images;
     trace.upstream_provider = provider.to_owned();
     trace.final_ = FinalOutcome {
+        ttfb_ms: None,
         served_rung: None,
         served_from: ServedFrom::Error,
         total_cost_usd: 0.0,
@@ -5986,6 +6233,7 @@ fn base_trace(
         attempts: Vec::new(),
         deferred: Vec::new(),
         final_: FinalOutcome {
+            ttfb_ms: None,
             served_rung: None,
             served_from: ServedFrom::Error,
             total_cost_usd: 0.0,
@@ -6011,6 +6259,8 @@ fn base_trace(
         upstream_provider: String::new(),
         key_id: None,
         ungated_reason: None,
+        skipped_rungs: Vec::new(),
+        session_pin: None,
     }
 }
 
@@ -6183,26 +6433,91 @@ fn translate_openai_tools(tools: &Value) -> Value {
     Value::Array(converted)
 }
 
-/// Translate OpenAI `tool_choice` to Anthropic `tool_choice`. Best-effort.
-fn translate_openai_tool_choice(tc: &Value) -> Value {
-    match tc {
-        Value::String(s) => match s.as_str() {
-            "auto" => serde_json::json!({ "type": "auto" }),
-            "required" => serde_json::json!({ "type": "any" }),
-            // ponytail: "none" has no direct Anthropic equivalent; omit = no constraint
-            _ => serde_json::json!({ "type": "auto" }),
-        },
-        Value::Object(_) => {
-            // {"type":"function","function":{"name":"foo"}} → {"type":"tool","name":"foo"}
-            if tc.get("type").and_then(Value::as_str) == Some("function") {
-                let name = tc.pointer("/function/name").cloned().unwrap_or(Value::Null);
-                serde_json::json!({ "type": "tool", "name": name })
-            } else {
-                serde_json::json!({ "type": "auto" })
-            }
+/// What [`translate_openai_user_content`] does not carry.
+fn record_user_part_losses(content: &Value) {
+    let Some(parts) = content.as_array() else {
+        return;
+    };
+    for part in parts {
+        let detail = part.pointer("/image_url/detail").and_then(Value::as_str);
+        if detail.is_some_and(|d| d != "auto") {
+            crate::loss::record(Kind::FieldDropped, 1, Some("detail"));
         }
-        _ => serde_json::json!({ "type": "auto" }),
+        crate::loss::record(
+            Kind::CacheControlDropped,
+            crate::loss::cache_markers(part),
+            None,
+        );
+        match part.get("type").and_then(Value::as_str) {
+            Some("text" | "image_url") => {}
+            Some("input_audio") => {
+                crate::loss::record(Kind::ContentPartDropped, 1, Some("audio"));
+            }
+            Some("file") => crate::loss::record(Kind::ContentPartDropped, 1, Some("document")),
+            _ => crate::loss::record(Kind::ContentPartDropped, 1, Some("other")),
+        }
     }
+}
+
+/// What the translated assistant turn does not carry.
+fn record_assistant_losses(msg: &Value) {
+    let present = |k: &str| msg.get(k).is_some_and(|v| !v.is_null());
+    for k in ["reasoning_content", "reasoning"] {
+        crate::loss::record(Kind::ThinkingDropped, usize::from(present(k)), None);
+    }
+    crate::loss::record(Kind::RefusalDropped, usize::from(present("refusal")), None);
+    for k in ["audio", "function_call", "name"] {
+        let detail = match k {
+            "audio" => "audio",
+            "name" => "name",
+            _ => "function_call",
+        };
+        crate::loss::record(Kind::FieldDropped, usize::from(present(k)), Some(detail));
+    }
+    let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) else {
+        return;
+    };
+    // With tool calls only string content is carried.
+    let parts = msg.get("content").and_then(Value::as_array);
+    crate::loss::record(
+        Kind::ContentPartDropped,
+        parts.map_or(0, Vec::len),
+        Some("assistant"),
+    );
+    let bad_args = calls
+        .iter()
+        .filter_map(|c| c.pointer("/function/arguments").and_then(Value::as_str))
+        .filter(|a| serde_json::from_str::<Value>(a).is_err())
+        .count();
+    crate::loss::record(Kind::ToolArgumentsRewritten, bad_args, None);
+}
+
+/// Request-level fields a translated (rebuilt) Chat request does not carry.
+fn record_rebuild_losses(obj: &serde_json::Map<String, Value>) {
+    crate::loss::dropped_fields(
+        obj,
+        &[
+            "model",
+            "messages",
+            "tools",
+            "max_tokens",
+            "max_completion_tokens",
+        ],
+    );
+    let has = |k: &str| obj.get(k).is_some_and(|v| !v.is_null());
+    if !has("max_tokens") && !has("max_completion_tokens") {
+        crate::loss::record(Kind::MaxTokensSynthesized, 1, None);
+    }
+    let strict = obj
+        .get("tools")
+        .and_then(Value::as_array)
+        .map_or(0, |tools| {
+            tools
+                .iter()
+                .filter(|t| t.pointer("/function/strict").and_then(Value::as_bool) == Some(true))
+                .count()
+        });
+    crate::loss::record(Kind::FieldDropped, strict, Some("strict"));
 }
 
 /// Parse an OpenAI Chat Completions request body into the normalized [`ModelRequest`].
@@ -6226,7 +6541,6 @@ pub fn parse_openai_request(body: &[u8], carry_raw: bool) -> Option<ModelRequest
     let mut system: Option<String> = None;
     let mut messages: Vec<ChatMessage> = Vec::with_capacity(messages_json.len());
     let mut tools = Value::Null;
-    let mut tool_choice_override: Option<Value> = None;
 
     for msg in messages_json {
         let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
@@ -6244,7 +6558,20 @@ pub fn parse_openai_request(body: &[u8], carry_raw: bool) -> Option<ModelRequest
                         .join(""),
                     _ => String::new(),
                 };
+                if !carry_raw {
+                    let parts = msg.get("content").and_then(Value::as_array);
+                    let other =
+                        parts.map_or(0, |p| p.iter().filter(|p| p.get("text").is_none()).count());
+                    crate::loss::record(Kind::ContentPartDropped, other, Some("system"));
+                    let markers = msg.get("content").map_or(0, crate::loss::cache_markers);
+                    crate::loss::record(Kind::CacheControlDropped, markers, None);
+                }
                 if !text.is_empty() {
+                    // One leading system message becomes `system` exactly; more, or a later one,
+                    // changes where the instruction sits.
+                    if !carry_raw && (system.is_some() || !messages.is_empty()) {
+                        crate::loss::record(Kind::SystemRelocated, 1, None);
+                    }
                     system = Some(match system {
                         Some(prev) => format!("{prev}\n\n{text}"),
                         None => text,
@@ -6253,13 +6580,24 @@ pub fn parse_openai_request(body: &[u8], carry_raw: bool) -> Option<ModelRequest
             }
             "user" => {
                 let content_val = msg.get("content").unwrap_or(&Value::Null);
-                let translated = translate_openai_user_content(content_val)?;
+                let translated = match translate_openai_user_content(content_val) {
+                    Some(t) => t,
+                    // Raw carry sends the client's bytes; only the normalized view is partial.
+                    None if carry_raw => content_val.clone(),
+                    None => return None,
+                };
+                if !carry_raw {
+                    record_user_part_losses(content_val);
+                }
                 messages.push(ChatMessage {
                     role: "user".to_owned(),
                     content: translated,
                 });
             }
             "assistant" => {
+                if !carry_raw {
+                    record_assistant_losses(msg);
+                }
                 if let Some(tc_arr) = msg.get("tool_calls").and_then(Value::as_array) {
                     // Tool-call turn: translate tool_calls to Anthropic tool_use blocks.
                     let mut blocks: Vec<Value> = Vec::new();
@@ -6328,17 +6666,22 @@ pub fn parse_openai_request(body: &[u8], carry_raw: bool) -> Option<ModelRequest
                     content: Value::Array(vec![result_block]),
                 });
             }
-            _ => {} // skip unknown roles
+            // Unknown roles (the legacy `function` result included).
+            _ => {
+                if !carry_raw {
+                    crate::loss::record(Kind::MessageDropped, 1, None);
+                }
+            }
         }
+    }
+    if !carry_raw && let Some(obj) = json.as_object() {
+        record_rebuild_losses(obj);
     }
 
     // Translate tools and tool_choice (only when NOT raw-carry; raw-carry forwards them as-is).
     if !carry_raw {
         if let Some(t) = json.get("tools") {
             tools = translate_openai_tools(t);
-        }
-        if let Some(tc) = json.get("tool_choice") {
-            tool_choice_override = Some(translate_openai_tool_choice(tc));
         }
     } else {
         tools = json.get("tools").cloned().unwrap_or(Value::Null);
@@ -6361,16 +6704,8 @@ pub fn parse_openai_request(body: &[u8], carry_raw: bool) -> Option<ModelRequest
         .unwrap_or_default()
         .to_owned();
 
-    // For translation path, embed tool_choice into tools value so it's available downstream.
-    // ponytail: this stuffs tool_choice into the Anthropic body via the raw=Null path in
-    // anthropic_wire_body, which rebuilds from normalized fields. Tool_choice isn't a
-    // ModelRequest field, so we carry it via a synthetic tools wrapper... actually we don't
-    // need this — anthropic_wire_body rebuilds from normalized fields that include `tools`
-    // but not `tool_choice`. The translation path loses tool_choice for non-raw-carry. This
-    // is the known ceiling; full fidelity on mixed ladders requires adding tool_choice to
-    // ModelRequest or always using raw carry.
-    let _ = tool_choice_override; // accepted limitation on translation path
-
+    // ponytail: `tool_choice` is not a `ModelRequest` field, so the translation path drops it
+    // (recorded by `record_rebuild_losses`); add the field if callers need it honoured.
     Some(ModelRequest {
         model,
         system,
@@ -6465,7 +6800,9 @@ pub(crate) fn openai_response_json(resp: &ModelResponse) -> Value {
     if let Some(tc) = tool_calls {
         message["tool_calls"] = tc;
     }
-    serde_json::json!({
+    // OpenAI's `prompt_tokens` includes cached input; `in_tokens` is the uncached remainder.
+    let prompt_tokens = resp.in_tokens + resp.cache_read_tokens + resp.cache_write_tokens;
+    let mut out = serde_json::json!({
         "id": format!("chatcmpl-{}", Uuid::now_v7()),
         "object": "chat.completion",
         "created": jiff::Timestamp::now().as_second(),
@@ -6476,11 +6813,16 @@ pub(crate) fn openai_response_json(resp: &ModelResponse) -> Value {
             "finish_reason": finish_reason,
         }],
         "usage": {
-            "prompt_tokens": resp.in_tokens,
+            "prompt_tokens": prompt_tokens,
             "completion_tokens": resp.out_tokens,
-            "total_tokens": resp.in_tokens + resp.out_tokens,
+            "total_tokens": prompt_tokens + resp.out_tokens,
         }
-    })
+    });
+    if resp.cache_read_tokens > 0 {
+        out["usage"]["prompt_tokens_details"] =
+            serde_json::json!({ "cached_tokens": resp.cache_read_tokens });
+    }
+    out
 }
 
 /// Re-emit a served OpenAI `chat.completion` envelope as an SSE stream body
@@ -6939,7 +7281,7 @@ async fn chat_completions(
                 )
                 .await;
             }
-            let route = match pinned_route(&headers, route, Dialect::Openai) {
+            let route = match pinned_route(&state, &headers, &body, route, Dialect::Openai) {
                 Ok(route) => route,
                 Err(rejected) => return rejected,
             };
@@ -7090,7 +7432,9 @@ async fn responses(
         )
         .await;
     }
-    let chat_body = Bytes::from(crate::responses::request_to_chat(&parsed).to_string());
+    let chat_body = Bytes::from(
+        crate::loss::inbound(|| crate::responses::request_to_chat(&parsed)).to_string(),
+    );
 
     if let Some(routing) = state.config.routing.as_ref() {
         let features = extract_openai_features(&headers, &chat_body);
@@ -7114,7 +7458,7 @@ async fn responses(
                 note::ungated("mode_observe");
                 route
             } else {
-                match pinned_route(&headers, route, Dialect::Openai) {
+                match pinned_route(&state, &headers, &body, route, Dialect::Openai) {
                     Ok(route) => route,
                     Err(rejected) => return rejected,
                 }
@@ -7672,7 +8016,9 @@ async fn gemini_generate_content(
     }
 
     // Convert to Chat body for routing/features/gating.
-    let chat_body = Bytes::from(crate::gemini::request_to_chat(&parsed, model).to_string());
+    let chat_body = Bytes::from(
+        crate::loss::inbound(|| crate::gemini::request_to_chat(&parsed, model)).to_string(),
+    );
 
     if let Some(routing) = state.config.routing.as_ref() {
         let features = extract_openai_features(&headers, &chat_body);
@@ -7767,7 +8113,7 @@ async fn gemini_generate_content(
                     .await;
                 }
             }
-            let route = match pinned_route(&headers, route, Dialect::Gemini) {
+            let route = match pinned_route(&state, &headers, &body, route, Dialect::Gemini) {
                 Ok(route) => route,
                 Err(rejected) => return rejected,
             };
@@ -8034,7 +8380,8 @@ async fn enforce_pipeline_gemini_as(
         .challenger
         .as_ref()
         .is_none_or(|c| all_openai_of(&c.ladder) == all_openai);
-    let Some(base_request) = parse_openai_request(chat_body, all_openai) else {
+    let Some(base_request) = crate::loss::inbound(|| parse_openai_request(chat_body, all_openai))
+    else {
         return Err(ProxyError::BadRequest(
             "Gemini request could not be translated to a valid Chat Completions request".to_owned(),
         ));
@@ -9323,6 +9670,7 @@ mod tests {
     fn bare_enforce_route() -> Route {
         use firstpass_core::config::{Match, Mode};
         Route {
+            stream: Default::default(),
             match_: Match::default(),
             mode: Mode::Enforce,
             ladder: vec!["anthropic/claude-haiku-4-5".to_owned()],
@@ -9332,6 +9680,7 @@ mod tests {
             rollout: None,
             shadow: None,
             challenger: None,
+            session: None,
         }
     }
 
@@ -9915,6 +10264,38 @@ mod tests {
         );
     }
 
+    /// With every request slot held, the liveness probe still answers.
+    #[tokio::test]
+    async fn healthz_answers_while_the_concurrency_limit_is_saturated() {
+        use tower::ServiceExt;
+        let (mut state, _rx) = byok_state(1_000.0, std::time::Duration::from_secs(5)).await;
+        let mut cfg = (*state.config).clone();
+        cfg.max_concurrency = 1;
+        state.config = Arc::new(cfg);
+        let router = app(state).expect("router");
+        let held = tokio::spawn(
+            router.clone().oneshot(
+                axum::http::Request::post("/v1/messages")
+                    .header("x-api-key", "k")
+                    .header("content-type", "application/json")
+                    .body(Body::from(user_body()))
+                    .unwrap(),
+            ),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let probe = router.oneshot(
+            axum::http::Request::get("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        );
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(1), probe)
+            .await
+            .expect("healthz must not wait for a request slot")
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        held.abort();
+    }
+
     /// The panel is markup only, and the receipts it renders stay behind the tenant boundary.
     /// If `/v1/receipts` ever escapes the authed group, a panel becomes a cross-tenant leak —
     /// so assert the split rather than trusting the router's shape to stay as written.
@@ -10019,6 +10400,8 @@ mod tests {
             "anthropic.messages",
         );
         trace.attempts.push(Attempt {
+            gate_ms: None,
+            losses: Vec::new(),
             reported_model: None,
             rung: 0,
             model: "anthropic/claude-haiku-4-5".into(),
@@ -13296,6 +13679,7 @@ mod tests {
                 0.0,
                 0.001,
                 uuid::Uuid::nil(),
+                0,
             );
         }
         assert!(
@@ -16178,6 +16562,27 @@ mod tests {
         .await
     }
 
+    /// An operator key pays for this ladder, so the caller's header buys no separate day cap.
+    #[tokio::test]
+    async fn a_rotated_credential_does_not_reset_the_day_cap_when_the_operator_pays() {
+        use axum::http::StatusCode;
+        let (haiku, sonnet) = budget_rung_costs().await;
+        let usd = haiku + sonnet + 1e-9;
+        let (state, _rx) = budget_state(&format!(
+            "per_day_usd = {usd}\n[[provider]]\nid = \"anthropic\"\ndialect = \"anthropic\"\n\
+             base_url = \"https://api.anthropic.com\"\napi_key_env = \"FIRSTPASS_TEST_OPERATOR_KEY\""
+        ));
+        assert_eq!(
+            budget_send(&state, "x-api-key", "junk-1").await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            budget_send(&state, "x-api-key", "junk-2").await.status(),
+            StatusCode::PAYMENT_REQUIRED,
+            "a different header value must land in the same bucket"
+        );
+    }
+
     /// What one uncapped request costs on each rung.
     async fn budget_rung_costs() -> (f64, f64) {
         let (state, mut rx) = budget_state("");
@@ -17159,6 +17564,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rung_too_small_for_the_request_is_disclosed_and_a_pin_to_it_is_a_400() {
+        let (mut state, mut rx) =
+            disclosure_state("enforce", &[HAIKU, SONNET], "\"non-empty\"", "ok").await;
+        let config = Arc::make_mut(&mut state.config);
+        config.prices = config.prices.clone().with_context_window(HAIKU, Some(1));
+
+        let pinned = post(
+            &state,
+            "/v1/messages",
+            &[("x-firstpass-model", HAIKU)],
+            ANTHROPIC_PLAIN,
+        )
+        .await;
+        assert_eq!(pinned.status(), 400);
+        assert!(rx.try_recv().is_err(), "nothing was served or recorded");
+
+        let resp = post(&state, "/v1/messages", &[], ANTHROPIC_PLAIN).await;
+        assert_eq!(resp.status(), 200);
+        let h = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok());
+        assert_eq!(h("x-firstpass-served-model"), Some(SONNET));
+        assert_eq!(h("x-firstpass-rung"), Some("1"));
+        // As for a skipped @batch rung: nothing below was attempted.
+        assert_eq!(h("x-firstpass-reason"), Some("first_pass"));
+        let trace = next_trace(&mut rx).await;
+        assert_eq!(trace.skipped_rungs.len(), 1);
+    }
+
+    #[tokio::test]
     async fn pin_that_cannot_be_honoured_is_rejected_rather_than_bypassed() {
         let batch = "anthropic/claude-haiku-4-5@batch";
         let (state, mut rx) = disclosure_state(
@@ -17206,5 +17639,669 @@ mod tests {
         .await;
         assert_eq!(h(&resp, "x-firstpass-gated"), Some("true"));
         assert_eq!(h(&resp, "x-firstpass-rung"), Some("1"));
+    }
+
+    // ---- cache ledger and cached-token accounting -------------------------------------------
+
+    /// Each dialect's usage with prompt-cache numbers: Anthropic read 9000 + written 1000, OpenAI
+    /// 400 cached of 1000 (Chat and Responses), Gemini 800 cached of 1000.
+    async fn cache_upstream() -> String {
+        let app = axum::Router::new().fallback(|uri: axum::http::Uri, body: Bytes| async move {
+            let stream = serde_json::from_slice::<Value>(&body).is_ok_and(|v| v["stream"] == true);
+            let usage = serde_json::json!({ "input_tokens": 20, "output_tokens": 5,
+                "cache_creation_input_tokens": 1000, "cache_read_input_tokens": 9000 });
+            if stream && uri.path() == "/v1/messages" {
+                let start = serde_json::json!({ "type": "message_start",
+                    "message": { "model": "claude-haiku-4-5-20251001", "usage": usage } });
+                return (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    format!(
+                        "event: message_start\ndata: {start}\n\nevent: message_delta\ndata: \
+                         {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\
+                         \"usage\":{{\"output_tokens\":5}}}}\n\n"
+                    ),
+                )
+                    .into_response();
+            }
+            Json(match uri.path() {
+                "/v1/chat/completions" => serde_json::json!({ "model": "gpt-4.1-mini",
+                    "choices": [{ "message": { "role": "assistant", "content": "hi" },
+                        "finish_reason": "stop" }],
+                    "usage": { "prompt_tokens": 1000, "completion_tokens": 200,
+                        "prompt_tokens_details": { "cached_tokens": 400 } } }),
+                "/v1/responses" => serde_json::json!({ "model": "gpt-4.1-mini",
+                    "status": "completed",
+                    "output": [{ "type": "message", "role": "assistant",
+                        "content": [{ "type": "output_text", "text": "hi" }] }],
+                    "usage": { "input_tokens": 1000, "output_tokens": 200,
+                        "input_tokens_details": { "cached_tokens": 400 } } }),
+                p if p.starts_with("/v1beta") => serde_json::json!({
+                    "candidates": [{ "content": { "parts": [{ "text": "hi" }] },
+                        "finishReason": "STOP" }],
+                    "usageMetadata": { "promptTokenCount": 1000, "cachedContentTokenCount": 800,
+                        "candidatesTokenCount": 5 } }),
+                _ => serde_json::json!({ "model": "claude-haiku-4-5-20251001",
+                    "content": [{ "type": "text", "text": "hi" }], "usage": usage }),
+            })
+            .into_response()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        base_url
+    }
+
+    async fn cache_state(mode: &str, rung: &str) -> (AppState, mpsc::Receiver<Trace>) {
+        let (mut state, rx) = enforce_state(&[HAIKU], &[], vec![]);
+        let upstream = cache_upstream().await;
+        let toml = format!(
+            "[[route]]\nmatch = {{}}\nmode = \"{mode}\"\nladder = [\"{rung}\"]\n\
+             gates = [\"non-empty\"]\n"
+        );
+        state.config = Arc::new(
+            ProxyConfig::from_lookup(|k| match k {
+                "FIRSTPASS_CONFIG_TOML" => Some(toml.clone()),
+                "FIRSTPASS_UPSTREAM_ANTHROPIC"
+                | "FIRSTPASS_UPSTREAM_OPENAI"
+                | "FIRSTPASS_UPSTREAM_GEMINI" => Some(upstream.clone()),
+                _ => None,
+            })
+            .unwrap(),
+        );
+        state.providers = ProviderRegistry::new(upstream.clone(), upstream);
+        (state, rx)
+    }
+
+    /// Send one request in session `s`, drain the body and return it with the receipt.
+    async fn cache_call(
+        state: &AppState,
+        rx: &mut mpsc::Receiver<Trace>,
+        uri: &str,
+        extra: &[(&str, &str)],
+        body: &str,
+    ) -> (Bytes, Trace) {
+        let mut headers = vec![
+            ("x-firstpass-session", "s"),
+            ("x-api-key", "k"),
+            ("x-goog-api-key", "k"),
+            ("authorization", "Bearer k"),
+        ];
+        headers.extend_from_slice(extra);
+        let resp = post(state, uri, &headers, body).await;
+        assert_eq!(resp.status(), 200, "{uri}");
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (bytes, next_trace(rx).await)
+    }
+
+    fn warm_state(
+        state: &AppState,
+        provider: &str,
+        rung: &str,
+        agent: Option<&str>,
+    ) -> Option<crate::cache_ledger::WarmState> {
+        let id = crate::cache_ledger::CacheIdentity::new(provider, rung, agent);
+        state.sessions.warm("default", "s", &id, Instant::now())
+    }
+
+    #[tokio::test]
+    async fn served_responses_warm_the_ledger_in_both_modes() {
+        for mode in ["enforce", "observe"] {
+            let (state, mut rx) = cache_state(mode, HAIKU).await;
+            let streamed =
+                ANTHROPIC_PLAIN.replace("\"max_tokens\"", "\"stream\":true,\"max_tokens\"");
+            for body in [ANTHROPIC_PLAIN, streamed.as_str()] {
+                let agent = [("x-claude-code-agent-id", "child")];
+                assert!(
+                    warm_state(&state, "anthropic", HAIKU, None).is_none()
+                        || body != ANTHROPIC_PLAIN
+                );
+                cache_call(&state, &mut rx, "/v1/messages", &agent, body).await;
+                let w = warm_state(&state, "anthropic", HAIKU, Some("child")).unwrap();
+                assert_eq!(w.cached_tokens, Some(10_000), "{mode} {body}");
+                assert!(w.expires_in <= Duration::from_secs(300));
+            }
+            // The parent, another model, another effort: all cold.
+            assert!(warm_state(&state, "anthropic", HAIKU, None).is_none());
+            assert!(warm_state(&state, "anthropic", SONNET, Some("child")).is_none());
+            let low = format!("{HAIKU}@low");
+            assert!(warm_state(&state, "anthropic", &low, Some("child")).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn every_inbound_dialect_warms_the_ledger() {
+        for mode in ["enforce", "observe"] {
+            for (uri, body) in INBOUND {
+                let (state, mut rx) = cache_state(mode, HAIKU).await;
+                // Enforce translates to the Anthropic rung; observe passes through natively.
+                let (provider, model, size) = match (mode, uri) {
+                    ("enforce", _) | ("observe", "/v1/messages") => ("anthropic", HAIKU, 10_000),
+                    ("observe", GEMINI_URI) => ("google", "gemini-2.0-flash", 800),
+                    _ => ("openai", "gpt-4.1-mini", 400),
+                };
+                cache_call(&state, &mut rx, uri, &[], body).await;
+                let w = warm_state(&state, provider, model, None);
+                assert_eq!(w.and_then(|w| w.cached_tokens), Some(size), "{mode} {uri}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_one_hour_cache_control_and_the_configured_ttl_set_the_expiry() {
+        let (mut state, mut rx) = cache_state("enforce", HAIKU).await;
+        let long = ANTHROPIC_PLAIN.replace(
+            "\"content\":\"hi\"",
+            "\"content\":[{\"type\":\"text\",\"text\":\"hi\",\
+             \"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]",
+        );
+        cache_call(&state, &mut rx, "/v1/messages", &[], &long).await;
+        let w = warm_state(&state, "anthropic", HAIKU, None).unwrap();
+        assert!(w.expires_in > Duration::from_secs(3000), "{w:?}");
+
+        let mut config = (*state.config).clone();
+        let routing = config.routing.as_mut().unwrap();
+        routing.cache_ttl_secs.insert("anthropic".to_owned(), 30);
+        state.config = Arc::new(config);
+        cache_call(&state, &mut rx, "/v1/messages", &[], ANTHROPIC_PLAIN).await;
+        let w = warm_state(&state, "anthropic", HAIKU, None).unwrap();
+        assert!(w.expires_in <= Duration::from_secs(30), "{w:?}");
+    }
+
+    /// The money path: 1000 prompt tokens of which 400 were cached, 200 out, at gpt-4.1-mini's
+    /// $0.40 / $1.60 per Mtok and a 0.1 read multiplier:
+    /// 600*0.4e-6 + 400*0.4e-6*0.1 + 200*1.6e-6 = 0.000240 + 0.000016 + 0.000320 = 0.000576.
+    /// Counting all 1000 as fresh input, as enforce used to, records 0.000720.
+    #[tokio::test]
+    async fn enforce_prices_openai_cached_tokens_as_cache_reads() {
+        const MINI: &str = "openai/gpt-4.1-mini";
+        // `store:false` takes the native Responses path (what Codex sends); the plain one is
+        // translated to Chat.
+        let native = r#"{"model":"gpt-4o-mini","input":"hi","store":false}"#;
+        for (uri, body) in [INBOUND[1], INBOUND[2], ("/v1/responses", native)] {
+            let (state, mut rx) = cache_state("enforce", MINI).await;
+            let (served, trace) = cache_call(&state, &mut rx, uri, &[], body).await;
+            let a = &trace.attempts[0];
+            assert_eq!(
+                (a.in_tokens, a.cache_read_tokens, a.cache_write_tokens),
+                (600, 400, 0),
+                "{uri}"
+            );
+            assert!(
+                (a.cost_usd - 0.000_576).abs() < 1e-12,
+                "{uri} {}",
+                a.cost_usd
+            );
+            assert!((trace.final_.total_cost_usd - 0.000_576).abs() < 1e-12);
+            // The client still sees OpenAI's inclusive prompt count.
+            let usage = &serde_json::from_slice::<Value>(&served).unwrap()["usage"];
+            let prompt = usage.get("prompt_tokens").unwrap_or(&usage["input_tokens"]);
+            assert_eq!(*prompt, 1000, "{uri} {usage}");
+            let w = warm_state(&state, "openai", MINI, None).unwrap();
+            assert_eq!(w.cached_tokens, Some(400));
+        }
+    }
+
+    // ── Session-pin e2e tests (ADR 0020) ─────────────────────────────────────────────────────
+
+    /// Build an enforce state whose single route has `[route.session] policy = "pin"`.
+    fn pin_enforce_state(haiku_ok: bool, sonnet_text: &str) -> (AppState, mpsc::Receiver<Trace>) {
+        let toml = format!(
+            "[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"{HAIKU}\", \"{SONNET}\"]\n\
+             gates = [\"non-empty\"]\n\
+             [route.session]\npolicy = \"pin\"\nsafety_margin = 0.5\n"
+        );
+        let config = ProxyConfig::from_lookup(|k| match k {
+            "FIRSTPASS_CONFIG_TOML" => Some(toml.clone()),
+            "FIRSTPASS_MODE" => Some("enforce".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        let haiku_resp = if haiku_ok {
+            Ok(model_resp(HAIKU, "haiku-answer"))
+        } else {
+            Ok(model_resp(HAIKU, "   ")) // blank → non-empty gate fails
+        };
+        let outs = HashMap::from([
+            (HAIKU.to_owned(), haiku_resp),
+            (SONNET.to_owned(), Ok(model_resp(SONNET, sonnet_text))),
+        ]);
+        let (traces, rx) = mpsc::channel(64);
+        let state = AppState {
+            config: Arc::new(config),
+            http: reqwest::Client::new(),
+            providers: ProviderRegistry::from_map(HashMap::from([(
+                "anthropic".to_owned(),
+                Arc::new(MockProvider::new("anthropic", outs)) as Arc<dyn Provider>,
+            )])),
+            gate_health: Arc::new(GateHealthRegistry::new()),
+            shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
+            byok: Default::default(),
+            sessions: Default::default(),
+            mcp_gateway: None,
+            paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
+            experiments: Arc::default(),
+            guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
+            traces,
+            adaptive: None,
+            eprocess: None,
+            bandit: None,
+            promoter: None,
+            verified_cache: None,
+            predictor: None,
+            prior: None,
+            tenant_rate_limiter: None,
+            spill: None,
+            vk: None,
+        };
+        (state, rx)
+    }
+
+    /// Cold start: first request → `session_pin.rule = Cold`; next request → `Stay`.
+    #[tokio::test]
+    async fn session_pin_cold_then_stay() {
+        let (state, mut rx) = pin_enforce_state(true, "sonnet");
+        // First request: cold start.
+        let _ = post(
+            &state,
+            "/v1/messages",
+            &[("x-firstpass-session", "sess-pin-1")],
+            ANTHROPIC_PLAIN,
+        )
+        .await;
+        let trace1 = next_trace(&mut rx).await;
+        let pin1 = trace1
+            .session_pin
+            .as_ref()
+            .expect("session_pin must be present for pin route");
+        assert_eq!(
+            pin1.rule,
+            firstpass_core::trace::PinRule::Cold,
+            "first call must be Cold"
+        );
+        assert!(
+            pin1.pinned_before.is_none(),
+            "no previous pin on cold start"
+        );
+        assert_eq!(
+            pin1.pinned_after, HAIKU,
+            "must pin to the served rung (haiku)"
+        );
+
+        // Second request: should use the pin (Stay, same rung).
+        // Need a fresh state since MockProvider only returns one answer per model; reuse same session.
+        // MockProvider is stateless (always returns its configured answer), so the second call works.
+        let _ = post(
+            &state,
+            "/v1/messages",
+            &[("x-firstpass-session", "sess-pin-1")],
+            ANTHROPIC_PLAIN,
+        )
+        .await;
+        let trace2 = next_trace(&mut rx).await;
+        let pin2 = trace2
+            .session_pin
+            .as_ref()
+            .expect("session_pin must be present");
+        assert_eq!(
+            pin2.rule,
+            firstpass_core::trace::PinRule::Stay,
+            "second call must be Stay"
+        );
+        assert_eq!(
+            pin2.pinned_before.as_deref(),
+            Some(HAIKU),
+            "pinned to haiku from call 1"
+        );
+        assert_eq!(pin2.pinned_after, HAIKU, "still pinned to haiku");
+    }
+
+    /// A side call (title, classifier) carries the session id but must neither read nor move
+    /// the conversation's pin.
+    #[tokio::test]
+    async fn auxiliary_request_leaves_the_session_pin_alone() {
+        let (state, mut rx) = pin_enforce_state(true, "sonnet");
+        let aux = [
+            ("x-firstpass-session", "sess-pin-aux"),
+            ("x-claude-code-request-class", "auxiliary"),
+        ];
+        let _ = post(&state, "/v1/messages", &aux, ANTHROPIC_PLAIN).await;
+        let t = next_trace(&mut rx).await;
+        assert_eq!(
+            t.request.features.request_class,
+            firstpass_core::RequestClass::Auxiliary,
+            "the header must be read, or this test proves nothing"
+        );
+        assert!(t.session_pin.is_none());
+        // The conversation's own first call is still cold: the side call set no pin.
+        let main = [("x-firstpass-session", "sess-pin-aux")];
+        let _ = post(&state, "/v1/messages", &main, ANTHROPIC_PLAIN).await;
+        let pin = next_trace(&mut rx).await.session_pin.expect("pin route");
+        assert_eq!(pin.rule, firstpass_core::trace::PinRule::Cold);
+    }
+
+    /// Cold-start with gate fail: rule is `Cold` (not `UpgradeGateFail`) because there is no
+    /// prior pin; the session lands on whatever rung served. The failed answer is never served.
+    #[tokio::test]
+    async fn session_pin_cold_start_escalation_records_cold_not_upgrade_fail() {
+        // haiku returns blank (gate fails), sonnet returns "sonnet-answer".
+        let (state, mut rx) = pin_enforce_state(false, "sonnet-answer");
+
+        let resp = post(
+            &state,
+            "/v1/messages",
+            &[("x-firstpass-session", "sess-pin-cold-esc")],
+            ANTHROPIC_PLAIN,
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+        let body = body_json(resp).await;
+        // Must serve sonnet's answer — the failed haiku answer must never be returned.
+        assert_eq!(
+            body["content"][0]["text"], "sonnet-answer",
+            "must serve sonnet answer, not failed haiku"
+        );
+
+        let trace = next_trace(&mut rx).await;
+        let pin = trace.session_pin.as_ref().expect("session_pin present");
+        // Cold rule: there was no prior pin to "fail on" — the Cold match arm wins.
+        assert_eq!(
+            pin.rule,
+            firstpass_core::trace::PinRule::Cold,
+            "cold-start escalation records Cold"
+        );
+        assert_eq!(
+            pin.pinned_after, SONNET,
+            "pin is set to the rung that served (sonnet)"
+        );
+        assert_eq!(
+            trace.final_.served_rung,
+            Some(1),
+            "served from sonnet (rung 1)"
+        );
+        assert_eq!(trace.final_.escalations, 1, "one escalation haiku → sonnet");
+    }
+
+    /// `UpgradeGateFail` fires when the PINNED rung's gate fails and escalation serves a higher rung.
+    ///
+    /// We test this by using two states that share the same `sessions` Arc:
+    /// - State1 (haiku passes): establishes the pin on haiku.
+    /// - State2 (haiku fails): triggers the gate fail → UpgradeGateFail rule.
+    #[tokio::test]
+    async fn session_pin_upgrade_gate_fail_rule_fires_when_pinned_rung_fails() {
+        let session_id = "sess-pin-ugf";
+        let toml = format!(
+            "[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"{HAIKU}\", \"{SONNET}\"]\n\
+             gates = [\"non-empty\"]\n[route.session]\npolicy = \"pin\"\nsafety_margin = 0.5\n"
+        );
+        let config = Arc::new(
+            ProxyConfig::from_lookup(|k| match k {
+                "FIRSTPASS_CONFIG_TOML" => Some(toml.clone()),
+                "FIRSTPASS_MODE" => Some("enforce".to_owned()),
+                _ => None,
+            })
+            .unwrap(),
+        );
+        let shared_sessions: Arc<crate::budget::SessionMeter> = Default::default();
+        let (tx1, mut rx1) = mpsc::channel(64);
+
+        // State1: haiku passes (non-empty).
+        let state1 = AppState {
+            config: config.clone(),
+            http: reqwest::Client::new(),
+            providers: ProviderRegistry::from_map(HashMap::from([(
+                "anthropic".to_owned(),
+                Arc::new(MockProvider::new(
+                    "anthropic",
+                    HashMap::from([
+                        (HAIKU.to_owned(), Ok(model_resp(HAIKU, "haiku-ok"))),
+                        (SONNET.to_owned(), Ok(model_resp(SONNET, "sonnet-ok"))),
+                    ]),
+                )) as Arc<dyn Provider>,
+            )])),
+            gate_health: Arc::new(GateHealthRegistry::new()),
+            shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
+            byok: Default::default(),
+            sessions: shared_sessions.clone(),
+            mcp_gateway: None,
+            paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
+            experiments: Arc::default(),
+            guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
+            traces: tx1,
+            adaptive: None,
+            eprocess: None,
+            bandit: None,
+            promoter: None,
+            verified_cache: None,
+            predictor: None,
+            prior: None,
+            tenant_rate_limiter: None,
+            spill: None,
+            vk: None,
+        };
+        // Call 1 on state1: cold start, haiku passes → pin = haiku.
+        let _ = post(
+            &state1,
+            "/v1/messages",
+            &[("x-firstpass-session", session_id)],
+            ANTHROPIC_PLAIN,
+        )
+        .await;
+        let trace1 = next_trace(&mut rx1).await;
+        assert_eq!(
+            trace1.session_pin.as_ref().unwrap().rule,
+            firstpass_core::trace::PinRule::Cold
+        );
+        assert_eq!(trace1.session_pin.as_ref().unwrap().pinned_after, HAIKU);
+
+        let (tx2, mut rx2) = mpsc::channel(64);
+        // State2: haiku fails (blank → non-empty gate fails), sonnet passes.
+        let state2 = AppState {
+            config: config.clone(),
+            http: reqwest::Client::new(),
+            providers: ProviderRegistry::from_map(HashMap::from([(
+                "anthropic".to_owned(),
+                Arc::new(MockProvider::new(
+                    "anthropic",
+                    HashMap::from([
+                        (HAIKU.to_owned(), Ok(model_resp(HAIKU, "   "))), // gate fails
+                        (SONNET.to_owned(), Ok(model_resp(SONNET, "sonnet-answer"))),
+                    ]),
+                )) as Arc<dyn Provider>,
+            )])),
+            gate_health: Arc::new(GateHealthRegistry::new()),
+            shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
+            byok: Default::default(),
+            sessions: shared_sessions.clone(), // shared: pin = haiku from call 1
+            mcp_gateway: None,
+            paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
+            experiments: Arc::default(),
+            guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
+            traces: tx2,
+            adaptive: None,
+            eprocess: None,
+            bandit: None,
+            promoter: None,
+            verified_cache: None,
+            predictor: None,
+            prior: None,
+            tenant_rate_limiter: None,
+            spill: None,
+            vk: None,
+        };
+        // Call 2 on state2: pinned to haiku, haiku gate fails → escalates to sonnet → UpgradeGateFail.
+        let resp = post(
+            &state2,
+            "/v1/messages",
+            &[("x-firstpass-session", session_id)],
+            ANTHROPIC_PLAIN,
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+        let body = body_json(resp).await;
+        assert_eq!(
+            body["content"][0]["text"], "sonnet-answer",
+            "must serve sonnet, not failed haiku"
+        );
+        let trace2 = next_trace(&mut rx2).await;
+        let pin2 = trace2.session_pin.as_ref().expect("session_pin present");
+        assert_eq!(
+            pin2.rule,
+            firstpass_core::trace::PinRule::UpgradeGateFail,
+            "must record UpgradeGateFail"
+        );
+        assert_eq!(
+            pin2.pinned_before.as_deref(),
+            Some(HAIKU),
+            "was pinned to haiku"
+        );
+        assert_eq!(
+            pin2.pinned_after, SONNET,
+            "re-pinned to sonnet after upgrade"
+        );
+        assert_eq!(
+            trace2.final_.escalations, 1,
+            "one escalation haiku → sonnet"
+        );
+    }
+
+    /// A route WITHOUT `[route.session]` must have `session_pin = None` on its trace.
+    #[tokio::test]
+    async fn route_without_session_block_has_no_session_pin_field() {
+        let (state, mut rx) =
+            enforce_state(&[HAIKU], &[], vec![(HAIKU, Ok(model_resp(HAIKU, "hi")))]);
+        let _ = post(
+            &state,
+            "/v1/messages",
+            &[("x-firstpass-session", "sess-no-pin")],
+            ANTHROPIC_PLAIN,
+        )
+        .await;
+        let trace = next_trace(&mut rx).await;
+        assert!(
+            trace.session_pin.is_none(),
+            "non-pin route must have session_pin = None"
+        );
+    }
+
+    /// A request with no session header must not create a pin (session_pin may be Some but
+    /// will be Cold with no stored state → still safe; the key concern is isolation).
+    #[tokio::test]
+    async fn no_session_header_still_works_without_pin_storage() {
+        let (state, mut rx) = pin_enforce_state(true, "sonnet");
+        // No x-firstpass-session → pin code is skipped (has_session = false).
+        let _ = post(&state, "/v1/messages", &[], ANTHROPIC_PLAIN).await;
+        let trace = next_trace(&mut rx).await;
+        // session_pin is None when has_session = false (see proxy.rs wiring guard).
+        assert!(
+            trace.session_pin.is_none(),
+            "without a session header, session_pin must be None"
+        );
+    }
+
+    /// `x-firstpass-mode: max` must skip the session pin (start_at_top overrides).
+    #[tokio::test]
+    async fn max_mode_does_not_consult_session_pin() {
+        let (state, mut rx) = pin_enforce_state(true, "sonnet");
+        // First call: establish a pin on haiku.
+        let _ = post(
+            &state,
+            "/v1/messages",
+            &[("x-firstpass-session", "sess-pin-max")],
+            ANTHROPIC_PLAIN,
+        )
+        .await;
+        let _ = next_trace(&mut rx).await;
+
+        // Second call with max mode: should jump to sonnet (rung 1 = top), pin_ctx = None.
+        let _ = post(
+            &state,
+            "/v1/messages",
+            &[
+                ("x-firstpass-session", "sess-pin-max"),
+                ("x-firstpass-mode", "max"),
+            ],
+            ANTHROPIC_PLAIN,
+        )
+        .await;
+        let trace2 = next_trace(&mut rx).await;
+        // pin_ctx is None when start_at_top is true → session_pin must be None.
+        assert!(
+            trace2.session_pin.is_none(),
+            "max mode must not use session_pin (start_at_top skips the pin block)"
+        );
+    }
+
+    /// Parse: `policy = "pin"` + `speculation > 0` must be rejected.
+    #[test]
+    fn config_rejects_pin_plus_speculation() {
+        let toml = format!(
+            "[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"{HAIKU}\", \"{SONNET}\"]\n\
+             gates = [\"non-empty\"]\n[route.session]\npolicy = \"pin\"\n\
+             [escalation]\nspeculation = 1\n"
+        );
+        let err =
+            ProxyConfig::from_lookup(|k| (k == "FIRSTPASS_CONFIG_TOML").then(|| toml.clone()))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.contains("speculation"),
+            "must mention speculation: {err}"
+        );
+    }
+
+    /// Parse: `policy = "pin"` + `[escalation.session_promotion]` must be rejected.
+    #[test]
+    fn config_rejects_pin_plus_session_promotion() {
+        let toml = format!(
+            "[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"{HAIKU}\", \"{SONNET}\"]\n\
+             gates = [\"non-empty\"]\n[route.session]\npolicy = \"pin\"\n\
+             [escalation]\nsession_promotion = {{ after_failures = 3, window = \"30m\" }}\n"
+        );
+        let err =
+            ProxyConfig::from_lookup(|k| (k == "FIRSTPASS_CONFIG_TOML").then(|| toml.clone()))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.contains("session_promotion"),
+            "must mention session_promotion: {err}"
+        );
+    }
+
+    /// Parse: `safety_margin < 0` must be rejected.
+    #[test]
+    fn config_rejects_negative_safety_margin() {
+        let toml = format!(
+            "[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"{HAIKU}\"]\n\
+             gates = [\"non-empty\"]\n[route.session]\npolicy = \"pin\"\nsafety_margin = -0.1\n"
+        );
+        let err =
+            ProxyConfig::from_lookup(|k| (k == "FIRSTPASS_CONFIG_TOML").then(|| toml.clone()))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.contains("safety_margin"),
+            "must mention safety_margin: {err}"
+        );
+    }
+
+    /// Parse: `expected_remaining_calls = 0` must be rejected.
+    #[test]
+    fn config_rejects_zero_expected_remaining_calls() {
+        let toml = format!(
+            "[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"{HAIKU}\"]\n\
+             gates = [\"non-empty\"]\n[route.session]\npolicy = \"pin\"\nexpected_remaining_calls = 0.0\n"
+        );
+        let err =
+            ProxyConfig::from_lookup(|k| (k == "FIRSTPASS_CONFIG_TOML").then(|| toml.clone()))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.contains("expected_remaining_calls"),
+            "must mention expected_remaining_calls: {err}"
+        );
     }
 }

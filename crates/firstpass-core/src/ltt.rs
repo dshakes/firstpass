@@ -210,7 +210,7 @@ fn mk_infeasible(alpha: f64, delta: f64, diagnostics: Vec<LttDiagnostic>) -> Ltt
 /// `log P(X = i) = log P(X = i−1) + log(n−i+1) − log(i) + log(p/(1−p))`
 /// is numerically stable for the sample sizes firstpass operates on (up to ~10 000 pairs).
 /// A log-sum-exp pass accumulates the k+1 terms without cancellation.
-fn binomial_cdf(n: usize, k: usize, p: f64) -> f64 {
+pub(crate) fn binomial_cdf(n: usize, k: usize, p: f64) -> f64 {
     if p <= 0.0 {
         // With p=0, X=0 with certainty, so P(X <= k) = 1 for all k >= 0.
         return 1.0;

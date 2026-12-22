@@ -23,6 +23,7 @@ ENVIRONMENT:
     FIRSTPASS_TENANT             tenant id for the trace  [default default]
     FIRSTPASS_PROMPT_SALT        salt for prompt hashing in traces
     RUST_LOG                     tracing filter           [default info]
+    OTEL_EXPORTER_OTLP_ENDPOINT  OTLP/HTTP collector; setting it turns trace export on [default off]
 
 QUICKSTART:
     firstpass-proxy                                   # observe mode, no behavior change

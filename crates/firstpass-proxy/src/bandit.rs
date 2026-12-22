@@ -652,6 +652,8 @@ mod tests {
     /// Build a minimal attempt with a given rung and verdict (for warm-start tests).
     fn stub_attempt(rung: u32, verdict: Verdict) -> Attempt {
         Attempt {
+            gate_ms: None,
+            losses: Vec::new(),
             reported_model: None,
             rung,
             model: HAIKU.to_owned(),
@@ -746,6 +748,7 @@ mod tests {
             attempts,
             deferred: vec![],
             final_: FinalOutcome {
+                ttfb_ms: None,
                 served_rung: Some(0),
                 served_from: ServedFrom::Attempt,
                 total_cost_usd: 0.001,
@@ -771,6 +774,8 @@ mod tests {
             upstream_provider: String::new(),
             key_id: None,
             ungated_reason: None,
+            skipped_rungs: Vec::new(),
+            session_pin: None,
         };
         trace.recompute_savings();
         trace

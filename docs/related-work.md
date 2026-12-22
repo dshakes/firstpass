@@ -104,6 +104,7 @@ measures OpenJev, not hosted Jev, which remains unmeasured — full numbers in
 [`docs/benchmarks/decision-gate-study.md`](benchmarks/decision-gate-study.md), addendum in
 [ADR 0013](adr/0013-verified-predictive-routing.md).
 
+
 ## Not yet comparable
 
 Firstpass does not appear on RouterBench, RouterEval, RouterArena, or RouterXBench. Our

@@ -3,6 +3,68 @@
 ## [Unreleased]
 
 ### Added
+- **Session and day budgets with worst-case reservation:** `[budget] per_session_usd` and enforce-mode
+  `per_day_usd` reserve each call's worst case before it is sent; receipts gain `final.budget_stop`.
+  Limit: in memory per process, gate spend is not reserved, and a client that rotates session ids
+  escapes the session cap.
+- **429 handling:** `[escalation] rate_limit_retries` (default 2) and `rate_limit_max_wait_ms`
+  (default 3000) retry the same rung, then fail over; `@batch` rungs are not retried.
+- **Response disclosure and request pin:** `x-firstpass-served-model`, `-rung`, `-route`, `-reason`,
+  `-gated`, `-ungated-reason`; `x-firstpass-model` pins a request to one rung of its route's ladder
+  (ignored in observe); receipts gain `ungated_reason`. Streams report these in an SSE comment.
+- **Circuit breakers (`[breaker]`):** per-session request, agent and depth limits, repeated failed
+  tool calls and body size, with `on_trip = "refuse"|"warn"`; trips are receipted as `final.breaker`.
+  Limit: per process, and session limits key on client-supplied headers.
+- **Context-window pre-flight:** `[[price]] context_window` skips rungs a request cannot fit
+  (receipt `skipped_rungs`); no windows are built in.
+- **Concurrent gates and latency fields:** gates run concurrently; receipts gain
+  `attempts[].gate_ms` and `final.ttfb_ms`, and `firstpass latency` splits proxy overhead, gate
+  time, time to first byte and escalation tax. Route key `stream = "buffer"` is the only mode;
+  `"window"` is rejected. A [mock-upstream micro-benchmark](docs/benchmarks/proxy-overhead.md)
+  records proxy overhead; it is not a provider measurement.
+- **Certificate v2 (ADR 0019):** paired experiments count the first pair per session, and
+  `firstpass experiment` prints what each certificate covers. `firstpass evals` reports gate false
+  accepts from downstream outcomes with an exact interval, or "unmeasured". Limit: one challenger
+  per route, and the labelled answers are not a random sample.
+- **`firstpass onboard --preset coding-agent`:** one commented `firstpass.toml` for Claude Code or
+  Codex with request-class routes, session pinning on the main loop, breakers in warn mode and
+  budgets left commented out. `firstpass doctor` now reports the share of recent requests that
+  carried no request class. Proxy defaults are unchanged.
+- **Gate pass-rate drift alarm (advisory):** flags a (route, model) whose gate pass rate has moved
+  from its own reference, with a 1% lifetime false-alarm bound per key and no model calls. See
+  `docs/observability/gate-drift.md`.
+- **Model aliases and sunset warnings:** `[[model_alias]]` names a model so one line retargets
+  every ladder; `[[price]] sunset` (operator-supplied) drives startup/reload warnings,
+  `firstpass doctor`, `firstpass_model_sunset_days` and an `x-firstpass-model-sunset` response header.
+- **Chain checkpoints:** `firstpass checkpoint` prints each receipt chain's head, and
+  `firstpass verify --checkpoint` detects truncation (exit 3) and whole-chain rewrites (exit 4)
+  against a published line. Plain `verify` detects neither.
+- **Helm chart** (`deploy/helm/firstpass`): single-replica Deployment with a persistent receipt
+  store, non-root read-only-root security context, referenced (never templated) key Secret and an
+  optional ServiceMonitor.
+- **OpenTelemetry trace export (opt-in):** set `OTEL_EXPORTER_OTLP_ENDPOINT` to send each finished
+  request as OTLP/HTTP JSON spans (model, tokens, cost, routing decision), continuing an inbound
+  `traceparent`. No prompt or completion content, credentials or raw session ids are exported, and
+  export never blocks a request. New metrics `firstpass_otel_spans_dropped_total` and
+  `firstpass_otel_export_failures_total`. See `docs/observability/opentelemetry.md`.
+- **Loss ledger:** every element translation drops, rewrites or adds is recorded on the receipt
+  attempt (`losses`; omitted when empty, older receipts verify unchanged), disclosed in the
+  `x-firstpass-losses` response header (SSE comment when streaming), counted in
+  `firstpass_translation_losses_total{kind,direction}` and shown by `firstpass explain`.
+- **Cache-aware session pinning (ADR 0020):** routes with `[route.session] policy = "pin"` pin each
+  `(session, agent)` to one model and move down only when list-price break-even arithmetic says it
+  pays. A session that escalated is not sent back down on cost alone, and auxiliary calls neither
+  read nor move the pin. Five rules (Cold, PinnedToolLoop, Stay, Downgrade,
+  UpgradeGateFail) are recorded on every trace receipt under `session_pin`, including, when a downgrade
+  was weighed, the break-even calculation and a post-serve reconciliation delta. Limit: list-price arithmetic, not
+  measured on live traffic; effort-first upgrades are reserved and not implemented. Config rejects
+  `policy = "pin"` + `speculation > 0` or `session_promotion` on the same route.
+  `firstpass spend --switches` adds a switch-penalty summary. Metrics:
+  `firstpass_switch_penalty_estimated_usd_total` and `firstpass_switch_penalty_billed_usd_total`.
+- Per-session cache ledger (which provider cache is warm, and how large) and the switch
+  break-even arithmetic. Recorded only; routing is unchanged.
+- `[[price]] cache_write_multiplier` (default 1.25) and `[cache_ttl_secs]` (default 300 per
+  provider).
 - Routes can match `request_class`, `agent_type` and `client_model`, read from the headers Claude
   Code and Codex already send. `task_kind` is now set for `explore` and `review` agents, so those
   routes match. `firstpass launch claude` sets `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1`.
@@ -17,7 +79,36 @@
   on the old config; a refused file changes nothing. Logged and counted in `/metrics`.
 
 ### Changed
+- The proxy shuts down gracefully on SIGTERM as well as Ctrl-C. It used to ignore SIGTERM, so
+  `docker stop` and Kubernetes waited out the grace period and killed it.
 - With `FIRSTPASS_CONFIG` set, SIGHUP no longer terminates the proxy.
+
+### Fixed
+- **Security: repeat-tool-call breaker.** Matching each tool result to its call scanned every earlier
+  call, so one large request cost quadratic time on a worker thread. The search is now bounded.
+- **Security: enforce-mode `per_day_usd`.** The cap was bucketed by the caller's credential header
+  even when an operator key paid, so a new header value got a new cap. It is now bucketed by tenant
+  unless every rung is paid with the caller's own key.
+- **`/healthz` is outside the concurrency limit,** so a saturated proxy still answers its liveness probe.
+- **Session pinning** no longer treats a failover past a provider error, rate limit or context skip
+  as a gate failure.
+- **Session pinning: overlapping requests.** A request that read the pin before another request
+  escalated the session could write its older snapshot back and undo the escalation.
+- **`final.total_latency_ms` doc comment corrected.** It is, and always was, the sum of the attempts'
+  model-call latencies. The stored value is unchanged; the caller-facing figure is the new `final.ttfb_ms`.
+- **Effort rungs on current Claude models.** An `@low|@medium|@high` rung, or an effort crossing
+  from another dialect, was sent to Anthropic as `thinking.budget_tokens`, which Claude 4.7 and
+  later reject with a 400. It is now `output_config.effort` with adaptive thinking; Haiku 4.5 and
+  older keep the budget form. Not run against the live API.
+- An Anthropic-inbound request served by an OpenAI rung sent `system` as an unknown top-level field;
+  it is now a leading system message (and `stop_sequences` is sent as `stop`).
+- A block-form `system` prompt was lost when the body was rebuilt (Gemini rung, condensed retry).
+- The Anthropic stream renderer turned server-tool blocks into empty text and dropped citations.
+- An `http(s)` image URL returned 400 on an all-OpenAI ladder that forwards the body verbatim.
+- Verbatim carry re-ordered JSON object keys (`tools`, `messages`, `system`); key order is now the
+  client's.
+- Enforce receipts now record OpenAI-compatible `cached_tokens` (Chat and Responses) as cache reads
+  instead of billing them as fresh input; observe does the same for non-streamed Responses bodies.
 
 ## [0.11.0] - 2026-12-18
 

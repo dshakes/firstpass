@@ -7,13 +7,14 @@
 //! version of the `Firstpass` policy proven in `firstpass-bench`; the semantics are identical.
 
 use crate::calibrate::gate_score;
-use crate::gate::{Gate, GateHealthRegistry, aggregate_with_policy};
+use crate::gate::{Gate, GateHealthRegistry, aggregate_with_policy, evaluate_all};
 use crate::provider::{Auth, ModelRequest, ModelResponse, ProviderError, ProviderRegistry};
 use firstpass_core::config::OnExhausted;
 use firstpass_core::verdict::reason;
 use firstpass_core::{
     Attempt, BudgetCap, ElasticAction, ElasticDecision, Features, FinalOutcome, GENESIS_HASH,
-    GateResult, Mode, ModelRef, PolicyRef, PriceTable, RequestInfo, ServedFrom, Trace, Verdict,
+    GateResult, LossEntry, Mode, ModelRef, PolicyRef, PriceTable, RequestInfo, ServedFrom,
+    SkippedRung, Trace, Verdict,
 };
 use jiff::Timestamp;
 use std::collections::HashMap;
@@ -128,7 +129,7 @@ async fn run_ladder(ctx: &EnforceCtx<'_>) -> LadderRun {
     // condense again, no matter what the provider says.
     let Some(cfg) = ctx.condense else { return run };
     if run.served_rung.is_some()
-        || run.attempts.is_empty()
+        || (run.attempts.is_empty() && run.skipped.is_empty())
         || !run.attempts.iter().all(|a| {
             a.gates
                 .iter()
@@ -172,12 +173,38 @@ async fn run_ladder(ctx: &EnforceCtx<'_>) -> LadderRun {
         start_rung: (ctx.ladder.len().saturating_sub(1)) as u32,
     };
     let mut retry = Box::pin(run_ladder(&retry_ctx)).await;
+    // The retry is rebuilt from the normalized fields, without the middle of the history.
+    let ((), condensed) = crate::loss::collect(|| {
+        crate::loss::record(crate::loss::Kind::HistoryCondensed, c.dropped, None);
+        if let Some(raw) = ctx.base_request.raw.as_object() {
+            crate::loss::dropped_fields(
+                raw,
+                &[
+                    "model",
+                    "messages",
+                    "input",
+                    "instructions",
+                    "system",
+                    "tools",
+                    "max_tokens",
+                    "max_completion_tokens",
+                    "max_output_tokens",
+                ],
+            );
+            let markers = crate::loss::cache_markers(&ctx.base_request.raw);
+            crate::loss::record(crate::loss::Kind::CacheControlDropped, markers, None);
+        }
+    });
+    for a in &mut retry.attempts {
+        crate::loss::merge(&mut a.losses, condensed.iter().cloned());
+    }
     // Keep the overflow attempts on the receipt: they are WHY the answer is condensed, and a
     // record that hid them would show a served response with no explanation for the elision.
     let mut merged = run.attempts;
     merged.append(&mut retry.attempts);
     LadderRun {
         attempts: merged,
+        skipped: run.skipped.into_iter().chain(retry.skipped).collect(),
         spent: run.spent + retry.spent,
         gate_cost_total: run.gate_cost_total + retry.gate_cost_total,
         best: retry.best,
@@ -205,6 +232,7 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
         rate_limits,
         elastic,
         budget_stop,
+        skipped,
     } = run_ladder(&ctx).await;
     // A cap stopped the ladder before anything passed: refuse if the operator asked for errors,
     // or if there is no attempt to serve.
@@ -283,6 +311,7 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
         attempts,
         deferred: vec![],
         final_: FinalOutcome {
+            ttfb_ms: None,
             served_rung,
             served_from,
             total_cost_usd: spent,
@@ -308,6 +337,8 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
         upstream_provider: String::new(),
         key_id: None,
         ungated_reason: None,
+        skipped_rungs: skipped,
+        session_pin: None,
     };
     trace.recompute_savings();
     (outcome, trace)
@@ -327,6 +358,8 @@ struct LadderRun {
     /// Elastic verification decision on the served (or last-attempted) rung, `None` when elastic is
     /// off. Recorded on the trace so an auditor sees *why* the expensive gates were skipped or run.
     elastic: Option<ElasticDecision>,
+    /// Rungs not called because the request could not fit them.
+    skipped: Vec<SkippedRung>,
     /// The cap that kept a further rung from being called.
     budget_stop: Option<BudgetCap>,
 }
@@ -392,30 +425,33 @@ fn is_blocked(ctx: &EnforceCtx<'_>, gate_results: &[GateResult]) -> bool {
 /// logs, and the client only ever sees the engine-error body.
 pub const WITHHELD_BY_GUARD: &str = "response withheld by a blocking guard gate";
 
-/// Evaluate the gates for which `include(id)` holds, in ladder order, skipping any the error budget
-/// has auto-disabled and feeding each outcome back to the budget. Factored out so the elastic
-/// two-phase split (visible gates, then expensive gates only if the middle is ambiguous) and the
-/// uniform path evaluate gates by the exact same rule — with elastic off, `include` is always true,
-/// so this reproduces the original single-pass loop byte-for-byte.
+/// Evaluate the gates for which `include(id)` holds, concurrently, skipping any the error budget
+/// has auto-disabled and feeding each outcome back to the budget. Results are in ladder order.
+/// Every included gate runs (no short-circuit), so the elastic two-phase split (visible gates,
+/// then expensive gates only if the middle is ambiguous) is two calls, and stays staged.
 async fn eval_gates(
     ctx: &EnforceCtx<'_>,
     req: &ModelRequest,
     resp: &ModelResponse,
     include: impl Fn(&str) -> bool,
 ) -> Vec<GateResult> {
-    let mut out: Vec<GateResult> = Vec::with_capacity(ctx.gates.len());
-    for g in ctx.gates {
-        if !include(g.id()) {
-            continue;
-        }
-        if !ctx.health.enabled(&ctx.tenant_id, g.id()) {
-            tracing::warn!(gate = %g.id(), "skipping auto-disabled gate");
-            continue;
-        }
-        let r = g.evaluate(req, resp).await;
+    let active: Vec<&dyn Gate> = ctx
+        .gates
+        .iter()
+        .map(AsRef::as_ref)
+        .filter(|g| include(g.id()))
+        .filter(|g| {
+            let enabled = ctx.health.enabled(&ctx.tenant_id, g.id());
+            if !enabled {
+                tracing::warn!(gate = %g.id(), "skipping auto-disabled gate");
+            }
+            enabled
+        })
+        .collect();
+    let out = evaluate_all(&active, req, resp).await;
+    for (g, r) in active.iter().zip(&out) {
         ctx.health
             .record(&ctx.tenant_id, g.id(), r.verdict == Verdict::Abstain);
-        out.push(r);
     }
     out
 }
@@ -441,6 +477,7 @@ pub async fn regate_cached(ctx: &EnforceCtx<'_>, resp: &ModelResponse) -> Regate
     let mut req = ctx.base_request.clone();
     req.model = resp.model.clone();
     let gate_results = eval_gates(ctx, &req, resp, |_| true).await;
+    let gate_ms = (!gate_results.is_empty()).then(|| elapsed_ms(start));
     let fail_closed: std::collections::HashSet<&str> = ctx
         .gates
         .iter()
@@ -482,10 +519,12 @@ pub async fn regate_cached(ctx: &EnforceCtx<'_>, resp: &ModelResponse) -> Regate
             out_tokens: 0,
             cost_usd: 0.0,
             latency_ms: elapsed_ms(start),
+            gate_ms,
             gates: gate_results,
             verdict,
             truncated: false,
             rate_limit_retries: 0,
+            losses: Vec::new(),
             reported_model: resp.reported_model(),
         },
         gate_cost_usd,
@@ -495,7 +534,29 @@ pub async fn regate_cached(ctx: &EnforceCtx<'_>, resp: &ModelResponse) -> Regate
 
 /// Serial engine: one rung at a time — call, gate, serve the first pass, escalate on fail. This is
 /// the original, proven loop; `speculation == 0` routes here unchanged.
+/// Put what each dispatched rung lost on its attempt: its own wire losses, plus the inbound
+/// translation's unless the rung was sent the client's native Responses body.
+fn attach_losses(
+    ctx: &EnforceCtx<'_>,
+    attempts: &mut [Attempt],
+    mut lost: HashMap<u32, Vec<LossEntry>>,
+) {
+    let native = crate::responses::is_responses_body(&ctx.base_request.raw);
+    let inbound = if native {
+        Vec::new()
+    } else {
+        crate::note::inbound_losses()
+    };
+    for a in attempts {
+        if let Some(wire) = lost.remove(&a.rung) {
+            crate::loss::merge(&mut a.losses, inbound.iter().cloned());
+            crate::loss::merge(&mut a.losses, wire);
+        }
+    }
+}
+
 async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
+    let mut lost: HashMap<u32, Vec<LossEntry>> = HashMap::new();
     let mut attempts: Vec<Attempt> = Vec::new();
     let mut spent = 0.0_f64;
     let mut gate_cost_total = 0.0_f64;
@@ -508,7 +569,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
     let mut last_elastic: Option<ElasticDecision> = None;
     let mut budget_stop: Option<BudgetCap> = None;
 
-    let rungs = eligible_rungs(ctx);
+    let (rungs, skipped) = eligible_rungs(ctx);
     for (pos, &j) in rungs.iter().enumerate() {
         let idx = j as u32;
         let model_str = &ctx.ladder[j];
@@ -542,7 +603,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
         let mut req = ctx.base_request.clone();
         req.model = model_str.clone();
 
-        let (called, retries) = call_rung(
+        let (called, retries, losses) = call_rung(
             provider.as_ref(),
             &req,
             ctx.auth,
@@ -550,6 +611,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
             ctx.rate_limit_max_wait,
         )
         .await;
+        lost.insert(idx, losses);
         match called {
             Err(err) if err.is_failover_eligible() => {
                 // Transport / 429 / 5xx: abstain and fail over to the next rung.
@@ -626,8 +688,9 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                     .map(|g| g.id())
                     .collect();
 
-                // Phase 1: the visible (cheap, always-run) gates. Gates run sequentially — they're
-                // I/O (subprocess / model) — with auto-disabled ones skipped by the health budget.
+                // Phase 1: the visible (cheap, always-run) gates, concurrently, with
+                // auto-disabled ones skipped by the health budget.
+                let gate_start = Instant::now();
                 let mut gate_results = eval_gates(ctx, &req, &resp, |id| !is_expensive(id)).await;
 
                 // Phase 2 (elastic only): the three-regime rule (ADR 0008). The visible-gate score
@@ -659,6 +722,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                     });
                 }
 
+                let gate_ms = (!gate_results.is_empty()).then(|| elapsed_ms(gate_start));
                 let gc: f64 = gate_results.iter().map(|g| g.cost_usd).sum();
                 gate_cost_total += gc;
                 spent += gc;
@@ -679,6 +743,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                     };
                 last_elastic = elastic_decision;
                 attempts.push(Attempt {
+                    losses: Vec::new(),
                     reported_model: resp.reported_model(),
                     rung: idx,
                     model: model_str.clone(),
@@ -689,6 +754,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                     out_tokens: resp.out_tokens,
                     cost_usd: model_cost,
                     latency_ms: ms,
+                    gate_ms,
                     gates: gate_results,
                     verdict,
                     truncated: resp.truncated(),
@@ -715,6 +781,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
         }
     }
 
+    attach_losses(ctx, &mut attempts, lost);
     LadderRun {
         attempts,
         spent,
@@ -725,6 +792,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
         rate_limits,
         elastic: last_elastic,
         budget_stop,
+        skipped,
     }
 }
 
@@ -733,6 +801,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
 /// byte-identical to [`run_serial`] — only latency (prefetched rungs are already in flight) and
 /// honest wasted spend (speculative calls that completed but weren't served) differ.
 async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
+    let mut lost: HashMap<u32, Vec<LossEntry>> = HashMap::new();
     let mut attempts: Vec<Attempt> = Vec::new();
     let mut spent = 0.0_f64;
     let mut gate_cost_total = 0.0_f64;
@@ -742,7 +811,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
     let mut rate_limits = RateLimits::default();
     let mut budget_stop: Option<BudgetCap> = None;
 
-    let rungs = eligible_rungs(ctx);
+    let (rungs, skipped) = eligible_rungs(ctx);
     let speculation = ctx.speculation as usize;
     let mut inflight: HashMap<usize, JoinHandle<RungCall>> = HashMap::new();
 
@@ -819,7 +888,10 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
         let joined = handle.await;
         let ms = elapsed_ms(t0);
         let (joined, retries) = match joined {
-            Ok((called, retries)) => (Ok(called), retries),
+            Ok((called, retries, losses)) => {
+                lost.insert(idx as u32, losses);
+                (Ok(called), retries)
+            }
             Err(e) => (Err(e), 0),
         };
 
@@ -898,17 +970,9 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
 
                 let mut req = ctx.base_request.clone();
                 req.model = model_str.clone();
-                let mut gate_results: Vec<GateResult> = Vec::with_capacity(ctx.gates.len());
-                for g in ctx.gates {
-                    if !ctx.health.enabled(&ctx.tenant_id, g.id()) {
-                        tracing::warn!(gate = %g.id(), "skipping auto-disabled gate");
-                        continue;
-                    }
-                    let r = g.evaluate(&req, &resp).await;
-                    ctx.health
-                        .record(&ctx.tenant_id, g.id(), r.verdict == Verdict::Abstain);
-                    gate_results.push(r);
-                }
+                let gate_start = Instant::now();
+                let gate_results = eval_gates(ctx, &req, &resp, |_| true).await;
+                let gate_ms = (!gate_results.is_empty()).then(|| elapsed_ms(gate_start));
                 let gc: f64 = gate_results.iter().map(|g| g.cost_usd).sum();
                 gate_cost_total += gc;
                 spent += gc;
@@ -923,6 +987,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                 let blocked = is_blocked(ctx, &gate_results);
                 let serve = !blocked && should_serve(ctx.serve_threshold, &gate_results, verdict);
                 attempts.push(Attempt {
+                    losses: Vec::new(),
                     reported_model: resp.reported_model(),
                     rung: idx as u32,
                     model: model_str.clone(),
@@ -933,6 +998,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                     out_tokens: resp.out_tokens,
                     cost_usd: model_cost,
                     latency_ms: ms,
+                    gate_ms,
                     gates: gate_results,
                     verdict,
                     truncated: resp.truncated(),
@@ -964,7 +1030,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
     // dropped uncounted; exact wasted-spend under cancellation is unknowable, don't fabricate it.
     for (j, handle) in inflight.drain() {
         if handle.is_finished() {
-            if let Ok((Ok(resp), _)) = handle.await {
+            if let Ok((Ok(resp), ..)) = handle.await {
                 // Cache-aware for the same reason the gated path is: this is real, already-billed
                 // spend feeding `spent`, which the budget cap reads. A speculative call against a
                 // cached prompt bills mostly through the cache counters, so pricing it on
@@ -986,6 +1052,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
         }
     }
 
+    attach_losses(ctx, &mut attempts, lost);
     LadderRun {
         attempts,
         spent,
@@ -998,6 +1065,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
         // bound-safe); no skip decision to record.
         elastic: None,
         budget_stop,
+        skipped,
     }
 }
 
@@ -1019,13 +1087,100 @@ fn spawn_rung(ctx: &EnforceCtx<'_>, j: usize) -> Option<JoinHandle<RungCall>> {
 }
 
 /// Ladder indices this request may attempt, in order: from `start_rung`, ineligible `@batch` rungs
-/// dropped, THEN capped at `max_rungs` — so a skipped rung never uses up a slot of the cap.
-fn eligible_rungs(ctx: &EnforceCtx<'_>) -> Vec<usize> {
+/// and rungs the request cannot fit dropped, THEN capped at `max_rungs` — so a skipped rung never
+/// uses up a slot of the cap. The second value records the too-small rungs passed over.
+fn eligible_rungs(ctx: &EnforceCtx<'_>) -> (Vec<usize>, Vec<SkippedRung>) {
     let start = (ctx.start_rung as usize).min(ctx.ladder.len().saturating_sub(1));
-    (start..ctx.ladder.len())
+    let mut skipped = Vec::new();
+    // Sized once, and only if some rung has a known window.
+    let mut needed: Option<u64> = None;
+    let rungs = (start..ctx.ladder.len())
         .filter(|&j| !batch_ineligible(ctx, &ctx.ladder[j]))
+        .filter(|&j| {
+            let model = &ctx.ladder[j];
+            let Some(window) = ctx.prices.context_window(model) else {
+                return true;
+            };
+            let fits = *needed.get_or_insert_with(|| min_tokens(ctx.base_request)) <= window;
+            if !fits {
+                skipped.push(SkippedRung {
+                    rung: j as u32,
+                    model: model.clone(),
+                    reason: reason::CONTEXT_OVERFLOW.to_owned(),
+                });
+            }
+            fits
+        })
         .take(ctx.max_rungs as usize)
-        .collect()
+        .collect();
+    (rungs, skipped)
+}
+
+/// Bytes of text per token assumed by the pre-flight LOWER bound. English and code run about 3-4
+/// and CJK about 3, so 8 under-counts real prompts by half. A skip costs quality or money, while a
+/// missed skip only costs the round trip the reactive overflow detection already handles.
+/// ponytail: long single-character runs can tokenize denser than this; a tokenizer is the upgrade.
+const BYTES_PER_TOKEN: u64 = 8;
+
+/// Keys whose string values are prompt text. An allow-list: anything else (base64 image `data`,
+/// data URLs, signatures, encrypted reasoning) counts as nothing, which only lowers the bound.
+const TEXT_KEYS: &[&str] = &[
+    "text",
+    "content",
+    "system",
+    "instructions",
+    "input",
+    "output",
+    "arguments",
+    "description",
+];
+
+fn text_bytes(v: &serde_json::Value, is_text: bool) -> u64 {
+    use serde_json::Value;
+    match v {
+        Value::String(s) if is_text => s.len() as u64,
+        Value::Array(a) => a.iter().map(|x| text_bytes(x, is_text)).sum(),
+        Value::Object(o) => o
+            .iter()
+            .map(|(k, x)| text_bytes(x, TEXT_KEYS.contains(&k.as_str())))
+            .sum(),
+        _ => 0,
+    }
+}
+
+/// Lower bound on the tokens a wire body needs: its text plus the output cap it names.
+pub(crate) fn min_body_tokens(body: &serde_json::Value) -> u64 {
+    // The provider may trim history server-side, so the body says nothing about the real size.
+    if body.get("context_management").is_some() || body["truncation"] == "auto" {
+        return 0;
+    }
+    let cap = [
+        "/max_tokens",
+        "/max_completion_tokens",
+        "/max_output_tokens",
+        "/generationConfig/maxOutputTokens",
+    ]
+    .iter()
+    .filter_map(|p| body.pointer(p).and_then(serde_json::Value::as_u64))
+    .max()
+    .unwrap_or(0);
+    (text_bytes(body, false) / BYTES_PER_TOKEN).saturating_add(cap)
+}
+
+/// [`min_body_tokens`] for a rung's request: the raw body when there is one, else the normalized
+/// fields (translated and condensed requests), whose `max_tokens` is what gets sent.
+fn min_tokens(req: &ModelRequest) -> u64 {
+    if !req.raw.is_null() {
+        return min_body_tokens(&req.raw);
+    }
+    let bytes = req.system.as_ref().map_or(0, |s| s.len() as u64)
+        + req
+            .messages
+            .iter()
+            .map(|m| text_bytes(&m.content, true))
+            .sum::<u64>()
+        + text_bytes(&req.tools, false);
+    (bytes / BYTES_PER_TOKEN).saturating_add(u64::from(req.max_tokens))
 }
 
 /// An `@batch` rung only runs when the caller declared latency tolerance (`x-firstpass-latency`);
@@ -1036,7 +1191,8 @@ fn batch_ineligible(ctx: &EnforceCtx<'_>, rung: &str) -> bool {
 }
 
 /// A rung call's final result and how many 429s were retried to get it.
-type RungCall = (Result<ModelResponse, ProviderError>, u32);
+/// and what building its wire request lost.
+type RungCall = (Result<ModelResponse, ProviderError>, u32, Vec<LossEntry>);
 
 /// [`call_once`], retrying a 429 on the same rung up to `max_retries` times while the waits fit
 /// in `max_wait`. `@batch` rungs are never retried: resubmitting a batch could bill it twice.
@@ -1051,18 +1207,19 @@ async fn call_rung(
     let mut waited = Duration::ZERO;
     let mut retries = 0;
     loop {
-        let out = call_once(provider, req, auth).await;
+        // Each try builds the same body, so the last one's losses stand for the rung.
+        let (out, losses) = crate::loss::collect_async(call_once(provider, req, auth)).await;
         let Err(ProviderError::Http {
             status: 429,
             retry_after,
             ..
         }) = &out
         else {
-            return (out, retries);
+            return (out, retries, losses);
         };
         let delay = retry_after.unwrap_or_else(|| backoff(retries));
         if batch || retries >= max_retries || delay > max_wait.saturating_sub(waited) {
-            return (out, retries);
+            return (out, retries, losses);
         }
         tokio::time::sleep(delay).await;
         waited += delay;
@@ -1113,6 +1270,7 @@ fn elapsed_ms(start: Instant) -> u64 {
 /// An attempt that produced no gradable output (provider error / missing provider).
 fn abstain_attempt(rung: u32, model: &str, provider: &str, reason: &str, ms: u64) -> Attempt {
     Attempt {
+        gate_ms: None,
         reported_model: None,
         rung,
         model: model.to_owned(),
@@ -1128,6 +1286,7 @@ fn abstain_attempt(rung: u32, model: &str, provider: &str, reason: &str, ms: u64
         verdict: Verdict::Abstain,
         truncated: false,
         rate_limit_retries: 0,
+        losses: Vec::new(),
     }
 }
 
@@ -1251,6 +1410,7 @@ mod tests {
     }
     use crate::gate::{JsonValidGate, NonEmptyGate};
     use crate::provider::{MockProvider, Provider};
+    use firstpass_core::config::ElasticConfig;
     use serde_json::Value;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -3388,5 +3548,311 @@ mod tests {
         .await;
         assert!(matches!(out, EngineOutcome::Served(_)));
         assert_eq!(trace.attempts[0].gates[0].verdict, Verdict::Abstain);
+    }
+
+    fn windows(rungs: &[(&str, u64)]) -> PriceTable {
+        rungs.iter().fold(PriceTable::defaults(), |t, (m, w)| {
+            t.with_context_window(m, Some(*w))
+        })
+    }
+
+    /// Every rung answers; the returned attempts show which were actually called.
+    async fn run_sized(req: &ModelRequest, prices: &PriceTable, speculation: u32) -> Trace {
+        let ladder = vec![HAIKU.to_owned(), SONNET.to_owned()];
+        let gates: Vec<Box<dyn Gate>> = vec![Box::new(NonEmptyGate)];
+        let calls = Arc::new(CallLog::default());
+        let providers = ProviderRegistry::from_map(HashMap::from([(
+            "anthropic".to_owned(),
+            calls.clone() as Arc<dyn Provider>,
+        )]));
+        let auth = Auth::default();
+        let health = GateHealthRegistry::new();
+        let mut c = ctx(
+            &ladder, &gates, req, &providers, &auth, prices, None, &health,
+        );
+        c.speculation = speculation;
+        let (_, trace) = route_enforce(c).await;
+        // Upstream calls, not attempts: a skipped rung must never reach the provider.
+        let called = calls.0.lock().unwrap().clone();
+        for skip in &trace.skipped_rungs {
+            assert!(!called.contains(&skip.model), "called a skipped rung");
+        }
+        trace
+    }
+
+    #[derive(Debug, Default)]
+    struct CallLog(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl Provider for CallLog {
+        fn id(&self) -> &str {
+            "anthropic"
+        }
+        async fn complete(
+            &self,
+            req: &ModelRequest,
+            _auth: &Auth,
+        ) -> Result<ModelResponse, ProviderError> {
+            self.0.lock().unwrap().push(req.model.clone());
+            Ok(resp(&req.model, "ok"))
+        }
+    }
+
+    fn sized_request(text_len: usize, max_tokens: u64) -> ModelRequest {
+        let mut req = base_request();
+        req.raw = serde_json::json!({
+            "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": "a".repeat(text_len)}],
+        });
+        req
+    }
+
+    #[tokio::test]
+    async fn a_rung_the_request_cannot_fit_is_skipped_without_a_call() {
+        let prices = windows(&[(HAIKU, 1000)]);
+        for speculation in [0, 1] {
+            // 7208 bytes / 8 = 901 tokens, plus max_tokens 100 = 1001 > 1000.
+            let trace = run_sized(&sized_request(7208, 100), &prices, speculation).await;
+            assert_eq!(trace.attempts.len(), 1, "speculation={speculation}");
+            assert_eq!(trace.attempts[0].model, SONNET);
+            assert_eq!(trace.final_.served_rung, Some(1));
+            assert_eq!(trace.final_.escalations, 0);
+            assert_eq!(
+                trace.skipped_rungs,
+                [SkippedRung {
+                    rung: 0,
+                    model: HAIKU.to_owned(),
+                    reason: reason::CONTEXT_OVERFLOW.to_owned(),
+                }]
+            );
+            // Exactly the window fits, even though the bytes upper bound is far over it.
+            let trace = run_sized(&sized_request(7200, 100), &prices, speculation).await;
+            assert_eq!(trace.attempts[0].model, HAIKU);
+            assert!(trace.skipped_rungs.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_window_is_never_skipped() {
+        let trace = run_sized(&sized_request(10_000_000, 100), &PriceTable::defaults(), 0).await;
+        assert_eq!(trace.attempts[0].model, HAIKU);
+        assert!(trace.skipped_rungs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn every_rung_too_small_takes_the_overflow_path_including_condense() {
+        let prices = windows(&[(HAIKU, 500), (SONNET, 500)]);
+        let trace = run_sized(&sized_request(8000, 100), &prices, 0).await;
+        assert!(trace.attempts.is_empty());
+        assert_eq!(trace.skipped_rungs.len(), 2);
+        assert_eq!(trace.final_.served_from, ServedFrom::Error);
+
+        // With condense, the smaller retry fits the last rung and is served.
+        let mut req = base_request();
+        req.messages = (0..20)
+            .map(|i| crate::provider::ChatMessage {
+                role: if i % 2 == 0 { "user" } else { "assistant" }.into(),
+                content: "a".repeat(400).into(),
+            })
+            .collect();
+        let ladder = vec![HAIKU.to_owned(), SONNET.to_owned()];
+        let gates: Vec<Box<dyn Gate>> = vec![Box::new(NonEmptyGate)];
+        let providers = registry(vec![("anthropic", SONNET, Ok(resp(SONNET, "ok")))]);
+        let auth = Auth::default();
+        let health = GateHealthRegistry::new();
+        let cfg = firstpass_core::config::CondenseConfig {
+            keep_head: 1,
+            keep_tail: 1,
+        };
+        let mut c = ctx(
+            &ladder, &gates, &req, &providers, &auth, &prices, None, &health,
+        );
+        c.condense = Some(&cfg);
+        let (out, trace) = route_enforce(c).await;
+        assert!(matches!(out, EngineOutcome::Served(r) if r.model == SONNET));
+        assert_eq!(trace.attempts.len(), 1);
+        assert_eq!(trace.skipped_rungs.len(), 2);
+    }
+
+    #[test]
+    fn the_lower_bound_ignores_base64_payloads() {
+        let blob = "A".repeat(80_000);
+        for body in [
+            serde_json::json!({"messages": [{"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "data": blob}},
+                {"type": "text", "text": "12345678"}]}]}),
+            serde_json::json!({"messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{blob}")}},
+                {"type": "text", "text": "12345678"}]}]}),
+            serde_json::json!({"contents": [{"parts": [
+                {"inlineData": {"mimeType": "image/png", "data": blob}},
+                {"text": "12345678"}]}]}),
+        ] {
+            assert_eq!(min_body_tokens(&body), 1, "{}", &body.to_string()[..60]);
+            // The translated path (no raw body) ignores them too.
+            let mut req = base_request();
+            req.max_tokens = 0;
+            req.messages[0].content = body["messages"][0]["content"].clone();
+            assert!(min_tokens(&req) <= 1);
+        }
+        let trimmed = serde_json::json!({"context_management": {}, "system": "a".repeat(80)});
+        assert_eq!(min_body_tokens(&trimmed), 0);
+    }
+
+    /// Sleeps `delay_ms`, then returns `verdict`; counts calls and records when each started.
+    #[derive(Debug)]
+    struct TimedGate {
+        id: &'static str,
+        verdict: Verdict,
+        delay_ms: u64,
+        cost_usd: f64,
+        fail_closed: bool,
+        started: Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Gate for TimedGate {
+        fn id(&self) -> &str {
+            self.id
+        }
+        fn abstain_fails_closed(&self) -> bool {
+            self.fail_closed
+        }
+        async fn evaluate(&self, _: &ModelRequest, _: &ModelResponse) -> GateResult {
+            self.started
+                .lock()
+                .unwrap()
+                .push(tokio::time::Instant::now());
+            tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+            GateResult {
+                cost_usd: self.cost_usd,
+                ..GateResult::deterministic(self.id, self.verdict, self.delay_ms)
+            }
+        }
+    }
+
+    fn timed(id: &'static str, verdict: Verdict, delay_ms: u64) -> TimedGate {
+        TimedGate {
+            id,
+            verdict,
+            delay_ms,
+            cost_usd: 0.0,
+            fail_closed: false,
+            started: Arc::default(),
+        }
+    }
+
+    async fn route_one(gates: &[Box<dyn Gate>], elastic: Option<&ElasticConfig>) -> Trace {
+        let ladder = vec![HAIKU.to_owned()];
+        let req = base_request();
+        let providers = registry(vec![("anthropic", HAIKU, Ok(resp(HAIKU, "ok")))]);
+        let (auth, prices) = (Auth::default(), PriceTable::defaults());
+        let health = GateHealthRegistry::new();
+        let mut c = ctx(
+            &ladder, gates, &req, &providers, &auth, &prices, None, &health,
+        );
+        c.elastic = elastic;
+        route_enforce(c).await.1
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_gates_match_sequential_order_and_aggregate() {
+        const V: [Verdict; 3] = [Verdict::Pass, Verdict::Fail, Verdict::Abstain];
+        const IDS: [&str; 3] = ["a", "b", "c"];
+        for combo in 0..27_usize {
+            for closed in 0..8_usize {
+                let gates: Vec<Box<dyn Gate>> = (0..3)
+                    .map(|i| {
+                        // Later gates finish first, so completion order is the reverse.
+                        let mut g = timed(
+                            IDS[i],
+                            V[combo / 3_usize.pow(i as u32) % 3],
+                            30 - 10 * i as u64,
+                        );
+                        g.fail_closed = closed & (1 << i) != 0;
+                        Box::new(g) as Box<dyn Gate>
+                    })
+                    .collect();
+                let mut reference = Vec::new();
+                for g in &gates {
+                    reference.push(g.evaluate(&base_request(), &resp(HAIKU, "ok")).await);
+                }
+                let fail_closed = gates
+                    .iter()
+                    .filter(|g| g.abstain_fails_closed())
+                    .map(|g| g.id())
+                    .collect();
+                let trace = route_one(&gates, None).await;
+                let a = &trace.attempts[0];
+                assert_eq!(a.gates, reference, "combo {combo} closed {closed}");
+                assert_eq!(a.verdict, aggregate_with_policy(&reference, &fail_closed));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gates_take_the_slowest_not_the_sum() {
+        let gates: Vec<Box<dyn Gate>> = ["a", "b", "c"]
+            .into_iter()
+            .map(|id| Box::new(timed(id, Verdict::Pass, 100)) as Box<dyn Gate>)
+            .collect();
+        let t0 = tokio::time::Instant::now();
+        let trace = route_one(&gates, None).await;
+        assert_eq!(t0.elapsed(), Duration::from_millis(100));
+        assert!(trace.attempts[0].gate_ms.is_some());
+    }
+
+    /// Sequential evaluation never short-circuited, so a free gate's Fail does not skip a costly
+    /// gate: spend and receipt are what they were.
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_free_gate_does_not_change_gate_spend() {
+        let mut judge = timed("judge", Verdict::Pass, 10);
+        judge.cost_usd = 0.25;
+        let calls = judge.started.clone();
+        let gates: Vec<Box<dyn Gate>> =
+            vec![Box::new(timed("free", Verdict::Fail, 0)), Box::new(judge)];
+        let trace = route_one(&gates, None).await;
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(trace.final_.gate_cost_usd, 0.25);
+        assert_eq!(trace.attempts[0].verdict, Verdict::Fail);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn elastic_stages_stay_staged_and_each_runs_concurrently() {
+        let elastic = ElasticConfig {
+            // Above any score, so a passing cheap stage is "ambiguous" and verifies.
+            lambda: 2.0,
+            alpha: Some(0.1),
+            delta: Some(0.05),
+            expensive_gates: vec!["x".into(), "y".into()],
+            calibration_id: Some("c".into()),
+        };
+        let x = timed("x", Verdict::Pass, 100);
+        let y = timed("y", Verdict::Pass, 100);
+        let (xs, ys) = (x.started.clone(), y.started.clone());
+        let gates: Vec<Box<dyn Gate>> = vec![
+            Box::new(x),
+            Box::new(timed("a", Verdict::Pass, 100)),
+            Box::new(y),
+            Box::new(timed("b", Verdict::Pass, 100)),
+        ];
+        let t0 = tokio::time::Instant::now();
+        let trace = route_one(&gates, Some(&elastic)).await;
+        assert_eq!(t0.elapsed(), Duration::from_millis(200));
+        assert_eq!(xs.lock().unwrap()[0] - t0, Duration::from_millis(100));
+        assert_eq!(ys.lock().unwrap()[0] - t0, Duration::from_millis(100));
+        let ids: Vec<&str> = trace.attempts[0]
+            .gates
+            .iter()
+            .map(|g| g.gate_id.as_str())
+            .collect();
+        assert_eq!(ids, ["a", "b", "x", "y"], "cheap stage, then expensive");
+
+        // A failing cheap stage escalates without ever starting the expensive one.
+        let x = timed("x", Verdict::Pass, 100);
+        let xs = x.started.clone();
+        let gates: Vec<Box<dyn Gate>> = vec![Box::new(x), Box::new(timed("a", Verdict::Fail, 1))];
+        let _ = route_one(&gates, Some(&elastic)).await;
+        assert!(xs.lock().unwrap().is_empty());
     }
 }
