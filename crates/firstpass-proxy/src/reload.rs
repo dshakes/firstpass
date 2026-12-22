@@ -360,6 +360,9 @@ async fn rebuild(
             state.gate_health.ensure_budget(gate.clone(), 50, 0.25);
         }
     }
+    if void {
+        crate::drift::reset();
+    }
     state.config = Arc::new(config);
     Ok((state, reset))
 }

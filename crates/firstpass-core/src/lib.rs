@@ -31,6 +31,7 @@
 pub mod config;
 pub mod conformal;
 pub mod cost;
+pub mod drift;
 pub mod eprocess;
 pub mod error;
 pub mod features;

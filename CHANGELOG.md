@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Added
+- **Gate pass-rate drift alarm (advisory):** flags a (route, model) whose gate pass rate has moved
+  from its own reference, with a 1% lifetime false-alarm bound per key and no model calls. See
+  `docs/observability/gate-drift.md`.
 - **Model aliases and sunset warnings:** `[[model_alias]]` names a model so one line retargets
   every ladder; `[[price]] sunset` (operator-supplied) drives startup/reload warnings,
   `firstpass doctor`, `firstpass_model_sunset_days` and an `x-firstpass-model-sunset` response header.

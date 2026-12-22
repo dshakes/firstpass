@@ -474,9 +474,14 @@ impl std::fmt::Debug for AppState {
 /// ponytail: the spill write holds `Mutex<File>` across a `sync_data` call on the calling tokio
 /// task — fine for the slow backpressure path; use `spawn_blocking` if disk latency at p99 under
 /// sustained overload is measurable.
-fn offer_trace(traces: &store::TraceSender, spill: Option<&store::SpillHandle>, trace: Trace) {
+pub(crate) fn offer_trace(
+    traces: &store::TraceSender,
+    spill: Option<&store::SpillHandle>,
+    trace: Trace,
+) {
     record_trace_metrics(&trace);
     crate::spend::record_live(&trace);
+    crate::drift::record(&trace);
     note::export_span(&trace);
     match traces.try_send(trace) {
         Ok(()) => {}

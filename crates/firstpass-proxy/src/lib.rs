@@ -38,6 +38,7 @@ pub mod config;
 pub mod consistency;
 pub mod decision;
 pub mod demo;
+mod drift;
 pub mod error;
 pub mod experiment;
 pub mod gate;
