@@ -45,7 +45,9 @@ pub fn calibrate(pairs: &[(f64, bool)], alpha: f64, delta: f64, min_n: usize) ->
             fails += 1;
         }
         let served = i + 1;
-        if served < min_n {
+        // A threshold serves every item tied at its score, so only the end of a tie group is a
+        // real operating point. Testing inside one would let input order pick a lucky prefix.
+        if served < min_n || sorted.get(i + 1).is_some_and(|next| next.0 == *score) {
             continue;
         }
         let rate = fails as f64 / served as f64;
@@ -224,6 +226,18 @@ mod tests {
             test_risk <= alpha + 0.03,
             "held-out served-failure {test_risk:.3} must be <= alpha {alpha} (+tol)"
         );
+    }
+
+    #[test]
+    fn a_tied_score_is_certified_whole_or_not_at_all() {
+        // A binary gate: 1000 answers tie at 1.0 and 20% are wrong, but the wrong ones come last.
+        // Serving `score >= 1.0` serves all of them, so no prefix may certify a 10% bound.
+        let calib: Vec<(f64, bool)> = (0..1000).map(|i| (1.0, i < 800)).collect();
+        assert_eq!(served_failure_rate(&calib, 1.0), (0.2, 1000));
+        assert!(!calibrate(&calib, 0.10, 0.05, 50).feasible);
+        // The same rate of failure under a bound it does meet reports the whole group's risk.
+        let r = calibrate(&calib, 0.30, 0.05, 50);
+        assert_eq!((r.calib_risk, r.served_frac), (0.2, 1.0));
     }
 
     #[test]
