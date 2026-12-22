@@ -538,6 +538,70 @@ impl BudgetCap {
     }
 }
 
+/// A `[breaker]` circuit breaker, named as its config key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BreakerKind {
+    /// `max_requests_per_session`.
+    MaxRequestsPerSession,
+    /// `max_agents_per_session`.
+    MaxAgentsPerSession,
+    /// `max_agent_depth`.
+    MaxAgentDepth,
+    /// `max_repeat_tool_calls`.
+    MaxRepeatToolCalls,
+    /// `max_context_tokens`.
+    MaxContextTokens,
+    /// The session table is full, so a new session cannot be tracked (fail closed).
+    SessionTableFull,
+}
+
+impl BreakerKind {
+    /// The name as serialized.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MaxRequestsPerSession => "max_requests_per_session",
+            Self::MaxAgentsPerSession => "max_agents_per_session",
+            Self::MaxAgentDepth => "max_agent_depth",
+            Self::MaxRepeatToolCalls => "max_repeat_tool_calls",
+            Self::MaxContextTokens => "max_context_tokens",
+            Self::SessionTableFull => "session_table_full",
+        }
+    }
+}
+
+/// `[breaker] on_trip`, and what a recorded trip did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BreakerAction {
+    /// The request was not forwarded.
+    #[default]
+    Refuse,
+    /// The request was forwarded; the trip is only recorded.
+    Warn,
+}
+
+impl BreakerAction {
+    /// The name as serialized.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Refuse => "refuse",
+            Self::Warn => "warn",
+        }
+    }
+}
+
+/// A circuit breaker that tripped on a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BreakerTrip {
+    /// Which breaker (the first, if several tripped).
+    pub name: BreakerKind,
+    /// Whether the request was refused.
+    pub action: BreakerAction,
+}
+
 /// The final outcome and economics of a decision.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FinalOutcome {
@@ -577,6 +641,10 @@ pub struct FinalOutcome {
     /// re-derive the same hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_stop: Option<BudgetCap>,
+    /// The `[breaker]` circuit breaker that tripped on this request. Absent when none did, so
+    /// earlier receipts re-derive the same hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breaker: Option<BreakerTrip>,
     /// `counterfactual_baseline_usd - total_cost_usd` — the savings this decision proves.
     pub savings_usd: f64,
 }
@@ -694,6 +762,7 @@ mod tests {
                 cache_source: None,
                 cache_similarity: None,
                 budget_stop: None,
+                breaker: None,
             },
             probe: None,
             rollout: None,
@@ -1284,5 +1353,30 @@ mod tests {
         let before = crate::hashchain::record_hash(&t).unwrap();
         t.request.cache_key = Some("k".into());
         assert_ne!(crate::hashchain::record_hash(&t).unwrap(), before);
+    }
+
+    #[test]
+    fn breaker_field_is_additive() {
+        let trip = BreakerTrip {
+            name: BreakerKind::MaxAgentDepth,
+            action: BreakerAction::Warn,
+        };
+        let mut t = sample_trace(crate::GENESIS_HASH, 1);
+        let without = serde_json::to_value(&t).unwrap();
+        assert!(without["final"].get("breaker").is_none());
+        t.final_.breaker = Some(trip);
+        let with = serde_json::to_value(&t).unwrap();
+        assert_eq!(
+            with["final"]["breaker"],
+            serde_json::json!({"name": "max_agent_depth", "action": "warn"})
+        );
+        assert_eq!(serde_json::from_value::<Trace>(with).unwrap(), t);
+        assert_eq!(
+            serde_json::from_value::<Trace>(without)
+                .unwrap()
+                .final_
+                .breaker,
+            None
+        );
     }
 }

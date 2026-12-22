@@ -167,6 +167,9 @@ pub struct Config {
     /// Spend caps.
     #[serde(default)]
     pub budget: Budget,
+    /// Non-monetary circuit breakers for runaway agents. All off by default.
+    #[serde(default)]
+    pub breaker: Breaker,
     /// Escalation limits and promotion rules.
     #[serde(default)]
     pub escalation: Escalation,
@@ -1011,6 +1014,102 @@ pub struct Budget {
     pub on_exhausted: OnExhausted,
 }
 
+/// Most distinct agent ids tracked per session; the ceiling for `max_agents_per_session`.
+pub const MAX_TRACKED_AGENTS: u32 = 256;
+
+/// `[breaker]`: deterministic circuit breakers that stop a runaway agent before a money cap does.
+/// Every key is optional; an absent key leaves that breaker off. No model is called.
+///
+/// Applied to enforce and observe passthrough, all inbound dialects, before anything is sent
+/// upstream. Session-scoped breakers use the `(tenant, session)` identity `[budget]` uses; a
+/// request with no derivable session is exempt from them. State is **per process** and in memory:
+/// N replicas allow up to N times each limit, a restart forgets it, and a session idle for 24 h
+/// starts over. A config reload keeps it.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Breaker {
+    /// Requests admitted per session; request N+1 trips.
+    #[serde(default)]
+    pub max_requests_per_session: Option<u32>,
+    /// Distinct agent ids (`x-claude-code-agent-id`, else `x-firstpass-subagent`) per session; a
+    /// request from agent N+1 trips, already-seen agents keep working. At most
+    /// [`MAX_TRACKED_AGENTS`].
+    #[serde(default)]
+    pub max_agents_per_session: Option<u32>,
+    /// Agent nesting depth from `x-claude-code-parent-agent-id` links; depth N+1 trips. An agent
+    /// with no parent, or one this process has not seen, is depth 1.
+    #[serde(default)]
+    pub max_agent_depth: Option<u32>,
+    /// Trips when the conversation ends in N (at least 2) identical failed tool calls.
+    #[serde(default)]
+    pub max_repeat_tool_calls: Option<u32>,
+    /// Trips when the estimated input size exceeds N. The estimate is the request body's byte
+    /// length, the same upper bound `[budget]` reserves with: real token counts are typically
+    /// several times smaller, and inline images inflate it further.
+    #[serde(default)]
+    pub max_context_tokens: Option<u64>,
+    /// Whether a trip refuses the request or only records it.
+    #[serde(default)]
+    pub on_trip: crate::trace::BreakerAction,
+}
+
+impl Breaker {
+    /// Whether any breaker needs a session.
+    #[must_use]
+    pub const fn session_scoped(&self) -> bool {
+        self.max_requests_per_session.is_some()
+            || self.max_agents_per_session.is_some()
+            || self.max_agent_depth.is_some()
+    }
+
+    /// Whether any breaker is on.
+    #[must_use]
+    pub const fn any(&self) -> bool {
+        self.session_scoped()
+            || self.max_repeat_tool_calls.is_some()
+            || self.max_context_tokens.is_some()
+    }
+
+    fn validate(&self) -> Result<()> {
+        let max = u64::from(u32::MAX);
+        for (key, value, lo, hi) in [
+            (
+                "max_requests_per_session",
+                self.max_requests_per_session.map(u64::from),
+                1,
+                max,
+            ),
+            (
+                "max_agents_per_session",
+                self.max_agents_per_session.map(u64::from),
+                1,
+                u64::from(MAX_TRACKED_AGENTS),
+            ),
+            (
+                "max_agent_depth",
+                self.max_agent_depth.map(u64::from),
+                1,
+                max,
+            ),
+            // 1 would refuse after any single failed call, which is not a repeat.
+            (
+                "max_repeat_tool_calls",
+                self.max_repeat_tool_calls.map(u64::from),
+                2,
+                max,
+            ),
+            ("max_context_tokens", self.max_context_tokens, 1, u64::MAX),
+        ] {
+            if value.is_some_and(|v| v < lo || v > hi) {
+                return Err(Error::InvalidConfig(format!(
+                    "[breaker] {key} must be between {lo} and {hi}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Escalation limits and session-level promotion.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1679,6 +1778,7 @@ impl Config {
                 )));
             }
         }
+        config.breaker.validate()?;
         for (i, route) in config.routes.iter().enumerate() {
             // A `*` anywhere else would be compared literally, so the route would never match.
             if let Some(m) = &route.match_.client_model
@@ -2240,6 +2340,27 @@ cmd = ["true"]
             }
             assert!(Config::parse(&format!("[budget]\n{key} = 0.0\n")).is_ok());
         }
+    }
+
+    #[test]
+    fn breaker_ranges_are_checked_at_parse() {
+        for (key, bad, good) in [
+            ("max_requests_per_session", "0", "1"),
+            ("max_agents_per_session", "0", "1"),
+            ("max_agents_per_session", "257", "256"),
+            ("max_agent_depth", "0", "1"),
+            ("max_repeat_tool_calls", "1", "2"),
+            ("max_context_tokens", "0", "1"),
+        ] {
+            let parse = |v: &str| Config::parse(&format!("[breaker]\n{key} = {v}\n"));
+            assert!(parse(bad).unwrap_err().to_string().contains(key), "{bad}");
+            assert!(parse(good).is_ok(), "{key} = {good}");
+        }
+        assert!(Config::parse("[breaker]\nmax_retries = 3\n").is_err());
+        assert!(Config::parse("[breaker]\non_trip = \"block\"\n").is_err());
+        let off = Config::parse("").unwrap().breaker;
+        assert!(!off.any());
+        assert_eq!(off.on_trip, crate::trace::BreakerAction::Refuse);
     }
 
     #[test]

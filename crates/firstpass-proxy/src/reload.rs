@@ -643,4 +643,29 @@ mod tests {
             "[[mcp_server]]\nid = \"x\"\nurl = \"https://example.com/mcp\"\ntenants = [\"t\"]\n";
         check_reloadable(&parse(&a), &parse(&format!("{a}{mcp}"))).unwrap_err();
     }
+
+    #[tokio::test]
+    async fn breaker_counts_survive_a_reload() {
+        let first = toml(&["m-a"], "[breaker]\nmax_requests_per_session = 1\n");
+        let h = harness(&first).await;
+        ask(h.reloader.router(), "hi").await;
+        std::fs::write(
+            &h.path,
+            toml(&["m-b"], "[breaker]\nmax_requests_per_session = 1\n"),
+        )
+        .unwrap();
+        h.reloader.reload().await.unwrap();
+        let req = Request::post("/v1/messages")
+            .header("content-type", "application/json")
+            .header("x-api-key", "k")
+            .header("x-firstpass-session", "s")
+            .body(Body::from(
+                json!({ "model": "x", "max_tokens": 8,
+                        "messages": [{ "role": "user", "content": "hi" }] })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = h.reloader.router().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 402);
+    }
 }

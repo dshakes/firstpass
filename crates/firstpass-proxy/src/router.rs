@@ -294,6 +294,7 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
             cache_source: None,
             cache_similarity: None,
             budget_stop,
+            breaker: None,
         },
         probe: None,
         rollout: None,
