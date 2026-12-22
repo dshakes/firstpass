@@ -43,7 +43,7 @@ USAGE:
                     [--drain-window N] [--drain-multiple X] [--drain-floor USD]
                                   who burned the tokens: cost and cache read/write split per group
                                   (--session alone prints that session's agent tree)
-    firstpass latency [--json]    p50/p95/p99 of the time THIS proxy adds, from your own receipts
+    firstpass latency [--json]    time THIS proxy adds, plus per-route gate/TTFB/escalation split
     firstpass evals [--json]      per-gate verdict rates + escalation + serve-by-rung, from receipts
     firstpass predictor-eval [--json] [--lr L] [--l2 R]
                                    prequential AUC/Brier of the per-query P(pass) predictor

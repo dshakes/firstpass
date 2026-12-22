@@ -892,6 +892,22 @@ pub struct Route {
     /// byte-identical receipts for existing configs.
     #[serde(default)]
     pub session: Option<SessionConfig>,
+    /// How an enforced answer reaches a streaming client. Absent = `buffer`.
+    #[serde(default)]
+    pub stream: StreamMode,
+}
+
+/// A route's `stream` key: how an enforced answer reaches a streaming client.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamMode {
+    /// Generate the whole answer, gate it, then send it (escalation stays possible).
+    #[default]
+    Buffer,
+    /// Forward chunks as they arrive behind a held-back tail. Reserved: rejected by
+    /// [`Config::parse`] because the enforce path has no streaming upstream call yet, and
+    /// silently buffering a route that asked for it would be a downgrade.
+    Window,
 }
 
 /// Predicate over a request's [`Features`]. Every present field is an AND-constraint; absent
@@ -1876,6 +1892,12 @@ impl Config {
         }
         config.breaker.validate()?;
         for (i, route) in config.routes.iter().enumerate() {
+            if route.stream == StreamMode::Window {
+                return Err(Error::InvalidConfig(format!(
+                    "route[{i}]: stream = \"window\" is not yet supported (enforce mode has no \
+                     streaming upstream call); remove the key or set \"buffer\""
+                )));
+            }
             // A `*` anywhere else would be compared literally, so the route would never match.
             if let Some(m) = &route.match_.client_model
                 && (m.is_empty() || m.strip_suffix('*').unwrap_or(m).contains('*'))
@@ -4227,5 +4249,21 @@ discount = 0.98
         let e: Escalation =
             toml::from_str("rate_limit_retries = 0\nrate_limit_max_wait_ms = 10").unwrap();
         assert_eq!((e.rate_limit_retries, e.rate_limit_max_wait_ms), (0, 10));
+    }
+
+    #[test]
+    fn stream_mode_defaults_to_buffer_and_window_is_rejected() {
+        let toml = |key: &str| {
+            format!(
+                "[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"anthropic/claude-haiku-4-5\"]\ngates = [\"non-empty\"]\n{key}\n"
+            )
+        };
+        for key in ["", "stream = \"buffer\""] {
+            let cfg = Config::parse(&toml(key)).unwrap();
+            assert_eq!(cfg.routes[0].stream, StreamMode::Buffer, "{key}");
+        }
+        let err = Config::parse(&toml("stream = \"window\"")).unwrap_err();
+        assert!(err.to_string().contains("not yet supported"), "{err}");
+        assert!(Config::parse(&toml("stream = \"tail\"")).is_err());
     }
 }

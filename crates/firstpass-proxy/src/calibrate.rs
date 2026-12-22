@@ -382,6 +382,7 @@ mod tests {
             Verdict::Fail
         };
         let attempt = Attempt {
+            gate_ms: None,
             reported_model: None,
             rung: 0,
             model: "claude-haiku-4-5".to_owned(),
@@ -427,6 +428,7 @@ mod tests {
             attempts: vec![attempt],
             deferred: Vec::new(),
             final_: FinalOutcome {
+                ttfb_ms: None,
                 served_rung: Some(0),
                 served_from: ServedFrom::Attempt,
                 total_cost_usd: 0.001,

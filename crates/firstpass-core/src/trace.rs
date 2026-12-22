@@ -456,6 +456,11 @@ pub struct Attempt {
     pub cost_usd: f64,
     /// Wall-clock latency of the model call.
     pub latency_ms: u64,
+    /// Wall-clock time spent evaluating this attempt's gates. Gates run concurrently, so this is
+    /// not the sum of each [`GateResult::ms`]. Absent when no gate ran, and on receipts written
+    /// before the field existed, which re-derive the same hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_ms: Option<u64>,
     /// Gate verdicts for this attempt's output.
     pub gates: Vec<GateResult>,
     /// The attempt's overall verdict (the aggregate that drove escalate-or-serve).
@@ -506,19 +511,33 @@ impl Trace {
     /// timings beside it, and this way an auditor recomputes it from the same numbers we do.
     #[must_use]
     pub fn overhead_ms(&self) -> Option<u64> {
+        // A cache replay called no model: its attempt's latency is the re-gate itself.
+        let called_model = self.final_.served_from != ServedFrom::Cache;
         let dispatched: u64 = self
             .attempts
             .iter()
             .map(|a| {
-                a.latency_ms
-                    .saturating_add(a.gates.iter().map(|g| g.ms).sum::<u64>())
+                let upstream = if called_model { a.latency_ms } else { 0 };
+                upstream.saturating_add(a.gate_wall_ms())
             })
             .sum();
-        self.final_.total_latency_ms.checked_sub(dispatched)
+        // Receipts without `ttfb_ms` keep the figure they always had.
+        self.final_
+            .ttfb_ms
+            .unwrap_or(self.final_.total_latency_ms)
+            .checked_sub(dispatched)
     }
 }
 
 impl Attempt {
+    /// Wall-clock gate time. Receipts without `gate_ms` ran gates one at a time, so for them it
+    /// is the sum of the per-gate timings.
+    #[must_use]
+    pub fn gate_wall_ms(&self) -> u64 {
+        self.gate_ms
+            .unwrap_or_else(|| self.gates.iter().map(|g| g.ms).sum())
+    }
+
     /// Whether the provider-reported model disagrees with the requested one.
     ///
     /// Compares the requested model (`self.model` without its `provider/` prefix, rung suffix and
@@ -704,8 +723,13 @@ pub struct FinalOutcome {
     pub total_cost_usd: f64,
     /// USD portion spent on gates alone.
     pub gate_cost_usd: f64,
-    /// Total wall-clock latency the caller experienced.
+    /// Sum of the attempts' model-call latencies (gates and proxy time excluded).
     pub total_latency_ms: u64,
+    /// Time from the request reaching the proxy to the gated answer being ready to send: the
+    /// time-to-first-byte of the answer (SSE keepalive comments do not count). Absent outside
+    /// the enforce serving path and on older receipts, which re-derive the same hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttfb_ms: Option<u64>,
     /// Number of rung escalations taken.
     pub escalations: u32,
     /// What always calling the top rung would have cost (§9.1 counterfactual).
@@ -807,6 +831,7 @@ mod tests {
             },
             attempts: vec![
                 Attempt {
+                    gate_ms: None,
                     reported_model: None,
                     rung: 0,
                     model: "anthropic/claude-haiku-4-5".into(),
@@ -823,6 +848,7 @@ mod tests {
                     rate_limit_retries: 0,
                 },
                 Attempt {
+                    gate_ms: None,
                     reported_model: None,
                     rung: 1,
                     model: "anthropic/claude-sonnet-5".into(),
@@ -841,6 +867,7 @@ mod tests {
             ],
             deferred: vec![],
             final_: FinalOutcome {
+                ttfb_ms: None,
                 served_rung: Some(1),
                 served_from: ServedFrom::Attempt,
                 total_cost_usd: 0.0128,
@@ -1484,5 +1511,42 @@ mod tests {
                 .breaker,
             None
         );
+    }
+
+    #[test]
+    fn latency_fields_are_additive() {
+        let mut t = sample_trace(crate::GENESIS_HASH, 1);
+        let without = serde_json::to_value(&t).unwrap();
+        assert!(without["attempts"][0].get("gate_ms").is_none());
+        assert!(without["final"].get("ttfb_ms").is_none());
+        // A receipt without them reads back identical, so it re-derives the same hash.
+        let back: Trace = serde_json::from_value(without).unwrap();
+        assert_eq!(back.hash().unwrap(), t.hash().unwrap());
+
+        let before = t.hash().unwrap();
+        t.attempts[0].gate_ms = Some(7);
+        t.final_.ttfb_ms = Some(900);
+        let with = serde_json::to_value(&t).unwrap();
+        assert_eq!(with["attempts"][0]["gate_ms"], 7);
+        assert_eq!(with["final"]["ttfb_ms"], 900);
+        assert_ne!(t.hash().unwrap(), before, "both are inside the hash chain");
+    }
+
+    #[test]
+    fn overhead_uses_gate_wall_time_and_ttfb_when_recorded() {
+        let mut t = sample_trace(crate::GENESIS_HASH, 1);
+        t.attempts.truncate(1);
+        t.attempts[0].latency_ms = 400;
+        let gate = |ms| GateResult::deterministic("g", Verdict::Pass, ms);
+        t.attempts[0].gates = vec![gate(50), gate(60)];
+        t.final_.total_latency_ms = 400;
+        t.final_.ttfb_ms = Some(465);
+        // Concurrent gates: 60 ms of wall time, not 110 ms of summed gate time.
+        t.attempts[0].gate_ms = Some(60);
+        assert_eq!(t.overhead_ms(), Some(5));
+        // A cache replay called no model; its attempt latency is the re-gate itself.
+        t.final_.served_from = ServedFrom::Cache;
+        t.attempts[0].latency_ms = 60;
+        assert_eq!(t.overhead_ms(), Some(405));
     }
 }

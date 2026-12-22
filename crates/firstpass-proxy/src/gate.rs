@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use firstpass_core::{AbstainPolicy, GateDef, GateResult, Verdict, cost::PriceTable};
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::task::Poll;
 use std::time::Duration;
 
 /// A verification gate. Object-safe + async so subprocess/model gates fit the same contract.
@@ -50,6 +51,40 @@ pub trait Gate: Send + Sync + std::fmt::Debug {
     fn blocks_on_fail(&self) -> bool {
         false
     }
+}
+
+/// Evaluate `gates` concurrently (SPEC §7.1), returning results in the order given — receipts
+/// are hash-chained, so completion order must never leak into them.
+///
+/// Every gate runs, as sequential evaluation did: there is no short-circuit on a `Fail`, so
+/// concurrency costs no extra gate spend. Each gate owns its timeout and reports it as an
+/// `Abstain`, so a slow gate never changes another's verdict. A panicking gate is not caught:
+/// release builds are `panic = "abort"`.
+pub(crate) async fn evaluate_all(
+    gates: &[&dyn Gate],
+    req: &ModelRequest,
+    resp: &ModelResponse,
+) -> Vec<GateResult> {
+    let mut running: Vec<_> = gates
+        .iter()
+        .map(|g| (Some(g.evaluate(req, resp)), None))
+        .collect();
+    std::future::poll_fn(|cx| {
+        let mut done = true;
+        for (future, out) in &mut running {
+            let Some(f) = future else { continue };
+            match f.as_mut().poll(cx) {
+                Poll::Ready(result) => {
+                    *out = Some(result);
+                    *future = None;
+                }
+                Poll::Pending => done = false,
+            }
+        }
+        if done { Poll::Ready(()) } else { Poll::Pending }
+    })
+    .await;
+    running.into_iter().filter_map(|(_, out)| out).collect()
 }
 
 /// True when the request's `tools` field is a non-empty array (Anthropic or OpenAI format).

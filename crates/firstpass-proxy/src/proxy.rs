@@ -192,6 +192,7 @@ fn cache_hit_trace(
         },
         attempts: Vec::new(),
         final_: FinalOutcome {
+            ttfb_ms: None,
             served_rung: None,
             served_from: ServedFrom::Cache,
             // A replay spends nothing. The counterfactual is what this request WOULD have cost,
@@ -892,6 +893,13 @@ fn record_trace_metrics(trace: &Trace) {
     if trace.mode == Mode::Enforce {
         metrics::histogram!("firstpass_enforce_latency_ms")
             .record(trace.final_.total_latency_ms as f64);
+        if trace.final_.ttfb_ms.is_some() {
+            metrics::histogram!("firstpass_gate_wall_ms")
+                .record(trace.attempts.iter().map(|a| a.gate_wall_ms()).sum::<u64>() as f64);
+            if let Some(ms) = trace.overhead_ms() {
+                metrics::histogram!("firstpass_proxy_overhead_ms").record(ms as f64);
+            }
+        }
         if trace.final_.escalations > 0 {
             metrics::counter!("firstpass_escalations_total")
                 .increment(u64::from(trace.final_.escalations));
@@ -3974,12 +3982,15 @@ async fn enforce_pipeline_inner(
             gated: true,
         });
         trace.final_.breaker = note::breaker();
+        trace.final_.ttfb_ms = note::elapsed_ms();
         offer_trace(&state.traces, state.spill.as_ref(), trace);
         return Ok(entry.response);
     }
 
     let (outcome, mut trace) = route_enforce(ctx).await;
     trace.request.cache_key = cache_key;
+    // The gated answer exists from here; what follows is bookkeeping measured in microseconds.
+    trace.final_.ttfb_ms = note::elapsed_ms();
     let budget_stop = trace.final_.budget_stop;
     if let Some(cap) = budget_stop {
         crate::budget::count_stop(cap);
@@ -4163,16 +4174,14 @@ async fn enforce_pipeline_inner(
 
                     // Run gates — READ-ONLY: deliberately no gate_health.record() calls so the
                     // shadow probe never trips error budgets or mutates registry state.
-                    let mut probe_gate_results = Vec::with_capacity(gates.len());
-                    for g in &gates {
-                        // Respect disabled status (read; no write) so a sick gate isn't re-probed.
-                        if !state.gate_health.enabled(&trace.tenant_id, g.id()) {
-                            continue;
-                        }
-                        let r = g.evaluate(&probe_gate_req, &probe_resp).await;
-                        // NOTE: gate_health.record() intentionally NOT called here.
-                        probe_gate_results.push(r);
-                    }
+                    // Respect disabled status (read; no write) so a sick gate isn't re-probed.
+                    let active: Vec<&dyn crate::gate::Gate> = gates
+                        .iter()
+                        .map(AsRef::as_ref)
+                        .filter(|g| state.gate_health.enabled(&trace.tenant_id, g.id()))
+                        .collect();
+                    let probe_gate_results =
+                        crate::gate::evaluate_all(&active, &probe_gate_req, &probe_resp).await;
 
                     let fail_closed_refs: std::collections::HashSet<&str> =
                         fail_closed_owned.iter().map(|s| s.as_str()).collect();
@@ -5802,6 +5811,7 @@ fn build_trace(
         .unwrap_or(0.0);
 
     let attempt = Attempt {
+        gate_ms: None,
         reported_model: None,
         rung: 0,
         model,
@@ -5831,6 +5841,7 @@ fn build_trace(
         .map(str::to_owned);
     trace.attempts.push(attempt);
     trace.final_ = FinalOutcome {
+        ttfb_ms: None,
         served_rung: Some(0),
         served_from: ServedFrom::Attempt,
         total_cost_usd: cost_usd,
@@ -5961,6 +5972,7 @@ fn build_stream_trace_from_usage(
     };
 
     let attempt = Attempt {
+        gate_ms: None,
         reported_model: None,
         rung: 0,
         model,
@@ -5989,6 +6001,7 @@ fn build_stream_trace_from_usage(
         .map(str::to_owned);
     trace.attempts.push(attempt);
     trace.final_ = FinalOutcome {
+        ttfb_ms: None,
         served_rung,
         served_from,
         total_cost_usd: cost_usd,
@@ -6058,6 +6071,7 @@ fn build_error_trace(
     trace.request.features.has_images = has_images;
     trace.upstream_provider = provider.to_owned();
     trace.final_ = FinalOutcome {
+        ttfb_ms: None,
         served_rung: None,
         served_from: ServedFrom::Error,
         total_cost_usd: 0.0,
@@ -6110,6 +6124,7 @@ fn base_trace(
         attempts: Vec::new(),
         deferred: Vec::new(),
         final_: FinalOutcome {
+            ttfb_ms: None,
             served_rung: None,
             served_from: ServedFrom::Error,
             total_cost_usd: 0.0,
@@ -9456,6 +9471,7 @@ mod tests {
     fn bare_enforce_route() -> Route {
         use firstpass_core::config::{Match, Mode};
         Route {
+            stream: Default::default(),
             match_: Match::default(),
             mode: Mode::Enforce,
             ladder: vec!["anthropic/claude-haiku-4-5".to_owned()],
@@ -10153,6 +10169,7 @@ mod tests {
             "anthropic.messages",
         );
         trace.attempts.push(Attempt {
+            gate_ms: None,
             reported_model: None,
             rung: 0,
             model: "anthropic/claude-haiku-4-5".into(),

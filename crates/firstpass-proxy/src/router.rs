@@ -7,7 +7,7 @@
 //! version of the `Firstpass` policy proven in `firstpass-bench`; the semantics are identical.
 
 use crate::calibrate::gate_score;
-use crate::gate::{Gate, GateHealthRegistry, aggregate_with_policy};
+use crate::gate::{Gate, GateHealthRegistry, aggregate_with_policy, evaluate_all};
 use crate::provider::{Auth, ModelRequest, ModelResponse, ProviderError, ProviderRegistry};
 use firstpass_core::config::OnExhausted;
 use firstpass_core::verdict::reason;
@@ -286,6 +286,7 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
         attempts,
         deferred: vec![],
         final_: FinalOutcome {
+            ttfb_ms: None,
             served_rung,
             served_from,
             total_cost_usd: spent,
@@ -399,30 +400,33 @@ fn is_blocked(ctx: &EnforceCtx<'_>, gate_results: &[GateResult]) -> bool {
 /// logs, and the client only ever sees the engine-error body.
 pub const WITHHELD_BY_GUARD: &str = "response withheld by a blocking guard gate";
 
-/// Evaluate the gates for which `include(id)` holds, in ladder order, skipping any the error budget
-/// has auto-disabled and feeding each outcome back to the budget. Factored out so the elastic
-/// two-phase split (visible gates, then expensive gates only if the middle is ambiguous) and the
-/// uniform path evaluate gates by the exact same rule — with elastic off, `include` is always true,
-/// so this reproduces the original single-pass loop byte-for-byte.
+/// Evaluate the gates for which `include(id)` holds, concurrently, skipping any the error budget
+/// has auto-disabled and feeding each outcome back to the budget. Results are in ladder order.
+/// Every included gate runs (no short-circuit), so the elastic two-phase split (visible gates,
+/// then expensive gates only if the middle is ambiguous) is two calls, and stays staged.
 async fn eval_gates(
     ctx: &EnforceCtx<'_>,
     req: &ModelRequest,
     resp: &ModelResponse,
     include: impl Fn(&str) -> bool,
 ) -> Vec<GateResult> {
-    let mut out: Vec<GateResult> = Vec::with_capacity(ctx.gates.len());
-    for g in ctx.gates {
-        if !include(g.id()) {
-            continue;
-        }
-        if !ctx.health.enabled(&ctx.tenant_id, g.id()) {
-            tracing::warn!(gate = %g.id(), "skipping auto-disabled gate");
-            continue;
-        }
-        let r = g.evaluate(req, resp).await;
+    let active: Vec<&dyn Gate> = ctx
+        .gates
+        .iter()
+        .map(AsRef::as_ref)
+        .filter(|g| include(g.id()))
+        .filter(|g| {
+            let enabled = ctx.health.enabled(&ctx.tenant_id, g.id());
+            if !enabled {
+                tracing::warn!(gate = %g.id(), "skipping auto-disabled gate");
+            }
+            enabled
+        })
+        .collect();
+    let out = evaluate_all(&active, req, resp).await;
+    for (g, r) in active.iter().zip(&out) {
         ctx.health
             .record(&ctx.tenant_id, g.id(), r.verdict == Verdict::Abstain);
-        out.push(r);
     }
     out
 }
@@ -448,6 +452,7 @@ pub async fn regate_cached(ctx: &EnforceCtx<'_>, resp: &ModelResponse) -> Regate
     let mut req = ctx.base_request.clone();
     req.model = resp.model.clone();
     let gate_results = eval_gates(ctx, &req, resp, |_| true).await;
+    let gate_ms = (!gate_results.is_empty()).then(|| elapsed_ms(start));
     let fail_closed: std::collections::HashSet<&str> = ctx
         .gates
         .iter()
@@ -489,6 +494,7 @@ pub async fn regate_cached(ctx: &EnforceCtx<'_>, resp: &ModelResponse) -> Regate
             out_tokens: 0,
             cost_usd: 0.0,
             latency_ms: elapsed_ms(start),
+            gate_ms,
             gates: gate_results,
             verdict,
             truncated: false,
@@ -633,8 +639,9 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                     .map(|g| g.id())
                     .collect();
 
-                // Phase 1: the visible (cheap, always-run) gates. Gates run sequentially — they're
-                // I/O (subprocess / model) — with auto-disabled ones skipped by the health budget.
+                // Phase 1: the visible (cheap, always-run) gates, concurrently, with
+                // auto-disabled ones skipped by the health budget.
+                let gate_start = Instant::now();
                 let mut gate_results = eval_gates(ctx, &req, &resp, |id| !is_expensive(id)).await;
 
                 // Phase 2 (elastic only): the three-regime rule (ADR 0008). The visible-gate score
@@ -666,6 +673,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                     });
                 }
 
+                let gate_ms = (!gate_results.is_empty()).then(|| elapsed_ms(gate_start));
                 let gc: f64 = gate_results.iter().map(|g| g.cost_usd).sum();
                 gate_cost_total += gc;
                 spent += gc;
@@ -696,6 +704,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                     out_tokens: resp.out_tokens,
                     cost_usd: model_cost,
                     latency_ms: ms,
+                    gate_ms,
                     gates: gate_results,
                     verdict,
                     truncated: resp.truncated(),
@@ -906,17 +915,9 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
 
                 let mut req = ctx.base_request.clone();
                 req.model = model_str.clone();
-                let mut gate_results: Vec<GateResult> = Vec::with_capacity(ctx.gates.len());
-                for g in ctx.gates {
-                    if !ctx.health.enabled(&ctx.tenant_id, g.id()) {
-                        tracing::warn!(gate = %g.id(), "skipping auto-disabled gate");
-                        continue;
-                    }
-                    let r = g.evaluate(&req, &resp).await;
-                    ctx.health
-                        .record(&ctx.tenant_id, g.id(), r.verdict == Verdict::Abstain);
-                    gate_results.push(r);
-                }
+                let gate_start = Instant::now();
+                let gate_results = eval_gates(ctx, &req, &resp, |_| true).await;
+                let gate_ms = (!gate_results.is_empty()).then(|| elapsed_ms(gate_start));
                 let gc: f64 = gate_results.iter().map(|g| g.cost_usd).sum();
                 gate_cost_total += gc;
                 spent += gc;
@@ -941,6 +942,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                     out_tokens: resp.out_tokens,
                     cost_usd: model_cost,
                     latency_ms: ms,
+                    gate_ms,
                     gates: gate_results,
                     verdict,
                     truncated: resp.truncated(),
@@ -1209,6 +1211,7 @@ fn elapsed_ms(start: Instant) -> u64 {
 /// An attempt that produced no gradable output (provider error / missing provider).
 fn abstain_attempt(rung: u32, model: &str, provider: &str, reason: &str, ms: u64) -> Attempt {
     Attempt {
+        gate_ms: None,
         reported_model: None,
         rung,
         model: model.to_owned(),
@@ -1347,6 +1350,7 @@ mod tests {
     }
     use crate::gate::{JsonValidGate, NonEmptyGate};
     use crate::provider::{MockProvider, Provider};
+    use firstpass_core::config::ElasticConfig;
     use serde_json::Value;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -3633,5 +3637,162 @@ mod tests {
         }
         let trimmed = serde_json::json!({"context_management": {}, "system": "a".repeat(80)});
         assert_eq!(min_body_tokens(&trimmed), 0);
+    }
+
+    /// Sleeps `delay_ms`, then returns `verdict`; counts calls and records when each started.
+    #[derive(Debug)]
+    struct TimedGate {
+        id: &'static str,
+        verdict: Verdict,
+        delay_ms: u64,
+        cost_usd: f64,
+        fail_closed: bool,
+        started: Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Gate for TimedGate {
+        fn id(&self) -> &str {
+            self.id
+        }
+        fn abstain_fails_closed(&self) -> bool {
+            self.fail_closed
+        }
+        async fn evaluate(&self, _: &ModelRequest, _: &ModelResponse) -> GateResult {
+            self.started
+                .lock()
+                .unwrap()
+                .push(tokio::time::Instant::now());
+            tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+            GateResult {
+                cost_usd: self.cost_usd,
+                ..GateResult::deterministic(self.id, self.verdict, self.delay_ms)
+            }
+        }
+    }
+
+    fn timed(id: &'static str, verdict: Verdict, delay_ms: u64) -> TimedGate {
+        TimedGate {
+            id,
+            verdict,
+            delay_ms,
+            cost_usd: 0.0,
+            fail_closed: false,
+            started: Arc::default(),
+        }
+    }
+
+    async fn route_one(gates: &[Box<dyn Gate>], elastic: Option<&ElasticConfig>) -> Trace {
+        let ladder = vec![HAIKU.to_owned()];
+        let req = base_request();
+        let providers = registry(vec![("anthropic", HAIKU, Ok(resp(HAIKU, "ok")))]);
+        let (auth, prices) = (Auth::default(), PriceTable::defaults());
+        let health = GateHealthRegistry::new();
+        let mut c = ctx(
+            &ladder, gates, &req, &providers, &auth, &prices, None, &health,
+        );
+        c.elastic = elastic;
+        route_enforce(c).await.1
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_gates_match_sequential_order_and_aggregate() {
+        const V: [Verdict; 3] = [Verdict::Pass, Verdict::Fail, Verdict::Abstain];
+        const IDS: [&str; 3] = ["a", "b", "c"];
+        for combo in 0..27_usize {
+            for closed in 0..8_usize {
+                let gates: Vec<Box<dyn Gate>> = (0..3)
+                    .map(|i| {
+                        // Later gates finish first, so completion order is the reverse.
+                        let mut g = timed(
+                            IDS[i],
+                            V[combo / 3_usize.pow(i as u32) % 3],
+                            30 - 10 * i as u64,
+                        );
+                        g.fail_closed = closed & (1 << i) != 0;
+                        Box::new(g) as Box<dyn Gate>
+                    })
+                    .collect();
+                let mut reference = Vec::new();
+                for g in &gates {
+                    reference.push(g.evaluate(&base_request(), &resp(HAIKU, "ok")).await);
+                }
+                let fail_closed = gates
+                    .iter()
+                    .filter(|g| g.abstain_fails_closed())
+                    .map(|g| g.id())
+                    .collect();
+                let trace = route_one(&gates, None).await;
+                let a = &trace.attempts[0];
+                assert_eq!(a.gates, reference, "combo {combo} closed {closed}");
+                assert_eq!(a.verdict, aggregate_with_policy(&reference, &fail_closed));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gates_take_the_slowest_not_the_sum() {
+        let gates: Vec<Box<dyn Gate>> = ["a", "b", "c"]
+            .into_iter()
+            .map(|id| Box::new(timed(id, Verdict::Pass, 100)) as Box<dyn Gate>)
+            .collect();
+        let t0 = tokio::time::Instant::now();
+        let trace = route_one(&gates, None).await;
+        assert_eq!(t0.elapsed(), Duration::from_millis(100));
+        assert!(trace.attempts[0].gate_ms.is_some());
+    }
+
+    /// Sequential evaluation never short-circuited, so a free gate's Fail does not skip a costly
+    /// gate: spend and receipt are what they were.
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_free_gate_does_not_change_gate_spend() {
+        let mut judge = timed("judge", Verdict::Pass, 10);
+        judge.cost_usd = 0.25;
+        let calls = judge.started.clone();
+        let gates: Vec<Box<dyn Gate>> =
+            vec![Box::new(timed("free", Verdict::Fail, 0)), Box::new(judge)];
+        let trace = route_one(&gates, None).await;
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(trace.final_.gate_cost_usd, 0.25);
+        assert_eq!(trace.attempts[0].verdict, Verdict::Fail);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn elastic_stages_stay_staged_and_each_runs_concurrently() {
+        let elastic = ElasticConfig {
+            // Above any score, so a passing cheap stage is "ambiguous" and verifies.
+            lambda: 2.0,
+            alpha: Some(0.1),
+            delta: Some(0.05),
+            expensive_gates: vec!["x".into(), "y".into()],
+            calibration_id: Some("c".into()),
+        };
+        let x = timed("x", Verdict::Pass, 100);
+        let y = timed("y", Verdict::Pass, 100);
+        let (xs, ys) = (x.started.clone(), y.started.clone());
+        let gates: Vec<Box<dyn Gate>> = vec![
+            Box::new(x),
+            Box::new(timed("a", Verdict::Pass, 100)),
+            Box::new(y),
+            Box::new(timed("b", Verdict::Pass, 100)),
+        ];
+        let t0 = tokio::time::Instant::now();
+        let trace = route_one(&gates, Some(&elastic)).await;
+        assert_eq!(t0.elapsed(), Duration::from_millis(200));
+        assert_eq!(xs.lock().unwrap()[0] - t0, Duration::from_millis(100));
+        assert_eq!(ys.lock().unwrap()[0] - t0, Duration::from_millis(100));
+        let ids: Vec<&str> = trace.attempts[0]
+            .gates
+            .iter()
+            .map(|g| g.gate_id.as_str())
+            .collect();
+        assert_eq!(ids, ["a", "b", "x", "y"], "cheap stage, then expensive");
+
+        // A failing cheap stage escalates without ever starting the expensive one.
+        let x = timed("x", Verdict::Pass, 100);
+        let xs = x.started.clone();
+        let gates: Vec<Box<dyn Gate>> = vec![Box::new(x), Box::new(timed("a", Verdict::Fail, 1))];
+        let _ = route_one(&gates, Some(&elastic)).await;
+        assert!(xs.lock().unwrap().is_empty());
     }
 }

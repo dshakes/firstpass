@@ -899,6 +899,100 @@ pub struct OverheadSummary {
     pub p95_ms: u64,
     pub p99_ms: u64,
     pub max_ms: u64,
+    /// The four-way split for enforce receipts, one entry per route.
+    pub routes: Vec<RouteLatency>,
+}
+
+/// p50 / p95, nearest rank, in whole milliseconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct P50P95 {
+    pub p50_ms: u64,
+    pub p95_ms: u64,
+}
+
+/// Where one route's latency goes.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RouteLatency {
+    /// Index of the route in the config; `None` for receipts written before it was recorded.
+    pub route: Option<u32>,
+    pub requests: usize,
+    /// Time added beyond upstream calls and gates.
+    pub proxy_overhead: P50P95,
+    /// Gate wall time per request.
+    pub gates: P50P95,
+    /// Time to the first byte of the answer. Enforce calls upstream non-streaming, so upstream
+    /// first-byte time is unknown: this is the whole wait, an upper bound on what buffering adds.
+    pub ttfb: P50P95,
+    /// Share of requests that escalated.
+    pub escalated_share: f64,
+    /// Mean upstream time spent on answers that were not served, over escalated requests.
+    pub mean_extra_upstream_ms: f64,
+    /// `escalated_share * mean_extra_upstream_ms`: the mean cost of escalation per request.
+    pub escalation_tax_ms: f64,
+}
+
+/// Nearest-rank percentile of sorted `v`; 0 when empty.
+fn nearest_rank(v: &[u64], p: f64) -> u64 {
+    if v.is_empty() {
+        return 0;
+    }
+    let rank = (p * v.len() as f64).ceil() as usize;
+    v[rank.clamp(1, v.len()) - 1]
+}
+
+fn p50_p95(mut v: Vec<u64>) -> P50P95 {
+    v.sort_unstable();
+    P50P95 {
+        p50_ms: nearest_rank(&v, 0.50),
+        p95_ms: nearest_rank(&v, 0.95),
+    }
+}
+
+fn route_latencies(traces: &[Trace]) -> Vec<RouteLatency> {
+    let mut by_route: std::collections::BTreeMap<Option<u32>, Vec<&Trace>> = Default::default();
+    for t in traces.iter().filter(|t| t.mode == Mode::Enforce) {
+        by_route.entry(t.route_ix).or_default().push(t);
+    }
+    by_route
+        .into_iter()
+        .map(|(route, ts)| {
+            let extra: Vec<u64> = ts
+                .iter()
+                .filter(|t| t.final_.escalations > 0)
+                .map(|t| {
+                    // The attempt that answered (else the last one tried) was not wasted.
+                    let kept = t
+                        .final_
+                        .served_rung
+                        .and_then(|r| t.attempts.iter().rev().find(|a| a.rung == r))
+                        .or(t.attempts.last())
+                        .map_or(0, |a| a.latency_ms);
+                    let all: u64 = t.attempts.iter().map(|a| a.latency_ms).sum();
+                    all.saturating_sub(kept)
+                })
+                .collect();
+            let share = extra.len() as f64 / ts.len() as f64;
+            let mean = extra.iter().sum::<u64>() as f64 / extra.len().max(1) as f64;
+            RouteLatency {
+                route,
+                requests: ts.len(),
+                proxy_overhead: p50_p95(ts.iter().filter_map(|t| t.overhead_ms()).collect()),
+                gates: p50_p95(
+                    ts.iter()
+                        .map(|t| t.attempts.iter().map(|a| a.gate_wall_ms()).sum())
+                        .collect(),
+                ),
+                ttfb: p50_p95(
+                    ts.iter()
+                        .map(|t| t.final_.ttfb_ms.unwrap_or(t.final_.total_latency_ms))
+                        .collect(),
+                ),
+                escalated_share: share,
+                mean_extra_upstream_ms: mean,
+                escalation_tax_ms: share * mean,
+            }
+        })
+        .collect()
 }
 
 /// Summarize proxy overhead across `traces`.
@@ -915,13 +1009,7 @@ pub fn summarize_overhead(traces: &[Trace]) -> OverheadSummary {
     v.sort_unstable();
     // Nearest-rank percentile: with a handful of receipts an interpolated one invents a value
     // between two real measurements, and every number here should be one we actually observed.
-    let pct = |p: f64| -> u64 {
-        if v.is_empty() {
-            return 0;
-        }
-        let rank = (p * v.len() as f64).ceil() as usize;
-        v[rank.clamp(1, v.len()) - 1]
-    };
+    let pct = |p: f64| nearest_rank(&v, p);
     OverheadSummary {
         n: v.len(),
         skipped_concurrent: skipped,
@@ -929,6 +1017,7 @@ pub fn summarize_overhead(traces: &[Trace]) -> OverheadSummary {
         p95_ms: pct(0.95),
         p99_ms: pct(0.99),
         max_ms: v.last().copied().unwrap_or(0),
+        routes: route_latencies(traces),
     }
 }
 
@@ -973,6 +1062,35 @@ pub fn format_overhead(s: &OverheadSummary) -> String {
         lines.push(
             "  work from wall-clock is meaningless there — excluded, not floored to 0.".to_owned(),
         );
+    }
+    for r in &s.routes {
+        let route = r.route.map_or_else(|| "?".to_owned(), |i| i.to_string());
+        let row = |name: &str, v: P50P95| {
+            format!(
+                "  {name:<28} p50 {:>6} ms   p95 {:>6} ms",
+                v.p50_ms, v.p95_ms
+            )
+        };
+        lines.push(String::new());
+        lines.push(format!("route {route} ({} request(s))", r.requests));
+        lines.push(row("proxy overhead", r.proxy_overhead));
+        lines.push(row("gate time", r.gates));
+        lines.push(row("time to first byte", r.ttfb));
+        lines.push(format!(
+            "  {:<28} {:.1}% escalated x {:.0} ms extra upstream = {:.0} ms/request",
+            "escalation tax",
+            r.escalated_share * 100.0,
+            r.mean_extra_upstream_ms,
+            r.escalation_tax_ms
+        ));
+    }
+    if !s.routes.is_empty() {
+        lines.push(String::new());
+        lines.push(
+            "time to first byte is the whole buffered wait: upstream first-byte time is not"
+                .to_owned(),
+        );
+        lines.push("recorded (enforce calls upstream non-streaming).".to_owned());
     }
     lines.push(String::new());
     lines.join("\n")
@@ -1823,6 +1941,7 @@ mod tests {
                 cache_key: None,
             },
             attempts: vec![Attempt {
+                gate_ms: None,
                 reported_model: None,
                 rung: 0,
                 model: "anthropic/claude-haiku-4-5".to_owned(),
@@ -1840,6 +1959,7 @@ mod tests {
             }],
             deferred: Vec::new(),
             final_: FinalOutcome {
+                ttfb_ms: None,
                 served_rung: Some(0),
                 served_from: ServedFrom::Attempt,
                 total_cost_usd: 0.001,
@@ -1945,6 +2065,7 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(i, (model_ms, gate_ms))| Attempt {
+                    gate_ms: None,
                     reported_model: None,
                     rung: i as u32,
                     model: "anthropic/claude-haiku-4-5".to_owned(),
@@ -1966,6 +2087,7 @@ mod tests {
                 })
                 .collect(),
             final_: FinalOutcome {
+                ttfb_ms: None,
                 served_rung: Some(0),
                 served_from: ServedFrom::Attempt,
                 total_cost_usd: 0.0,
@@ -2026,6 +2148,39 @@ mod tests {
     }
 
     #[test]
+    fn latency_splits_four_ways_per_route() {
+        let mut plain = trace_with_timing(500, &[(400, 60)]);
+        plain.route_ix = Some(0);
+        plain.mode = Mode::Enforce;
+        plain.final_.ttfb_ms = Some(470);
+        let mut escalated = trace_with_timing(900, &[(300, 10), (500, 20)]);
+        escalated.route_ix = Some(0);
+        escalated.mode = Mode::Enforce;
+        escalated.final_.escalations = 1;
+        escalated.final_.served_rung = Some(1);
+        escalated.attempts[1].rung = 1;
+        escalated.final_.ttfb_ms = Some(850);
+        let mut other = trace_with_timing(100, &[(90, 1)]);
+        other.route_ix = Some(1);
+        other.mode = Mode::Enforce;
+
+        let s = summarize_overhead(&[plain, escalated, other]);
+        assert_eq!(s.routes.len(), 2);
+        let r = &s.routes[0];
+        assert_eq!((r.route, r.requests), (Some(0), 2));
+        assert_eq!((r.proxy_overhead.p50_ms, r.proxy_overhead.p95_ms), (10, 20));
+        assert_eq!((r.gates.p50_ms, r.gates.p95_ms), (30, 60));
+        assert_eq!((r.ttfb.p50_ms, r.ttfb.p95_ms), (470, 850));
+        assert!((r.escalated_share - 0.5).abs() < 1e-9);
+        assert!((r.escalation_tax_ms - 150.0).abs() < 1e-9);
+        // No `ttfb_ms` (older receipt): the total stands in.
+        assert_eq!(s.routes[1].ttfb.p50_ms, 100);
+        let text = format_overhead(&s);
+        assert!(text.contains("route 0 (2 request(s))"), "{text}");
+        assert!(text.contains("escalation tax"), "{text}");
+    }
+
+    #[test]
     fn percentiles_are_observed_values_not_interpolated_ones() {
         // Nearest-rank: every number printed is one we actually measured. Interpolation would
         // invent a value between two real observations and report it as fact.
@@ -2083,6 +2238,7 @@ mod tests {
                 cache_key: None,
             },
             attempts: vec![Attempt {
+                gate_ms: None,
                 reported_model: None,
                 rung: 1,
                 model: "anthropic/claude-sonnet-5".to_owned(),
@@ -2099,6 +2255,7 @@ mod tests {
                 rate_limit_retries: 0,
             }],
             final_: FinalOutcome {
+                ttfb_ms: None,
                 served_rung: Some(1),
                 served_from: ServedFrom::Attempt,
                 total_cost_usd: 0.004,
@@ -2176,6 +2333,7 @@ mod tests {
             },
             attempts: vec![
                 Attempt {
+                    gate_ms: None,
                     reported_model: None,
                     rung: 0,
                     model: "anthropic/claude-haiku-4-5".to_owned(),
@@ -2192,6 +2350,7 @@ mod tests {
                     rate_limit_retries: 0,
                 },
                 Attempt {
+                    gate_ms: None,
                     reported_model: None,
                     rung: 1,
                     model: "anthropic/claude-sonnet-5".to_owned(),
@@ -2210,6 +2369,7 @@ mod tests {
             ],
             deferred: Vec::new(),
             final_: FinalOutcome {
+                ttfb_ms: None,
                 served_rung: Some(1),
                 served_from: ServedFrom::Attempt,
                 total_cost_usd: 0.011,

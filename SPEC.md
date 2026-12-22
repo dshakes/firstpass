@@ -471,7 +471,9 @@ Responses receipts are priced from the final `response.completed` / `response.in
 1. Ingest request → extract **features** (§9.2) → match a **route** in config.
 2. Policy selects starting rung (v0: static per route; v1: bandit).
 3. Send to rung *r*. Stream into buffer.
-4. Run inline gates (parallel where independent). Aggregate verdict:
+4. Run inline gates concurrently. Every gate runs (no short-circuit), results are recorded in
+   configured order, and elastic verification stays two stages (cheap, decide, expensive), each
+   concurrent within itself. Aggregate verdict:
    - all pass → serve response; write trace; done.
    - any fail → check budget + ladder: escalate to rung *r+1*, goto 3.
    - abstain → per-gate config: treat as pass (fail-open) or fail (fail-closed).
@@ -494,8 +496,17 @@ A common and fair worry. The precise answer:
   always, plus, on the *escalating fraction only*, the earlier attempt's latency. This is why enforce
   is scoped to subagent/batch/CI traffic, not the interactive hot path. Streaming is preserved; a
   pre-serve gate buffers only when it genuinely needs the full response.
-- The trace's `total_latency_ms` records the real experienced latency, and the M0 harness reports
-  p50/p95 overhead explicitly (including the worst-case full-escalation path) — no hiding it.
+- **Serving mode** is a route key, `stream = "buffer" | "window"`. `buffer` (default, and the
+  only one implemented) generates and gates the whole answer before sending it, and responses
+  carry `x-firstpass-stream-mode: buffer`. `window` (forward chunks behind a held-back tail) is
+  **not yet supported** and is rejected at config parse: enforce mode has no streaming upstream
+  call, and a route that asked for it is never silently buffered.
+- **Receipt timings** (optional, omitted when absent): `attempts[].latency_ms` is the upstream
+  call (including 429 retry waits; under speculation, only the time spent waiting on it),
+  `attempts[].gate_ms` the gate wall time, `final.ttfb_ms` the time from the request reaching the
+  proxy to the answer being ready to send, and `final.total_latency_ms` the sum of the upstream
+  calls. Proxy overhead is derived: `ttfb_ms` minus upstream and gate time.
+  `firstpass latency` reports the split per route.
 
 ### 7.2 Failure semantics (prod-grade requirements)
 

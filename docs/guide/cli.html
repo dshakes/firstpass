@@ -118,7 +118,7 @@ firstpass up</code></pre></div>
     <tr><td><code>firstpass explain &lt;trace-id&gt; [--json]</code></td><td>Explain why one request routed the way it did.</td></tr>
     <tr><td><code>firstpass savings</code></td><td>Net savings vs always-top-rung, with gate cost already subtracted.</td></tr>
     <tr><td><code>firstpass spend</code></td><td>Who burned the tokens: cost and the cache read/write split by session, agent, request class, model or key (<a href="#spend">below</a>).</td></tr>
-    <tr><td><code>firstpass latency [--json]</code></td><td>p50, p95 and p99 of the time this proxy adds, from your own receipts.</td></tr>
+    <tr><td><code>firstpass latency [--json]</code></td><td>p50, p95 and p99 of the time this proxy adds, then per route: proxy overhead, gate time, time to first byte and escalation tax (p50/p95). From your own receipts.</td></tr>
     <tr><td><code>firstpass predictor-eval [--json] [--lr L] [--l2 R]</code></td><td>Prequential AUC and Brier score of the per-query P(pass) predictor.</td></tr>
     <tr><td><code>firstpass evals</code></td><td>Aggregate gate outcomes and served-failure across recorded traffic.</td></tr>
     <tr><td><code>firstpass modes</code></td><td>Show the resolved preset for each mode.</td></tr>
