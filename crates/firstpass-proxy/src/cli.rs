@@ -271,6 +271,21 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
         }
     }
 
+    if let Some(routing) = config.routing.as_ref() {
+        for s in crate::sunset::sunsets(routing, crate::sunset::today()) {
+            let status = if s.due(routing.sunset_horizon_days) {
+                CheckStatus::Warn
+            } else {
+                CheckStatus::Ok
+            };
+            checks.push(Check::new(
+                format!("sunset:{}", s.model),
+                status,
+                format!("{} days remaining ({})", s.days, s.date),
+            ));
+        }
+    }
+
     // The trace store must be writable, or we'd trade the audit trail (or availability) for it.
     if can_write_db(&config.db_path) {
         checks.push(Check::new(
@@ -1897,6 +1912,21 @@ mod tests {
 
     fn named<'a>(r: &'a DoctorReport, name: &str) -> Option<&'a Check> {
         r.checks.iter().find(|c| c.name == name)
+    }
+
+    #[test]
+    fn doctor_lists_configured_sunsets_with_days_remaining() {
+        let toml = "[[price]]\nmodel = \"anthropic/m\"\ninput_per_mtok = 1.0\n\
+                    output_per_mtok = 1.0\nsunset = \"2020-01-01\"\n[[route]]\nmatch = {}\n\
+                    mode = \"enforce\"\nladder = [\"anthropic/m\"]\ngates = [\"non-empty\"]\n";
+        let r = mcp_doctor(toml, &[], &[]);
+        let c = named(&r, "sunset:anthropic/m").unwrap();
+        assert_eq!(c.status, CheckStatus::Warn);
+        assert!(
+            c.detail.contains("days remaining (2020-01-01)"),
+            "{}",
+            c.detail
+        );
     }
 
     #[test]

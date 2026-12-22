@@ -409,6 +409,27 @@ output_per_mtok = 0.0    # USD per 1M output tokens</code></pre></div>
 <p><code>[cache_ttl_secs]</code> is an optional table of provider id to seconds (1 to 86400), for example <code>openai = 600</code>: how long the per-session cache ledger assumes that provider's cache stays warm after a response. The default is 300, or one hour when an Anthropic-dialect request asks for <code>"ttl": "1h"</code>. It changes no routing.</p>
 <div class="recap">One block per custom provider; reference it in a route's ladder as <code>id/model-id</code>. Every rung needs a price — built in or declared, even <code>0.0</code>. See <a href="providers.html#custom">Providers</a> for API key wiring.</div>
 
+<h2 id="model-alias">[[model_alias]] and price sunsets<a class="anchor" href="#model-alias" aria-label="Link to this section">#</a></h2>
+<pre><code>sunset_horizon_days = 30            # top level; default 30
+
+[[model_alias]]
+alias  = "fast"
+target = "anthropic/claude-haiku-4-5"   # or another alias
+
+[[price]]
+model = "anthropic/claude-haiku-4-5"
+input_per_mtok = 1.0
+output_per_mtok = 5.0
+sunset = "2027-03-31"               # yours to supply; none are built in (example date)
+
+[[route]]
+match = {}
+mode = "enforce"
+ladder = ["fast", "anthropic/claude-sonnet-5"]
+gates = ["non-empty"]</code></pre>
+<p>An alias works in <code>ladder</code>, <code>[route.challenger] ladder</code> and a gate's <code>judge</code> / <code>consistency</code> <code>model</code>. It is resolved when the config is parsed, so receipts name the real model and <code>x-firstpass-model</code> takes the real model too. A name may not contain <code>/</code>, <code>@</code> or spaces, and takes no <code>@effort</code> suffix (put the suffix in <code>target</code>). Cycles, duplicates and unpriced targets are rejected at parse. A retarget applies on reload like any ladder edit, including learned-state reset; on a route with a challenger it needs a restart.</p>
+<p>A model with a <code>sunset</code> gets a warning at startup and on reload once it is inside the horizon or past, a line in <code>firstpass doctor</code>, the gauge <code>firstpass_model_sunset_days{model}</code>, and an <code>x-firstpass-model-sunset: &lt;date&gt;</code> response header when it serves (on an enforce stream, in the <code>: firstpass</code> comment line).</p>
+
 <h2 id="modes">Routing modes<a class="anchor" href="#modes" aria-label="Link to this section">#</a></h2>
 <div class="tldr">A route's <code>routing_mode</code> controls how aggressively Firstpass optimises within its ladder — six modes, from full passthrough (<code>observe</code>) to always-top (<code>max</code>). Set per <code>[[route]]</code>; see <a href="routing.html#precedence">mode precedence</a> for how a per-request override interacts with it.</div>
 <div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[[route]]

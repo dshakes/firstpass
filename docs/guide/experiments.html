@@ -123,6 +123,13 @@ open http://localhost:8080/panel#experiments</code></pre></div>
 <p>The panel also shows <b>unavailable</b> when the receipt history could not be read at startup. Firstpass then cannot know whether the challenger was already halted, so it fails closed and serves only your ladder.</p>
 <p>To adopt a certified challenger, replace the route's <code>ladder</code> with the challenger's and remove <code>[route.challenger]</code>. The report and the panel print the exact line.</p>
 
+<h2 id="retirement">Preparing for a model retirement<a class="anchor" href="#retirement" aria-label="Link to this section">#</a></h2>
+<ol>
+  <li>Name the model through a <a href="configuration.html#model-alias"><code>[[model_alias]]</code></a> and put the announced date on its <code>[[price]]</code> block as <code>sunset</code>.</li>
+  <li>Well before that date, add the replacement as a <code>[route.challenger]</code> on the routes that use it, and post task outcomes until the verdict is <b>certified</b> or <b>halted</b>. An undecided test certifies nothing, so start early enough to collect the sessions.</li>
+  <li>If certified, point the alias at the replacement and remove the challenger. If halted, try another replacement while there is still time.</li>
+</ol>
+
 <h2 id="paired">Paired mode: single-turn routes, no feedback call<a class="anchor" href="#paired" aria-label="Link to this section">#</a></h2>
 <p>On a route where every request stands alone and your gate is a real check, set <code>mode = &quot;paired&quot;</code>. After each sampled request is answered by your ladder, the challenger runs on the <b>same request</b> off the hot path and both answers are graded by your gates. No caller is ever served by the challenger and there is nothing to post to <code>/v1/feedback</code>. Because both models see the same task, the test decides 3 to 4 times faster than live mode in the <a href="https://github.com/dshakes/firstpass/blob/main/docs/benchmarks/certified-selection.md">MBPP replay</a>.</p>
 <div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[route.challenger]

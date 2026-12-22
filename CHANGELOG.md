@@ -7,6 +7,15 @@
   Codex with request-class routes, session pinning on the main loop, breakers in warn mode and
   budgets left commented out. `firstpass doctor` now reports the share of recent requests that
   carried no request class. Proxy defaults are unchanged.
+- **Gate pass-rate drift alarm (advisory):** flags a (route, model) whose gate pass rate has moved
+  from its own reference, with a 1% lifetime false-alarm bound per key and no model calls. See
+  `docs/observability/gate-drift.md`.
+- **Model aliases and sunset warnings:** `[[model_alias]]` names a model so one line retargets
+  every ladder; `[[price]] sunset` (operator-supplied) drives startup/reload warnings,
+  `firstpass doctor`, `firstpass_model_sunset_days` and an `x-firstpass-model-sunset` response header.
+- **Chain checkpoints:** `firstpass checkpoint` prints each receipt chain's head, and
+  `firstpass verify --checkpoint` detects truncation (exit 3) and whole-chain rewrites (exit 4)
+  against a published line. Plain `verify` detects neither.
 - **Helm chart** (`deploy/helm/firstpass`): single-replica Deployment with a persistent receipt
   store, non-root read-only-root security context, referenced (never templated) key Secret and an
   optional ServiceMonitor.

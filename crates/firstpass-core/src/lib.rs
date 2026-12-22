@@ -31,6 +31,7 @@
 pub mod config;
 pub mod conformal;
 pub mod cost;
+pub mod drift;
 pub mod eprocess;
 pub mod error;
 pub mod features;
@@ -49,16 +50,19 @@ pub mod verdict;
 pub use config::{
     AbstainPolicy, AuthScheme, BanditAlgorithm, BanditConfig, Breaker, Budget, Config,
     ConsistencyDef, DecisionDef, Dialect, DowngradePolicy, Escalation, GateDef, JudgeDef,
-    McpServerDef, Mode, ModePreset, ModelRef, OnExhausted, PredictorConfig, PriceDef, PriorConfig,
-    ProbeConfig, ProviderDef, Route, RoutingMode, SessionConfig, SessionPolicy, SessionPromotion,
-    UpgradeSignal,
+    McpServerDef, Mode, ModePreset, ModelAlias, ModelRef, OnExhausted, PredictorConfig, PriceDef,
+    PriorConfig, ProbeConfig, ProviderDef, Route, RoutingMode, SessionConfig, SessionPolicy,
+    SessionPromotion, UpgradeSignal,
 };
 pub use conformal::{ConformalResult, calibrate, served_failure_rate};
 pub use cost::{ModelPrice, PriceTable};
 pub use error::{Error, Result};
 pub use features::{AgentType, FEATURE_VERSION, Features, RequestClass, TaskKind};
 pub use guardrail::{Guardrail, GuardrailAction, GuardrailVerdict};
-pub use hashchain::{Chained, GENESIS_HASH, canonical_json, record_hash, verify_chain};
+pub use hashchain::{
+    Chained, Checkpoint, CheckpointStatus, GENESIS_HASH, TOOL_RECEIPT_CHAIN, TRACE_CHAIN,
+    canonical_json, record_hash, verify_chain,
+};
 pub use ltt::{LttDiagnostic, LttResult};
 pub use predictor::PassPredictor;
 pub use prior::cumulative_pass;

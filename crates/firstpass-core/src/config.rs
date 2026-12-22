@@ -194,6 +194,14 @@ pub struct Config {
     /// operator can pin THEIR prices. Declared as `[[price]]` sections in TOML.
     #[serde(rename = "price", default)]
     pub price_defs: Vec<PriceDef>,
+    /// Names a ladder (or a judge / consistency gate) may use instead of a concrete
+    /// `provider/model`, so one line retargets every use. Declared as `[[model_alias]]`. Resolved
+    /// by [`Config::parse`]: nothing downstream, receipts included, ever sees the alias.
+    #[serde(rename = "model_alias", default)]
+    pub model_aliases: Vec<ModelAlias>,
+    /// How many days ahead of a `[[price]] sunset` date the proxy starts warning.
+    #[serde(default = "default_sunset_horizon_days")]
+    pub sunset_horizon_days: u32,
     /// Extra model providers a ladder can route to, beyond the built-in `anthropic` / `openai`.
     /// Any OpenAI-compatible endpoint (Groq, Together, Fireworks, DeepSeek, Mistral, xAI,
     /// OpenRouter, Ollama, vLLM, Azure, …) is one `[[provider]]` entry — no rebuild. Declared as
@@ -644,6 +652,24 @@ pub struct PriceDef {
     /// arithmetic.
     #[serde(default)]
     pub effort_keeps_cache: Option<bool>,
+    /// The date (`YYYY-MM-DD`) the provider retires this model, as announced to YOU. Never
+    /// built in: an invented retirement date is worse than none.
+    #[serde(default)]
+    pub sunset: Option<jiff::civil::Date>,
+}
+
+/// `[[model_alias]]`: a stable name for a model.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelAlias {
+    /// The name used in ladders. No `/` or `@`, so it can never shadow a `provider/model` id.
+    pub alias: String,
+    /// `provider/model` (optionally with `@effort` / `@batch`), or another alias.
+    pub target: String,
+}
+
+const fn default_sunset_horizon_days() -> u32 {
+    30
 }
 /// Gate ids the proxy provides without a `[[gate]]` block. Any other id in a route's `gates` or in
 /// `escalation.elastic.expensive_gates` must be defined by a `[[gate]]` block, or
@@ -1873,7 +1899,9 @@ impl Config {
     /// an invalid gate definition (not exactly one of `cmd`/`judge`, a judge threshold outside
     /// `[0,1]`, or a duplicate/blank `id`).
     pub fn parse(toml_str: &str) -> Result<Self> {
-        let config: Self = toml::from_str(toml_str)?;
+        let mut config: Self = toml::from_str(toml_str)?;
+        // First, so every check below sees concrete models.
+        config.resolve_aliases()?;
         // A nonsensical rollout percent must fail loudly at parse: silently clamping it would
         // ramp a different amount of traffic than the operator asked for, and they would only
         // notice via a savings figure that never moved.
@@ -2359,6 +2387,112 @@ impl Config {
             }
         }
         Ok(config)
+    }
+
+    /// Replace every alias reference with its concrete `provider/model`. Rejects malformed or
+    /// duplicate names, cycles, and an alias whose final target is not a priced model (used or
+    /// not: a dormant broken alias is a failed reload waiting for the day it is needed).
+    fn resolve_aliases(&mut self) -> Result<()> {
+        let bad = |m: String| Error::InvalidConfig(m);
+        let mut targets = std::collections::BTreeMap::new();
+        for a in &self.model_aliases {
+            if a.alias.is_empty()
+                || a.alias
+                    .chars()
+                    .any(|c| c == '/' || c == '@' || c.is_whitespace())
+            {
+                return Err(bad(format!(
+                    "model_alias {:?}: a name must be non-empty with no `/`, `@` or spaces (it \
+                     would shadow a `provider/model` id)",
+                    a.alias
+                )));
+            }
+            if targets.insert(a.alias.clone(), a.target.clone()).is_some() {
+                return Err(bad(format!("duplicate model_alias {:?}", a.alias)));
+            }
+        }
+        let prices = self.price_table();
+        let mut resolved = std::collections::BTreeMap::new();
+        for (name, first) in &targets {
+            let mut target = first;
+            // A chain longer than the number of aliases has revisited one.
+            for _ in 0..targets.len() {
+                match targets.get(target) {
+                    Some(next) => target = next,
+                    None => break,
+                }
+            }
+            if targets.contains_key(target) {
+                return Err(bad(format!("model_alias {name:?} is part of a cycle")));
+            }
+            if ModelRef::parse(target).is_err() {
+                return Err(bad(format!(
+                    "model_alias {name:?}: target {target:?} is neither a `provider/model` nor an \
+                     alias"
+                )));
+            }
+            if prices.get(target).is_none() {
+                return Err(bad(format!(
+                    "model_alias {name:?}: target {target:?} has no price; add a [[price]] block"
+                )));
+            }
+            resolved.insert(name.clone(), target.clone());
+        }
+        let swap = |model: &mut String| {
+            if let Some(target) = resolved.get(model.as_str()) {
+                model.clone_from(target);
+            }
+        };
+        for route in &mut self.routes {
+            route.ladder.iter_mut().for_each(swap);
+            if let Some(ch) = &mut route.challenger {
+                ch.ladder.iter_mut().for_each(swap);
+            }
+        }
+        for gate in &mut self.gate_defs {
+            if let Some(j) = &mut gate.judge {
+                swap(&mut j.model);
+            }
+            if let Some(c) = &mut gate.consistency {
+                swap(&mut c.model);
+            }
+        }
+        Ok(())
+    }
+
+    /// The operator's retirement date for `model` (a ladder rung; suffixes fall back to the base
+    /// model's `[[price]]`).
+    #[must_use]
+    pub fn sunset_of(&self, model: &str) -> Option<jiff::civil::Date> {
+        let find = |id: &str| {
+            self.price_defs
+                .iter()
+                .rev()
+                .find_map(|p| p.sunset.filter(|_| p.model == id))
+        };
+        find(model).or_else(|| find(crate::cost::split_rung(model).0))
+    }
+
+    /// Every model this config can call (route and challenger rungs, judge and consistency gates)
+    /// that has a sunset date, keyed by base model id.
+    #[must_use]
+    pub fn configured_sunsets(&self) -> std::collections::BTreeMap<String, jiff::civil::Date> {
+        let rungs = self.routes.iter().flat_map(|r| {
+            r.ladder
+                .iter()
+                .chain(r.challenger.iter().flat_map(|c| &c.ladder))
+        });
+        let gates = self.gate_defs.iter().flat_map(|g| {
+            let judge = g.judge.iter().map(|j| &j.model);
+            judge.chain(g.consistency.iter().map(|c| &c.model))
+        });
+        rungs
+            .chain(gates)
+            .filter_map(|m| {
+                let base = crate::cost::split_rung(m).0.to_owned();
+                self.sunset_of(m).map(|d| (base, d))
+            })
+            .collect()
     }
 
     /// The first route whose match claims `f`, or `None` if no route matches.
@@ -4265,5 +4399,70 @@ discount = 0.98
         let err = Config::parse(&toml("stream = \"window\"")).unwrap_err();
         assert!(err.to_string().contains("not yet supported"), "{err}");
         assert!(Config::parse(&toml("stream = \"tail\"")).is_err());
+    }
+
+    const ALIASED: &str = r#"
+[[model_alias]]
+alias = "fast"
+target = "cheap"
+[[model_alias]]
+alias = "cheap"
+target = "anthropic/claude-haiku-4-5"
+[[price]]
+model = "anthropic/claude-haiku-4-5"
+input_per_mtok = 1.0
+output_per_mtok = 5.0
+sunset = "2027-03-01"
+[[gate]]
+id = "grader"
+judge = { model = "fast" }
+[[route]]
+match = {}
+mode = "enforce"
+ladder = ["fast", "anthropic/claude-sonnet-5"]
+gates = ["grader"]
+"#;
+
+    #[test]
+    fn aliases_resolve_to_concrete_models_everywhere() {
+        let c = Config::parse(ALIASED).unwrap();
+        assert_eq!(c.routes[0].ladder[0], "anthropic/claude-haiku-4-5");
+        assert_eq!(
+            c.gate_defs[0].judge.as_ref().unwrap().model,
+            "anthropic/claude-haiku-4-5"
+        );
+        assert_eq!(c.sunset_horizon_days, 30);
+        let date: jiff::civil::Date = "2027-03-01".parse().unwrap();
+        assert_eq!(c.sunset_of("anthropic/claude-haiku-4-5@low"), Some(date));
+        assert_eq!(c.sunset_of("anthropic/claude-sonnet-5"), None);
+        assert_eq!(
+            c.configured_sunsets().into_iter().collect::<Vec<_>>(),
+            [("anthropic/claude-haiku-4-5".to_owned(), date)]
+        );
+    }
+
+    #[test]
+    fn bad_aliases_are_rejected_at_parse() {
+        let with = |name: &str, target: &str| {
+            format!("[[model_alias]]\nalias = {name:?}\ntarget = {target:?}\n")
+        };
+        let haiku = "anthropic/claude-haiku-4-5";
+        for (toml, needle) in [
+            (with("a", "a"), "cycle"),
+            (with("a", "b") + &with("b", "a"), "cycle"),
+            (with("a", "b") + &with("b", "c") + &with("c", "b"), "cycle"),
+            (with("anthropic/claude-sonnet-5", haiku), "shadow"),
+            (with("a b", haiku), "shadow"),
+            (with("a", haiku) + &with("a", haiku), "duplicate"),
+            (with("a", "nothing"), "neither"),
+            (with("a", "groq/unpriced"), "no price"),
+        ] {
+            let err = Config::parse(&toml).unwrap_err().to_string();
+            assert!(err.contains(needle), "{toml}: {err}");
+        }
+        assert!(
+            Config::parse("[[price]]\nmodel = \"a/b\"\ninput_per_mtok = 1.0\noutput_per_mtok = 1.0\nsunset = \"2027-13-01\"\n")
+                .is_err()
+        );
     }
 }

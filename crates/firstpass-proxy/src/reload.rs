@@ -183,11 +183,17 @@ impl Reloader {
         if config.virtual_keys {
             crate::vk::validate_config(&config, |k| std::env::var(k).ok())?;
         }
+        let previous = old.config.clone();
         let (state, reset) = rebuild(old, config).await?;
+        let applied = state.config.clone();
         let router = app_with_limit(state.clone(), self.0.limit.clone())
             .map_err(|e| ReloadError::Build(e.to_string()))?
             .with_state(());
         *self.0.live.write().unwrap_or_else(PoisonError::into_inner) = Live { state, router };
+        // After the swap: a refused reload must not announce the config it rejected.
+        if let Some(routing) = applied.routing.as_ref() {
+            crate::sunset::announce(previous.routing.as_ref(), routing);
+        }
         Ok(reset)
     }
 }
@@ -354,6 +360,9 @@ async fn rebuild(
             state.gate_health.ensure_budget(gate.clone(), 50, 0.25);
         }
     }
+    if void {
+        crate::drift::reset();
+    }
     state.config = Arc::new(config);
     Ok((state, reset))
 }
@@ -515,6 +524,52 @@ mod tests {
             .lines()
             .find_map(|l| l.strip_prefix(series))
             .map_or(0.0, |v| v.trim().parse().unwrap())
+    }
+
+    #[tokio::test]
+    async fn retargeting_an_alias_switches_the_served_model_and_its_sunset_header() {
+        // `m-a` has a sunset; retargeting the alias to `m-b` moves traffic off it.
+        let aliased = |target: &str| {
+            format!(
+                "[[model_alias]]\nalias = \"fast\"\ntarget = \"anthropic/{target}\"\n\
+                 [[price]]\nmodel = \"anthropic/m-a\"\ninput_per_mtok = 1.0\n\
+                 output_per_mtok = 5.0\nsunset = \"2020-01-02\"\n\
+                 [[price]]\nmodel = \"anthropic/m-b\"\ninput_per_mtok = 1.0\n\
+                 output_per_mtok = 5.0\n\
+                 [[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"fast\"]\n\
+                 gates = [\"non-empty\"]\n"
+            )
+        };
+        let served = |router: Router| async move {
+            let req = Request::post("/v1/messages")
+                .header("content-type", "application/json")
+                .header("x-api-key", "k")
+                .body(Body::from(
+                    json!({ "model": "x", "max_tokens": 8,
+                            "messages": [{ "role": "user", "content": "hi" }] })
+                    .to_string(),
+                ))
+                .unwrap();
+            let resp = router.oneshot(req).await.unwrap();
+            let h = |n: &str| {
+                resp.headers()
+                    .get(n)
+                    .map(|v| v.to_str().unwrap().to_owned())
+            };
+            (h("x-firstpass-served-model"), h("x-firstpass-model-sunset"))
+        };
+        let h = harness(&aliased("m-a")).await;
+        let (model, sunset) = served(h.reloader.router()).await;
+        assert_eq!(model.as_deref(), Some("anthropic/m-a"));
+        assert_eq!(sunset.as_deref(), Some("2020-01-02"));
+        let gauge = "firstpass_model_sunset_days{model=\"anthropic/m-a\"}";
+        assert!(metric(&scrape(h.reloader.router()).await, gauge) < 0.0);
+
+        std::fs::write(&h.path, aliased("m-b")).unwrap();
+        h.reloader.reload().await.unwrap();
+        let (model, sunset) = served(h.reloader.router()).await;
+        assert_eq!(model.as_deref(), Some("anthropic/m-b"));
+        assert_eq!(sunset, None, "no date configured for the new target");
     }
 
     #[tokio::test]

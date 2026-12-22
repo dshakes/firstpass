@@ -100,6 +100,124 @@ pub fn verify_chain<T: Serialize + Chained>(records: &[T], genesis: &str) -> Res
     Ok(())
 }
 
+/// Chain identifier of the decision-trace chain (one per database, spanning all tenants).
+pub const TRACE_CHAIN: &str = "traces";
+/// Chain identifier of the MCP tool-receipt chain.
+pub const TOOL_RECEIPT_CHAIN: &str = "tool-receipts";
+const CHECKPOINT_PREFIX: &str = "firstpass-checkpoint v1";
+
+/// A published chain head: "record number `records` of `chain` hashed to `head_hash`".
+///
+/// [`verify_chain`] proves only that a chain is internally consistent, which whoever holds the
+/// records can manufacture after rewriting or truncating them. A checkpoint kept somewhere that
+/// holder does not control pins every record up to `records`.
+///
+/// Text form (its `Display`): `firstpass-checkpoint v1 <chain> <records> <head_hash>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checkpoint {
+    /// [`TRACE_CHAIN`] or [`TOOL_RECEIPT_CHAIN`].
+    pub chain: String,
+    /// 1-based position of the head record, i.e. the record count when it was taken.
+    pub records: usize,
+    /// [`record_hash`] of that record.
+    pub head_hash: String,
+}
+
+/// How a chain compares with an earlier [`Checkpoint`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckpointStatus {
+    /// The checkpointed record is unchanged (the chain may have grown since).
+    Holds,
+    /// The chain now has fewer records than the checkpoint saw.
+    Truncated {
+        /// Records present now.
+        have: usize,
+    },
+    /// The record at the checkpointed position is not the one that was checkpointed.
+    Rewritten {
+        /// Hash of the record now at that position.
+        found: String,
+    },
+}
+
+impl Checkpoint {
+    /// Checkpoint the head of `records`; `None` for an empty chain.
+    ///
+    /// # Errors
+    /// [`Error::Json`] if the head record cannot be serialized.
+    pub fn of<T: Serialize>(chain: &str, records: &[T]) -> Result<Option<Self>> {
+        records
+            .last()
+            .map(|head| {
+                Ok(Self {
+                    chain: chain.to_owned(),
+                    records: records.len(),
+                    head_hash: record_hash(head)?,
+                })
+            })
+            .transpose()
+    }
+
+    /// Parse the text form. Strict: a line that cannot be checked must not pass as checked.
+    ///
+    /// # Errors
+    /// [`Error::BadCheckpoint`] for anything but a well-formed v1 line naming a known chain.
+    pub fn parse(line: &str) -> Result<Self> {
+        let bad = || Error::BadCheckpoint(line.to_owned());
+        let rest = line
+            .trim()
+            .strip_prefix(CHECKPOINT_PREFIX)
+            .filter(|r| r.starts_with(char::is_whitespace))
+            .ok_or_else(bad)?;
+        let [chain, records, head_hash] = rest.split_whitespace().collect::<Vec<_>>()[..] else {
+            return Err(bad());
+        };
+        let records: usize = records.parse().map_err(|_| bad())?;
+        let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+        if ![TRACE_CHAIN, TOOL_RECEIPT_CHAIN].contains(&chain)
+            || records == 0
+            || head_hash.len() != GENESIS_HASH.len()
+            || !head_hash.bytes().all(hex)
+        {
+            return Err(bad());
+        }
+        Ok(Self {
+            chain: chain.to_owned(),
+            records,
+            head_hash: head_hash.to_owned(),
+        })
+    }
+
+    /// Compare against the chain as it is now. This checks only the checkpointed position; run
+    /// [`verify_chain`] too, which is what ties the earlier records to it.
+    ///
+    /// # Errors
+    /// [`Error::Json`] if the record cannot be serialized.
+    pub fn check<T: Serialize>(&self, records: &[T]) -> Result<CheckpointStatus> {
+        let Some(at) = self.records.checked_sub(1).and_then(|i| records.get(i)) else {
+            return Ok(CheckpointStatus::Truncated {
+                have: records.len(),
+            });
+        };
+        let found = record_hash(at)?;
+        Ok(if found == self.head_hash {
+            CheckpointStatus::Holds
+        } else {
+            CheckpointStatus::Rewritten { found }
+        })
+    }
+}
+
+impl std::fmt::Display for Checkpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{CHECKPOINT_PREFIX} {} {} {}",
+            self.chain, self.records, self.head_hash
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,6 +313,51 @@ mod tests {
         match verify_chain(&chain, GENESIS_HASH) {
             Err(Error::ChainBroken { index, .. }) => assert_eq!(index, 1),
             other => panic!("expected ChainBroken at 1, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn checkpoint_survives_growth_and_catches_truncation_and_rewrite() {
+        let cp = Checkpoint::of(TRACE_CHAIN, &build_chain(&[10, 20, 30]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(Checkpoint::parse(&cp.to_string()).unwrap(), cp);
+        let grown = build_chain(&[10, 20, 30, 40]);
+        assert_eq!(cp.check(&grown).unwrap(), CheckpointStatus::Holds);
+        assert_eq!(
+            cp.check(&build_chain(&[10, 20])).unwrap(),
+            CheckpointStatus::Truncated { have: 2 }
+        );
+        // Rewrite an early record and re-link everything after it: plain verification passes.
+        let forged = build_chain(&[10, 99, 30, 40]);
+        assert!(verify_chain(&forged, GENESIS_HASH).is_ok());
+        assert!(matches!(
+            cp.check(&forged).unwrap(),
+            CheckpointStatus::Rewritten { .. }
+        ));
+        assert!(Checkpoint::of::<Rec>(TRACE_CHAIN, &[]).unwrap().is_none());
+    }
+
+    #[test]
+    fn malformed_checkpoint_lines_are_rejected() {
+        let h = "a".repeat(64);
+        assert!(Checkpoint::parse(&format!("  firstpass-checkpoint v1 traces 1 {h}\n")).is_ok());
+        for line in [
+            String::new(),
+            format!("firstpass-checkpoint v2 traces 1 {h}"),
+            format!("firstpass-checkpoint v1traces 1 {h}"),
+            format!("firstpass-checkpoint v1 other 1 {h}"),
+            format!("firstpass-checkpoint v1 traces 0 {h}"),
+            format!("firstpass-checkpoint v1 traces -1 {h}"),
+            format!("firstpass-checkpoint v1 traces 1 {h} extra"),
+            format!("firstpass-checkpoint v1 traces 1 {}", &h[1..]),
+            format!("firstpass-checkpoint v1 traces 1 {}", "A".repeat(64)),
+            "firstpass-checkpoint v1 traces 1".to_owned(),
+        ] {
+            assert!(
+                matches!(Checkpoint::parse(&line), Err(Error::BadCheckpoint(_))),
+                "{line:?}"
+            );
         }
     }
 }

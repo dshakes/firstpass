@@ -32,6 +32,12 @@ pub enum Error {
         detail: String,
     },
 
+    /// A chain checkpoint line was not well formed.
+    #[error(
+        "invalid checkpoint {0:?} (expected `firstpass-checkpoint v1 <chain> <records> <head_hash>`)"
+    )]
+    BadCheckpoint(String),
+
     /// TOML config failed to parse.
     #[error("config parse error: {0}")]
     Config(#[from] toml::de::Error),
