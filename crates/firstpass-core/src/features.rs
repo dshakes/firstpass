@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// **v4** added the wire signals coding agents put on their own requests: [`Features::request_class`],
 /// [`Features::agent_type`], [`Features::turn_boundary`], [`Features::prompt_id`] and
-/// [`Features::client_model`]. The proxy also sets [`Features::task_kind`] to `explore` / `review`
+/// [`Features::client_model`], plus [`Features::agent_id`] / [`Features::parent_agent_id`]. The proxy also sets [`Features::task_kind`] to `explore` / `review`
 /// when an agent says so (before v4 it was always `other`). Every new field is omitted when it has
 /// no signal, so a v3 record re-serializes to the bytes that were hashed.
 ///
@@ -254,6 +254,12 @@ pub struct Features {
     /// The client's id (a UUID) for the user prompt this request serves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_id: Option<String>,
+    /// The client's id for the spawned agent that sent this request (identifier characters only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// The id of the agent that spawned [`Features::agent_id`], for nested spawns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_agent_id: Option<String>,
     /// The model name the client asked for (model-id characters only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_model: Option<String>,
@@ -311,6 +317,8 @@ impl Features {
             agent_type: None,
             turn_boundary: None,
             prompt_id: None,
+            agent_id: None,
+            parent_agent_id: None,
             client_model: None,
             prompt_token_bucket: 0,
             tool_count: 0,
@@ -644,10 +652,14 @@ mod v1_chain_regression {
         f.request_class = RequestClass::Subagent;
         f.agent_type = Some(AgentType::GeneralPurpose);
         f.turn_boundary = Some(false);
+        f.agent_id = Some("a1".into());
+        f.parent_agent_id = Some("a0".into());
         let v = serde_json::to_value(&f).expect("must serialize");
         assert_eq!(v["request_class"], "subagent");
         assert_eq!(v["agent_type"], "general-purpose");
         assert_eq!(v["turn_boundary"], false);
+        assert_eq!(v["agent_id"], "a1");
+        assert_eq!(v["parent_agent_id"], "a0");
     }
 
     /// ...and a v2 vector that actually carries a hint must still emit it, or the field is

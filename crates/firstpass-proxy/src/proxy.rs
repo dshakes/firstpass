@@ -472,6 +472,7 @@ impl std::fmt::Debug for AppState {
 /// sustained overload is measurable.
 fn offer_trace(traces: &store::TraceSender, spill: Option<&store::SpillHandle>, trace: Trace) {
     record_trace_metrics(&trace);
+    crate::spend::record_live(&trace);
     match traces.try_send(trace) {
         Ok(()) => {}
         Err(TrySendError::Full(t)) => {
@@ -982,6 +983,7 @@ pub(crate) fn app_with_limit(
         .route("/v1/receipts", get(receipts))
         // Same tenant scoping as receipts: an experiment is built from one tenant's outcomes only.
         .route("/v1/experiments", get(experiments))
+        .route("/v1/spend", get(spend))
         .merge(crate::mcp_gateway::routes(&state))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -1194,6 +1196,29 @@ async fn experiments(
         .collect();
     axum::Json(serde_json::json!({ "experiments": views, "configured": configured }))
         .into_response()
+}
+
+/// Receipts the panel's spend tables cover. Bounded so a poll never reads a whole long-lived store.
+const SPEND_PANEL_RECEIPTS: usize = 2000;
+
+/// `GET /v1/spend` — the panel's "spend by request class" and "top sessions", over the tenant's
+/// most recent [`SPEND_PANEL_RECEIPTS`] receipts, with the same aggregation as `firstpass spend`.
+async fn spend(
+    State(state): State<AppState>,
+    Extension(TenantId(tenant)): Extension<TenantId>,
+) -> Response {
+    let db = state.config.db_path.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        // Forgiving on an unreadable store, like `receipts`: a fresh deployment has no database.
+        let traces = crate::store::load_recent_tenant_traces(&db, &tenant, SPEND_PANEL_RECEIPTS)
+            .unwrap_or_default();
+        crate::spend::panel_report(traces)
+    })
+    .await;
+    match report {
+        Ok(r) => axum::Json(r).into_response(),
+        Err(e) => ProxyError::Internal(e.to_string()).into_response(),
+    }
 }
 
 /// Query string for [`receipts`].
@@ -1674,7 +1699,7 @@ const SESSION_HEADER: &str = "x-firstpass-session";
 /// Header carrying the calling agent identity (feature/routing signal).
 const AGENT_HEADER: &str = "x-firstpass-agent";
 /// Header carrying the calling subagent identity.
-const SUBAGENT_HEADER: &str = "x-firstpass-subagent";
+pub(crate) const SUBAGENT_HEADER: &str = "x-firstpass-subagent";
 /// Kick off a shadow evaluation for an observed request, detached (ADR 0009 D2).
 ///
 /// Called only once the caller's response already exists, so nothing here can change what was
@@ -2726,7 +2751,7 @@ fn is_stream_request(body: &[u8]) -> bool {
 }
 
 /// Read a header as an owned `String`, if present and valid UTF-8.
-fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
+pub(crate) fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get(name)
         .and_then(|v| v.to_str().ok())
@@ -2740,7 +2765,7 @@ fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
 /// (codex-rs/login/src/auth/default_client.rs `DEFAULT_ORIGINATOR`), Gemini CLI `GeminiCLI` /
 /// `GeminiCLI-{client}` (gemini-cli packages/core/src/core/contentGenerator.ts).
 // ponytail: aider/Cline/Cursor use generic SDK User-Agents; they still need the header.
-fn agent_label(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn agent_label(headers: &HeaderMap) -> Option<String> {
     if let Some(a) = header_str(headers, AGENT_HEADER).filter(|a| !a.trim().is_empty()) {
         return Some(a);
     }
@@ -3108,8 +3133,6 @@ fn extract_features(headers: &HeaderMap, body: &[u8]) -> Features {
     crate::wire::WireSignals::from_headers(headers).apply(&mut f);
     f.client_model = model.filter(|m| note::safe(m));
     f.turn_boundary = turn_boundary;
-    f.agent = agent_label(headers);
-    f.subagent = header_str(headers, SUBAGENT_HEADER);
     f.tool_count = tool_count;
     f.has_images = has_images;
     // Pre-call we don't know the token count, so bucket by request byte size — a coarse,
@@ -5934,8 +5957,6 @@ fn extract_openai_features(headers: &HeaderMap, body: &[u8]) -> Features {
         .filter(|m| note::safe(m))
         .map(str::to_owned);
     f.turn_boundary = crate::wire::turn_boundary(&json);
-    f.agent = agent_label(headers);
-    f.subagent = header_str(headers, SUBAGENT_HEADER);
     f.tool_count = tool_count;
     f.has_images = has_images;
     f.prompt_token_bucket = token_bucket(body.len() as u64);
@@ -13364,6 +13385,51 @@ mod tests {
         );
     }
 
+    /// Session ids are caller-supplied. `/v1/spend` must hand a hostile one to the panel as inert
+    /// JSON, and the panel must escape it (the interpolation scan below covers every template).
+    #[tokio::test]
+    async fn spend_endpoint_returns_a_hostile_session_id_as_data_and_the_panel_escapes_it() {
+        use tower::ServiceExt;
+        const HOSTILE: &str = "<img src=x onerror=alert(1)>";
+        let (mut state, _rx) = enforce_state(&["anthropic/claude-haiku-4-5"], &[], vec![]);
+        let db = std::env::temp_dir().join(format!("firstpass-panel-{}.db", uuid::Uuid::now_v7()));
+        let config = ProxyConfig {
+            db_path: db.to_str().unwrap().to_owned(),
+            ..(*state.config).clone()
+        };
+        state.config = Arc::new(config);
+        let mut trace = base_trace(&state.config, &Bytes::new(), 1, Some(HOSTILE), "a.b");
+        trace.tenant_id = "default".to_owned();
+        let session = trace.session_id.clone();
+        assert!(session.contains(HOSTILE), "{session}");
+        let (tx, handle) = store::open(&db).unwrap();
+        tx.send(trace).await.unwrap();
+        drop(tx);
+        handle.await.unwrap();
+
+        let resp = app(state)
+            .unwrap()
+            .oneshot(
+                axum::http::Request::get("/v1/spend")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["content-type"], "application/json");
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["receipts"], 1);
+        assert_eq!(v["top_sessions"][0]["key"], session.as_str());
+        assert_eq!(v["by_class"][0]["key"], "unknown");
+        assert!(PANEL_HTML.contains("${esc(r.key)}"));
+        assert!(PANEL_HTML.contains("get('/v1/spend')"));
+        let _ = std::fs::remove_file(&db);
+    }
+
     /// The panel must not be able to run injected script: the CSP pins the one inline script by
     /// hash, and that hash must be the hash of the script actually served.
     #[tokio::test]
@@ -16333,7 +16399,13 @@ mod tests {
             let resp = post(
                 &state,
                 "/v1/messages",
-                &[("x-claude-code-agent-type", "Explore")],
+                &[
+                    ("x-claude-code-agent-type", "Explore"),
+                    ("x-claude-code-agent-id", "child"),
+                    ("x-claude-code-parent-agent-id", "parent"),
+                    ("x-firstpass-subagent", "tester"),
+                    ("user-agent", "claude-cli/2.0"),
+                ],
                 &body,
             )
             .await;
@@ -16343,6 +16415,10 @@ mod tests {
                 .unwrap();
             let features = next_trace(&mut rx).await.request.features;
             assert_eq!(features.task_kind, TaskKind::Explore, "stream={stream}");
+            assert_eq!(features.agent_id.as_deref(), Some("child"));
+            assert_eq!(features.parent_agent_id.as_deref(), Some("parent"));
+            assert_eq!(features.agent.as_deref(), Some("claude-code"));
+            assert_eq!(features.subagent.as_deref(), Some("tester"));
             assert_eq!(features.client_model.as_deref(), Some("claude-haiku-4-5"));
             assert_eq!(features.turn_boundary, Some(true));
         }

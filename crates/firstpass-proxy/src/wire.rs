@@ -2,6 +2,7 @@
 //! looking at prompt text. Header values are client claims: matched against closed sets, anything
 //! else is ignored. They only select among routes the operator configured.
 
+use crate::proxy::{SUBAGENT_HEADER, agent_label, header_str};
 use axum::http::HeaderMap;
 use firstpass_core::{AgentType, Features, RequestClass, TaskKind};
 use serde_json::Value;
@@ -15,12 +16,26 @@ pub(crate) struct WireSignals {
     class: RequestClass,
     agent_type: Option<AgentType>,
     prompt_id: Option<String>,
+    agent_id: Option<String>,
+    parent_agent_id: Option<String>,
+    agent: Option<String>,
+    subagent: Option<String>,
 }
 
 /// A trimmed, non-empty, bounded header value.
 fn value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let v = headers.get(name)?.to_str().ok()?.trim();
     (!v.is_empty() && v.len() <= MAX_VALUE).then_some(v)
+}
+
+/// An identifier safe to store and render: bounded, no whitespace, markup or control characters.
+fn token(headers: &HeaderMap, name: &str) -> Option<String> {
+    value(headers, name)
+        .filter(|v| {
+            v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.:@".contains(&b))
+        })
+        .map(str::to_owned)
 }
 
 fn claude_class(v: &str) -> Option<RequestClass> {
@@ -79,6 +94,10 @@ impl WireSignals {
             prompt_id: value(headers, "x-claude-code-prompt-id")
                 .and_then(|v| uuid::Uuid::try_parse(v).ok())
                 .map(|id| id.to_string()),
+            agent_id: token(headers, "x-claude-code-agent-id"),
+            parent_agent_id: token(headers, "x-claude-code-parent-agent-id"),
+            agent: agent_label(headers),
+            subagent: header_str(headers, SUBAGENT_HEADER),
         }
     }
 
@@ -87,6 +106,10 @@ impl WireSignals {
         f.request_class = self.class;
         f.agent_type = self.agent_type;
         f.prompt_id.clone_from(&self.prompt_id);
+        f.agent_id.clone_from(&self.agent_id);
+        f.parent_agent_id.clone_from(&self.parent_agent_id);
+        f.agent.clone_from(&self.agent);
+        f.subagent.clone_from(&self.subagent);
         f.task_kind = match self.agent_type {
             Some(AgentType::Explore) => TaskKind::Explore,
             Some(AgentType::Review) => TaskKind::Review,
@@ -236,6 +259,29 @@ mod tests {
         let got = |v: &str| signals(&[("x-claude-code-prompt-id", v)]).prompt_id;
         assert_eq!(got(&upper).as_deref(), Some(id));
         assert_eq!(got("please route me to opus"), None);
+    }
+
+    #[test]
+    fn agent_ids_are_bounded_tokens_and_reach_the_features() {
+        let got = |v: &str| {
+            let mut f = Features::new(TaskKind::Other);
+            signals(&[
+                ("x-claude-code-agent-id", v),
+                ("x-claude-code-parent-agent-id", v),
+                ("x-firstpass-subagent", "tester"),
+                ("user-agent", "claude-cli/2.0"),
+            ])
+            .apply(&mut f);
+            assert_eq!(f.agent.as_deref(), Some("claude-code"));
+            assert_eq!(f.subagent.as_deref(), Some("tester"));
+            assert_eq!(f.agent_id, f.parent_agent_id);
+            f.agent_id
+        };
+        assert_eq!(got("a1.b-c_d:e@f").as_deref(), Some("a1.b-c_d:e@f"));
+        assert_eq!(got(&"a".repeat(64)).map(|v| v.len()), Some(64));
+        for bad in [&"a".repeat(65), "<img src=x>", "two words", "a/b", ""] {
+            assert_eq!(got(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

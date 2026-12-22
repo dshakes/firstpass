@@ -7,6 +7,12 @@
   Code and Codex already send. `task_kind` is now set for `explore` and `review` agents, so those
   routes match. `firstpass launch claude` sets `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1`.
   `FEATURE_VERSION` 3 -> 4; older receipts verify unchanged.
+- `firstpass spend`: cost and the fresh/cache-read/cache-write/output token split by session, agent,
+  subagent, request class, agent type, model or key, with a per-session agent tree and a
+  growth-over-baseline drain alert. Also `GET /v1/spend`, two `/panel` tables and
+  `firstpass_spend_*` metrics.
+- Receipts record Claude Code's `agent_id` and `parent_agent_id`; observe receipts now carry
+  `agent` and `subagent`.
 - `kill -HUP <pid>` reloads `FIRSTPASS_CONFIG` without a restart (unix). In-flight requests finish
   on the old config; a refused file changes nothing. Logged and counted in `/metrics`.
 

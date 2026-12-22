@@ -1151,7 +1151,7 @@ fn usage<T>(msg: impl Into<String>) -> Result<T, KeyCliError> {
 
 /// Split `args` into positionals and `--flag value` pairs. A flag in `bare` takes no value; any
 /// flag in neither list is an error, so a typo never silently becomes a default.
-fn split_flags<'a>(
+pub(crate) fn split_flags<'a>(
     args: &'a [String],
     valued: &[&str],
     bare: &[&str],
@@ -1184,7 +1184,7 @@ fn parse_num<T: std::str::FromStr>(flag: &str, v: &str) -> Result<T, KeyCliError
 }
 
 /// `30d` or `12h` -> a duration. Zero and anything else is rejected.
-fn parse_expiry(s: &str) -> Result<jiff::SignedDuration, KeyCliError> {
+pub(crate) fn parse_expiry(s: &str) -> Result<jiff::SignedDuration, KeyCliError> {
     let (n, unit) = s.split_at(s.len().saturating_sub(1));
     let n: i64 = match n.parse() {
         Ok(n) if n > 0 => n,
