@@ -168,12 +168,14 @@ firstpass doctor           # confirm config, keys, connectivity</code></pre></di
 <div class="recap">Install → onboard → <b>observe first</b> (byte-identical, receipts off the hot path) → enforce when ready. One env var to leave, ever.</div>
 
 <h2 id="agent-interface">Driving setup from an agent<a class="anchor" href="#agent-interface" aria-label="Link to this section">#</a></h2>
-<div class="tldr">Every onboarding command has a stable <code>--json</code> flag and meaningful exit codes. An agent can complete the full setup — detect, plan, apply, verify — without scraping prose.</div>
+<div class="tldr">Every onboarding command has a stable <code>--json</code> flag and meaningful exit codes. An agent can complete the full setup — detect, plan, apply, verify — without scraping prose. <code>onboard --apply</code> now runs a keyless self-test after each apply and reports the trace id and chain status.</div>
 <p>All three setup commands emit structured output your agent can parse, and every failed check names the fix command:</p>
 <div class="codeblock"><div class="cb-head"><span>bash</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>firstpass handshake          # JSON snapshot: provider, config state, route command, offboard
 firstpass onboard --json     # JSON plan: steps, config TOML, activate, offboard, next_command
+firstpass onboard --apply --json  # JSON: same as above but dry_run:false and selftest result
 firstpass doctor  --json     # JSON health: healthy bool, checks[].fix_cmd on every failure</code></pre></div>
 <p>Exit codes: <code>0</code> healthy / plan printed; <code>1</code> failed or config error. No interactive prompts when stdin is not a TTY or <code>--yes</code> is set — defaults are used instead.</p>
+<p>Every subcommand answers <code>--help</code> / <code>-h</code> without running (e.g. <code>firstpass onboard --help</code>) and exits 0.</p>
 
 <p class="subh"><code>firstpass handshake --json</code></p>
 <p>A one-shot report: which keys are detected, whether a config exists, and the exact commands to route your agent and to undo that routing. Nothing is written.</p>
@@ -195,7 +197,7 @@ firstpass doctor  --json     # JSON health: healthy bool, checks[].fix_cmd on ev
 <p>The plan in one object: every step the proxy would take, the config TOML it would write, the shell command to activate, and the undo command. <code>dry_run: true</code> means nothing has been applied yet — pass <code>--apply</code> to execute and get <code>dry_run: false</code>.</p>
 <div class="codeblock"><div class="cb-head"><span>json · firstpass onboard --json (shape)</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>{
   "dry_run": true,
-  "environment": { "shell": "zsh", "proxy_running": false, "bind": "127.0.0.1:8080" },
+  "environment": { "shell": "zsh", "proxy_running": false, "has_claude_cli": false, "has_codex_cli": false, "bind": "127.0.0.1:8080" },
   "steps": [
     { "action": "write_config", "path": "firstpass.toml" },
     { "action": "start_proxy", "config": "firstpass.toml", "mode": "observe" },
@@ -223,10 +225,13 @@ firstpass doctor  --json     # JSON health: healthy bool, checks[].fix_cmd on ev
 <div class="recap">Every setup command speaks JSON and exits <code>1</code> on failure. <code>fix_cmd</code> on each failed check means your agent always knows what to run next — no prose scraping required.</div>
 
 <h2 id="coding-agent">Coding agents in one command<a class="anchor" href="#coding-agent" aria-label="Link to this section">#</a></h2>
-<div class="tldr">One preset for Claude Code or Codex: routes on the agent's own request labels, pins the main loop to one model per session, runs the breakers in dry run, and leaves everything experimental off.</div>
-<div class="codeblock"><div class="cb-head"><span>bash</span></div><pre><code>firstpass onboard --preset coding-agent          # dry run: prints the file and the plan
-firstpass onboard --preset coding-agent --apply  # write it, start the proxy
-firstpass launch claude                          # or: firstpass launch codex</code></pre></div>
+<div class="tldr">One preset for Claude Code or Codex: routes on the agent's own request labels, pins the main loop to one model per session, runs the breakers in dry run, and leaves everything experimental off. <code>onboard</code> detects the <code>claude</code> or <code>codex</code> CLI on PATH and chooses this preset automatically — no flag needed.</div>
+<div class="codeblock"><div class="cb-head"><span>bash</span></div><pre><code>firstpass onboard          # auto-detects claude/codex CLI and uses the coding-agent preset
+firstpass onboard --apply  # apply the plan (writes firstpass.toml, starts proxy, runs self-test)
+firstpass launch claude    # or: firstpass launch codex
+
+# Without a coding CLI on PATH, use the explicit flag:
+firstpass onboard --preset coding-agent --apply</code></pre></div>
 <p><code>--provider anthropic|openai</code> picks the ladders; without it the preset uses whichever of <code>ANTHROPIC_API_KEY</code> / <code>OPENAI_API_KEY</code> is set (Anthropic if both or neither). <code>--mode observe</code> writes the same routes without enforcing. An existing <code>firstpass.toml</code> is never overwritten.</p>
 <div class="note warn"><span class="nt">Read before you apply</span> This preset <b>enforces</b>: the ladder's model answers, not the one you picked in your agent. Savings are not guaranteed, and the ladders are a starting hypothesis, not a measured recommendation. Request-class routes match only when Claude Code is started with <code>firstpass launch claude</code> or with <code>CLAUDE_CODE_GATEWAY_HINT_HEADERS=1</code>; <code>firstpass doctor</code> reports the unlabelled share. On Anthropic, a call built for a larger model is never sent to Haiku, because Haiku rejects some of its fields and a 400 does not escalate.</div>
 <p>The Anthropic file:</p>

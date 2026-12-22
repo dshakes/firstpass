@@ -297,7 +297,7 @@ pub fn base_url_env_for(provider: Option<crate::onboard::Provider>) -> &'static 
 /// Exercise the whole path — route, gate, escalate, serve, receipt, chain — against a local
 /// upstream. Keyless on purpose: an agent must be able to confirm the install is sound without
 /// spending the operator's money on a call nobody asked for.
-async fn selftest() -> Value {
+pub async fn selftest() -> Value {
     if let Ok(upstream) = crate::demo::spawn_upstream().await {
         let db =
             std::env::temp_dir().join(format!("firstpass-handshake-{}.db", uuid::Uuid::now_v7()));

@@ -3,6 +3,25 @@
 ## [Unreleased]
 
 ### Added
+- **Onboarding UX improvements (round 2):**
+  - `firstpass onboard --help` (and `-h`) now prints the subcommand's own usage and exits 0
+    without running anything. All subcommands answer `--help` before dispatch.
+  - `firstpass` with no arguments shows a short ~8-line "start here" instead of the full help wall.
+    `firstpass --help` shows the full grouped help with section headings (START / RUN / SEE / PROVE / ADVANCED).
+  - Auto-detect: when `claude` or `codex` is on PATH, `firstpass onboard` selects the coding-agent
+    preset without asking. No flag required. Any explicit ladder flag (`--provider`, `--shape`, etc.)
+    still wins over auto-detect.
+  - Non-interactive with no coding CLI and no flags: a minimal observe config (gate: `non-empty`)
+    is generated instead of the JSON-extraction example with `id`/`total` schema. The
+    JSON-extraction example config still appears when `--shape json` is explicitly passed.
+  - After `firstpass onboard --apply`, a keyless self-test runs in-process (same path as
+    `firstpass handshake`), prints `trace_id` and `chain_verified`, and says `firstpass doctor`
+    if it fails. In `--json` mode, the self-test result appears as `selftest` in the output object.
+  - Step wording is now plain English stating what changes on disk or in the environment.
+    Dry-run ends with the single next command (`Run: firstpass onboard --apply`).
+  - `Environment` now exposes `has_codex_cli` (codex CLI on PATH detection).
+  - `kiosk::selftest` is now `pub` for use by `cmd_onboard`.
+
 - **Agent-first onboarding UX:** `firstpass onboard --json` emits a stable JSON plan (steps,
   config TOML, activate command, offboard command, next_command) so an agent can complete setup
   without scraping prose. `firstpass doctor --json` serializes the health report to `{"healthy":
