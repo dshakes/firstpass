@@ -816,9 +816,8 @@ pub fn output_tool_calls(raw: &Value) -> Option<Vec<(String, String)>> {
 /// Normalize a native rung's Responses object into the provider-agnostic response the router and
 /// gates consume. `raw` is kept whole — it is what the client is served.
 ///
-/// ponytail: `in_tokens` includes cached input tokens (no cache split), matching the Chat-path
-/// `OpenAiProvider`; report `input_tokens_details.cached_tokens` once OpenAI cache pricing is in
-/// the price table, or Codex's heavily cached turns are over-costed on the receipt.
+/// `input_tokens` includes cached input, so the cached part is split out and priced as a cache
+/// read, matching the Chat path and observe mode.
 #[must_use]
 pub fn model_response(model: &str, raw: Value) -> crate::provider::ModelResponse {
     let usage = |k: &str| {
@@ -826,12 +825,13 @@ pub fn model_response(model: &str, raw: Value) -> crate::provider::ModelResponse
             .and_then(Value::as_u64)
             .unwrap_or(0)
     };
+    let cached = usage("input_tokens_details/cached_tokens");
     crate::provider::ModelResponse {
         model: model.to_owned(),
         text: output_text(&raw),
-        in_tokens: usage("input_tokens"),
+        in_tokens: usage("input_tokens").saturating_sub(cached),
         cache_write_tokens: 0,
-        cache_read_tokens: 0,
+        cache_read_tokens: cached,
         out_tokens: usage("output_tokens"),
         raw,
     }

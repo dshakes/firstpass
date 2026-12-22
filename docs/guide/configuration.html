@@ -195,6 +195,35 @@ decision = { provider = &quot;typesafe&quot;, model = &quot;jev-latest&quot;, th
 <div class="note warn"><span class="nt">NOT-RECOMMENDED (measured against OpenJev)</span> Scored on 974 served MBPP answers (111 oracle-wrong, VRBench hidden-test oracle) with <b>local OpenJev</b> as the verifier: catch rate 0.2162 [0.1441, 0.2973], collateral 0.1031 [0.0834, 0.1228], AUC 0.6310 [0.5711, 0.6886] — below the pre-registered bar (catch ≥0.30 and collateral ≤0.05). <b>Verdict: NOT-RECOMMENDED</b> at τ=0.5; treat it as an experimental cheap pre-filter, not a drop-in replacement for <code>judge</code>, and do not pair it with OpenJev as a verifier. Hosted Jev as a gate remains unmeasured. Full numbers: <a href="https://github.com/dshakes/firstpass/blob/main/docs/benchmarks/decision-gate-study.md" rel="noopener">decision-gate-study.md</a>. Two failure paths are fail-safe by design: a timeout, transport error, non-2xx response, or an unparseable reply all resolve to <b>Abstain</b>, never a fabricated pass. If <code>api_key_env</code> names an env var that is unset at startup, the gate is <b>skipped entirely with a logged warning</b> — it does not block startup and does not silently pass everything; check the logs for "decision gate API key env var is unset — skipped".</div>
 <div class="recap">Built-ins need no block; every other kind needs one field naming it, never a <code>kind</code> key. <code>decision</code> is experimental — measured NOT-RECOMMENDED against OpenJev, fail-safe to Abstain on error, skipped-with-warning if its key is missing.</div>
 
+<h2 id="route-session">[route.session] — cache-aware session pinning<a class="anchor" href="#route-session" aria-label="Link to this section">#</a></h2>
+<div class="tldr">Optional sub-table inside a <code>[[route]]</code> block. When <code>policy = "pin"</code>, Firstpass tracks which model's cache is warm for each <code>(session, agent)</code> pair and refuses switches that would rewrite more cache than the remaining session would ever save (ADR 0020).</div>
+<div class="tblwrap"><table>
+  <thead><tr><th>Key</th><th>Type</th><th>Default</th><th>Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><code>policy</code></td><td><code>"pin"</code></td><td>required</td><td>Only valid value today. Enables cache-aware session pinning.</td></tr>
+    <tr><td><code>safety_margin</code></td><td>float ≥ 0</td><td><code>0.5</code></td><td>Multiply break-even calls by <code>1 + safety_margin</code> before comparing to expected remaining calls. <code>0.5</code> means the switch must pay off in ⅔ of expected remaining calls, not ½.</td></tr>
+    <tr><td><code>expected_remaining_calls</code></td><td>float &gt; 0</td><td>session-learned</td><td>Override for how many future calls are expected in this session. When absent, estimated as 3 × mean-calls-per-turn from observed turns; falls back to 20 until a turn completes.</td></tr>
+    <tr><td><code>upgrade_on</code></td><td>list</td><td><code>["gate-fail"]</code></td><td>Signals that allow an upgrade past the pin. Currently only <code>"gate-fail"</code>.</td></tr>
+    <tr><td><code>downgrade</code></td><td><code>"at-turn-boundary"</code></td><td><code>"at-turn-boundary"</code></td><td>When to consider a downgrade. <code>"at-turn-boundary"</code>: only when <code>x-firstpass-turn-boundary: 1</code> is set.</td></tr>
+  </tbody>
+</table></div>
+<div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[[route]]
+match  = { prefix = &quot;/v1/messages&quot; }
+mode   = &quot;enforce&quot;
+ladder = [&quot;anthropic/claude-haiku-4-5&quot;, &quot;anthropic/claude-sonnet-5&quot;]
+gates  = [&quot;non-empty&quot;]
+
+[route.session]
+policy                   = &quot;pin&quot;
+safety_margin            = 0.5
+<span class="tk-c"># expected_remaining_calls = 30.0  # optional: override the session-learned estimate</span>
+upgrade_on               = [&quot;gate-fail&quot;]
+downgrade                = &quot;at-turn-boundary&quot;</code></pre></div>
+<p>Five rules apply in order; the first one that matches wins. The rule, model before/after, and the break-even arithmetic are written into <code>trace.session_pin</code> on every request. When a switch is authorised, <code>switch.penalty_billed_usd</code> and <code>switch.penalty_delta_usd</code> are filled in after the response arrives (reconciliation). See <a href="receipts.html#optional">Receipts</a>.</p>
+<div class="note warn"><span class="nt">Mutual-exclusion constraints</span> <code>policy = "pin"</code> is incompatible with <code>[escalation.session_promotion]</code> (both are session-affinity mechanisms — use one) and with <code>escalation.speculation &gt; 0</code> (parallel arms cannot agree on a single pin). Both conflicts are rejected at <code>Config::parse</code>. <code>policy = "pin"</code> is also inactive in <code>max</code> routing mode (always-top overrides any pin) and when the request has no session id.</div>
+<div class="note info"><span class="nt">Metrics and spend</span> <code>firstpass_switch_penalty_estimated_usd_total</code> and <code>firstpass_switch_penalty_billed_usd_total</code> track cumulative penalty cost. <code>firstpass spend --switches</code> appends a <code>switches</code> section with totals and the average reconciliation delta.</div>
+<div class="recap"><code>[route.session] policy = "pin"</code> tracks cache warmth per <code>(session, agent)</code> and blocks switches that cost more than they save. Break-even arithmetic is on every receipt; <code>--switches</code> aggregates it in <code>firstpass spend</code>.</div>
+
 <h2 id="guard">[guard]<a class="anchor" href="#guard" aria-label="Link to this section">#</a></h2>
 <div class="tldr">Optional table, absent by default. <code>block_on_fail</code> lists gate ids whose failure <b>withholds</b> the response. Gates not listed fail and escalate as usual but are not withheld. Nothing is redacted or rewritten.</div>
 <div class="tblwrap"><table>
@@ -373,7 +402,10 @@ auth        = &quot;api_key&quot;            # api_key (default) | aws_sigv4 | g
 model           = &quot;myllm/local-7b&quot;
 input_per_mtok  = 0.0    # USD per 1M input tokens
 output_per_mtok = 0.0    # USD per 1M output tokens</code></pre></div>
+<p><code>context_window</code> is optional: the model's context window in tokens, input plus output. A rung whose window is smaller than a conservative lower bound for the request (text bytes / 8, plus the request's output cap; base64 images ignored) is skipped before it is called, recorded in the receipt's <code>skipped_rungs</code>, and counted in <code>firstpass_preflight_skips_total</code>. A pin to such a rung is a 400 unless <code>condense</code> is set. There are no built-in windows: unset means unknown, which is never skipped.</p>
 <p><code>cache_read_multiplier</code> is optional: the fraction of the input rate billed for prompt-cache reads. Omit it to keep the model's built-in value, which is <code>0.1</code> except for the built-in <code>google/gemini-2.5-pro</code> at <code>0.25</code> (that figure is not checked against Google's live pricing page; pin your own if it matters). Values must be finite and non-negative.</p>
+<p><code>cache_write_multiplier</code> is optional: the fraction of the input rate billed for prompt-cache writes, default <code>1.25</code>. Set <code>1.0</code> for a provider that charges no write premium.</p>
+<p><code>[cache_ttl_secs]</code> is an optional table of provider id to seconds (1 to 86400), for example <code>openai = 600</code>: how long the per-session cache ledger assumes that provider's cache stays warm after a response. The default is 300, or one hour when an Anthropic-dialect request asks for <code>"ttl": "1h"</code>. It changes no routing.</p>
 <div class="recap">One block per custom provider; reference it in a route's ladder as <code>id/model-id</code>. Every rung needs a price — built in or declared, even <code>0.0</code>. See <a href="providers.html#custom">Providers</a> for API key wiring.</div>
 
 <h2 id="modes">Routing modes<a class="anchor" href="#modes" aria-label="Link to this section">#</a></h2>
@@ -542,7 +574,7 @@ deny_tools  = [&quot;delete_*&quot;]</code></pre></div>
 
 <nav class="pager" aria-label="Pagination"><a class="prev" href="providers.html"><span class="dir">← Previous</span><span class="t">Providers</span></a><a class="next" href="cli.html"><span class="dir">Next →</span><span class="t">CLI reference</span></a></nav>
 </main>
-<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#shape" class="">Config shape</a><a href="#route" class="">[[route]]</a><a href="#gate" class="">Gates</a><a href="#guard" class="">[guard]</a><a href="#escalation" class="">[escalation]</a><a href="#budget" class="">[budget]</a><a href="#breaker" class="">[breaker]</a><a href="#provider" class="">[[provider]]</a><a href="#modes" class="">Routing modes</a><a href="#progressive" class="">Progressive delivery</a><a href="#mcp-gateway" class="">[[mcp_server]]</a><a href="#virtual-keys" class="">Virtual keys</a><a href="#reload" class="">Reloading config</a><a href="#env" class="">Environment variables</a><a href="#tenancy" class="">Multi-tenant</a></nav>
+<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#shape" class="">Config shape</a><a href="#route" class="">[[route]]</a><a href="#gate" class="">Gates</a><a href="#route-session" class="">[route.session]</a><a href="#guard" class="">[guard]</a><a href="#escalation" class="">[escalation]</a><a href="#budget" class="">[budget]</a><a href="#breaker" class="">[breaker]</a><a href="#provider" class="">[[provider]]</a><a href="#modes" class="">Routing modes</a><a href="#progressive" class="">Progressive delivery</a><a href="#mcp-gateway" class="">[[mcp_server]]</a><a href="#virtual-keys" class="">Virtual keys</a><a href="#reload" class="">Reloading config</a><a href="#env" class="">Environment variables</a><a href="#tenancy" class="">Multi-tenant</a></nav>
 </div>
 <footer class="foot"><div class="wrap">
   <div class="cols">

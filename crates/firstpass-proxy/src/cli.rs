@@ -154,6 +154,26 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
         ));
     }
 
+    // A rung with no known window is only found too small from the provider's error, a round trip
+    // later. Informational: there are no built-in windows, so a warning would fire everywhere.
+    if let Some(routing) = config.routing.as_ref() {
+        let prices = routing.price_table();
+        let unknown: std::collections::BTreeSet<&str> = routing
+            .routes
+            .iter()
+            .flat_map(|r| r.ladder.iter().map(String::as_str))
+            .filter(|m| prices.context_window(m).is_none())
+            .collect();
+        if !unknown.is_empty() {
+            let list = unknown.into_iter().collect::<Vec<_>>().join(", ");
+            checks.push(Check::new(
+                "context-window",
+                CheckStatus::Ok,
+                format!("unknown for {list} (no pre-flight skip; set [[price]] context_window)"),
+            ));
+        }
+    }
+
     // Every configured gate command must resolve, or that gate silently abstains at runtime.
     let path = env("PATH");
     let gate_defs = config.routing.as_ref().map_or(&[][..], |c| &c.gate_defs);
@@ -1845,6 +1865,8 @@ mod tests {
             upstream_provider: String::new(),
             key_id: None,
             ungated_reason: None,
+            skipped_rungs: Vec::new(),
+            session_pin: None,
         };
         let t0 = mk(GENESIS_HASH, "s0");
         let t1 = mk(&t0.hash().unwrap(), "s1");
@@ -1970,6 +1992,8 @@ mod tests {
             upstream_provider: String::new(),
             key_id: None,
             ungated_reason: None,
+            skipped_rungs: Vec::new(),
+            session_pin: None,
         }
     }
 
@@ -2101,6 +2125,8 @@ mod tests {
             upstream_provider: String::new(),
             key_id: None,
             ungated_reason: None,
+            skipped_rungs: Vec::new(),
+            session_pin: None,
         };
 
         let rows = export_training_jsonl(&[mk(Some(0.25), true), mk(None, false)]);
@@ -2209,6 +2235,8 @@ mod tests {
             upstream_provider: String::new(),
             key_id: None,
             ungated_reason: None,
+            skipped_rungs: Vec::new(),
+            session_pin: None,
         };
         let ex = explain_trace(&t);
         assert_eq!(

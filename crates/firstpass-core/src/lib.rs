@@ -16,6 +16,7 @@
 //! - [`tool_receipt`] — the MCP tool-call receipt and its separate hash chain (ADR 0018 D6).
 //! - [`config`] — declarative routing [`Config`] (SPEC §8.4).
 //! - [`cost`] — model pricing and the counterfactual baseline.
+//! - [`switch`] — break-even arithmetic for leaving a warm prompt cache.
 //! - [`conformal`] — split-conformal risk control on the gate threshold (SPEC §10.1).
 //! - [`ltt`] — Learn-then-Test threshold calibration (RCPS, Angelopoulos et al. 2021).
 //! - [`prior`] — verified predictive routing: maps a decision-model's per-rung answer to a
@@ -40,15 +41,17 @@ pub mod predictor;
 pub mod prior;
 pub mod rollout;
 pub mod select;
+pub mod switch;
 pub mod tool_receipt;
 pub mod trace;
 pub mod verdict;
 
 pub use config::{
     AbstainPolicy, AuthScheme, BanditAlgorithm, BanditConfig, Breaker, Budget, Config,
-    ConsistencyDef, DecisionDef, Dialect, Escalation, GateDef, JudgeDef, McpServerDef, Mode,
-    ModePreset, ModelRef, OnExhausted, PredictorConfig, PriceDef, PriorConfig, ProbeConfig,
-    ProviderDef, Route, RoutingMode, SessionPromotion,
+    ConsistencyDef, DecisionDef, Dialect, DowngradePolicy, Escalation, GateDef, JudgeDef,
+    McpServerDef, Mode, ModePreset, ModelRef, OnExhausted, PredictorConfig, PriceDef, PriorConfig,
+    ProbeConfig, ProviderDef, Route, RoutingMode, SessionConfig, SessionPolicy, SessionPromotion,
+    UpgradeSignal,
 };
 pub use conformal::{ConformalResult, calibrate, served_failure_rate};
 pub use cost::{ModelPrice, PriceTable};
@@ -64,9 +67,10 @@ pub use select::{
     Arm, Experiment, Fold, GuaranteeDescriptor, OutcomeSource, Report as ExperimentReport,
     Status as ExperimentStatus, e_holm_reject, split_fold,
 };
+pub use switch::{BreakEven, SwitchCost, SwitchDecision, SwitchTraffic, switch_cost};
 pub use trace::{
     Attempt, BreakerAction, BreakerKind, BreakerTrip, BudgetCap, DeferredVerdict, ElasticAction,
-    ElasticDecision, ExperimentRecord, FinalOutcome, PolicyRef, ProbeRegime, ProbeSignal,
-    RequestInfo, ServedFrom, Trace,
+    ElasticDecision, ExperimentRecord, FinalOutcome, PinRule, PolicyRef, ProbeRegime, ProbeSignal,
+    RequestInfo, ServedFrom, SessionPinDecision, SkippedRung, SwitchArithmetic, Trace,
 };
 pub use verdict::{GateResult, Score, Verdict};

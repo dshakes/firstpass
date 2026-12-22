@@ -221,6 +221,8 @@ fn cache_hit_trace(
         upstream_provider: String::new(),
         key_id: None,
         ungated_reason: None,
+        skipped_rungs: Vec::new(),
+        session_pin: None,
     }
 }
 
@@ -880,6 +882,10 @@ fn risk_certificate(
 }
 
 fn record_trace_metrics(trace: &Trace) {
+    for s in &trace.skipped_rungs {
+        metrics::counter!("firstpass_preflight_skips_total", "reason" => s.reason.clone())
+            .increment(1);
+    }
     if let Some(reason) = &trace.ungated_reason {
         metrics::counter!("firstpass_ungated_total", "reason" => reason.clone()).increment(1);
     }
@@ -2558,7 +2564,7 @@ async fn messages(
                     return resp;
                 }
             }
-            let route = match pinned_route(&headers, route, Dialect::Anthropic) {
+            let route = match pinned_route(&state, &headers, &body, route, Dialect::Anthropic) {
                 Ok(route) => route,
                 Err(rejected) => return rejected,
             };
@@ -2783,11 +2789,32 @@ fn note_route(routing: &firstpass_core::config::Config, features: &Features) {
 const PIN_UNCARRIABLE: &str =
     "the model named by x-firstpass-model cannot carry this request's content faithfully";
 
-/// [`note::apply_pin`] with the latency declaration read the way the providers read it.
+/// [`note::apply_pin`] with the latency declaration read the way the providers read it. A pinned
+/// rung the request cannot fit is a 400 too, unless `condense` could still shrink the request.
 #[allow(clippy::result_large_err)]
-fn pinned_route(headers: &HeaderMap, route: Route, dialect: Dialect) -> Result<Route, Response> {
+fn pinned_route(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &[u8],
+    route: Route,
+    dialect: Dialect,
+) -> Result<Route, Response> {
     let has_latency = Auth::from_headers(headers, dialect).latency.is_some();
-    note::apply_pin(headers, route, dialect, has_latency)
+    let route = note::apply_pin(headers, route, dialect, has_latency)?;
+    if headers.contains_key(note::PIN_HEADER)
+        && routing_cfg_condense(state).is_none()
+        && let Some(window) = route
+            .ladder
+            .first()
+            .and_then(|m| state.config.prices.context_window(m))
+        && serde_json::from_slice(body).is_ok_and(|b| crate::router::min_body_tokens(&b) > window)
+    {
+        return Err(note::reject_pin(
+            dialect,
+            "x-firstpass-model names a rung whose context window cannot fit this request",
+        ));
+    }
+    Ok(route)
 }
 
 /// For the branches that leave before routing is resolved: record why an enforce route is being
@@ -3667,6 +3694,41 @@ async fn enforce_pipeline_inner(
         .filter(|_| !on_challenger)
         .map(|_| (tenant.clone(), session_id.clone()));
 
+    // Cache-aware session pin (ADR 0020): when the route has `policy = "pin"`, override
+    // start_rung with the pinned rung. Skipped when:
+    //   • a per-request `x-firstpass-model` pin takes precedence,
+    //   • `start_at_top` (Max mode) will override anyway — session pin is inactive in Max mode,
+    //   • the request has no session id (can't pin per session),
+    //   • this is a challenger arm (challenger skips all session-affinity learning).
+    let pin_ctx: Option<crate::session_pinner::PinCtx>;
+    let start_rung = if !preset.start_at_top
+        && pin.is_none()
+        && has_session
+        && !on_challenger
+        && let Some(cfg) = route
+            .session
+            .as_ref()
+            .filter(|s| s.policy == firstpass_core::SessionPolicy::Pin)
+    {
+        let (pinned_start, ctx) = crate::session_pinner::decide(
+            &state.sessions,
+            cfg,
+            &tenant,
+            &session_id,
+            features.agent_id.as_deref(),
+            &features,
+            ladder,
+            &state.config.prices,
+            start_rung,
+            std::time::Instant::now(),
+        );
+        pin_ctx = Some(ctx);
+        pinned_start
+    } else {
+        pin_ctx = None;
+        start_rung
+    };
+
     // Apply start_at_top mode override: Max mode skips bandit/epsilon and jumps to top rung.
     // ponytail: if ladder is empty start_rung stays 0 (saturating_sub handles it).
     let start_rung = if preset.start_at_top && pin.is_none() {
@@ -4250,6 +4312,43 @@ async fn enforce_pipeline_inner(
     }
     if !shape_fallback {
         trace.final_.breaker = note::breaker();
+        if has_session {
+            crate::cache_ledger::record_trace(
+                &state.sessions,
+                &trace,
+                body,
+                state.config.routing.as_ref().map(|r| &r.cache_ttl_secs),
+                Instant::now(),
+            );
+        }
+        // Session pin receipt (ADR 0020): update state and stamp the receipt AFTER the cache
+        // ledger has recorded the new warmth — reconciliation reads the served attempt's tokens.
+        if let Some(ctx) = pin_ctx {
+            let served_attempt = trace
+                .final_
+                .served_rung
+                .and_then(|r| trace.attempts.iter().find(|a| a.rung == r));
+            let (cw_tokens, in_tokens, out_tokens) = served_attempt
+                .map(|a| (a.cache_write_tokens, a.in_tokens, a.out_tokens))
+                .unwrap_or_default();
+            let pin_decision = crate::session_pinner::update_after_serve(
+                &state.sessions,
+                ctx,
+                trace.final_.served_rung,
+                trace
+                    .final_
+                    .served_rung
+                    .and_then(|r| ladder.get(r as usize))
+                    .map(String::as_str),
+                cw_tokens,
+                in_tokens,
+                out_tokens,
+                trace.request.features.turn_boundary,
+                &state.config.prices,
+                Instant::now(),
+            );
+            trace.session_pin = Some(pin_decision);
+        }
         offer_trace(&state.traces, state.spill.as_ref(), trace);
     }
 
@@ -5060,6 +5159,7 @@ fn stream_trace_callback(
     let ungated_reason = note::ungated_reason();
     let breaker = note::breaker();
     let wire = note::wire();
+    let sessions = state.sessions.clone();
     move |usage: SseUsage, reason: SseEndReason| {
         // A VK is charged its floor when a 2xx stream ends without final usage (finding 2c/3):
         // dropped or cut before the terminal event, or terminal with no usage reported.
@@ -5158,6 +5258,16 @@ fn stream_trace_callback(
         trace.ungated_reason = ungated_reason;
         trace.final_.breaker = breaker;
         wire.apply(&mut trace.request.features);
+        // A receipt with no session header carries its own trace id: nothing to look up again.
+        if session_header.is_some() {
+            crate::cache_ledger::record_trace(
+                &sessions,
+                &trace,
+                &req_body,
+                config.routing.as_ref().map(|r| &r.cache_ttl_secs),
+                Instant::now(),
+            );
+        }
         emit_trace(&traces, spill.as_ref(), &byok, &key, trace);
     }
 }
@@ -5453,6 +5563,7 @@ fn spawn_trace(
     let ungated_reason = note::ungated_reason();
     let breaker = note::breaker();
     let wire = note::wire();
+    let sessions = state.sessions.clone();
     tokio::spawn(async move {
         let mut trace = match resp_body {
             Some(resp) => build_trace(
@@ -5479,6 +5590,16 @@ fn spawn_trace(
         trace.ungated_reason = ungated_reason;
         trace.final_.breaker = breaker;
         wire.apply(&mut trace.request.features);
+        // A receipt with no session header carries its own trace id: nothing to look up again.
+        if session_header.is_some() {
+            crate::cache_ledger::record_trace(
+                &sessions,
+                &trace,
+                &req_body,
+                config.routing.as_ref().map(|r| &r.cache_ttl_secs),
+                Instant::now(),
+            );
+        }
         emit_trace(&traces, spill.as_ref(), &byok, &key, trace);
     });
 }
@@ -5598,11 +5719,14 @@ fn response_usage(body: &[u8]) -> ResponseUsage {
             out_tokens: u("/usage/completion_tokens"),
         };
     }
+    // Responses also reports `input_tokens` INCLUDING cached tokens; Anthropic's excludes them and
+    // has no `input_tokens_details`.
+    let cached = u("/usage/input_tokens_details/cached_tokens");
     ResponseUsage {
         model,
-        in_tokens: u("/usage/input_tokens"),
+        in_tokens: u("/usage/input_tokens").saturating_sub(cached),
         cache_write_tokens: u("/usage/cache_creation_input_tokens"),
-        cache_read_tokens: u("/usage/cache_read_input_tokens"),
+        cache_read_tokens: u("/usage/cache_read_input_tokens") + cached,
         out_tokens: u("/usage/output_tokens"),
     }
 }
@@ -5902,7 +6026,7 @@ fn is_snapshot_of(resp_model: &str, req_model: &str) -> bool {
 
 /// Returns `true` when `s` looks like a date/version suffix produced by model snapshot
 /// naming conventions: 8 consecutive ASCII digits (`YYYYMMDD`) or `YYYY-MM-DD`.
-fn is_date_version_suffix(s: &str) -> bool {
+pub(crate) fn is_date_version_suffix(s: &str) -> bool {
     // 8 digits: YYYYMMDD
     if s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit()) {
         return true;
@@ -6015,6 +6139,8 @@ fn base_trace(
         upstream_provider: String::new(),
         key_id: None,
         ungated_reason: None,
+        skipped_rungs: Vec::new(),
+        session_pin: None,
     }
 }
 
@@ -6469,7 +6595,9 @@ pub(crate) fn openai_response_json(resp: &ModelResponse) -> Value {
     if let Some(tc) = tool_calls {
         message["tool_calls"] = tc;
     }
-    serde_json::json!({
+    // OpenAI's `prompt_tokens` includes cached input; `in_tokens` is the uncached remainder.
+    let prompt_tokens = resp.in_tokens + resp.cache_read_tokens + resp.cache_write_tokens;
+    let mut out = serde_json::json!({
         "id": format!("chatcmpl-{}", Uuid::now_v7()),
         "object": "chat.completion",
         "created": jiff::Timestamp::now().as_second(),
@@ -6480,11 +6608,16 @@ pub(crate) fn openai_response_json(resp: &ModelResponse) -> Value {
             "finish_reason": finish_reason,
         }],
         "usage": {
-            "prompt_tokens": resp.in_tokens,
+            "prompt_tokens": prompt_tokens,
             "completion_tokens": resp.out_tokens,
-            "total_tokens": resp.in_tokens + resp.out_tokens,
+            "total_tokens": prompt_tokens + resp.out_tokens,
         }
-    })
+    });
+    if resp.cache_read_tokens > 0 {
+        out["usage"]["prompt_tokens_details"] =
+            serde_json::json!({ "cached_tokens": resp.cache_read_tokens });
+    }
+    out
 }
 
 /// Re-emit a served OpenAI `chat.completion` envelope as an SSE stream body
@@ -6943,7 +7076,7 @@ async fn chat_completions(
                 )
                 .await;
             }
-            let route = match pinned_route(&headers, route, Dialect::Openai) {
+            let route = match pinned_route(&state, &headers, &body, route, Dialect::Openai) {
                 Ok(route) => route,
                 Err(rejected) => return rejected,
             };
@@ -7118,7 +7251,7 @@ async fn responses(
                 note::ungated("mode_observe");
                 route
             } else {
-                match pinned_route(&headers, route, Dialect::Openai) {
+                match pinned_route(&state, &headers, &body, route, Dialect::Openai) {
                     Ok(route) => route,
                     Err(rejected) => return rejected,
                 }
@@ -7771,7 +7904,7 @@ async fn gemini_generate_content(
                     .await;
                 }
             }
-            let route = match pinned_route(&headers, route, Dialect::Gemini) {
+            let route = match pinned_route(&state, &headers, &body, route, Dialect::Gemini) {
                 Ok(route) => route,
                 Err(rejected) => return rejected,
             };
@@ -9336,6 +9469,7 @@ mod tests {
             rollout: None,
             shadow: None,
             challenger: None,
+            session: None,
         }
     }
 
@@ -17164,6 +17298,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rung_too_small_for_the_request_is_disclosed_and_a_pin_to_it_is_a_400() {
+        let (mut state, mut rx) =
+            disclosure_state("enforce", &[HAIKU, SONNET], "\"non-empty\"", "ok").await;
+        let config = Arc::make_mut(&mut state.config);
+        config.prices = config.prices.clone().with_context_window(HAIKU, Some(1));
+
+        let pinned = post(
+            &state,
+            "/v1/messages",
+            &[("x-firstpass-model", HAIKU)],
+            ANTHROPIC_PLAIN,
+        )
+        .await;
+        assert_eq!(pinned.status(), 400);
+        assert!(rx.try_recv().is_err(), "nothing was served or recorded");
+
+        let resp = post(&state, "/v1/messages", &[], ANTHROPIC_PLAIN).await;
+        assert_eq!(resp.status(), 200);
+        let h = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok());
+        assert_eq!(h("x-firstpass-served-model"), Some(SONNET));
+        assert_eq!(h("x-firstpass-rung"), Some("1"));
+        // As for a skipped @batch rung: nothing below was attempted.
+        assert_eq!(h("x-firstpass-reason"), Some("first_pass"));
+        let trace = next_trace(&mut rx).await;
+        assert_eq!(trace.skipped_rungs.len(), 1);
+    }
+
+    #[tokio::test]
     async fn pin_that_cannot_be_honoured_is_rejected_rather_than_bypassed() {
         let batch = "anthropic/claude-haiku-4-5@batch";
         let (state, mut rx) = disclosure_state(
@@ -17211,5 +17373,209 @@ mod tests {
         .await;
         assert_eq!(h(&resp, "x-firstpass-gated"), Some("true"));
         assert_eq!(h(&resp, "x-firstpass-rung"), Some("1"));
+    }
+
+    // ---- cache ledger and cached-token accounting -------------------------------------------
+
+    /// Each dialect's usage with prompt-cache numbers: Anthropic read 9000 + written 1000, OpenAI
+    /// 400 cached of 1000 (Chat and Responses), Gemini 800 cached of 1000.
+    async fn cache_upstream() -> String {
+        let app = axum::Router::new().fallback(|uri: axum::http::Uri, body: Bytes| async move {
+            let stream = serde_json::from_slice::<Value>(&body).is_ok_and(|v| v["stream"] == true);
+            let usage = serde_json::json!({ "input_tokens": 20, "output_tokens": 5,
+                "cache_creation_input_tokens": 1000, "cache_read_input_tokens": 9000 });
+            if stream && uri.path() == "/v1/messages" {
+                let start = serde_json::json!({ "type": "message_start",
+                    "message": { "model": "claude-haiku-4-5-20251001", "usage": usage } });
+                return (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    format!(
+                        "event: message_start\ndata: {start}\n\nevent: message_delta\ndata: \
+                         {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\
+                         \"usage\":{{\"output_tokens\":5}}}}\n\n"
+                    ),
+                )
+                    .into_response();
+            }
+            Json(match uri.path() {
+                "/v1/chat/completions" => serde_json::json!({ "model": "gpt-4.1-mini",
+                    "choices": [{ "message": { "role": "assistant", "content": "hi" },
+                        "finish_reason": "stop" }],
+                    "usage": { "prompt_tokens": 1000, "completion_tokens": 200,
+                        "prompt_tokens_details": { "cached_tokens": 400 } } }),
+                "/v1/responses" => serde_json::json!({ "model": "gpt-4.1-mini",
+                    "status": "completed",
+                    "output": [{ "type": "message", "role": "assistant",
+                        "content": [{ "type": "output_text", "text": "hi" }] }],
+                    "usage": { "input_tokens": 1000, "output_tokens": 200,
+                        "input_tokens_details": { "cached_tokens": 400 } } }),
+                p if p.starts_with("/v1beta") => serde_json::json!({
+                    "candidates": [{ "content": { "parts": [{ "text": "hi" }] },
+                        "finishReason": "STOP" }],
+                    "usageMetadata": { "promptTokenCount": 1000, "cachedContentTokenCount": 800,
+                        "candidatesTokenCount": 5 } }),
+                _ => serde_json::json!({ "model": "claude-haiku-4-5-20251001",
+                    "content": [{ "type": "text", "text": "hi" }], "usage": usage }),
+            })
+            .into_response()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        base_url
+    }
+
+    async fn cache_state(mode: &str, rung: &str) -> (AppState, mpsc::Receiver<Trace>) {
+        let (mut state, rx) = enforce_state(&[HAIKU], &[], vec![]);
+        let upstream = cache_upstream().await;
+        let toml = format!(
+            "[[route]]\nmatch = {{}}\nmode = \"{mode}\"\nladder = [\"{rung}\"]\n\
+             gates = [\"non-empty\"]\n"
+        );
+        state.config = Arc::new(
+            ProxyConfig::from_lookup(|k| match k {
+                "FIRSTPASS_CONFIG_TOML" => Some(toml.clone()),
+                "FIRSTPASS_UPSTREAM_ANTHROPIC"
+                | "FIRSTPASS_UPSTREAM_OPENAI"
+                | "FIRSTPASS_UPSTREAM_GEMINI" => Some(upstream.clone()),
+                _ => None,
+            })
+            .unwrap(),
+        );
+        state.providers = ProviderRegistry::new(upstream.clone(), upstream);
+        (state, rx)
+    }
+
+    /// Send one request in session `s`, drain the body and return it with the receipt.
+    async fn cache_call(
+        state: &AppState,
+        rx: &mut mpsc::Receiver<Trace>,
+        uri: &str,
+        extra: &[(&str, &str)],
+        body: &str,
+    ) -> (Bytes, Trace) {
+        let mut headers = vec![
+            ("x-firstpass-session", "s"),
+            ("x-api-key", "k"),
+            ("x-goog-api-key", "k"),
+            ("authorization", "Bearer k"),
+        ];
+        headers.extend_from_slice(extra);
+        let resp = post(state, uri, &headers, body).await;
+        assert_eq!(resp.status(), 200, "{uri}");
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (bytes, next_trace(rx).await)
+    }
+
+    fn warm_state(
+        state: &AppState,
+        provider: &str,
+        rung: &str,
+        agent: Option<&str>,
+    ) -> Option<crate::cache_ledger::WarmState> {
+        let id = crate::cache_ledger::CacheIdentity::new(provider, rung, agent);
+        state.sessions.warm("default", "s", &id, Instant::now())
+    }
+
+    #[tokio::test]
+    async fn served_responses_warm_the_ledger_in_both_modes() {
+        for mode in ["enforce", "observe"] {
+            let (state, mut rx) = cache_state(mode, HAIKU).await;
+            let streamed =
+                ANTHROPIC_PLAIN.replace("\"max_tokens\"", "\"stream\":true,\"max_tokens\"");
+            for body in [ANTHROPIC_PLAIN, streamed.as_str()] {
+                let agent = [("x-claude-code-agent-id", "child")];
+                assert!(
+                    warm_state(&state, "anthropic", HAIKU, None).is_none()
+                        || body != ANTHROPIC_PLAIN
+                );
+                cache_call(&state, &mut rx, "/v1/messages", &agent, body).await;
+                let w = warm_state(&state, "anthropic", HAIKU, Some("child")).unwrap();
+                assert_eq!(w.cached_tokens, Some(10_000), "{mode} {body}");
+                assert!(w.expires_in <= Duration::from_secs(300));
+            }
+            // The parent, another model, another effort: all cold.
+            assert!(warm_state(&state, "anthropic", HAIKU, None).is_none());
+            assert!(warm_state(&state, "anthropic", SONNET, Some("child")).is_none());
+            let low = format!("{HAIKU}@low");
+            assert!(warm_state(&state, "anthropic", &low, Some("child")).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn every_inbound_dialect_warms_the_ledger() {
+        for mode in ["enforce", "observe"] {
+            for (uri, body) in INBOUND {
+                let (state, mut rx) = cache_state(mode, HAIKU).await;
+                // Enforce translates to the Anthropic rung; observe passes through natively.
+                let (provider, model, size) = match (mode, uri) {
+                    ("enforce", _) | ("observe", "/v1/messages") => ("anthropic", HAIKU, 10_000),
+                    ("observe", GEMINI_URI) => ("google", "gemini-2.0-flash", 800),
+                    _ => ("openai", "gpt-4.1-mini", 400),
+                };
+                cache_call(&state, &mut rx, uri, &[], body).await;
+                let w = warm_state(&state, provider, model, None);
+                assert_eq!(w.and_then(|w| w.cached_tokens), Some(size), "{mode} {uri}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_one_hour_cache_control_and_the_configured_ttl_set_the_expiry() {
+        let (mut state, mut rx) = cache_state("enforce", HAIKU).await;
+        let long = ANTHROPIC_PLAIN.replace(
+            "\"content\":\"hi\"",
+            "\"content\":[{\"type\":\"text\",\"text\":\"hi\",\
+             \"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]",
+        );
+        cache_call(&state, &mut rx, "/v1/messages", &[], &long).await;
+        let w = warm_state(&state, "anthropic", HAIKU, None).unwrap();
+        assert!(w.expires_in > Duration::from_secs(3000), "{w:?}");
+
+        let mut config = (*state.config).clone();
+        let routing = config.routing.as_mut().unwrap();
+        routing.cache_ttl_secs.insert("anthropic".to_owned(), 30);
+        state.config = Arc::new(config);
+        cache_call(&state, &mut rx, "/v1/messages", &[], ANTHROPIC_PLAIN).await;
+        let w = warm_state(&state, "anthropic", HAIKU, None).unwrap();
+        assert!(w.expires_in <= Duration::from_secs(30), "{w:?}");
+    }
+
+    /// The money path: 1000 prompt tokens of which 400 were cached, 200 out, at gpt-4.1-mini's
+    /// $0.40 / $1.60 per Mtok and a 0.1 read multiplier:
+    /// 600*0.4e-6 + 400*0.4e-6*0.1 + 200*1.6e-6 = 0.000240 + 0.000016 + 0.000320 = 0.000576.
+    /// Counting all 1000 as fresh input, as enforce used to, records 0.000720.
+    #[tokio::test]
+    async fn enforce_prices_openai_cached_tokens_as_cache_reads() {
+        const MINI: &str = "openai/gpt-4.1-mini";
+        // `store:false` takes the native Responses path (what Codex sends); the plain one is
+        // translated to Chat.
+        let native = r#"{"model":"gpt-4o-mini","input":"hi","store":false}"#;
+        for (uri, body) in [INBOUND[1], INBOUND[2], ("/v1/responses", native)] {
+            let (state, mut rx) = cache_state("enforce", MINI).await;
+            let (served, trace) = cache_call(&state, &mut rx, uri, &[], body).await;
+            let a = &trace.attempts[0];
+            assert_eq!(
+                (a.in_tokens, a.cache_read_tokens, a.cache_write_tokens),
+                (600, 400, 0),
+                "{uri}"
+            );
+            assert!(
+                (a.cost_usd - 0.000_576).abs() < 1e-12,
+                "{uri} {}",
+                a.cost_usd
+            );
+            assert!((trace.final_.total_cost_usd - 0.000_576).abs() < 1e-12);
+            // The client still sees OpenAI's inclusive prompt count.
+            let usage = &serde_json::from_slice::<Value>(&served).unwrap()["usage"];
+            let prompt = usage.get("prompt_tokens").unwrap_or(&usage["input_tokens"]);
+            assert_eq!(*prompt, 1000, "{uri} {usage}");
+            let w = warm_state(&state, "openai", MINI, None).unwrap();
+            assert_eq!(w.cached_tokens, Some(400));
+        }
     }
 }

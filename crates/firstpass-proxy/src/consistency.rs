@@ -429,6 +429,7 @@ mod tests {
                 input_per_mtok: 1.0,
                 output_per_mtok: 5.0,
                 cache_read_multiplier: 0.1,
+                cache_write_multiplier: 1.25,
             },
         );
         let gate = ConsistencyGate::new(

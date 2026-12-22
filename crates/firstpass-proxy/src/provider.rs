@@ -1410,19 +1410,25 @@ impl Provider for OpenAiProvider {
             .unwrap_or("")
             .to_owned();
 
+        // `prompt_tokens` includes cached tokens: price that part as a cache read, as observe does.
+        let cache_read_tokens = json
+            .pointer("/usage/prompt_tokens_details/cached_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let in_tokens = json
             .pointer("/usage/prompt_tokens")
             .and_then(Value::as_u64)
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .saturating_sub(cache_read_tokens);
         let out_tokens = json
             .pointer("/usage/completion_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(0);
 
         Ok(ModelResponse {
-            // This provider reports no prompt-cache split.
+            // Chat Completions reports no cache writes.
             cache_write_tokens: 0,
-            cache_read_tokens: 0,
+            cache_read_tokens,
             model: req.model.clone(),
             text,
             in_tokens,

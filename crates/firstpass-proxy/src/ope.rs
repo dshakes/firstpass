@@ -821,6 +821,8 @@ mod tests {
             upstream_provider: String::new(),
             key_id: None,
             ungated_reason: None,
+            skipped_rungs: Vec::new(),
+            session_pin: None,
         };
         trace.recompute_savings();
         trace
@@ -924,6 +926,8 @@ mod tests {
             upstream_provider: String::new(),
             key_id: None,
             ungated_reason: None,
+            skipped_rungs: Vec::new(),
+            session_pin: None,
         };
         trace.recompute_savings();
         trace
@@ -1354,6 +1358,8 @@ serve_threshold = 0.75
             upstream_provider: String::new(),
             key_id: None,
             ungated_reason: None,
+            skipped_rungs: Vec::new(),
+            session_pin: None,
         };
         trace.recompute_savings();
         trace

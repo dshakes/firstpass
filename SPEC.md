@@ -698,11 +698,44 @@ The headers are client claims. They choose among the routes the operator configu
 else: virtual-key allow-lists and budgets are checked against the route they select. A client can
 claim any class, so do not give a class a weaker route than you would give any caller.
 
+**Cache-aware session pinning (ADR 0020).** A route can carry an optional `[route.session]` block
+with `policy = "pin"` (the only value today). The pin layer fires between prompt routing and the
+model call, tracking which model's cache is warm for each `(session, agent_id)` pair, and refusing
+switches that would rewrite more cache than the remaining session would ever save.
+
+```toml
+[route.session]
+policy                   = "pin"
+safety_margin            = 0.5     # authorise switch only when break_even × 1.5 ≤ remaining
+expected_remaining_calls = 30.0    # optional override; default: 3 × mean-calls-per-turn
+upgrade_on               = ["gate-fail"]
+downgrade                = "at-turn-boundary"
+```
+
+Five rules apply in order (first match wins): **Cold** (no pin yet → pin to bandit start-rung),
+**PinnedToolLoop** (tool call within the same turn → stay, skip arithmetic), **Stay** (arithmetic
+says no → stay on pin, record numbers), **Downgrade** (turn boundary + arithmetic says yes →
+switch to cheaper rung), **UpgradeGateFail** (gate failed on pinned rung → upgrade and repin).
+
+Every enforce receipt for a pinned route gains a `session_pin` field with the rule that fired, the
+model before and after, and the full break-even arithmetic (including a post-serve reconciliation
+delta when a switch was authorised). `policy = "pin"` is mutually exclusive with
+`[escalation.session_promotion]` and `escalation.speculation > 0` on the same route — config is
+rejected at parse.
+
+`firstpass spend --switches` appends a switch-penalty summary. Metrics:
+`firstpass_switch_penalty_estimated_usd_total` and `firstpass_switch_penalty_billed_usd_total`.
+
 A ladder rung is `provider/model`, optionally suffixed `@low`, `@medium` or `@high` (pins the
 reasoning effort for that rung, replacing the caller's) and `@batch` (the provider's Batch API).
 A suffixed rung prices as its base model, `@batch` at 0.5x. An `@batch` rung is skipped, with no
 attempt recorded, unless the request sends `x-firstpass-latency` (`<int>s|m|h|d`, clamped to 24h);
 only the Anthropic provider has a batch path.
+
+A `[[price]]` block may set `context_window` (tokens, input plus output; no built-in values). A rung
+whose window the request cannot fit, by a lower bound of text bytes / 8 plus the output cap, is not
+called: it is listed in the receipt's `skipped_rungs` (not an attempt) and counted in
+`firstpass_preflight_skips_total{reason}`. Unknown windows are never skipped.
 
 ```toml
 # Replay an answer that already passed the route's gates. Absent = no cache.

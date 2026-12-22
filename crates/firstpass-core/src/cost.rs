@@ -20,10 +20,19 @@ pub struct ModelPrice {
     /// 0.1, Gemini 2.5 0.25); defaults to [`CACHE_READ_MULTIPLIER`].
     #[serde(default = "default_cache_read_multiplier")]
     pub cache_read_multiplier: f64,
+    /// Fraction of the input rate billed for prompt-cache writes. Provider-specific (Anthropic
+    /// 5-minute TTL 1.25; some providers charge no premium, 1.0); defaults to
+    /// [`CACHE_WRITE_MULTIPLIER`].
+    #[serde(default = "default_cache_write_multiplier")]
+    pub cache_write_multiplier: f64,
 }
 
 fn default_cache_read_multiplier() -> f64 {
     CACHE_READ_MULTIPLIER
+}
+
+fn default_cache_write_multiplier() -> f64 {
+    CACHE_WRITE_MULTIPLIER
 }
 
 impl ModelPrice {
@@ -36,8 +45,8 @@ impl ModelPrice {
     /// Cost in USD including prompt-cache traffic, which bills at different rates than plain input.
     ///
     /// Cached prompt tokens are **not** free and **not** priced like ordinary input:
-    /// - writing to the cache costs a premium ([`CACHE_WRITE_MULTIPLIER`]), because the provider
-    ///   stores the prefix;
+    /// - writing to the cache costs a premium ([`ModelPrice::cache_write_multiplier`]), because the
+    ///   provider stores the prefix;
     /// - reading from it is heavily discounted ([`ModelPrice::cache_read_multiplier`]).
     ///
     /// Ignoring both — which is what counting `input_tokens` alone does — understates a cached
@@ -53,17 +62,13 @@ impl ModelPrice {
         output: u64,
     ) -> f64 {
         self.cost(input, output)
-            + (cache_write as f64 / 1e6) * self.input_per_mtok * CACHE_WRITE_MULTIPLIER
+            + (cache_write as f64 / 1e6) * self.input_per_mtok * self.cache_write_multiplier
             + (cache_read as f64 / 1e6) * self.input_per_mtok * self.cache_read_multiplier
     }
 }
 
-/// Premium on input rate for tokens written to the provider's prompt cache.
-///
-/// Anthropic's published 5-minute-TTL rate. ponytail: one constant rather than a per-model column —
-/// every provider that offers prompt caching currently prices it as a fixed multiple of its own
-/// input rate, so a column would be the same number repeated. Move it into [`ModelPrice`] the day
-/// one of them diverges.
+/// Default premium on input rate for tokens written to the provider's prompt cache (Anthropic's
+/// published 5-minute-TTL rate). Override per model via [`ModelPrice::cache_write_multiplier`].
 pub const CACHE_WRITE_MULTIPLIER: f64 = 1.25;
 
 /// Default discount on input rate for tokens served from the provider's prompt cache (Anthropic:
@@ -100,6 +105,11 @@ pub fn split_rung(rung: &str) -> (&str, Option<&'static str>, bool) {
 #[derive(Debug, Clone, Default)]
 pub struct PriceTable {
     prices: HashMap<String, ModelPrice>,
+    /// Context window (input plus output tokens) per model, from `[[price]] context_window`.
+    /// No built-in entries: an absent model means "unknown", which is never acted on.
+    windows: HashMap<String, u64>,
+    /// Models that keep their prompt cache when only the effort tier changes (ADR 0020).
+    effort_keeps_cache: HashMap<String, bool>,
 }
 
 impl PriceTable {
@@ -121,6 +131,7 @@ impl PriceTable {
                     input_per_mtok: i,
                     output_per_mtok: o,
                     cache_read_multiplier: CACHE_READ_MULTIPLIER,
+                    cache_write_multiplier: CACHE_WRITE_MULTIPLIER,
                 },
             );
         };
@@ -145,7 +156,30 @@ impl PriceTable {
         if let Some(p) = prices.get_mut("google/gemini-2.5-pro") {
             p.cache_read_multiplier = 0.25;
         }
-        Self { prices }
+        Self {
+            prices,
+            windows: HashMap::new(),
+            effort_keeps_cache: HashMap::new(),
+        }
+    }
+
+    /// Record `model`'s context window; `None` leaves it as it was.
+    #[must_use]
+    pub fn with_context_window(mut self, model: &str, tokens: Option<u64>) -> Self {
+        if let Some(t) = tokens {
+            self.windows.insert(model.to_owned(), t);
+        }
+        self
+    }
+
+    /// The context window for a model or ladder rung (an exact entry wins over the base model's),
+    /// or `None` when unknown.
+    #[must_use]
+    pub fn context_window(&self, model: &str) -> Option<u64> {
+        self.windows
+            .get(model)
+            .or_else(|| self.windows.get(split_rung(model).0))
+            .copied()
     }
 
     /// Insert or replace a model's price, returning `self` for chaining.
@@ -168,14 +202,28 @@ impl PriceTable {
         let cache_read_multiplier = cache_read_multiplier
             .or_else(|| self.get(model).map(|p| p.cache_read_multiplier))
             .unwrap_or(CACHE_READ_MULTIPLIER);
+        let cache_write_multiplier = self
+            .get(model)
+            .map_or(CACHE_WRITE_MULTIPLIER, |p| p.cache_write_multiplier);
         self.with_override(
             model,
             ModelPrice {
                 input_per_mtok,
                 output_per_mtok,
                 cache_read_multiplier,
+                cache_write_multiplier,
             },
         )
+    }
+
+    /// Pin a model's cache-write multiplier; `None`, or an unpriced model, changes nothing.
+    #[must_use]
+    pub fn with_cache_write_multiplier(mut self, model: &str, multiplier: Option<f64>) -> Self {
+        if let (Some(m), Some(mut p)) = (multiplier, self.get(model)) {
+            p.cache_write_multiplier = m;
+            self.prices.insert(model.to_owned(), p);
+        }
+        self
     }
 
     /// Look up a model's price by its `provider/model` key, or by a ladder rung
@@ -197,6 +245,7 @@ impl PriceTable {
             input_per_mtok: p.input_per_mtok * m,
             output_per_mtok: p.output_per_mtok * m,
             cache_read_multiplier: p.cache_read_multiplier,
+            cache_write_multiplier: p.cache_write_multiplier,
         })
     }
 
@@ -243,6 +292,27 @@ impl PriceTable {
     pub fn baseline_usd(&self, top_model: &str, input: u64, output: u64) -> Result<f64> {
         self.cost_usd(top_model, input, output)
     }
+
+    /// Mark that this model keeps its prompt cache when only the effort tier changes.
+    ///
+    /// When set, `effort_keeps_cache` returns `true` for any rung of this base model, so the
+    /// session pin skips the write-penalty arithmetic for `@low`→`@high` upgrades.
+    #[must_use]
+    pub fn with_effort_keeps_cache(mut self, model: &str, v: bool) -> Self {
+        let (base, _, _) = split_rung(model);
+        self.effort_keeps_cache.insert(base.to_owned(), v);
+        self
+    }
+
+    /// Whether this model keeps its prompt cache when only the effort tier changes (ADR 0020).
+    ///
+    /// Returns `true` only when explicitly set via [`with_effort_keeps_cache`]; defaults to
+    /// `false` (treat effort changes as cold switches in cache arithmetic).
+    #[must_use]
+    pub fn effort_keeps_cache(&self, model: &str) -> bool {
+        let (base, _, _) = split_rung(model);
+        self.effort_keeps_cache.get(base).copied().unwrap_or(false)
+    }
 }
 
 #[cfg(test)]
@@ -261,6 +331,7 @@ mod tests {
             input_per_mtok: 3.0,
             output_per_mtok: 15.0,
             cache_read_multiplier: 0.1,
+            cache_write_multiplier: 1.25,
         };
 
         // What a real cached Claude Code turn looks like: tiny uncached remainder, huge cache write.
@@ -310,6 +381,7 @@ mod tests {
             input_per_mtok: 3.0,
             output_per_mtok: 15.0,
             cache_read_multiplier: 0.1,
+            cache_write_multiplier: 1.25,
         };
         // 190k read from cache at 0.1x = $0.057, versus $0.57 had it been uncached input.
         let read = p.cost_with_cache(0, 0, 190_000, 0);
@@ -326,6 +398,7 @@ mod tests {
             input_per_mtok: 3.0,
             output_per_mtok: 15.0,
             cache_read_multiplier: 0.1,
+            cache_write_multiplier: 1.25,
         };
         assert!((p.cost_with_cache(1000, 0, 0, 500) - p.cost(1000, 500)).abs() < f64::EPSILON);
     }
@@ -338,6 +411,7 @@ mod tests {
             input_per_mtok: 3.0,
             output_per_mtok: 15.0,
             cache_read_multiplier: 0.1,
+            cache_write_multiplier: 1.25,
         };
         // 1000 in * $3/M + 500 out * $15/M = 0.003 + 0.0075 = 0.0105
         assert!((p.cost(1000, 500) - 0.0105).abs() < 1e-12);
@@ -373,6 +447,7 @@ mod tests {
                 input_per_mtok: 2.0,
                 output_per_mtok: 2.0,
                 cache_read_multiplier: 0.1,
+                cache_write_multiplier: 1.25,
             },
         );
         assert_eq!(t.cost_usd("x/y", 1_000_000, 0).unwrap(), 2.0);
@@ -408,5 +483,21 @@ mod tests {
         assert!((new.get("x/y").unwrap().cache_read_multiplier - 0.1).abs() < 1e-12);
         let set = t.with_rates("x/y", 1.0, 1.0, Some(0.5));
         assert!((set.get("x/y").unwrap().cache_read_multiplier - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn cache_write_multiplier_is_per_model_and_defaults_for_old_data() {
+        let old: ModelPrice =
+            serde_json::from_str(r#"{"input_per_mtok":3.0,"output_per_mtok":15.0}"#).unwrap();
+        assert!((old.cache_write_multiplier - 1.25).abs() < 1e-12);
+        let t = PriceTable::new()
+            .with_rates("x/y", 2.0, 8.0, None)
+            .with_cache_write_multiplier("x/y", Some(1.0))
+            // Re-pricing keeps it.
+            .with_rates("x/y", 4.0, 8.0, None)
+            .with_cache_write_multiplier("x/none", Some(1.0));
+        let c = t.cost_usd_with_cache("x/y@batch", 0, 1_000_000, 0, 0);
+        assert!((c.unwrap() - 2.0).abs() < 1e-12);
+        assert!(t.get("x/none").is_none());
     }
 }

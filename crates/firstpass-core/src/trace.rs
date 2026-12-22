@@ -257,6 +257,96 @@ pub struct Trace {
     /// before this field existed still deserializes and re-derives the same hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ungated_reason: Option<String>,
+    /// Rungs passed over without an upstream call because the request could not fit them. Not
+    /// attempts: nothing was sent or billed. Absent when empty, so earlier receipts re-derive the
+    /// same hash.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_rungs: Vec<SkippedRung>,
+    /// Cache-aware session pin decision (ADR 0020). Absent when no `[route.session]` is configured
+    /// or the route's `policy` is not `pin` — byte-identical to earlier traces and hash-chain
+    /// compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_pin: Option<SessionPinDecision>,
+}
+
+/// A rung the router did not call (see [`Trace::skipped_rungs`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkippedRung {
+    /// Ladder rung (0 = cheapest).
+    pub rung: u32,
+    /// `provider/model`.
+    pub model: String,
+    /// Why, e.g. [`crate::verdict::reason::CONTEXT_OVERFLOW`].
+    pub reason: String,
+}
+
+/// Which rule the session pinner applied for this request (ADR 0020).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinRule {
+    /// No prior pin in this session; set the pin to whatever rung served this request.
+    Cold,
+    /// Mid-turn tool-loop: stay on the pinned rung.
+    PinnedToolLoop,
+    /// Arithmetic did not authorise a switch; stay on the pinned rung.
+    Stay,
+    /// Cache arithmetic authorised a downgrade to a cheaper rung.
+    Downgrade,
+    /// A gate failure on the pinned rung triggered an escalation; re-pinned to the rung that passed.
+    UpgradeGateFail,
+    /// An effort-tier upgrade (same model, higher effort) was attempted before a full model switch.
+    UpgradeEffort,
+}
+
+/// The session pin decision written to the receipt for this request (ADR 0020).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionPinDecision {
+    /// Which of the five rules fired.
+    pub rule: PinRule,
+    /// Rung the session was pinned to entering this request (absent if cold start).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_before: Option<String>,
+    /// Rung the session is pinned to leaving this request.
+    pub pinned_after: String,
+    /// Arithmetic when a switch was considered (downgrade, upgrade, or cold with an alternative).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch: Option<SwitchArithmetic>,
+}
+
+/// The numbers behind a switch/stay decision (ADR 0020).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwitchArithmetic {
+    /// `L`: cached tokens on the current (from) rung.
+    pub cached_tokens: f64,
+    /// `d`: estimated new uncached input tokens per call.
+    pub new_tokens_per_call: f64,
+    /// `o`: estimated output tokens per call.
+    pub output_tokens_per_call: f64,
+    /// USD / 1M input tokens of the current (from) rung.
+    pub from_input_per_mtok: f64,
+    /// USD / 1M input tokens of the candidate (to) rung.
+    pub to_input_per_mtok: f64,
+    /// One-off cache re-write penalty in USD.
+    pub penalty_usd: f64,
+    /// USD saved per call once warm on the target rung.
+    pub per_call_saving_usd: f64,
+    /// Calls to repay the penalty.
+    pub break_even_calls: crate::switch::BreakEven,
+    /// Estimate of remaining calls the pinner used.
+    pub expected_remaining_calls: f64,
+    /// How that estimate was derived (`"config_override"`, `"session_mean"`, or `"default"`).
+    pub expected_remaining_calls_basis: String,
+    /// Safety margin applied to `break_even_calls`.
+    pub safety_margin: f64,
+    /// Whether the arithmetic authorised the switch.
+    pub decided_switch: bool,
+    /// Actual cache write cost billed on the first call after the switch (reconciliation). Absent
+    /// when no model switch occurred on this request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub penalty_billed_usd: Option<f64>,
+    /// `penalty_billed_usd − penalty_usd` (reconciliation delta). Absent when no switch occurred.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub penalty_delta_usd: Option<f64>,
 }
 
 /// Which controller supplied the serve threshold. Precedence is e-process > ACI > fixed
@@ -776,6 +866,8 @@ mod tests {
             upstream_provider: String::new(),
             key_id: None,
             ungated_reason: None,
+            skipped_rungs: Vec::new(),
+            session_pin: None,
         };
         t.recompute_savings();
         t
@@ -967,6 +1059,20 @@ mod tests {
     /// chain.
     #[test]
     fn ungated_reason_none_is_absent_and_some_is_chained() {
+        // Same contract for `skipped_rungs`: empty is absent, recorded is chained.
+        let mut t = sample_trace(GENESIS_HASH, 7);
+        let json = serde_json::to_string(&t).unwrap();
+        assert!(!json.contains("skipped_rungs"));
+        let back: Trace = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.hash().unwrap(), t.hash().unwrap());
+        let plain = t.hash().unwrap();
+        t.skipped_rungs.push(SkippedRung {
+            rung: 0,
+            model: "a/b".to_owned(),
+            reason: crate::verdict::reason::CONTEXT_OVERFLOW.to_owned(),
+        });
+        assert_ne!(t.hash().unwrap(), plain);
+
         let old = sample_trace(GENESIS_HASH, 1);
         let j = serde_json::to_string(&old).unwrap();
         assert!(!j.contains("ungated_reason"), "None must be omitted: {j}");
