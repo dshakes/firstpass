@@ -2254,6 +2254,8 @@ fn spawn_paired_challenger(
                 pair_ts.as_second(),
                 ch_trace.trace_id,
                 incumbent_trace_id,
+                // ADR 0019 §B: pass session hash for first-pair-per-session dedup.
+                crate::experiment::session_hash(&session_id),
             )
             .await;
 
@@ -2301,6 +2303,8 @@ fn spawn_paired_challenger(
                         x_ch,
                         challenger_cost,
                         ch_trace.trace_id,
+                        // ADR 0019 §B: session-level dedup.
+                        crate::experiment::session_hash(&session_id),
                     );
                 }
                 Err(e) => {
@@ -13296,6 +13300,7 @@ mod tests {
                 0.0,
                 0.001,
                 uuid::Uuid::nil(),
+                0,
             );
         }
         assert!(

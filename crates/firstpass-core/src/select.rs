@@ -53,6 +53,121 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
+// ── Certificate-v2 types (ADR 0019) ───────────────────────────────────────────
+
+/// Which fold a session belongs to in a split-sample experiment (ADR 0019 §A).
+///
+/// For the single-pre-registered-challenger case, the split is unnecessary and callers should
+/// not use it. It is provided for auditing and future multi-challenger support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fold {
+    /// Used to select which challenger to test (or tune parameters).
+    Selection,
+    /// Used to certify the selected challenger.
+    Certification,
+}
+
+/// Deterministically assign a session to a fold for split-sample experiments (ADR 0019 §A).
+///
+/// Uses the first 8 bytes of SHA-256(`session_id` || `seed_bytes`) to decide: even → Selection,
+/// odd → Certification. The split is 50/50 (SHA-256 output is uniform). The `seed` is a config-time
+/// constant that must be recorded in the report so an auditor can reproduce the fold assignment.
+///
+/// For the single-pre-registered-challenger ADR 0014 flow, there is no selection step and the split
+/// is not needed; this function exists for auditing and future multi-challenger support.
+#[must_use]
+pub fn split_fold(session_id: &str, seed: u64) -> Fold {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(session_id.as_bytes());
+    h.update(seed.to_le_bytes());
+    let digest = h.finalize();
+    // Take first byte: even → Selection, odd → Certification (uniform split).
+    if digest[0] % 2 == 0 {
+        Fold::Selection
+    } else {
+        Fold::Certification
+    }
+}
+
+/// Apply the e-value Holm correction for `K` simultaneous challengers at family-wise error `alpha`
+/// (ADR 0019 §A).
+///
+/// Input: a slice of e-values, one per challenger. Output: a parallel boolean slice — `true` where
+/// the null should be rejected (the challenger's e-value is high enough after Holm correction).
+///
+/// The rule (Vovk & Wang 2021, Theorem 3): sort challengers by e-value descending, then reject
+/// the i-th (1-indexed) if `e_values[i] * alpha * i >= K`. Under independence of the K
+/// e-processes this controls the family-wise error at `alpha`. Under arbitrary dependence it
+/// degrades to Bonferroni (`e >= K / alpha` for all). For K=1 this reduces to `e >= 1/alpha`,
+/// consistent with the existing single-challenger crossing level.
+///
+/// Returns all `false` for an empty input or non-positive alpha.
+#[must_use]
+pub fn e_holm_reject(e_values: &[f64], alpha: f64) -> Vec<bool> {
+    let k = e_values.len();
+    if k == 0 || alpha <= 0.0 || !alpha.is_finite() {
+        return vec![false; k];
+    }
+    // Build (original_index, e_value) sorted by e_value descending.
+    let mut indexed: Vec<(usize, f64)> = e_values.iter().copied().enumerate().collect();
+    indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut result = vec![false; k];
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "k is small (number of challengers)"
+    )]
+    for (rank_zero, (orig_idx, e)) in indexed.iter().enumerate() {
+        let i = rank_zero + 1; // 1-indexed rank
+        // Reject if e_i * alpha * i >= K  ⟺  e_i >= K / (alpha * i)
+        let threshold = k as f64 / (alpha * i as f64);
+        if *e >= threshold {
+            result[*orig_idx] = true;
+        }
+    }
+    result
+}
+
+/// What kind of outcomes fed the e-process — determines the strength of the certificate
+/// (ADR 0019 §C).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutcomeSource {
+    /// Gate verdict on the served response (paired shadow mode). The certificate is "gate-pass
+    /// non-inferiority", not task-outcome non-inferiority.
+    GateVerdict,
+    /// Deferred feedback from `/v1/feedback` (live mode with operator-posted outcomes).
+    DeferredFeedback,
+    /// Independent labels from an audit slice (ADR 0019 §D/E — not yet implemented).
+    AuditLabel,
+    /// Both gate verdicts and deferred feedback are present. If they disagree, the conservative
+    /// recommendation applies (see ADR 0019 §C).
+    Mixed,
+}
+
+/// A human-readable, machine-parseable description of what an experiment certificate covers
+/// (ADR 0019 §C).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GuaranteeDescriptor {
+    /// One-line plain-English statement of what was certified, e.g.:
+    /// "non-inferior within 5.0pp on gate verdicts (not independently labelled),
+    ///  session as unit, anytime-valid at α=0.05"
+    pub statement: String,
+    /// The exchangeable unit used for the test: `"session"` (live) or
+    /// `"first pair per session"` (paired mode after ADR 0019 §B fix).
+    pub exchangeable_unit: String,
+    /// Whether the bound holds anytime (Ville's inequality). Always `true` for this module.
+    pub anytime_valid: bool,
+    /// Non-inferiority margin `m` the test was run at.
+    pub margin: f64,
+    /// Error rate `alpha` for each conclusion.
+    pub alpha: f64,
+    /// What kind of outcomes were used.
+    pub outcome_source: OutcomeSource,
+}
+
 /// Fractions of `λ_max` the mixture bets at. Spread from timid to aggressive so the mixture grows
 /// near the best fixed bet for whatever the true effect turns out to be.
 const LAMBDA_GRID: [f64; 18] = [
@@ -183,6 +298,13 @@ pub struct Report {
     pub incumbent: ArmStats,
     /// Challenger arm totals.
     pub challenger: ArmStats,
+    /// What kind of outcomes fed this experiment (ADR 0019 §C). Absent on reports reconstructed
+    /// from pre-v2 data; callers that do not set this should treat it as unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome_source: Option<OutcomeSource>,
+    /// Plain-English guarantee descriptor (ADR 0019 §C). Absent on pre-v2 reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guarantee: Option<GuaranteeDescriptor>,
 }
 
 /// A sequential non-inferiority experiment between two arms. Pure and deterministic: the same
@@ -328,6 +450,9 @@ impl Experiment {
     }
 
     /// A summary of the experiment as it stands.
+    ///
+    /// `outcome_source` and `guarantee` are `None` here; callers with more context (e.g.
+    /// [`ExperimentMonitor`]) should set them on the returned report before surfacing it.
     #[must_use]
     pub fn report(&self) -> Report {
         Report {
@@ -340,6 +465,8 @@ impl Experiment {
             e_halt: self.halt.e_value(),
             incumbent: self.incumbent,
             challenger: self.challenger,
+            outcome_source: None,
+            guarantee: None,
         }
     }
 
@@ -606,5 +733,265 @@ mod tests {
         assert_eq!(back.incumbent, r.incumbent);
         assert!((back.e_certify - r.e_certify).abs() < 1e-12);
         assert!((back.e_halt - r.e_halt).abs() < 1e-12);
+    }
+
+    // ── Certificate-v2 tests (ADR 0019) ───────────────────────────────────────
+
+    /// `split_fold` must be deterministic: same inputs always yield the same fold.
+    #[test]
+    fn split_fold_is_deterministic() {
+        for seed in [0u64, 1, 42, u64::MAX] {
+            for session in ["sess-1", "sess-abc", ""] {
+                let f1 = split_fold(session, seed);
+                let f2 = split_fold(session, seed);
+                assert_eq!(
+                    f1, f2,
+                    "fold must be deterministic for session={session:?} seed={seed}"
+                );
+            }
+        }
+    }
+
+    /// `split_fold` must be ~50/50 over a large population of sessions.
+    #[test]
+    fn split_fold_is_roughly_balanced() {
+        let seed = 12345u64;
+        let n = 10_000u32;
+        let selection_count = (0..n)
+            .filter(|&i| split_fold(&format!("session-{i}"), seed) == Fold::Selection)
+            .count();
+        // Allow ±3% slack (binomial std dev is ~0.5% at n=10k, so ±3% is ~6σ).
+        let lo = (n as f64 * 0.47) as usize;
+        let hi = (n as f64 * 0.53) as usize;
+        assert!(
+            lo <= selection_count && selection_count <= hi,
+            "split_fold must be ~50/50: got {selection_count}/{n} in Selection fold"
+        );
+    }
+
+    /// Different seeds must produce different splits (otherwise the seed is decorative).
+    #[test]
+    fn split_fold_seed_changes_the_fold() {
+        let session = "sess-test";
+        // Over many seeds, at least one must differ — with overwhelming probability if split_fold
+        // is non-trivially seeded.
+        let seed_a = split_fold(session, 0);
+        let seed_b = split_fold(session, 999_999_999_999);
+        // We can't assert they always differ (might be equal by chance for one pair),
+        // but we check that the seed is actually used by looking across a few sessions.
+        let any_differ =
+            (0u64..20).any(|i| split_fold(&format!("s{i}"), 0) != split_fold(&format!("s{i}"), 1));
+        assert!(
+            any_differ,
+            "different seeds must produce different fold assignments for some session; \
+             seed 0 gave {seed_a:?} and seed 999… gave {seed_b:?} for 'sess-test'"
+        );
+    }
+
+    // ── e_holm_reject tests ────────────────────────────────────────────────────
+
+    /// For a single challenger, e_holm_reject reduces to the standard `e >= 1/alpha` threshold.
+    #[test]
+    fn e_holm_single_challenger_matches_standard_threshold() {
+        let alpha = 0.05;
+        let threshold = 1.0 / alpha; // 20.0
+
+        // Exactly at threshold: reject.
+        assert_eq!(e_holm_reject(&[threshold], alpha), vec![true]);
+        // Just below: not rejected.
+        assert_eq!(e_holm_reject(&[threshold - 1e-9], alpha), vec![false]);
+        // Well above: reject.
+        assert_eq!(e_holm_reject(&[threshold * 2.0], alpha), vec![true]);
+    }
+
+    /// For K challengers, the strongest one needs at most K/alpha (Bonferroni);
+    /// the weakest one needs at most K/(alpha * K) = 1/alpha (but ranking moves the threshold).
+    #[test]
+    fn e_holm_k_challengers_tighter_than_bonferroni_for_ranked_evidence() {
+        let alpha = 0.05;
+        // Three challengers, only the first has a large e-value.
+        // Holm: sorted descending, rank 1 needs e >= 3/(0.05*1)=60, rank 2 needs e>=3/(0.05*2)=30,
+        // rank 3 needs e>=3/(0.05*3)=20.
+        let e_values = [61.0_f64, 1.0, 1.0];
+        let rejected = e_holm_reject(&e_values, alpha);
+        assert_eq!(rejected, vec![true, false, false]);
+
+        // All three above their respective Holm thresholds.
+        let all_strong = [61.0_f64, 31.0, 21.0];
+        let all_rejected = e_holm_reject(&all_strong, alpha);
+        assert_eq!(all_rejected, vec![true, true, true]);
+    }
+
+    /// An empty input returns an empty vec (no panic).
+    #[test]
+    fn e_holm_empty_input() {
+        assert_eq!(e_holm_reject(&[], 0.05), Vec::<bool>::new());
+    }
+
+    /// Non-positive alpha returns all false (no panic, no division by zero).
+    #[test]
+    fn e_holm_non_positive_alpha_all_false() {
+        assert_eq!(e_holm_reject(&[100.0, 50.0], 0.0), vec![false, false]);
+        assert_eq!(e_holm_reject(&[100.0], -0.1), vec![false]);
+    }
+
+    // ── Mutation check for e_holm_reject ──────────────────────────────────────
+
+    /// Break the e_holm_reject threshold formula (use 1/alpha instead of K/(alpha*i)) and confirm
+    /// the K=3 single-strong test fails. This checks the formula is actually tested.
+    #[test]
+    fn e_holm_mutation_wrong_threshold_would_reject_too_many() {
+        // Broken threshold (1/alpha = 20) for all challengers — would reject e_values[1]=31.0 too,
+        // since 31 > 20. The correct Holm threshold for rank 2 is 3/(0.05*2) = 30, which 31 > 30
+        // actually passes... let's use a less obvious case.
+        // K=2, alpha=0.1: Holm thresholds are rank1 → 2/(0.1*1)=20, rank2 → 2/(0.1*2)=10.
+        // e-values: [15.0, 5.0]. Correct Holm: reject rank1 (15>=20? No, 15<20 → NOT rejected).
+        // With wrong threshold 1/alpha=10: reject rank1 (15>=10, yes) and rank2 (5<10, no).
+        // So the wrong formula would give [true, false]; the correct one gives [false, false].
+        let rejected = e_holm_reject(&[15.0, 5.0], 0.1);
+        assert_eq!(
+            rejected,
+            vec![false, false],
+            "K=2, alpha=0.1: Holm rank-1 threshold is 2/(0.1*1)=20, so e=15 is NOT rejected; \
+             a broken formula using 1/alpha=10 would incorrectly reject it"
+        );
+    }
+
+    // ── Session-clustered vs request-level type-I error (ADR 0019 §B) ─────────
+
+    /// **Core B-claim evidence.**
+    ///
+    /// Design: **perfect within-session correlation** via double-counting.  The same (x_inc, x_ch)
+    /// draw is fed TWICE to the request-level analysis, once to the session-level analysis.
+    ///
+    /// At the certification null boundary (p_ch = p_inc − margin):
+    /// * Session-level (1 pair per session): iid draws → anytime-valid guarantee holds →
+    ///   P(false certify) ≤ α.
+    /// * Request-level (same pair counted twice): each session's update is f(d)² instead of f(d).
+    ///   Because E[f(d)²] = 1 + λ² Var(d) > 1, the e-process is a super-martingale — it grows in
+    ///   expectation — so the anytime-valid bound is violated and P(certify) can exceed α.
+    ///
+    /// Tolerance: 500 replays × 2000 sessions → binomial std dev ≈ 0.010 at p = 0.05.
+    /// Assertions: session_level ≤ α + 3σ ≈ 0.079; request_level > α.
+    #[test]
+    fn session_clustered_holds_nominal_request_level_does_not() {
+        // Null boundary: challenger is exactly `margin` worse than incumbent.
+        // P(false certify | iid session pairs) ≤ α by the anytime-valid guarantee.
+        let p_inc = 0.76_f64;
+        let p_ch = p_inc - DEFAULT_MARGIN; // 0.71 — the certification null boundary
+
+        let n_sessions = 2_000u64;
+        let n_reps = 500u64;
+        let alpha = DEFAULT_ALPHA;
+        let margin = DEFAULT_MARGIN;
+
+        let mut req_certify = 0u64; // request-level: same pair counted twice per session
+        let mut ses_certify = 0u64; // session-level: first (and only) pair per session
+
+        for rep in 0..n_reps {
+            let mut rng = Rng(0xDEAD_C0DE_CAFE ^ rep.wrapping_mul(6_364_136_223_846_793_005));
+            let mut exp_req = Experiment::new(margin, alpha).expect("valid");
+            let mut exp_ses = Experiment::new(margin, alpha).expect("valid");
+
+            for _ in 0..n_sessions {
+                // ONE draw per session shared by both analyses.  This models the extreme case of
+                // 100 % within-session correlation: two requests in the same session have identical
+                // outcomes (e.g. the user asks the same question twice).
+                let x_inc = rng.bern(p_inc);
+                let x_ch = rng.bern(p_ch);
+
+                // Request-level: count the pair TWICE (double-counts within-session evidence).
+                exp_req.observe_pair(x_inc, x_ch);
+                exp_req.observe_pair(x_inc, x_ch);
+
+                // Session-level: count it ONCE.
+                exp_ses.observe_pair(x_inc, x_ch);
+
+                if exp_req.status() != Status::Undecided && exp_ses.status() != Status::Undecided {
+                    break;
+                }
+            }
+            if exp_req.status() == Status::Certified {
+                req_certify += 1;
+            }
+            if exp_ses.status() == Status::Certified {
+                ses_certify += 1;
+            }
+        }
+
+        #[expect(clippy::cast_precision_loss, reason = "small counts")]
+        let req_rate = req_certify as f64 / n_reps as f64;
+        #[expect(clippy::cast_precision_loss, reason = "small counts")]
+        let ses_rate = ses_certify as f64 / n_reps as f64;
+
+        // The session-level analysis MUST stay at or below alpha + tolerance.
+        // The anytime-valid e-process guarantee holds for iid session pairs → P(certify) ≤ alpha.
+        let tolerance = 3.0 * (alpha * (1.0 - alpha) / n_reps as f64).sqrt(); // ±3σ
+        assert!(
+            ses_rate <= alpha + tolerance,
+            "session-clustered analysis must hold nominal level: rate {ses_rate:.3}, \
+             limit {:.3} (alpha={alpha} + {tolerance:.3} tolerance)",
+            alpha + tolerance
+        );
+        // The request-level analysis MUST breach alpha: each session's pair is counted twice, so
+        // the e-process updates as f(d)² (a super-martingale), violating the martingale condition.
+        assert!(
+            req_rate > alpha,
+            "request-level analysis must be anti-conservative when within-session pairs are \
+             identical (rate {req_rate:.3} should exceed alpha={alpha}); if this fails the \
+             simulation is not adversarial and the double-counting effect is undetectable"
+        );
+    }
+
+    // ── GuaranteeDescriptor format tests (ADR 0019 §C) ────────────────────────
+
+    /// A `GuaranteeDescriptor` must round-trip through serde.
+    #[test]
+    fn guarantee_descriptor_round_trips() {
+        let g = GuaranteeDescriptor {
+            statement: "non-inferior within 5.0pp on gate verdicts (not independently labelled), \
+                        session as unit, anytime-valid at α=0.05"
+                .to_owned(),
+            exchangeable_unit: "first pair per session".to_owned(),
+            anytime_valid: true,
+            margin: 0.05,
+            alpha: 0.05,
+            outcome_source: OutcomeSource::GateVerdict,
+        };
+        let json = serde_json::to_string(&g).expect("serialize");
+        let back: GuaranteeDescriptor = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, g);
+    }
+
+    /// A report with new optional fields round-trips and old JSON (without them) deserializes.
+    #[test]
+    fn report_new_fields_are_backward_compatible() {
+        let mut exp = Experiment::new(0.05, 0.05).expect("valid");
+        exp.observe_outcome(Arm::Incumbent, 1.0);
+        exp.observe_outcome(Arm::Challenger, 1.0);
+        let r = exp.report();
+        // Report from pure Experiment has no optional fields set.
+        assert!(r.outcome_source.is_none());
+        assert!(r.guarantee.is_none());
+
+        // Serialize: neither field should appear.
+        let json = serde_json::to_string(&r).expect("ser");
+        assert!(
+            !json.contains("outcome_source"),
+            "absent field must not appear: {json}"
+        );
+        assert!(
+            !json.contains("guarantee"),
+            "absent field must not appear: {json}"
+        );
+
+        // Deserialize a JSON without the new fields (simulates old records): must succeed.
+        let old_json = r#"{"status":"undecided","margin":0.05,"alpha":0.05,"pairs":1,
+                           "decided_at_pair":null,"e_certify":1.0,"e_halt":1.0,
+                           "incumbent":{"outcomes":1,"outcome_sum":1.0,"requests":0,"cost_usd":0.0},
+                           "challenger":{"outcomes":1,"outcome_sum":1.0,"requests":0,"cost_usd":0.0}}"#;
+        let old: Report = serde_json::from_str(old_json).expect("old report must deserialize");
+        assert!(old.outcome_source.is_none(), "absent → None");
+        assert!(old.guarantee.is_none(), "absent → None");
     }
 }

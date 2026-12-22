@@ -60,7 +60,10 @@ pub use ltt::{LttDiagnostic, LttResult};
 pub use predictor::PassPredictor;
 pub use prior::cumulative_pass;
 pub use rollout::{Challenger, Rollout, RolloutDecision, RolloutKey};
-pub use select::{Arm, Experiment, Report as ExperimentReport, Status as ExperimentStatus};
+pub use select::{
+    Arm, Experiment, Fold, GuaranteeDescriptor, OutcomeSource, Report as ExperimentReport,
+    Status as ExperimentStatus, e_holm_reject, split_fold,
+};
 pub use trace::{
     Attempt, BreakerAction, BreakerKind, BreakerTrip, BudgetCap, DeferredVerdict, ElasticAction,
     ElasticDecision, ExperimentRecord, FinalOutcome, PolicyRef, ProbeRegime, ProbeSignal,

@@ -42,7 +42,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use firstpass_core::{
-    Arm, Config, Experiment, ExperimentReport, ExperimentStatus, Trace, Verdict, select,
+    Arm, Config, Experiment, ExperimentReport, ExperimentStatus, GuaranteeDescriptor,
+    OutcomeSource, Trace, Verdict, select,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -159,6 +160,12 @@ pub enum LogRecord {
         /// incumbent cost would count twice. `Uuid::nil()` for older records (never matched).
         #[serde(default)]
         incumbent_trace_id: Uuid,
+        /// SHA-256 prefix of the session that produced this pair (ADR 0019 §B). Used to enforce
+        /// the "first pair per session" rule in paired mode, so within-session correlation does
+        /// not inflate the type-I error of the e-process. `0` for records written by older
+        /// replicas (activates old behavior: no session dedup for that record).
+        #[serde(default)]
+        session_hash: u64,
     },
 }
 
@@ -473,6 +480,15 @@ struct Entry {
     /// Capped at `MAX_TRACKED_SESSIONS` with the same saturation policy: once full, new
     /// pairs are skipped rather than evicting old ids (evicting would let a pair count twice).
     applied_pair_ids: HashSet<Uuid>,
+    /// Sessions whose first pair has already been counted by the e-process (ADR 0019 §B).
+    ///
+    /// In paired mode, within-session requests are correlated; feeding every pair would inflate
+    /// the type-I error. Only the FIRST pair per session is accepted; subsequent pairs from the
+    /// same session still tally cost and health but do not advance the e-process.
+    ///
+    /// A `session_hash` of `0` (old records) bypasses this check for backward compatibility.
+    /// Capped at `MAX_TRACKED_SESSIONS` with the same saturation policy as `applied_pair_ids`.
+    paired_sessions: HashSet<u64>,
     /// Incumbent trace-ids whose cost was counted from stored receipts at startup. A log record
     /// naming one does not count the incumbent cost again; matched ids are removed, so the set
     /// only shrinks after startup. Capped at `MAX_TRACKED_SESSIONS` (beyond that, a pre-restart
@@ -496,10 +512,12 @@ struct Entry {
     last_synced_at: Option<tokio::time::Instant>,
 }
 
-fn session_hash(session_id: &str) -> u64 {
-    // SHA-256, not `DefaultHasher`: std reserves the right to change its algorithm between
-    // releases, and the dedup set rebuilt from receipts after an upgrade must agree with the one
-    // the live path built before it.
+/// SHA-256-derived 64-bit hash of a session id. Used for per-session dedup in both live mode
+/// (outcome dedup) and paired mode (session-level e-process dedup, ADR 0019 §B).
+///
+/// SHA-256 rather than `DefaultHasher`: std may change its algorithm between releases, and the
+/// dedup set rebuilt from receipts after an upgrade must agree with the one the live path built.
+pub(crate) fn session_hash(session_id: &str) -> u64 {
     use sha2::{Digest, Sha256};
     let d = Sha256::digest(session_id.as_bytes());
     u64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
@@ -519,6 +537,9 @@ struct Params {
     margin: f64,
     alpha: f64,
     fingerprint: String,
+    /// Whether this challenger runs in paired mode (gate verdicts) or live mode (task outcomes).
+    /// Used to populate `OutcomeSource` and `GuaranteeDescriptor` in the report (ADR 0019 §C).
+    is_paired: bool,
 }
 
 /// Type alias to keep the `sync_gates` field type below clippy's complexity threshold.
@@ -587,6 +608,7 @@ impl ExperimentMonitor {
                             margin: c.margin,
                             alpha: c.alpha,
                             fingerprint: c.fingerprint(&r.ladder),
+                            is_paired: c.is_paired(),
                         },
                     )
                 })
@@ -828,6 +850,7 @@ impl ExperimentMonitor {
                         sessions: HashSet::new(),
                         saturated_logged: false,
                         applied_pair_ids: HashSet::new(),
+                        paired_sessions: HashSet::new(),
                         locally_costed: HashSet::new(),
                         remote_log_offset: 0,
                         sync_warn_logged: false,
@@ -843,6 +866,37 @@ impl ExperimentMonitor {
             }
         }
         routes.get_mut(&route_ix)
+    }
+
+    // ── Session-dedup helper for paired mode (ADR 0019 §B) ───────────────────
+
+    /// Whether a paired pair with `session_hash` should be accepted by the e-process.
+    ///
+    /// Returns `true` (accept) when:
+    /// - `session_hash == 0`: old record without session attribution — always accept (backward compat).
+    /// - `session_hash != 0` and not already in `entry.paired_sessions`: first pair for this session.
+    ///
+    /// Returns `false` (skip e-process, but still count cost) when:
+    /// - `session_hash != 0` and already in `entry.paired_sessions`.
+    ///
+    /// Also updates `entry.paired_sessions` on accept (inserting the session_hash).
+    /// Respects the `MAX_TRACKED_SESSIONS` saturation cap: once full, new sessions are accepted
+    /// without dedup (conservative: allows a small over-count rather than silently dropping evidence).
+    fn accept_paired_session(entry: &mut Entry, session_hash: u64) -> bool {
+        if session_hash == 0 {
+            // Legacy record: no session information, old behavior.
+            return true;
+        }
+        if entry.paired_sessions.contains(&session_hash) {
+            return false;
+        }
+        // Insert regardless of saturation: at saturation we cannot dedup but we also cannot
+        // insert, so we fall through to accepting. The saturation warning is already on `applied_pair_ids`.
+        if entry.paired_sessions.len() < MAX_TRACKED_SESSIONS {
+            entry.paired_sessions.insert(session_hash);
+        }
+        // If saturated (len >= MAX): accept without dedup — conservative, harmless.
+        true
     }
 
     /// Where the experiment for `(tenant, route_ix)` stands. [`ExperimentStatus::Undecided`] when
@@ -997,12 +1051,48 @@ impl ExperimentMonitor {
         let mut out: Vec<_> = map
             .iter()
             .flat_map(|(t, routes)| {
-                routes.iter().map(move |(ix, e)| Snapshot {
-                    tenant: t.clone(),
-                    route_ix: *ix,
-                    report: e.experiment.report(),
-                    ignored_stale: e.ignored_stale,
-                    health: e.health,
+                routes.iter().map(|(ix, e)| {
+                    let params = self.params.get(ix);
+                    let mut report = e.experiment.report();
+                    // Populate ADR 0019 §C fields: outcome_source and guarantee descriptor.
+                    let (source, unit) = match params {
+                        Some(p) if p.is_paired => (
+                            OutcomeSource::GateVerdict,
+                            "first pair per session".to_owned(),
+                        ),
+                        _ => (OutcomeSource::DeferredFeedback, "session".to_owned()),
+                    };
+                    if let Some(p) = params {
+                        let statement = format!(
+                            "non-inferior within {:.1}pp on {}, {} as unit, \
+                             anytime-valid at α={:.2}",
+                            p.margin * 100.0,
+                            match source {
+                                OutcomeSource::GateVerdict =>
+                                    "gate verdicts (not independently labelled)",
+                                OutcomeSource::DeferredFeedback => "deferred operator feedback",
+                                _ => "mixed outcomes",
+                            },
+                            unit,
+                            p.alpha,
+                        );
+                        report.outcome_source = Some(source);
+                        report.guarantee = Some(GuaranteeDescriptor {
+                            statement,
+                            exchangeable_unit: unit,
+                            anytime_valid: true,
+                            margin: p.margin,
+                            alpha: p.alpha,
+                            outcome_source: source,
+                        });
+                    }
+                    Snapshot {
+                        tenant: t.clone(),
+                        route_ix: *ix,
+                        report,
+                        ignored_stale: e.ignored_stale,
+                        health: e.health,
+                    }
                 })
             })
             .collect();
@@ -1065,6 +1155,7 @@ impl ExperimentMonitor {
                 replica_id: record_replica_id,
                 trace_id: record_trace_id,
                 incumbent_trace_id,
+                session_hash: pair_session_hash,
             } => {
                 let Some(e) = self.entry(map, tenant, route_ix) else {
                     return false;
@@ -1075,6 +1166,11 @@ impl ExperimentMonitor {
                 // Nil UUID (old records without trace_id) bypasses dedup — always applied.
                 let already_applied =
                     !record_trace_id.is_nil() && e.applied_pair_ids.contains(record_trace_id);
+                // Session dedup (ADR 0019 §B): only the first pair per session enters the
+                // e-process. `pair_session_hash == 0` means old record without session info —
+                // always accept for backward compatibility.
+                let session_accepted =
+                    !already_applied && Self::accept_paired_session(e, *pair_session_hash);
                 let before = e.experiment.status();
                 if !already_applied {
                     if e.applied_pair_ids.len() >= MAX_TRACKED_SESSIONS {
@@ -1088,16 +1184,22 @@ impl ExperimentMonitor {
                                 "experiment pair-id set is full; new pairs' evidence is skipped"
                             );
                         }
-                    } else {
+                    } else if session_accepted {
                         // Evidence (e-process wealth) is applied for ALL non-deduped records —
                         // own and remote — because in shared-log mode the log is the canonical
-                        // source of evidence for all replicas.
+                        // source of evidence for all replicas. Only the FIRST pair per session
+                        // is accepted; subsequent same-session pairs skip the e-process.
                         if e.experiment.observe_pair(*x_inc, *x_ch) {
                             // The incumbent's cost is already counted on the serving path; only
                             // the off-path challenger call is new spend.
                             e.experiment
                                 .observe_cost(Arm::Challenger, *challenger_cost_usd);
                         }
+                        if !record_trace_id.is_nil() {
+                            e.applied_pair_ids.insert(*record_trace_id);
+                        }
+                    } else {
+                        // Second+ pair from this session: cost counted below but no e-process update.
                         if !record_trace_id.is_nil() {
                             e.applied_pair_ids.insert(*record_trace_id);
                         }
@@ -1319,6 +1421,10 @@ impl ExperimentMonitor {
     /// Deduplicates by `trace_id` so a pair is never counted twice even if this method is called
     /// from both the local path and the log-sync path. `Uuid::nil()` bypasses dedup.
     ///
+    /// `session_hash` is used for first-pair-per-session dedup (ADR 0019 §B). Pass `0` for legacy
+    /// callers that do not have session information — this activates the old behavior (no session
+    /// dedup for that pair).
+    ///
     /// Returns `true` if the pair was accepted by the underlying [`Experiment`].
     #[allow(clippy::too_many_arguments)]
     pub fn apply_pair_locally(
@@ -1330,6 +1436,7 @@ impl ExperimentMonitor {
         x_ch: f64,
         challenger_cost_usd: f64,
         trace_id: Uuid,
+        session_hash: u64,
     ) -> bool {
         if self.fingerprint(route_ix) != Some(fingerprint) {
             return false;
@@ -1355,6 +1462,17 @@ impl ExperimentMonitor {
             }
             return false;
         }
+        // Session dedup (ADR 0019 §B): only the first pair per session enters the e-process.
+        let session_accepted = Self::accept_paired_session(e, session_hash);
+        // Always register the trace_id to prevent double-counting across log sync vs local path.
+        if !trace_id.is_nil() {
+            e.applied_pair_ids.insert(trace_id);
+        }
+        if !session_accepted {
+            // Second+ pair from this session: cost not counted here (caller tallies it separately),
+            // e-process not updated.
+            return false;
+        }
         let before = e.experiment.status();
         let ok = e.experiment.observe_pair(x_inc, x_ch);
         if ok {
@@ -1362,9 +1480,6 @@ impl ExperimentMonitor {
             // challenger could never be recommended for adoption.
             e.experiment
                 .observe_cost(Arm::Challenger, challenger_cost_usd);
-        }
-        if !trace_id.is_nil() {
-            e.applied_pair_ids.insert(trace_id);
         }
         if ok && before != e.experiment.status() {
             match e.experiment.status() {
@@ -1406,6 +1521,9 @@ impl ExperimentMonitor {
     /// `trace_id` is used for cross-source dedup: if Redis applied the record but the append
     /// returned `Err` (timeout), the next sync sees the same trace_id and skips evidence it
     /// already counted locally. Pass `Uuid::nil()` in tests not exercising dedup.
+    ///
+    /// `session_hash` is the SHA-256 prefix of the session_id (see [`session_hash`]). Pass `0` in
+    /// tests not exercising session dedup; production callers should always pass the real value.
     #[allow(clippy::too_many_arguments)]
     pub async fn record_pair(
         &self,
@@ -1421,6 +1539,7 @@ impl ExperimentMonitor {
         ts_unix: i64,
         trace_id: Uuid,
         incumbent_trace_id: Uuid,
+        session_hash: u64,
     ) -> bool {
         if self.fingerprint(route_ix) != Some(fingerprint) {
             return false;
@@ -1459,6 +1578,7 @@ impl ExperimentMonitor {
                 replica_id: self.replica_id,
                 trace_id,
                 incumbent_trace_id,
+                session_hash,
             },
         ))
         .await
@@ -1489,6 +1609,7 @@ impl ExperimentMonitor {
                 x_ch,
                 challenger_cost_usd,
                 trace_id,
+                session_hash,
             );
         }
         true
@@ -1809,6 +1930,11 @@ pub enum Recommendation {
     ChallengerStopped,
     /// Not enough evidence yet.
     KeepRunning,
+    /// Certified inferior or certified futile (ADR 0019 §A): do not deploy this challenger.
+    /// Used in multi-challenger selection when the certification fold rejects a candidate that
+    /// looked promising on the selection fold. Currently returned only by split-sample paths;
+    /// the single-challenger path continues to return `ChallengerStopped`.
+    DoNotDeploy,
 }
 
 /// The recommendation for a report. Cost is compared as dollars per served request on each arm;
@@ -1915,6 +2041,11 @@ pub fn render(views: &[ExperimentView]) -> String {
             r.e_halt,
             1.0 / r.alpha
         );
+        // ADR 0019 §C: print the guarantee statement so an operator knows exactly what was
+        // certified and under what assumptions.
+        if let Some(g) = &r.guarantee {
+            let _ = writeln!(out, "  certificate: {}", g.statement);
+        }
         if v.ignored_stale > 0 {
             let _ = writeln!(
                 out,
@@ -1951,7 +2082,7 @@ pub fn render(views: &[ExperimentView]) -> String {
             Recommendation::CertifiedNoSaving => {
                 let _ = writeln!(out, "  certified, but no saving — keep incumbent");
             }
-            Recommendation::ChallengerStopped => {
+            Recommendation::ChallengerStopped | Recommendation::DoNotDeploy => {
                 let _ = writeln!(out, "  challenger stopped: worse by more than the margin");
             }
             Recommendation::KeepRunning => {
@@ -2426,13 +2557,14 @@ mod tests {
                     0,
                     Uuid::nil(),
                     Uuid::nil(),
+                    0,
                 )
                 .await;
             assert!(
                 !ok,
                 "no log → record_pair returns false (evidence via apply_pair_locally)"
             );
-            direct.apply_pair_locally("t", 0, &fp_str, 1.0, 1.0, 0.01, Uuid::nil());
+            direct.apply_pair_locally("t", 0, &fp_str, 1.0, 1.0, 0.01, Uuid::nil(), 0);
         }
         close(challenger(&direct));
 
@@ -2455,6 +2587,7 @@ mod tests {
                 0,
                 Uuid::nil(),
                 Uuid::nil(),
+                0,
             )
             .await;
         }
@@ -3308,6 +3441,7 @@ mod tests {
                 now.as_second(),
                 Uuid::nil(),
                 Uuid::nil(),
+                0,
             )
             .await;
         assert!(!accepted, "nothing reached the log");
@@ -3354,6 +3488,7 @@ mod tests {
                 now.as_second(),
                 Uuid::nil(),
                 Uuid::nil(),
+                0,
             )
             .await;
         // The pair was appended to the log (returns false only on append failure).
@@ -3431,6 +3566,7 @@ mod tests {
                 now_secs,
                 Uuid::nil(),
                 Uuid::nil(),
+                0,
             )
             .await;
         assert!(accepted, "pair must be accepted");
@@ -3493,6 +3629,7 @@ mod tests {
                 now_secs,
                 Uuid::nil(),
                 Uuid::nil(),
+                0,
             )
             .await;
 
@@ -3601,6 +3738,7 @@ mod tests {
                         // nil: no per-pair dedup for this test.
                         trace_id: uuid::Uuid::nil(),
                         incumbent_trace_id: Uuid::nil(),
+                        session_hash: 0,
                     },
                 )
                 .await;
@@ -3683,6 +3821,7 @@ mod tests {
                 now_ts.as_second(),
                 Uuid::nil(),
                 Uuid::nil(),
+                0,
             )
             .await;
         assert!(
@@ -4058,11 +4197,12 @@ mod tests {
                     0,
                     Uuid::nil(),
                     Uuid::nil(),
+                    0,
                 )
                 .await;
             assert!(!accepted, "append failing log returns false");
             // Caller writes SQLite (not modelled here), then applies evidence.
-            m.apply_pair_locally("t", 0, &fp_str, 1.0, 0.0, 0.01, Uuid::nil());
+            m.apply_pair_locally("t", 0, &fp_str, 1.0, 0.0, 0.01, Uuid::nil(), 0);
             pairs_applied += 1;
         }
 
@@ -4101,6 +4241,7 @@ mod tests {
                     0,
                     Uuid::nil(),
                     Uuid::nil(),
+                    0,
                 )
                 .await;
             assert!(!ok, "no log → record_pair returns false");
@@ -4113,7 +4254,7 @@ mod tests {
         );
 
         // Now apply via apply_pair_locally — entry created and evidence advances.
-        m.apply_pair_locally("t", 0, &fp_str, 1.0, 0.0, 0.01, Uuid::nil());
+        m.apply_pair_locally("t", 0, &fp_str, 1.0, 0.0, 0.01, Uuid::nil(), 0);
         assert_eq!(
             m.reports()[0].report.pairs,
             1,
@@ -4262,6 +4403,7 @@ mod tests {
                         replica_id: uuid::Uuid::nil(),
                         trace_id: uuid::Uuid::nil(),
                         incumbent_trace_id: Uuid::nil(),
+                        session_hash: 0,
                     },
                 )
                 .await;
@@ -4383,6 +4525,7 @@ mod tests {
                 now_ts.as_second(),
                 tid,
                 Uuid::nil(),
+                0,
             )
             .await;
         assert!(!appended, "append returned Err → record_pair returns false");
@@ -4398,7 +4541,7 @@ mod tests {
         // Also simulates spawn_paired_challenger's local health+ledger tally.
         ledger.debit("t", 0, 0.05, now_ts);
         m.observe_health("t", 0, &fp_str, Arm::Challenger, false, 1);
-        m.apply_pair_locally("t", 0, &fp_str, 1.0, 1.0, 0.05, tid);
+        m.apply_pair_locally("t", 0, &fp_str, 1.0, 1.0, 0.05, tid, 0);
         assert_eq!(
             m.reports()[0].report.pairs,
             1,
@@ -4517,6 +4660,7 @@ mod tests {
                 replica_id: before_restart.replica_id,
                 trace_id: tid,
                 incumbent_trace_id: Uuid::nil(),
+                session_hash: 0,
             },
         )
         .await
@@ -4622,6 +4766,7 @@ mod tests {
                 0,
                 tid,
                 Uuid::nil(),
+                0,
             )
             .await;
         assert!(appended, "the append itself succeeded");
@@ -4683,6 +4828,7 @@ mod tests {
                 0,
                 Uuid::now_v7(),
                 Uuid::nil(),
+                0,
             )
             .await;
         assert!(!appended, "a timed-out append is not in the log");
@@ -4711,6 +4857,7 @@ mod tests {
                 0,
                 Uuid::now_v7(),
                 Uuid::nil(),
+                0,
             )
             .await
         );
@@ -4744,6 +4891,7 @@ mod tests {
                     0,
                     Uuid::now_v7(),
                     served.trace_id,
+                    0,
                 )
                 .await
         );
