@@ -74,6 +74,11 @@ fn push<'a>(
     });
 }
 
+/// How far back a tool result looks for its call. The request body is client input: an unbounded
+/// search made N results cost N² and one large request could hold a worker for seconds. A result
+/// further than this from its call is ignored, which can only under-count failures.
+const RESULT_WINDOW: usize = 64;
+
 /// Anthropic Messages and OpenAI Chat share `messages`.
 fn message<'a>(m: &'a Value, calls: &mut Vec<Call<'a>>) {
     let role = str_of(m, "role");
@@ -89,7 +94,12 @@ fn message<'a>(m: &'a Value, calls: &mut Vec<Call<'a>>) {
             ),
             Some("tool_result") => {
                 let id = str_of(b, "tool_use_id");
-                if let Some(c) = calls.iter_mut().rev().find(|c| c.id == id) {
+                if let Some(c) = calls
+                    .iter_mut()
+                    .rev()
+                    .take(RESULT_WINDOW)
+                    .find(|c| c.id == id)
+                {
                     c.failed = b.get("is_error").and_then(Value::as_bool) == Some(true);
                 }
             }
@@ -162,7 +172,8 @@ fn content<'a>(c: &'a Value, calls: &mut Vec<Call<'a>>) {
             responded = true;
             let (id, name) = (str_of(r, "id"), str_of(r, "name").unwrap_or_default());
             // Without ids, responses answer the oldest unanswered call of that name.
-            let call = calls
+            let recent = calls.len().saturating_sub(RESULT_WINDOW);
+            let call = calls[recent..]
                 .iter_mut()
                 .find(|c| !c.answered && c.name == name && (id.is_none() || c.id == id));
             if let Some(call) = call {
@@ -182,6 +193,26 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// 40,000 calls then 40,000 results in one message: quadratic matching took seconds here.
+    #[test]
+    fn a_huge_tool_history_is_matched_in_linear_time() {
+        let n = 40_000;
+        let mut blocks: Vec<Value> = (0..n)
+            .map(|i| json!({"type":"tool_use","id":format!("t{i}"),"name":"bash","input":{"i":i}}))
+            .collect();
+        blocks.extend((0..n).map(|_| json!({"type":"tool_result","tool_use_id":"absent"})));
+        let m = json!({"role":"assistant","content":blocks});
+        let mut calls = Vec::new();
+        let t = std::time::Instant::now();
+        message(&m, &mut calls);
+        assert_eq!(calls.len(), n);
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            t.elapsed()
+        );
+    }
 
     fn use_(id: &str, args: Value) -> Value {
         json!({"role":"assistant","content":[{"type":"tool_use","id":id,"name":"bash","input":args}]})

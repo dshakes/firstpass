@@ -325,6 +325,9 @@ pub(crate) fn update_after_serve(
     ctx: PinCtx,
     served_rung: Option<u32>,
     served_name: Option<&str>,
+    // A rung below the served one failed its gate. A failover past a provider error, a rate
+    // limit or a context skip is not a quality signal and must not move the pin's floor.
+    gate_failed: bool,
     cache_write_tokens: u64,
     in_tokens: u64,
     out_tokens: u64,
@@ -363,7 +366,7 @@ pub(crate) fn update_after_serve(
         (PinRule::Cold, _, Some(name)) => (PinRule::Cold, name.to_owned()),
         // Upgrade: served rung > start rung → gate failed on pinned rung.
         (_, Some(si), Some(name))
-            if si > start_rung && upgrade_on.contains(&UpgradeSignal::GateFail) =>
+            if gate_failed && si > start_rung && upgrade_on.contains(&UpgradeSignal::GateFail) =>
         {
             (PinRule::UpgradeGateFail, name.to_owned())
         }
@@ -380,7 +383,7 @@ pub(crate) fn update_after_serve(
         ),
     };
 
-    if served_rung.is_some_and(|si| si > start_rung) {
+    if gate_failed && served_rung.is_some_and(|si| si > start_rung) {
         entry.escalated = true;
     }
 
@@ -505,6 +508,7 @@ mod tests {
             ctx,
             Some(rung_idx),
             Some(rung_name),
+            false,
             0,
             1000,
             500,
@@ -582,6 +586,7 @@ mod tests {
             ctx,
             Some(0),
             Some("anthropic/claude-haiku-4-5"),
+            false,
             0,
             500,
             200,
@@ -625,6 +630,7 @@ mod tests {
             ctx,
             Some(1),
             Some("anthropic/claude-sonnet-5"),
+            true,
             0,
             500,
             200,
@@ -671,6 +677,7 @@ mod tests {
             ctx,
             Some(0),
             Some("anthropic/claude-haiku-4-5"),
+            false,
             0,
             500,
             200,
@@ -689,7 +696,8 @@ mod tests {
             &sessions,
             ctx2,
             Some(1),
-            Some("anthropic/claude-sonnet-5"), // served at rung 1
+            Some("anthropic/claude-sonnet-5"),
+            true, // served at rung 1
             0,
             500,
             200,
@@ -736,6 +744,7 @@ mod tests {
             ctx,
             Some(0),
             Some("anthropic/claude-haiku-4-5"),
+            false,
             0,
             500,
             200,
@@ -795,6 +804,7 @@ mod tests {
             ctx,
             Some(1),
             Some("anthropic/claude-sonnet-5"),
+            true,
             0,
             500,
             200,
@@ -1115,6 +1125,7 @@ mod tests {
             ctx,
             Some(1),
             Some("anthropic/claude-sonnet-5"),
+            true,
             0,
             1000,
             500,
@@ -1147,6 +1158,49 @@ mod tests {
         );
         assert_eq!(rung, 1, "haiku already failed this session");
         assert_eq!(ctx.rule, PinRule::Stay);
+    }
+
+    /// A failover past a provider error or rate limit is not a verdict on the pinned model.
+    #[test]
+    fn failover_without_a_gate_failure_leaves_the_pin() {
+        let sessions = SessionMeter::default();
+        let cfg = test_cfg();
+        let ladder = ladder();
+        let prices = PriceTable::defaults();
+        let now = Instant::now();
+        pin_to(
+            &sessions,
+            &cfg,
+            "t",
+            "s",
+            None,
+            "anthropic/claude-haiku-4-5",
+            0,
+            &ladder,
+            &prices,
+            now,
+        );
+        let feats = features_with_boundary(None);
+        let (_, ctx) = decide(
+            &sessions, &cfg, "t", "s", None, &feats, &ladder, &prices, 0, now,
+        );
+        let dec = update_after_serve(
+            &sessions,
+            ctx,
+            Some(1),
+            Some("anthropic/claude-sonnet-5"),
+            false,
+            0,
+            1000,
+            500,
+            None,
+            &prices,
+            now,
+        );
+        assert_ne!(dec.rule, PinRule::UpgradeGateFail);
+        assert_eq!(dec.pinned_after, "anthropic/claude-haiku-4-5");
+        let pin = sessions.read_pin("t", "s", None).expect("pin");
+        assert!(!pin.escalated);
     }
 
     #[test]
@@ -1183,6 +1237,7 @@ mod tests {
             ctx,
             Some(1),
             Some("anthropic/claude-sonnet-5"),
+            true,
             0,
             1000,
             500,
@@ -1228,7 +1283,9 @@ mod tests {
             &sessions, &cfg, "t", "s", None, &feats, &ladder, &prices, 0, now,
         );
         // served_rung = None (all rungs errored).
-        let dec = update_after_serve(&sessions, ctx, None, None, 0, 0, 0, None, &prices, now);
+        let dec = update_after_serve(
+            &sessions, ctx, None, None, false, 0, 0, 0, None, &prices, now,
+        );
 
         // Pin must stay on haiku.
         assert_eq!(dec.pinned_after, "anthropic/claude-haiku-4-5");

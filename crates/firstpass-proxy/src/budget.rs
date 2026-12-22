@@ -8,6 +8,8 @@
 //! **Overshoot bound.** Model spend cannot pass a cap unless a provider bills more than the worst
 //! case. Gate spend (judge, consistency) is not in the estimate, so a cap can be passed by the gate
 //! cost of the last attempt of each in-flight request. A rung with no price estimates to 0.
+//! With `speculation > 0`, a prefetch cancelled because an earlier rung passed is not charged:
+//! its cost is unknown and the provider may still bill part of it.
 //!
 //! State is per process and in memory: N replicas allow up to N times each cap, and a restart
 //! forgets session spend and today's spend.

@@ -1152,7 +1152,6 @@ pub(crate) fn app_with_limit(
 
     Ok(Router::new()
         .merge(business)
-        .route("/healthz", get(healthz))
         .route(
             "/metrics",
             get(|State(state): State<AppState>| async move {
@@ -1171,6 +1170,9 @@ pub(crate) fn app_with_limit(
         // Concurrency load-shed: cap in-flight requests under the cap rather than falling over.
         // Deliberately NOT a request timeout — that would sever in-flight SSE streams.
         .layer(limit)
+        // After the limit, so outside it: a liveness probe that queues behind in-flight requests
+        // gets a busy pod killed, and the restart drops them and zeroes every in-memory cap.
+        .route("/healthz", get(healthz))
         .with_state(state))
 }
 
@@ -3125,7 +3127,10 @@ fn body_session(json: &Value, salt: &str) -> Option<String> {
                         .filter_map(|p| p.get("text").and_then(Value::as_str))
                         .collect::<Vec<_>>()
                         .join("\n"),
-                    _ => first.to_string(),
+                    // Canonical, so the id does not depend on the client's key order.
+                    _ => {
+                        firstpass_core::canonical_json(first).unwrap_or_else(|_| first.to_string())
+                    }
                 };
                 (role, text)
             }
@@ -3835,7 +3840,12 @@ async fn enforce_pipeline_inner(
     let hold = state.config.routing.as_ref().and_then(|cfg| {
         // A virtual key has its own day caps, as on observe passthrough.
         let day_key = (cfg.budget.per_day_usd.is_some() && vk.is_none()).then(|| {
-            crate::byok::key_hash(headers, creds).unwrap_or_else(|| format!("anon:{tenant}"))
+            // Bucket by the caller's key only when that key is what pays. When an operator key
+            // pays, the header is free text: a new value per request would be a new cap each time.
+            Some(())
+                .filter(|()| ladder_spends_caller_key(&cfg.providers, ladder, api))
+                .and_then(|()| crate::byok::key_hash(headers, creds))
+                .unwrap_or_else(|| format!("anon:{tenant}"))
         });
         crate::budget::Hold::new(
             &cfg.budget,
@@ -4393,6 +4403,10 @@ async fn enforce_pipeline_inner(
                     .served_rung
                     .and_then(|r| ladder.get(r as usize))
                     .map(String::as_str),
+                trace.attempts.iter().any(|a| {
+                    a.verdict == firstpass_core::Verdict::Fail
+                        && trace.final_.served_rung.is_some_and(|r| a.rung < r)
+                }),
                 cw_tokens,
                 in_tokens,
                 out_tokens,
@@ -5681,6 +5695,25 @@ fn spawn_trace(
             emit_trace(&traces, spill.as_ref(), &byok, &key, trace);
         });
     });
+}
+
+/// Whether every rung is paid with the credential the caller sent: the built-in provider of the
+/// inbound dialect, with no operator `[[provider]]` block replacing it.
+fn ladder_spends_caller_key(
+    providers: &[firstpass_core::config::ProviderDef],
+    ladder: &[String],
+    api: &str,
+) -> bool {
+    let Some(native) = ["anthropic", "openai"]
+        .into_iter()
+        .find(|p| api.starts_with(p))
+    else {
+        return false;
+    };
+    !providers.iter().any(|d| d.id == native)
+        && ladder
+            .iter()
+            .all(|r| r.split_once('/').is_some_and(|(p, _)| p == native))
 }
 
 /// [`crate::byok::gate`] against this deployment's `[budget] per_day_usd`, applied per BYOK key.
@@ -10229,6 +10262,38 @@ mod tests {
             axum::http::StatusCode::OK,
             "tool_result blocks route through enforce by default too (verbatim carry)"
         );
+    }
+
+    /// With every request slot held, the liveness probe still answers.
+    #[tokio::test]
+    async fn healthz_answers_while_the_concurrency_limit_is_saturated() {
+        use tower::ServiceExt;
+        let (mut state, _rx) = byok_state(1_000.0, std::time::Duration::from_secs(5)).await;
+        let mut cfg = (*state.config).clone();
+        cfg.max_concurrency = 1;
+        state.config = Arc::new(cfg);
+        let router = app(state).expect("router");
+        let held = tokio::spawn(
+            router.clone().oneshot(
+                axum::http::Request::post("/v1/messages")
+                    .header("x-api-key", "k")
+                    .header("content-type", "application/json")
+                    .body(Body::from(user_body()))
+                    .unwrap(),
+            ),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let probe = router.oneshot(
+            axum::http::Request::get("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        );
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(1), probe)
+            .await
+            .expect("healthz must not wait for a request slot")
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        held.abort();
     }
 
     /// The panel is markup only, and the receipts it renders stay behind the tenant boundary.
@@ -16495,6 +16560,27 @@ mod tests {
             user_body(),
         )
         .await
+    }
+
+    /// An operator key pays for this ladder, so the caller's header buys no separate day cap.
+    #[tokio::test]
+    async fn a_rotated_credential_does_not_reset_the_day_cap_when_the_operator_pays() {
+        use axum::http::StatusCode;
+        let (haiku, sonnet) = budget_rung_costs().await;
+        let usd = haiku + sonnet + 1e-9;
+        let (state, _rx) = budget_state(&format!(
+            "per_day_usd = {usd}\n[[provider]]\nid = \"anthropic\"\ndialect = \"anthropic\"\n\
+             base_url = \"https://api.anthropic.com\"\napi_key_env = \"FIRSTPASS_TEST_OPERATOR_KEY\""
+        ));
+        assert_eq!(
+            budget_send(&state, "x-api-key", "junk-1").await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            budget_send(&state, "x-api-key", "junk-2").await.status(),
+            StatusCode::PAYMENT_REQUIRED,
+            "a different header value must land in the same bucket"
+        );
     }
 
     /// What one uncapped request costs on each rung.
