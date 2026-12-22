@@ -1,0 +1,357 @@
+//! `[budget] per_session_usd` and enforce-mode `per_day_usd`.
+//!
+//! A request takes one [`Hold`]. Before each upstream call the hold reserves what the request has
+//! already spent plus that call's worst case ([`crate::vk::floors`]) under each cap's lock, so
+//! concurrent requests cannot all pass a check none has paid for. Once the receipt is built,
+//! [`Hold::settle`] swaps the reservation for the recorded cost.
+//!
+//! **Overshoot bound.** Model spend cannot pass a cap unless a provider bills more than the worst
+//! case. Gate spend (judge, consistency) is not in the estimate, so a cap can be passed by the gate
+//! cost of the last attempt of each in-flight request. A rung with no price estimates to 0.
+//!
+//! State is per process and in memory: N replicas allow up to N times each cap, and a restart
+//! forgets session spend and today's spend.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use firstpass_core::config::Budget;
+use firstpass_core::cost::PriceTable;
+use firstpass_core::{BudgetCap, Trace};
+
+use crate::byok::{Admit, ByokMeter, Tally, billable};
+
+/// A session idle this long is forgotten, and starts again from zero spend.
+pub const SESSION_IDLE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Sessions tracked at once per tenant. When all of a tenant's are live, its next new session is
+/// refused (fail closed: evicting a live one would hand it a fresh budget). The ceiling is per
+/// tenant so one tenant filling its table cannot refuse another's sessions.
+pub const MAX_SESSIONS: usize = 50_000;
+
+#[derive(Debug)]
+struct Session {
+    t: Tally,
+    seen: Instant,
+}
+
+impl Session {
+    fn idle(&self, now: Instant) -> bool {
+        self.t.reserved <= 0.0 && now.saturating_duration_since(self.seen) >= SESSION_IDLE_TTL
+    }
+}
+
+/// Per-session spend and in-flight reservations.
+#[derive(Debug, Default)]
+pub struct SessionMeter {
+    /// Tenant -> session key -> spend. Keys are `tenant\x1fsession`.
+    inner: Mutex<HashMap<String, HashMap<String, Session>>>,
+}
+
+impl SessionMeter {
+    /// Move one request's reservation on `key` from `from` to `to`, if the cap allows it. A
+    /// poisoned lock refuses.
+    fn hold(&self, key: &str, from: f64, to: f64, cap: f64, now: Instant) -> bool {
+        let Ok(mut all) = self.inner.lock() else {
+            return false;
+        };
+        let g = all.entry(tenant_of(key).to_owned()).or_default();
+        if g.get(key).is_some_and(|s| s.idle(now)) {
+            g.remove(key);
+        }
+        if !g.contains_key(key) && g.len() >= MAX_SESSIONS {
+            // ponytail: O(n) sweep when full; an expiry queue if that ever shows up in a profile.
+            g.retain(|_, s| !s.idle(now) && (s.t.spent > 0.0 || s.t.reserved > 0.0));
+            if g.len() >= MAX_SESSIONS {
+                return false;
+            }
+        }
+        let t = g.get(key).map(|s| s.t).unwrap_or_default();
+        let others = (t.spent + t.reserved - from).max(0.0);
+        let fits = others < cap && others + to <= cap;
+        if fits {
+            let s = g.entry(key.to_owned()).or_insert(Session {
+                t: Tally::default(),
+                seen: now,
+            });
+            s.t.reserved = (s.t.reserved - from).max(0.0) + to;
+            s.seen = now;
+        } else if let Some(s) = g.get_mut(key) {
+            s.seen = now;
+        }
+        fits
+    }
+
+    fn settle(&self, key: &str, reserved: f64, cost: f64, now: Instant) {
+        if let Ok(mut all) = self.inner.lock()
+            && let Some(s) = all.get_mut(tenant_of(key)).and_then(|g| g.get_mut(key))
+        {
+            s.t.settle(reserved, cost);
+            s.seen = now;
+        }
+    }
+}
+
+/// The tenant half of a `tenant\x1fsession` key.
+fn tenant_of(key: &str) -> &str {
+    key.split_once('\x1f').map_or("", |(tenant, _)| tenant)
+}
+
+#[derive(Debug)]
+struct SessionCap {
+    meter: Arc<SessionMeter>,
+    /// `None` when the caller sent no session: the request is then a session of its own.
+    key: Option<String>,
+    cap: f64,
+}
+
+#[derive(Debug)]
+struct DayCap {
+    meter: Arc<ByokMeter>,
+    cap: f64,
+}
+
+#[derive(Debug, Default)]
+struct Held {
+    session: f64,
+    day: Option<Admit>,
+    settled: bool,
+}
+
+/// One request's claim on the session and day caps. Dropped unsettled (the caller went away
+/// mid-call), its reservation is kept as spend.
+#[derive(Debug)]
+pub struct Hold {
+    estimates: HashMap<String, f64>,
+    session: Option<SessionCap>,
+    day: Option<DayCap>,
+    held: Mutex<Held>,
+}
+
+/// What [`Hold::new`] needs to know about a request.
+pub(crate) struct HoldRequest<'a> {
+    pub(crate) tenant: &'a str,
+    pub(crate) session: Option<&'a str>,
+    /// `Some(principal)` to apply `per_day_usd` here (enforce); observe meters the day in `byok`.
+    pub(crate) day_key: Option<String>,
+    pub(crate) models: &'a [String],
+    pub(crate) body: &'a [u8],
+}
+
+impl Hold {
+    /// The hold for one request, or `None` when no cap applies to it (nothing is allocated).
+    pub(crate) fn new(
+        budget: &Budget,
+        sessions: &Arc<SessionMeter>,
+        days: &Arc<ByokMeter>,
+        prices: &PriceTable,
+        req: HoldRequest<'_>,
+    ) -> Option<Self> {
+        let session = budget.per_session_usd.map(|cap| SessionCap {
+            meter: sessions.clone(),
+            key: req.session.map(|s| format!("{}\u{1f}{s}", req.tenant)),
+            cap,
+        });
+        let day = budget.per_day_usd.zip(req.day_key.as_ref());
+        if session.is_none() && day.is_none() {
+            return None;
+        }
+        let models = req.models.iter().map(String::as_str);
+        // A body whose output cap cannot be read has no worst case: refuse it.
+        let estimates = crate::vk::floors(prices, models, req.body, 0).unwrap_or_else(|_| {
+            req.models
+                .iter()
+                .map(|m| (m.clone(), f64::INFINITY))
+                .collect()
+        });
+        let held = Held {
+            day: day.as_ref().map(|(_, key)| Admit::new((*key).clone())),
+            ..Held::default()
+        };
+        Some(Self {
+            estimates,
+            session,
+            day: day.map(|(cap, _)| DayCap {
+                meter: days.clone(),
+                cap,
+            }),
+            held: Mutex::new(held),
+        })
+    }
+
+    /// Worst-case cost of one call to `model` for this request.
+    pub(crate) fn estimate(&self, model: &str) -> f64 {
+        self.estimates.get(model).copied().unwrap_or(0.0)
+    }
+
+    /// Reserve a call to `model` on top of `committed` (this request's spend so far, plus calls
+    /// still in flight).
+    ///
+    /// # Errors
+    /// The cap the call does not fit under; earlier reservations are unchanged.
+    pub(crate) fn reserve(&self, model: &str, committed: f64) -> Result<(), BudgetCap> {
+        let to = committed + self.estimate(model);
+        let now = Instant::now();
+        let Ok(mut h) = self.held.lock() else {
+            return Err(BudgetCap::PerSessionUsd);
+        };
+        if let Some(s) = &self.session {
+            let fits = match &s.key {
+                Some(key) => s.meter.hold(key, h.session, to, s.cap, now),
+                None => committed < s.cap && to <= s.cap,
+            };
+            if !fits {
+                return Err(BudgetCap::PerSessionUsd);
+            }
+        }
+        if let (Some(d), Some(admit)) = (&self.day, h.day.as_mut())
+            && !d.meter.hold(admit, to, d.cap, jiff::Timestamp::now())
+        {
+            // Put the session reservation back where it was.
+            if let Some(SessionCap {
+                meter,
+                key: Some(key),
+                ..
+            }) = &self.session
+            {
+                meter.settle(key, to - h.session, 0.0, now);
+            }
+            return Err(BudgetCap::PerDayUsd);
+        }
+        h.session = to;
+        Ok(())
+    }
+
+    /// Release the reservations and debit what the receipt records. Only the first call counts.
+    pub(crate) fn settle(&self, trace: &Trace) {
+        let Ok(mut h) = self.held.lock() else {
+            return;
+        };
+        if std::mem::replace(&mut h.settled, true) {
+            return;
+        }
+        if let Some(SessionCap {
+            meter,
+            key: Some(key),
+            ..
+        }) = &self.session
+        {
+            let cost = billable(trace.final_.total_cost_usd);
+            meter.settle(key, h.session, cost, Instant::now());
+        }
+        if let (Some(d), Some(admit)) = (&self.day, &h.day) {
+            crate::byok::meter(&d.meter, admit, trace);
+        }
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let Ok(h) = self.held.get_mut() else {
+            return;
+        };
+        if h.settled {
+            return;
+        }
+        if let Some(SessionCap {
+            meter,
+            key: Some(key),
+            ..
+        }) = &self.session
+        {
+            meter.settle(key, h.session, h.session, Instant::now());
+        }
+        if let (Some(d), Some(admit)) = (&self.day, &h.day) {
+            d.meter.forfeit(admit);
+        }
+    }
+}
+
+/// Count a request whose escalation a cap stopped, or that a cap refused.
+pub(crate) fn count_stop(cap: BudgetCap) {
+    metrics::counter!("firstpass_budget_stops_total", "budget" => cap.as_str()).increment(1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    #[test]
+    fn idle_sessions_are_forgotten_and_live_ones_are_not() {
+        let m = SessionMeter::default();
+        let t0 = Instant::now();
+        assert!(m.hold("a", 0.0, 1.0, 1.0, t0));
+        m.settle("a", 1.0, 1.0, t0);
+        assert!(!m.hold("a", 0.0, 0.0, 1.0, t0 + secs(1)), "cap is spent");
+        // The refused touch above keeps it alive for another full TTL.
+        assert!(!m.hold("a", 0.0, 0.0, 1.0, t0 + SESSION_IDLE_TTL));
+        assert!(m.hold("a", 0.0, 0.5, 1.0, t0 + SESSION_IDLE_TTL * 3));
+    }
+
+    #[test]
+    fn a_full_map_evicts_idle_sessions_and_otherwise_refuses_new_ones() {
+        let m = SessionMeter::default();
+        let t0 = Instant::now();
+        for i in 0..MAX_SESSIONS {
+            let k = i.to_string();
+            assert!(m.hold(&k, 0.0, 1.0, 9.0, t0));
+            m.settle(&k, 1.0, 1.0, t0);
+        }
+        assert!(!m.hold("new", 0.0, 1.0, 9.0, t0), "all live: fail closed");
+        assert!(m.hold("0", 0.0, 1.0, 9.0, t0), "tracked sessions still run");
+        m.settle("0", 1.0, 0.0, t0);
+        assert!(m.hold("new", 0.0, 1.0, 9.0, t0 + SESSION_IDLE_TTL));
+        assert_eq!(m.inner.lock().map(|g| g[""].len()).ok(), Some(1));
+    }
+
+    #[test]
+    fn one_tenant_filling_its_table_does_not_refuse_another_tenants_sessions() {
+        let m = SessionMeter::default();
+        let t0 = Instant::now();
+        for i in 0..MAX_SESSIONS {
+            let k = format!("a\u{1f}{i}");
+            assert!(m.hold(&k, 0.0, 1.0, 9.0, t0));
+            m.settle(&k, 1.0, 1.0, t0);
+        }
+        assert!(!m.hold("a\u{1f}new", 0.0, 1.0, 9.0, t0), "tenant a is full");
+        assert!(m.hold("b\u{1f}new", 0.0, 1.0, 9.0, t0), "tenant b is not");
+    }
+
+    #[test]
+    fn reservations_bind_concurrent_requests_and_a_dropped_hold_stays_spent() {
+        let sessions = Arc::new(SessionMeter::default());
+        let prices = PriceTable::new().with_rates("a/x", 0.0, 1000.0, None);
+        let budget = Budget {
+            per_session_usd: Some(1.5),
+            ..Budget::default()
+        };
+        let models = ["a/x".to_owned()];
+        let hold = || {
+            Hold::new(
+                &budget,
+                &sessions,
+                &Arc::new(ByokMeter::default()),
+                &prices,
+                HoldRequest {
+                    tenant: "t",
+                    session: Some("s"),
+                    day_key: None,
+                    models: &models,
+                    body: br#"{"max_tokens":1000}"#,
+                },
+            )
+        };
+        let (Some(first), Some(second)) = (hold(), hold()) else {
+            panic!("a session cap makes a hold");
+        };
+        assert_eq!(first.reserve("a/x", 0.0), Ok(()));
+        assert_eq!(second.reserve("a/x", 0.0), Err(BudgetCap::PerSessionUsd));
+        drop(first);
+        assert_eq!(second.reserve("a/x", 0.0), Err(BudgetCap::PerSessionUsd));
+    }
+}

@@ -62,7 +62,7 @@ pub use prior::cumulative_pass;
 pub use rollout::{Challenger, Rollout, RolloutDecision, RolloutKey};
 pub use select::{Arm, Experiment, Report as ExperimentReport, Status as ExperimentStatus};
 pub use trace::{
-    Attempt, DeferredVerdict, ElasticAction, ElasticDecision, ExperimentRecord, FinalOutcome,
-    PolicyRef, ProbeRegime, ProbeSignal, RequestInfo, ServedFrom, Trace,
+    Attempt, BudgetCap, DeferredVerdict, ElasticAction, ElasticDecision, ExperimentRecord,
+    FinalOutcome, PolicyRef, ProbeRegime, ProbeSignal, RequestInfo, ServedFrom, Trace,
 };
 pub use verdict::{GateResult, Score, Verdict};

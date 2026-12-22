@@ -84,6 +84,16 @@ pub struct Admit {
     reserved_usd: f64,
 }
 
+impl Admit {
+    /// An admission holding nothing yet, grown by [`ByokMeter::hold`].
+    pub(crate) fn new(key: String) -> Self {
+        Self {
+            key,
+            reserved_usd: 0.0,
+        }
+    }
+}
+
 /// One principal's spend for the current UTC day. The admit/settle arithmetic is shared with the
 /// virtual-key meter (ADR 0017 D4) so the two budgets cannot drift apart.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -216,6 +226,35 @@ impl ByokMeter {
         }))
     }
 
+    /// Set `admit`'s reservation to `to` if that fits under `cap` beside everyone else's spend
+    /// and reservations. Refuses on a poisoned lock or past [`MAX_KEYS_PER_DAY`].
+    pub(crate) fn hold(&self, admit: &mut Admit, to: f64, cap: f64, now: jiff::Timestamp) -> bool {
+        let Ok(mut g) = self.inner.lock() else {
+            return false;
+        };
+        g.roll(crate::shadow::day_of(now));
+        if !g.keys.contains_key(&admit.key) && g.keys.len() >= MAX_KEYS_PER_DAY {
+            return false;
+        }
+        let e = g.entry(&admit.key);
+        let others = (e.t.spent + e.t.reserved - admit.reserved_usd).max(0.0);
+        if others >= cap || others + to > cap {
+            return false;
+        }
+        e.t.reserved = (e.t.reserved - admit.reserved_usd).max(0.0) + to;
+        admit.reserved_usd = to;
+        true
+    }
+
+    /// Keep `admit`'s reservation as spend: its calls were sent but no receipt was built.
+    pub(crate) fn forfeit(&self, admit: &Admit) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.entry(&admit.key)
+                .t
+                .settle(admit.reserved_usd, admit.reserved_usd);
+        }
+    }
+
     /// Release `admit`'s reservation, debit `trace`'s actual cost, extend the key's receipt chain,
     /// and return the receipt.
     pub fn record(&self, admit: &Admit, trace: &Trace) -> Option<Receipt> {
@@ -228,14 +267,18 @@ impl ByokMeter {
         }
         let e = g.entry(&admit.key);
         e.t.settle(admit.reserved_usd, cost);
-        let a = trace.attempts.first();
+        let a = trace.attempts.last();
         let receipt = Receipt {
             key_hash: admit.key.clone(),
             trace_id: trace.trace_id.to_string(),
             day,
             model: a.map(|a| a.model.clone()).unwrap_or_default(),
-            in_tokens: a.map_or(0, firstpass_core::Attempt::billable_input),
-            out_tokens: a.map_or(0, |a| a.out_tokens),
+            in_tokens: trace
+                .attempts
+                .iter()
+                .map(firstpass_core::Attempt::billable_input)
+                .sum(),
+            out_tokens: trace.attempts.iter().map(|a| a.out_tokens).sum(),
             cost_usd: cost,
             day_spent_usd: e.t.spent,
             prev_hash: e.head.clone(),
@@ -271,6 +314,7 @@ pub(crate) fn gate(
         Err(r) => r,
     };
     metrics::counter!("firstpass_byok_over_budget_total").increment(1);
+    crate::budget::count_stop(firstpass_core::BudgetCap::PerDayUsd);
     tracing::warn!(target: "firstpass::byok", key_hash = %key, ?refusal, "byok over budget: blocked");
     let message = match refusal {
         Refusal::Exhausted => "this API key has used its daily budget; it resets at 00:00 UTC",

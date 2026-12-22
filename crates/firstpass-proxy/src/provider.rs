@@ -194,6 +194,8 @@ pub enum ProviderError {
         status: u16,
         /// Response body (truncated upstream, not by us).
         body: String,
+        /// The upstream's `retry-after-ms` / `retry-after`, when it sent one.
+        retry_after: Option<std::time::Duration>,
     },
     /// The response body didn't parse into the shape we expected.
     #[error("decode error: {0}")]
@@ -201,13 +203,20 @@ pub enum ProviderError {
 }
 
 impl ProviderError {
+    /// The upstream answered 429: worth retrying the same rung, then failing over.
+    #[must_use]
+    pub fn is_rate_limited(&self) -> bool {
+        matches!(self, ProviderError::Http { status: 429, .. })
+    }
+
     /// Whether this failure should trigger cross-rung/cross-provider failover (transport
-    /// errors and 5xx) rather than being treated as a hard, non-retryable error (4xx, decode).
+    /// errors, 429 and 5xx) rather than being treated as a hard, non-retryable error (other 4xx,
+    /// decode).
     #[must_use]
     pub fn is_failover_eligible(&self) -> bool {
         match self {
             ProviderError::Transport(_) => true,
-            ProviderError::Http { status, .. } => *status >= 500,
+            ProviderError::Http { status, .. } => *status == 429 || *status >= 500,
             ProviderError::Decode(_) => false,
         }
     }
@@ -217,6 +226,25 @@ impl ProviderError {
     pub fn is_rejection(&self) -> bool {
         matches!(self, ProviderError::Http { status, .. } if (400..500).contains(status))
     }
+}
+
+/// The upstream's back-off hint: `retry-after-ms`, else `retry-after` (seconds or HTTP date).
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<std::time::Duration> {
+    use std::time::Duration;
+    let get = |name: &str| headers.get(name)?.to_str().ok().map(str::trim);
+    let number = |v: &str, per_sec: f64| {
+        let n = v.parse::<f64>().ok()?;
+        Duration::try_from_secs_f64(n / per_sec).ok()
+    };
+    if let Some(d) = get("retry-after-ms").and_then(|v| number(v, 1000.0)) {
+        return Some(d);
+    }
+    let v = get("retry-after")?;
+    number(v, 1.0).or_else(|| {
+        let at = jiff::fmt::rfc2822::parse(v).ok()?.timestamp();
+        // A date already past means "retry now".
+        Some(Duration::try_from(at.duration_since(jiff::Timestamp::now())).unwrap_or_default())
+    })
 }
 
 /// BYOK credentials for one request, extracted from headers with env-var fallback.
@@ -774,6 +802,7 @@ impl Provider for AnthropicProvider {
             Some("errored") => Err(ProviderError::Http {
                 status: 400,
                 body: line["result"].to_string(),
+                retry_after: None,
             }),
             // expired / canceled: nothing was billed; let the next rung try.
             _ => Err(ProviderError::Transport(format!(
@@ -837,6 +866,7 @@ impl AnthropicProvider {
             .map_err(|e| ProviderError::Transport(e.to_string()))?;
 
         let status = resp.status();
+        let retry_after = parse_retry_after(resp.headers());
         let bytes = resp
             .bytes()
             .await
@@ -846,6 +876,7 @@ impl AnthropicProvider {
             return Err(ProviderError::Http {
                 status: status.as_u16(),
                 body: String::from_utf8_lossy(&bytes).into_owned(),
+                retry_after,
             });
         }
         Ok(bytes)
@@ -1352,6 +1383,7 @@ impl Provider for OpenAiProvider {
             .map_err(|e| ProviderError::Transport(e.to_string()))?;
 
         let status = resp.status();
+        let retry_after = parse_retry_after(resp.headers());
         let bytes = resp
             .bytes()
             .await
@@ -1361,6 +1393,7 @@ impl Provider for OpenAiProvider {
             return Err(ProviderError::Http {
                 status: status.as_u16(),
                 body: String::from_utf8_lossy(&bytes).into_owned(),
+                retry_after,
             });
         }
 
@@ -1733,6 +1766,7 @@ impl Provider for GeminiProvider {
             .map_err(|e| ProviderError::Transport(e.to_string()))?;
 
         let status = resp.status();
+        let retry_after = parse_retry_after(resp.headers());
         let bytes = resp
             .bytes()
             .await
@@ -1741,6 +1775,7 @@ impl Provider for GeminiProvider {
             return Err(ProviderError::Http {
                 status: status.as_u16(),
                 body: String::from_utf8_lossy(&bytes).into_owned(),
+                retry_after,
             });
         }
 
@@ -1914,6 +1949,7 @@ impl Provider for BedrockProvider {
             .map_err(|e| ProviderError::Transport(e.to_string()))?;
 
         let status = resp.status();
+        let retry_after = parse_retry_after(resp.headers());
         let bytes = resp
             .bytes()
             .await
@@ -1922,6 +1958,7 @@ impl Provider for BedrockProvider {
             return Err(ProviderError::Http {
                 status: status.as_u16(),
                 body: String::from_utf8_lossy(&bytes).into_owned(),
+                retry_after,
             });
         }
 
@@ -2018,6 +2055,7 @@ impl Provider for VertexProvider {
             .map_err(|e| ProviderError::Transport(e.to_string()))?;
 
         let status = resp.status();
+        let retry_after = parse_retry_after(resp.headers());
         let bytes = resp
             .bytes()
             .await
@@ -2026,6 +2064,7 @@ impl Provider for VertexProvider {
             return Err(ProviderError::Http {
                 status: status.as_u16(),
                 body: String::from_utf8_lossy(&bytes).into_owned(),
+                retry_after,
             });
         }
 
@@ -3223,10 +3262,39 @@ mod tests {
         assert!(
             ProviderError::Http {
                 status: 503,
-                body: String::new()
+                body: String::new(),
+                retry_after: None,
             }
             .is_failover_eligible()
         );
+    }
+
+    #[test]
+    fn retry_after_reads_millis_seconds_and_dates() {
+        use std::time::Duration;
+        let parse = |pairs: &[(&'static str, &str)]| {
+            let mut h = reqwest::header::HeaderMap::new();
+            for (k, v) in pairs {
+                h.insert(*k, v.parse().unwrap());
+            }
+            parse_retry_after(&h)
+        };
+        assert_eq!(
+            parse(&[("retry-after-ms", "1500"), ("retry-after", "9")]),
+            Some(Duration::from_millis(1500))
+        );
+        assert_eq!(parse(&[("retry-after", "7")]), Some(Duration::from_secs(7)));
+        assert_eq!(
+            parse(&[("retry-after", "Wed, 21 Oct 2015 07:28:00 GMT")]),
+            Some(Duration::ZERO),
+            "a past date means now"
+        );
+        let future = parse(&[("retry-after", "Fri, 01 Jan 2100 00:00:00 GMT")]);
+        assert!(future.is_some_and(|d| d > Duration::from_secs(3600)));
+        for bad in ["soon", "-1", "inf", "1e40"] {
+            assert_eq!(parse(&[("retry-after", bad)]), None, "{bad}");
+        }
+        assert_eq!(parse(&[]), None);
     }
 
     #[test]
@@ -3234,7 +3302,8 @@ mod tests {
         assert!(
             !ProviderError::Http {
                 status: 400,
-                body: String::new()
+                body: String::new(),
+                retry_after: None,
             }
             .is_failover_eligible()
         );

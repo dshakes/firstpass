@@ -2022,6 +2022,7 @@ mod tests {
                 savings_usd: 0.0,
                 cache_source: None,
                 cache_similarity: None,
+                budget_stop: None,
             },
             probe: None,
             rollout: None,
@@ -2039,6 +2040,7 @@ mod tests {
             }),
             upstream_provider: String::new(),
             key_id: None,
+            ungated_reason: None,
         }
     }
 
@@ -2060,6 +2062,7 @@ mod tests {
             gates: vec![],
             verdict: Verdict::Pass,
             truncated,
+            rate_limit_retries: 0,
         };
         let mut errored = trace("t", "a", Arm::Incumbent, 0.01);
         errored.final_.served_from = ServedFrom::Error;

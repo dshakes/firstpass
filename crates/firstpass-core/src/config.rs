@@ -949,20 +949,31 @@ pub enum OnExhausted {
     Error,
 }
 
-/// Spend caps. `None` means "no cap".
+/// Spend caps. `None` means "no cap". A cap must be a finite number `>= 0`.
+///
+/// Spend is what receipts record: model attempts plus gate costs. Shadow, paired-challenger and
+/// probe calls are measurement and are not counted. All caps are **per process** and in memory, as
+/// virtual-key caps are: N replicas allow up to N times each cap, and a restart forgets spend.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {
     /// Max USD per single request (across all rungs + gates).
     #[serde(default)]
     pub per_request_usd: Option<f64>,
-    /// Max USD per session.
+    /// Max USD per session (`x-firstpass-session`, an agent session header, or a hash of the
+    /// conversation prefix) within a tenant, on enforce and observe passthrough. A request with
+    /// no session is a session of its own. A session idle for 24 h starts over. A caller that
+    /// changes its session id gets a new budget; `per_day_usd` is the backstop.
     #[serde(default)]
     pub per_session_usd: Option<f64>,
-    /// Max USD per day.
+    /// Max USD per caller credential per UTC day, on enforce and observe passthrough (enforce
+    /// requests with no credential share one budget per tenant). Virtual-key requests are capped
+    /// by their own key and team budgets instead.
     #[serde(default)]
     pub per_day_usd: Option<f64>,
-    /// Behaviour when a cap is reached.
+    /// Behaviour when a cap stops escalation. A request that has no attempt to serve (refused
+    /// before the first call, including every observe-passthrough refusal) is rejected with 402
+    /// whatever this says.
     #[serde(default)]
     pub on_exhausted: OnExhausted,
 }
@@ -974,6 +985,14 @@ pub struct Escalation {
     /// Hard ceiling on rungs climbed within one request.
     #[serde(default = "default_max_rungs")]
     pub max_rungs_per_request: u32,
+    /// Same-rung retries of an upstream HTTP 429 before failing over to the next rung. `0`
+    /// fails over at once. `@batch` rungs are never retried (a resubmit could bill twice).
+    #[serde(default = "default_rate_limit_retries")]
+    pub rate_limit_retries: u32,
+    /// Most time one rung may spend waiting between those retries. A wait (the upstream's
+    /// `retry-after`, else exponential backoff) that would exceed it fails over instead.
+    #[serde(default = "default_rate_limit_max_wait_ms")]
+    pub rate_limit_max_wait_ms: u64,
     /// Optionally start higher for the rest of a session that keeps failing.
     #[serde(default)]
     pub session_promotion: Option<SessionPromotion>,
@@ -1452,6 +1471,14 @@ fn default_bandit_exploration() -> f64 {
     1.0
 }
 
+const fn default_rate_limit_retries() -> u32 {
+    2
+}
+
+const fn default_rate_limit_max_wait_ms() -> u64 {
+    3_000
+}
+
 const fn default_max_rungs() -> u32 {
     3
 }
@@ -1466,6 +1493,8 @@ impl Default for Escalation {
     fn default() -> Self {
         Self {
             max_rungs_per_request: default_max_rungs(),
+            rate_limit_retries: default_rate_limit_retries(),
+            rate_limit_max_wait_ms: default_rate_limit_max_wait_ms(),
             session_promotion: None,
             speculation: 0,
             serve_threshold: None,
@@ -1604,6 +1633,19 @@ impl Config {
         // A nonsensical rollout percent must fail loudly at parse: silently clamping it would
         // ramp a different amount of traffic than the operator asked for, and they would only
         // notice via a savings figure that never moved.
+        let b = &config.budget;
+        for (key, cap) in [
+            ("per_request_usd", b.per_request_usd),
+            ("per_session_usd", b.per_session_usd),
+            ("per_day_usd", b.per_day_usd),
+        ] {
+            // `nan` compares false against every spend, so it would be a cap that never trips.
+            if cap.is_some_and(|c| !c.is_finite() || c < 0.0) {
+                return Err(Error::InvalidConfig(format!(
+                    "[budget] {key} must be a finite number >= 0"
+                )));
+            }
+        }
         for (i, route) in config.routes.iter().enumerate() {
             // An unknown inline gate id would be skipped at runtime with only a log line, silently
             // removing a check the operator believes is enforcing (e.g. a typo in
@@ -2147,6 +2189,17 @@ id = "lint-diff"
 cmd = ["true"]
 
 "#;
+
+    #[test]
+    fn a_budget_cap_that_could_never_bind_is_rejected() {
+        for key in ["per_request_usd", "per_session_usd", "per_day_usd"] {
+            for bad in ["nan", "inf", "-1.0"] {
+                let err = Config::parse(&format!("[budget]\n{key} = {bad}\n")).unwrap_err();
+                assert!(err.to_string().contains(key), "{key} = {bad}: {err}");
+            }
+            assert!(Config::parse(&format!("[budget]\n{key} = 0.0\n")).is_ok());
+        }
+    }
 
     #[test]
     fn parses_the_spec_example() {
@@ -3764,5 +3817,16 @@ discount = 0.98
         let c = Config::parse(&toml).unwrap();
         assert_eq!(c.mcp_servers.len(), 1);
         assert_eq!(c.mcp_servers[0].id, "github");
+    }
+
+    #[test]
+    fn rate_limit_retry_keys_default_on_and_parse() {
+        let d = Escalation::default();
+        assert_eq!((d.rate_limit_retries, d.rate_limit_max_wait_ms), (2, 3_000));
+        let e: Escalation = toml::from_str("").unwrap();
+        assert_eq!((e.rate_limit_retries, e.rate_limit_max_wait_ms), (2, 3_000));
+        let e: Escalation =
+            toml::from_str("rate_limit_retries = 0\nrate_limit_max_wait_ms = 10").unwrap();
+        assert_eq!((e.rate_limit_retries, e.rate_limit_max_wait_ms), (0, 10));
     }
 }

@@ -835,6 +835,7 @@ mod tests {
                 gates: vec![GateResult::deterministic("non-empty", verdict, 1)],
                 verdict,
                 truncated: false,
+                rate_limit_retries: 0,
             }],
             final_: FinalOutcome {
                 served_rung: Some(0),
@@ -847,6 +848,7 @@ mod tests {
                 savings_usd: 0.04,
                 cache_source: None,
                 cache_similarity: None,
+                budget_stop: None,
             },
             deferred: vec![],
             predicted_pass: None,
@@ -860,6 +862,7 @@ mod tests {
             experiment: None,
             upstream_provider: String::new(),
             key_id: None,
+            ungated_reason: None,
         }
     }
 

@@ -772,6 +772,7 @@ mod tests {
             }],
             verdict,
             truncated: false,
+            rate_limit_retries: 0,
         };
         let mut trace = Trace {
             trace_id: uuid::Uuid::now_v7(),
@@ -805,6 +806,7 @@ mod tests {
                 savings_usd: 0.0,
                 cache_source: None,
                 cache_similarity: None,
+                budget_stop: None,
             },
             probe: None,
             rollout: None,
@@ -817,6 +819,7 @@ mod tests {
             experiment: None,
             upstream_provider: String::new(),
             key_id: None,
+            ungated_reason: None,
         };
         trace.recompute_savings();
         trace
@@ -846,6 +849,7 @@ mod tests {
             }],
             verdict: Verdict::Fail,
             truncated: false,
+            rate_limit_retries: 0,
         };
         let sonnet = firstpass_core::Attempt {
             reported_model: None,
@@ -869,6 +873,7 @@ mod tests {
             }],
             verdict: Verdict::Pass,
             truncated: false,
+            rate_limit_retries: 0,
         };
         let total = haiku_cost + sonnet_cost;
         let mut trace = Trace {
@@ -903,6 +908,7 @@ mod tests {
                 savings_usd: 0.0,
                 cache_source: None,
                 cache_similarity: None,
+                budget_stop: None,
             },
             probe: None,
             rollout: None,
@@ -915,6 +921,7 @@ mod tests {
             experiment: None,
             upstream_provider: String::new(),
             key_id: None,
+            ungated_reason: None,
         };
         trace.recompute_savings();
         trace
@@ -1296,6 +1303,7 @@ serve_threshold = 0.75
             gates: vec![],
             verdict: Verdict::Pass,
             truncated: false,
+            rate_limit_retries: 0,
         };
         let mut trace = Trace {
             trace_id: uuid::Uuid::now_v7(),
@@ -1329,6 +1337,7 @@ serve_threshold = 0.75
                 savings_usd: 0.0,
                 cache_source: None,
                 cache_similarity: None,
+                budget_stop: None,
             },
             probe: None,
             rollout: None,
@@ -1341,6 +1350,7 @@ serve_threshold = 0.75
             experiment: None,
             upstream_provider: String::new(),
             key_id: None,
+            ungated_reason: None,
         };
         trace.recompute_savings();
         trace

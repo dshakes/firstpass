@@ -251,6 +251,12 @@ pub struct Trace {
     /// compatible. An identifier, not a secret: it names the spender and does not authenticate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_id: Option<String>,
+    /// Why this request was served WITHOUT gating although an `enforce` route matched it (e.g.
+    /// `ladder_dialect_mismatch`, `mode_observe`), or `no_gate_ran` when no gate reached a verdict
+    /// on the served answer. Absent otherwise, and skipped when absent, so a receipt written
+    /// before this field existed still deserializes and re-derives the same hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ungated_reason: Option<String>,
 }
 
 /// Which controller supplied the serve threshold. Precedence is e-process > ACI > fixed
@@ -378,6 +384,15 @@ pub struct Attempt {
     /// this field existed still deserializes and re-derives the same hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_model: Option<String>,
+    /// Upstream 429s retried on this rung before the recorded outcome. Skipped when zero, so a
+    /// receipt written before this field existed still re-derives the same hash.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub rate_limit_retries: u32,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if passes a reference
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
 }
 
 /// `skip_serializing_if` helper: keeps zero-valued cache fields out of the canonical JSON, so a
@@ -499,6 +514,30 @@ pub enum ServedFrom {
     Cache,
 }
 
+/// A `[budget]` spend cap, named as its config key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetCap {
+    /// `per_request_usd`.
+    PerRequestUsd,
+    /// `per_session_usd`.
+    PerSessionUsd,
+    /// `per_day_usd`.
+    PerDayUsd,
+}
+
+impl BudgetCap {
+    /// The config key, as serialized.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PerRequestUsd => "per_request_usd",
+            Self::PerSessionUsd => "per_session_usd",
+            Self::PerDayUsd => "per_day_usd",
+        }
+    }
+}
+
 /// The final outcome and economics of a decision.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FinalOutcome {
@@ -532,6 +571,12 @@ pub struct FinalOutcome {
     /// gates that were re-run for *this* request before the answer was served.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_similarity: Option<f64>,
+    /// The `[budget]` cap that stopped escalation or refused this request. `served_from` says
+    /// which: `best_attempt` means escalation stopped and the best attempt was served, `error`
+    /// means the request was refused. Absent when no cap intervened, so earlier receipts
+    /// re-derive the same hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_stop: Option<BudgetCap>,
     /// `counterfactual_baseline_usd - total_cost_usd` — the savings this decision proves.
     pub savings_usd: f64,
 }
@@ -617,6 +662,7 @@ mod tests {
                     gates: vec![GateResult::deterministic("cargo-test", Verdict::Fail, 3100)],
                     verdict: Verdict::Fail,
                     truncated: false,
+                    rate_limit_retries: 0,
                 },
                 Attempt {
                     reported_model: None,
@@ -632,6 +678,7 @@ mod tests {
                     gates: vec![GateResult::deterministic("cargo-test", Verdict::Pass, 2950)],
                     verdict: Verdict::Pass,
                     truncated: false,
+                    rate_limit_retries: 0,
                 },
             ],
             deferred: vec![],
@@ -646,6 +693,7 @@ mod tests {
                 savings_usd: 0.0,
                 cache_source: None,
                 cache_similarity: None,
+                budget_stop: None,
             },
             probe: None,
             rollout: None,
@@ -658,6 +706,7 @@ mod tests {
             experiment: None,
             upstream_provider: String::new(),
             key_id: None,
+            ungated_reason: None,
         };
         t.recompute_savings();
         t
@@ -812,6 +861,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rate_limit_retries_is_omitted_when_zero_and_hashed_when_set() {
+        let t = sample_trace(GENESIS_HASH, 1);
+        let j = serde_json::to_string(&t).unwrap();
+        assert!(!j.contains("rate_limit_retries"), "0 must be omitted: {j}");
+        let mut with = t.clone();
+        with.attempts[0].rate_limit_retries = 2;
+        assert_ne!(with.hash().unwrap(), t.hash().unwrap());
+        let back: Trace = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
+        assert_eq!(back, with);
+    }
+
     /// `reported_model: None` is absent from the wire and hash-neutral; `Some` is inside the chain
     /// and survives serialize -> deserialize -> verify_chain.
     #[test]
@@ -831,6 +892,25 @@ mod tests {
         assert_eq!(rt, with);
         let next = sample_trace(&rt.hash().unwrap(), 2);
         assert!(verify_chain(&[rt, next], GENESIS_HASH).is_ok());
+    }
+
+    /// A receipt written before `ungated_reason` existed still verifies; `Some` is inside the
+    /// chain.
+    #[test]
+    fn ungated_reason_none_is_absent_and_some_is_chained() {
+        let old = sample_trace(GENESIS_HASH, 1);
+        let j = serde_json::to_string(&old).unwrap();
+        assert!(!j.contains("ungated_reason"), "None must be omitted: {j}");
+        let back: Trace = serde_json::from_str(&j).unwrap();
+        assert_eq!(back.hash().unwrap(), old.hash().unwrap());
+
+        let mut with = sample_trace(&back.hash().unwrap(), 2);
+        let plain = with.hash().unwrap();
+        with.ungated_reason = Some("ladder_dialect_mismatch".into());
+        assert_ne!(with.hash().unwrap(), plain);
+        let rt: Trace = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
+        assert_eq!(rt, with);
+        assert!(verify_chain(&[back, rt], GENESIS_HASH).is_ok());
     }
 
     // ── experiment backward-compat ───────────────────────────────────────────

@@ -25,6 +25,7 @@
 
 pub mod affinity;
 pub mod bandit;
+pub mod budget;
 pub mod byok;
 pub mod calibrate;
 pub mod cli;
@@ -45,6 +46,7 @@ pub mod launch;
 pub mod mcp;
 pub mod mcp_gateway;
 pub mod metrics;
+pub(crate) mod note;
 pub mod onboard;
 pub mod ope;
 pub mod output_guard;

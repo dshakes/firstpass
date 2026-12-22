@@ -711,6 +711,24 @@ a warning is logged at startup. A similar hit is `served_from = "cache"` with `f
 set. Counters: `firstpass_cache_hits_total{kind}` (`exact`, `canonical`, `similar`) and
 `firstpass_cache_regate_rejections_total`.
 
+**Budgets.** `per_request_usd` stops further escalation. `per_session_usd` (per tenant and session)
+and `per_day_usd` (per caller credential and UTC day; enforce requests without one share a budget per
+tenant) are checked before every upstream call, reserving that call's worst case (body bytes as input
+tokens plus the output cap). `per_session_usd` does the same on observe passthrough; observe
+`per_day_usd` keeps its last-cost estimate, described below. Spend is what receipts record. A
+session with no id is a session of its own, and one idle for 24 h starts over. At most 50,000
+sessions are tracked; when all are live, new ones are refused. Virtual-key requests use their own
+day caps instead of `per_day_usd`.
+
+`on_exhausted` applies when a cap stops escalation: `serve_best_attempt` serves the best attempt,
+`error` returns HTTP 402 `budget_exceeded`. A request with no attempt to serve gets the 402 either
+way. The receipt records `final.budget_stop` (the cap's key; `served_from` says whether an attempt
+was served), and `firstpass_budget_stops_total{budget}` counts stops. Exception: an observe
+`per_day_usd` refusal is counted and logged, not receipted. Model spend does not pass a cap unless a
+provider bills more than the worst case; gate spend is not estimated, so each in-flight request can
+pass it by its last attempt's gate cost. Shadow, probe and paired-challenger calls are not counted.
+The observe `per_day_usd` check can overshoot by more. All state is in memory, per process.
+
 On observe passthrough, `per_day_usd` is also applied per caller key (identified by a SHA-256 of
 the credential that path forwards): a key whose spend for the UTC day reaches the cap gets
 HTTP 402 with `{"error":{"type":"budget_exceeded", ...}}`. With a cap set, a new key beyond 10,000
