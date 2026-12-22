@@ -17573,4 +17573,440 @@ mod tests {
             assert_eq!(w.cached_tokens, Some(400));
         }
     }
+
+    // ── Session-pin e2e tests (ADR 0020) ─────────────────────────────────────────────────────
+
+    /// Build an enforce state whose single route has `[route.session] policy = "pin"`.
+    fn pin_enforce_state(haiku_ok: bool, sonnet_text: &str) -> (AppState, mpsc::Receiver<Trace>) {
+        let toml = format!(
+            "[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"{HAIKU}\", \"{SONNET}\"]\n\
+             gates = [\"non-empty\"]\n\
+             [route.session]\npolicy = \"pin\"\nsafety_margin = 0.5\n"
+        );
+        let config = ProxyConfig::from_lookup(|k| match k {
+            "FIRSTPASS_CONFIG_TOML" => Some(toml.clone()),
+            "FIRSTPASS_MODE" => Some("enforce".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        let haiku_resp = if haiku_ok {
+            Ok(model_resp(HAIKU, "haiku-answer"))
+        } else {
+            Ok(model_resp(HAIKU, "   ")) // blank → non-empty gate fails
+        };
+        let outs = HashMap::from([
+            (HAIKU.to_owned(), haiku_resp),
+            (SONNET.to_owned(), Ok(model_resp(SONNET, sonnet_text))),
+        ]);
+        let (traces, rx) = mpsc::channel(64);
+        let state = AppState {
+            config: Arc::new(config),
+            http: reqwest::Client::new(),
+            providers: ProviderRegistry::from_map(HashMap::from([(
+                "anthropic".to_owned(),
+                Arc::new(MockProvider::new("anthropic", outs)) as Arc<dyn Provider>,
+            )])),
+            gate_health: Arc::new(GateHealthRegistry::new()),
+            shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
+            byok: Default::default(),
+            sessions: Default::default(),
+            mcp_gateway: None,
+            paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
+            experiments: Arc::default(),
+            guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
+            traces,
+            adaptive: None,
+            eprocess: None,
+            bandit: None,
+            promoter: None,
+            verified_cache: None,
+            predictor: None,
+            prior: None,
+            tenant_rate_limiter: None,
+            spill: None,
+            vk: None,
+        };
+        (state, rx)
+    }
+
+    /// Cold start: first request → `session_pin.rule = Cold`; next request → `Stay`.
+    #[tokio::test]
+    async fn session_pin_cold_then_stay() {
+        let (state, mut rx) = pin_enforce_state(true, "sonnet");
+        // First request: cold start.
+        let _ = post(
+            &state,
+            "/v1/messages",
+            &[("x-firstpass-session", "sess-pin-1")],
+            ANTHROPIC_PLAIN,
+        )
+        .await;
+        let trace1 = next_trace(&mut rx).await;
+        let pin1 = trace1
+            .session_pin
+            .as_ref()
+            .expect("session_pin must be present for pin route");
+        assert_eq!(
+            pin1.rule,
+            firstpass_core::trace::PinRule::Cold,
+            "first call must be Cold"
+        );
+        assert!(
+            pin1.pinned_before.is_none(),
+            "no previous pin on cold start"
+        );
+        assert_eq!(
+            pin1.pinned_after, HAIKU,
+            "must pin to the served rung (haiku)"
+        );
+
+        // Second request: should use the pin (Stay, same rung).
+        // Need a fresh state since MockProvider only returns one answer per model; reuse same session.
+        // MockProvider is stateless (always returns its configured answer), so the second call works.
+        let _ = post(
+            &state,
+            "/v1/messages",
+            &[("x-firstpass-session", "sess-pin-1")],
+            ANTHROPIC_PLAIN,
+        )
+        .await;
+        let trace2 = next_trace(&mut rx).await;
+        let pin2 = trace2
+            .session_pin
+            .as_ref()
+            .expect("session_pin must be present");
+        assert_eq!(
+            pin2.rule,
+            firstpass_core::trace::PinRule::Stay,
+            "second call must be Stay"
+        );
+        assert_eq!(
+            pin2.pinned_before.as_deref(),
+            Some(HAIKU),
+            "pinned to haiku from call 1"
+        );
+        assert_eq!(pin2.pinned_after, HAIKU, "still pinned to haiku");
+    }
+
+    /// Cold-start with gate fail: rule is `Cold` (not `UpgradeGateFail`) because there is no
+    /// prior pin; the session lands on whatever rung served. The failed answer is never served.
+    #[tokio::test]
+    async fn session_pin_cold_start_escalation_records_cold_not_upgrade_fail() {
+        // haiku returns blank (gate fails), sonnet returns "sonnet-answer".
+        let (state, mut rx) = pin_enforce_state(false, "sonnet-answer");
+
+        let resp = post(
+            &state,
+            "/v1/messages",
+            &[("x-firstpass-session", "sess-pin-cold-esc")],
+            ANTHROPIC_PLAIN,
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+        let body = body_json(resp).await;
+        // Must serve sonnet's answer — the failed haiku answer must never be returned.
+        assert_eq!(
+            body["content"][0]["text"], "sonnet-answer",
+            "must serve sonnet answer, not failed haiku"
+        );
+
+        let trace = next_trace(&mut rx).await;
+        let pin = trace.session_pin.as_ref().expect("session_pin present");
+        // Cold rule: there was no prior pin to "fail on" — the Cold match arm wins.
+        assert_eq!(
+            pin.rule,
+            firstpass_core::trace::PinRule::Cold,
+            "cold-start escalation records Cold"
+        );
+        assert_eq!(
+            pin.pinned_after, SONNET,
+            "pin is set to the rung that served (sonnet)"
+        );
+        assert_eq!(
+            trace.final_.served_rung,
+            Some(1),
+            "served from sonnet (rung 1)"
+        );
+        assert_eq!(trace.final_.escalations, 1, "one escalation haiku → sonnet");
+    }
+
+    /// `UpgradeGateFail` fires when the PINNED rung's gate fails and escalation serves a higher rung.
+    ///
+    /// We test this by using two states that share the same `sessions` Arc:
+    /// - State1 (haiku passes): establishes the pin on haiku.
+    /// - State2 (haiku fails): triggers the gate fail → UpgradeGateFail rule.
+    #[tokio::test]
+    async fn session_pin_upgrade_gate_fail_rule_fires_when_pinned_rung_fails() {
+        let session_id = "sess-pin-ugf";
+        let toml = format!(
+            "[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"{HAIKU}\", \"{SONNET}\"]\n\
+             gates = [\"non-empty\"]\n[route.session]\npolicy = \"pin\"\nsafety_margin = 0.5\n"
+        );
+        let config = Arc::new(
+            ProxyConfig::from_lookup(|k| match k {
+                "FIRSTPASS_CONFIG_TOML" => Some(toml.clone()),
+                "FIRSTPASS_MODE" => Some("enforce".to_owned()),
+                _ => None,
+            })
+            .unwrap(),
+        );
+        let shared_sessions: Arc<crate::budget::SessionMeter> = Default::default();
+        let (tx1, mut rx1) = mpsc::channel(64);
+
+        // State1: haiku passes (non-empty).
+        let state1 = AppState {
+            config: config.clone(),
+            http: reqwest::Client::new(),
+            providers: ProviderRegistry::from_map(HashMap::from([(
+                "anthropic".to_owned(),
+                Arc::new(MockProvider::new(
+                    "anthropic",
+                    HashMap::from([
+                        (HAIKU.to_owned(), Ok(model_resp(HAIKU, "haiku-ok"))),
+                        (SONNET.to_owned(), Ok(model_resp(SONNET, "sonnet-ok"))),
+                    ]),
+                )) as Arc<dyn Provider>,
+            )])),
+            gate_health: Arc::new(GateHealthRegistry::new()),
+            shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
+            byok: Default::default(),
+            sessions: shared_sessions.clone(),
+            mcp_gateway: None,
+            paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
+            experiments: Arc::default(),
+            guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
+            traces: tx1,
+            adaptive: None,
+            eprocess: None,
+            bandit: None,
+            promoter: None,
+            verified_cache: None,
+            predictor: None,
+            prior: None,
+            tenant_rate_limiter: None,
+            spill: None,
+            vk: None,
+        };
+        // Call 1 on state1: cold start, haiku passes → pin = haiku.
+        let _ = post(
+            &state1,
+            "/v1/messages",
+            &[("x-firstpass-session", session_id)],
+            ANTHROPIC_PLAIN,
+        )
+        .await;
+        let trace1 = next_trace(&mut rx1).await;
+        assert_eq!(
+            trace1.session_pin.as_ref().unwrap().rule,
+            firstpass_core::trace::PinRule::Cold
+        );
+        assert_eq!(trace1.session_pin.as_ref().unwrap().pinned_after, HAIKU);
+
+        let (tx2, mut rx2) = mpsc::channel(64);
+        // State2: haiku fails (blank → non-empty gate fails), sonnet passes.
+        let state2 = AppState {
+            config: config.clone(),
+            http: reqwest::Client::new(),
+            providers: ProviderRegistry::from_map(HashMap::from([(
+                "anthropic".to_owned(),
+                Arc::new(MockProvider::new(
+                    "anthropic",
+                    HashMap::from([
+                        (HAIKU.to_owned(), Ok(model_resp(HAIKU, "   "))), // gate fails
+                        (SONNET.to_owned(), Ok(model_resp(SONNET, "sonnet-answer"))),
+                    ]),
+                )) as Arc<dyn Provider>,
+            )])),
+            gate_health: Arc::new(GateHealthRegistry::new()),
+            shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
+            byok: Default::default(),
+            sessions: shared_sessions.clone(), // shared: pin = haiku from call 1
+            mcp_gateway: None,
+            paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
+            experiments: Arc::default(),
+            guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
+            traces: tx2,
+            adaptive: None,
+            eprocess: None,
+            bandit: None,
+            promoter: None,
+            verified_cache: None,
+            predictor: None,
+            prior: None,
+            tenant_rate_limiter: None,
+            spill: None,
+            vk: None,
+        };
+        // Call 2 on state2: pinned to haiku, haiku gate fails → escalates to sonnet → UpgradeGateFail.
+        let resp = post(
+            &state2,
+            "/v1/messages",
+            &[("x-firstpass-session", session_id)],
+            ANTHROPIC_PLAIN,
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+        let body = body_json(resp).await;
+        assert_eq!(
+            body["content"][0]["text"], "sonnet-answer",
+            "must serve sonnet, not failed haiku"
+        );
+        let trace2 = next_trace(&mut rx2).await;
+        let pin2 = trace2.session_pin.as_ref().expect("session_pin present");
+        assert_eq!(
+            pin2.rule,
+            firstpass_core::trace::PinRule::UpgradeGateFail,
+            "must record UpgradeGateFail"
+        );
+        assert_eq!(
+            pin2.pinned_before.as_deref(),
+            Some(HAIKU),
+            "was pinned to haiku"
+        );
+        assert_eq!(
+            pin2.pinned_after, SONNET,
+            "re-pinned to sonnet after upgrade"
+        );
+        assert_eq!(
+            trace2.final_.escalations, 1,
+            "one escalation haiku → sonnet"
+        );
+    }
+
+    /// A route WITHOUT `[route.session]` must have `session_pin = None` on its trace.
+    #[tokio::test]
+    async fn route_without_session_block_has_no_session_pin_field() {
+        let (state, mut rx) =
+            enforce_state(&[HAIKU], &[], vec![(HAIKU, Ok(model_resp(HAIKU, "hi")))]);
+        let _ = post(
+            &state,
+            "/v1/messages",
+            &[("x-firstpass-session", "sess-no-pin")],
+            ANTHROPIC_PLAIN,
+        )
+        .await;
+        let trace = next_trace(&mut rx).await;
+        assert!(
+            trace.session_pin.is_none(),
+            "non-pin route must have session_pin = None"
+        );
+    }
+
+    /// A request with no session header must not create a pin (session_pin may be Some but
+    /// will be Cold with no stored state → still safe; the key concern is isolation).
+    #[tokio::test]
+    async fn no_session_header_still_works_without_pin_storage() {
+        let (state, mut rx) = pin_enforce_state(true, "sonnet");
+        // No x-firstpass-session → pin code is skipped (has_session = false).
+        let _ = post(&state, "/v1/messages", &[], ANTHROPIC_PLAIN).await;
+        let trace = next_trace(&mut rx).await;
+        // session_pin is None when has_session = false (see proxy.rs wiring guard).
+        assert!(
+            trace.session_pin.is_none(),
+            "without a session header, session_pin must be None"
+        );
+    }
+
+    /// `x-firstpass-mode: max` must skip the session pin (start_at_top overrides).
+    #[tokio::test]
+    async fn max_mode_does_not_consult_session_pin() {
+        let (state, mut rx) = pin_enforce_state(true, "sonnet");
+        // First call: establish a pin on haiku.
+        let _ = post(
+            &state,
+            "/v1/messages",
+            &[("x-firstpass-session", "sess-pin-max")],
+            ANTHROPIC_PLAIN,
+        )
+        .await;
+        let _ = next_trace(&mut rx).await;
+
+        // Second call with max mode: should jump to sonnet (rung 1 = top), pin_ctx = None.
+        let _ = post(
+            &state,
+            "/v1/messages",
+            &[
+                ("x-firstpass-session", "sess-pin-max"),
+                ("x-firstpass-mode", "max"),
+            ],
+            ANTHROPIC_PLAIN,
+        )
+        .await;
+        let trace2 = next_trace(&mut rx).await;
+        // pin_ctx is None when start_at_top is true → session_pin must be None.
+        assert!(
+            trace2.session_pin.is_none(),
+            "max mode must not use session_pin (start_at_top skips the pin block)"
+        );
+    }
+
+    /// Parse: `policy = "pin"` + `speculation > 0` must be rejected.
+    #[test]
+    fn config_rejects_pin_plus_speculation() {
+        let toml = format!(
+            "[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"{HAIKU}\", \"{SONNET}\"]\n\
+             gates = [\"non-empty\"]\n[route.session]\npolicy = \"pin\"\n\
+             [escalation]\nspeculation = 1\n"
+        );
+        let err =
+            ProxyConfig::from_lookup(|k| (k == "FIRSTPASS_CONFIG_TOML").then(|| toml.clone()))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.contains("speculation"),
+            "must mention speculation: {err}"
+        );
+    }
+
+    /// Parse: `policy = "pin"` + `[escalation.session_promotion]` must be rejected.
+    #[test]
+    fn config_rejects_pin_plus_session_promotion() {
+        let toml = format!(
+            "[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"{HAIKU}\", \"{SONNET}\"]\n\
+             gates = [\"non-empty\"]\n[route.session]\npolicy = \"pin\"\n\
+             [escalation]\nsession_promotion = {{ after_failures = 3, window = \"30m\" }}\n"
+        );
+        let err =
+            ProxyConfig::from_lookup(|k| (k == "FIRSTPASS_CONFIG_TOML").then(|| toml.clone()))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.contains("session_promotion"),
+            "must mention session_promotion: {err}"
+        );
+    }
+
+    /// Parse: `safety_margin < 0` must be rejected.
+    #[test]
+    fn config_rejects_negative_safety_margin() {
+        let toml = format!(
+            "[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"{HAIKU}\"]\n\
+             gates = [\"non-empty\"]\n[route.session]\npolicy = \"pin\"\nsafety_margin = -0.1\n"
+        );
+        let err =
+            ProxyConfig::from_lookup(|k| (k == "FIRSTPASS_CONFIG_TOML").then(|| toml.clone()))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.contains("safety_margin"),
+            "must mention safety_margin: {err}"
+        );
+    }
+
+    /// Parse: `expected_remaining_calls = 0` must be rejected.
+    #[test]
+    fn config_rejects_zero_expected_remaining_calls() {
+        let toml = format!(
+            "[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"{HAIKU}\"]\n\
+             gates = [\"non-empty\"]\n[route.session]\npolicy = \"pin\"\nexpected_remaining_calls = 0.0\n"
+        );
+        let err =
+            ProxyConfig::from_lookup(|k| (k == "FIRSTPASS_CONFIG_TOML").then(|| toml.clone()))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.contains("expected_remaining_calls"),
+            "must mention expected_remaining_calls: {err}"
+        );
+    }
 }

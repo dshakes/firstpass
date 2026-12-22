@@ -443,6 +443,8 @@ fn reconcile_switch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::budget::session_key;
+    use crate::cache_ledger::{CacheIdentity, DEFAULT_CACHE_TTL, Touch};
     use firstpass_core::Features;
     use firstpass_core::config::{DowngradePolicy, SessionConfig, SessionPolicy, UpgradeSignal};
     use firstpass_core::cost::PriceTable;
@@ -471,6 +473,62 @@ mod tests {
             "anthropic/claude-haiku-4-5".to_owned(),
             "anthropic/claude-sonnet-5".to_owned(),
         ]
+    }
+
+    /// Pin to `rung_name` at `rung_idx` in `ladder` and return updated session state.
+    #[allow(clippy::too_many_arguments)]
+    fn pin_to(
+        sessions: &SessionMeter,
+        cfg: &SessionConfig,
+        tenant: &str,
+        session: &str,
+        agent: Option<&str>,
+        rung_name: &str,
+        rung_idx: u32,
+        ladder: &[String],
+        prices: &PriceTable,
+        now: Instant,
+    ) {
+        let feats = features_with_boundary(None);
+        let (_, ctx) = decide(
+            sessions, cfg, tenant, session, agent, &feats, ladder, prices, rung_idx, now,
+        );
+        let _ = update_after_serve(
+            sessions,
+            ctx,
+            Some(rung_idx),
+            Some(rung_name),
+            0,
+            1000,
+            500,
+            None,
+            prices,
+            now,
+        );
+    }
+
+    /// Inject warm-cache data for `rung` on `session` with `cached_tokens`.
+    fn inject_warm(
+        sessions: &SessionMeter,
+        tenant: &str,
+        session: &str,
+        agent: Option<&str>,
+        rung: &str,
+        cached_tokens: u64,
+        now: Instant,
+    ) {
+        let (provider, _) = rung.split_once('/').unwrap();
+        let id = CacheIdentity::new(provider, rung, agent);
+        let key = session_key(tenant, session);
+        sessions.record_cache(
+            &key,
+            vec![Touch {
+                id,
+                cached: Some(cached_tokens),
+                ttl: DEFAULT_CACHE_TTL,
+            }],
+            now,
+        );
     }
 
     // ── Cold start ────────────────────────────────────────────────────────────────────────────
@@ -753,5 +811,531 @@ mod tests {
         );
         assert_eq!(rung_sub, 0); // cold → bandit (0)
         assert_eq!(ctx_sub.rule, PinRule::Cold);
+    }
+
+    // ── Downgrade / Stay arithmetic ───────────────────────────────────────────────────────────
+
+    /// With a warm cache on sonnet and expected_remaining_calls high enough to clear break-even,
+    /// a turn-boundary request should produce a Downgrade decision.
+    #[test]
+    fn downgrade_fires_at_turn_boundary_when_arithmetic_says_yes() {
+        let sessions = SessionMeter::default();
+        // expected_remaining_calls = 10 override → arithmetic should decide yes
+        let cfg = SessionConfig {
+            expected_remaining_calls: Some(10.0),
+            ..test_cfg()
+        };
+        let ladder = ladder();
+        let prices = PriceTable::defaults();
+        let now = Instant::now();
+
+        // Pin to rung 1 (sonnet).
+        pin_to(
+            &sessions,
+            &cfg,
+            "t",
+            "s",
+            None,
+            "anthropic/claude-sonnet-5",
+            1,
+            &ladder,
+            &prices,
+            now,
+        );
+
+        // Inject a warm cache on sonnet with 50k tokens.
+        inject_warm(
+            &sessions,
+            "t",
+            "s",
+            None,
+            "anthropic/claude-sonnet-5",
+            50_000,
+            now,
+        );
+
+        // Turn boundary → should consider downgrade to haiku (rung 0).
+        let feats = features_with_boundary(Some(true));
+        let (rung, ctx) = decide(
+            &sessions, &cfg, "t", "s", None, &feats, &ladder, &prices, 0, now,
+        );
+
+        // The switch arithmetic must have been computed and authorized.
+        assert!(
+            ctx.switch_arith.is_some(),
+            "switch arithmetic must be computed"
+        );
+        let sw = ctx.switch_arith.as_ref().unwrap();
+        assert!(sw.decided_switch, "switch must be authorized");
+        assert_eq!(rung, 0, "should switch to haiku (rung 0)");
+        assert_eq!(ctx.rule, PinRule::Downgrade);
+    }
+
+    /// With too few expected calls to clear break-even × (1 + margin), must stay on pin.
+    #[test]
+    fn downgrade_blocked_when_break_even_not_cleared() {
+        let sessions = SessionMeter::default();
+        // expected_remaining_calls = 2 → not enough to clear break-even after safety margin
+        let cfg = SessionConfig {
+            expected_remaining_calls: Some(2.0),
+            ..test_cfg()
+        };
+        let ladder = ladder();
+        let prices = PriceTable::defaults();
+        let now = Instant::now();
+
+        pin_to(
+            &sessions,
+            &cfg,
+            "t",
+            "s",
+            None,
+            "anthropic/claude-sonnet-5",
+            1,
+            &ladder,
+            &prices,
+            now,
+        );
+        inject_warm(
+            &sessions,
+            "t",
+            "s",
+            None,
+            "anthropic/claude-sonnet-5",
+            50_000,
+            now,
+        );
+
+        let feats = features_with_boundary(Some(true));
+        let (rung, ctx) = decide(
+            &sessions, &cfg, "t", "s", None, &feats, &ladder, &prices, 0, now,
+        );
+
+        assert_eq!(rung, 1, "must stay on sonnet when arithmetic says no");
+        assert_eq!(ctx.rule, PinRule::Stay);
+        // Arithmetic must be present on the receipt even when staying.
+        let sw = ctx
+            .switch_arith
+            .as_ref()
+            .expect("arithmetic on receipt even when staying");
+        assert!(!sw.decided_switch, "switch must NOT be authorized");
+    }
+
+    /// `DowngradePolicy::Never` must keep the pin even at a turn boundary with a warm cache.
+    #[test]
+    fn downgrade_never_policy_always_stays() {
+        let sessions = SessionMeter::default();
+        let cfg = SessionConfig {
+            downgrade: DowngradePolicy::Never,
+            expected_remaining_calls: Some(100.0),
+            ..test_cfg()
+        };
+        let ladder = ladder();
+        let prices = PriceTable::defaults();
+        let now = Instant::now();
+
+        pin_to(
+            &sessions,
+            &cfg,
+            "t",
+            "s",
+            None,
+            "anthropic/claude-sonnet-5",
+            1,
+            &ladder,
+            &prices,
+            now,
+        );
+        inject_warm(
+            &sessions,
+            "t",
+            "s",
+            None,
+            "anthropic/claude-sonnet-5",
+            100_000,
+            now,
+        );
+
+        let feats = features_with_boundary(Some(true));
+        let (rung, ctx) = decide(
+            &sessions, &cfg, "t", "s", None, &feats, &ladder, &prices, 0, now,
+        );
+
+        assert_eq!(rung, 1, "DowngradePolicy::Never must stay on sonnet");
+        // switch_arith is None because the downgrade block was never entered.
+        assert!(
+            ctx.switch_arith.is_none(),
+            "arithmetic not computed for Never policy"
+        );
+    }
+
+    /// An unknown (None) cached-token size must prevent the downgrade from firing.
+    #[test]
+    fn unknown_ledger_size_prevents_downgrade() {
+        let sessions = SessionMeter::default();
+        let cfg = SessionConfig {
+            expected_remaining_calls: Some(100.0),
+            ..test_cfg()
+        };
+        let ladder = ladder();
+        let prices = PriceTable::defaults();
+        let now = Instant::now();
+
+        pin_to(
+            &sessions,
+            &cfg,
+            "t",
+            "s",
+            None,
+            "anthropic/claude-sonnet-5",
+            1,
+            &ladder,
+            &prices,
+            now,
+        );
+
+        // Inject warm cache with cached = None (unknown size — provider didn't report).
+        let key = session_key("t", "s");
+        let id = CacheIdentity::new("anthropic", "anthropic/claude-sonnet-5", None);
+        sessions.record_cache(
+            &key,
+            vec![Touch {
+                id,
+                cached: None,
+                ttl: DEFAULT_CACHE_TTL,
+            }],
+            now,
+        );
+
+        let feats = features_with_boundary(Some(true));
+        let (rung, ctx) = decide(
+            &sessions, &cfg, "t", "s", None, &feats, &ladder, &prices, 0, now,
+        );
+
+        assert_eq!(rung, 1, "unknown ledger size must prevent downgrade");
+        // switch_arith is None: evaluate_switch returned None.
+        assert!(
+            ctx.switch_arith.is_none(),
+            "arithmetic must be absent when size is unknown"
+        );
+        assert_eq!(ctx.rule, PinRule::Stay);
+    }
+
+    /// A downgrade must NOT fire in a tool loop (turn_boundary = false), even with warm cache.
+    #[test]
+    fn downgrade_does_not_fire_inside_tool_loop() {
+        let sessions = SessionMeter::default();
+        let cfg = SessionConfig {
+            expected_remaining_calls: Some(100.0),
+            ..test_cfg()
+        };
+        let ladder = ladder();
+        let prices = PriceTable::defaults();
+        let now = Instant::now();
+
+        pin_to(
+            &sessions,
+            &cfg,
+            "t",
+            "s",
+            None,
+            "anthropic/claude-sonnet-5",
+            1,
+            &ladder,
+            &prices,
+            now,
+        );
+        inject_warm(
+            &sessions,
+            "t",
+            "s",
+            None,
+            "anthropic/claude-sonnet-5",
+            100_000,
+            now,
+        );
+
+        // Mid-turn (turn_boundary = false) — must stay on pin regardless.
+        let feats = features_with_boundary(Some(false));
+        let (rung, ctx) = decide(
+            &sessions, &cfg, "t", "s", None, &feats, &ladder, &prices, 0, now,
+        );
+
+        assert_eq!(rung, 1, "tool loop must stay on pinned rung");
+        assert_eq!(ctx.rule, PinRule::PinnedToolLoop);
+        assert!(ctx.switch_arith.is_none(), "no arithmetic in tool loop");
+    }
+
+    /// `update_after_serve` with served_rung > start_rung and UpgradeSignal::GateFail fires
+    /// UpgradeGateFail; the receipt's `pinned_after` advances to the served rung.
+    #[test]
+    fn update_records_upgrade_and_repins_to_served_rung() {
+        let sessions = SessionMeter::default();
+        let cfg = test_cfg();
+        let ladder = ladder();
+        let prices = PriceTable::defaults();
+        let now = Instant::now();
+
+        // Cold start → pin to haiku (rung 0).
+        pin_to(
+            &sessions,
+            &cfg,
+            "t",
+            "s",
+            None,
+            "anthropic/claude-haiku-4-5",
+            0,
+            &ladder,
+            &prices,
+            now,
+        );
+
+        // Next call: starts at rung 0 (haiku) but gate fails → served at rung 1 (sonnet).
+        let feats = features_with_boundary(None);
+        let (start, ctx) = decide(
+            &sessions, &cfg, "t", "s", None, &feats, &ladder, &prices, 0, now,
+        );
+        assert_eq!(start, 0);
+
+        let dec = update_after_serve(
+            &sessions,
+            ctx,
+            Some(1),
+            Some("anthropic/claude-sonnet-5"),
+            0,
+            1000,
+            500,
+            None,
+            &prices,
+            now,
+        );
+        assert_eq!(dec.rule, PinRule::UpgradeGateFail);
+        assert_eq!(dec.pinned_after, "anthropic/claude-sonnet-5");
+
+        // Verify the pin was written — next call starts at sonnet.
+        let feats2 = features_with_boundary(None);
+        let (rung2, _) = decide(
+            &sessions, &cfg, "t", "s", None, &feats2, &ladder, &prices, 0, now,
+        );
+        assert_eq!(rung2, 1);
+    }
+
+    /// When served_rung is None (all rungs failed), the pin must not advance.
+    #[test]
+    fn pin_unchanged_when_served_rung_is_none() {
+        let sessions = SessionMeter::default();
+        let cfg = test_cfg();
+        let ladder = ladder();
+        let prices = PriceTable::defaults();
+        let now = Instant::now();
+
+        pin_to(
+            &sessions,
+            &cfg,
+            "t",
+            "s",
+            None,
+            "anthropic/claude-haiku-4-5",
+            0,
+            &ladder,
+            &prices,
+            now,
+        );
+
+        let feats = features_with_boundary(None);
+        let (_, ctx) = decide(
+            &sessions, &cfg, "t", "s", None, &feats, &ladder, &prices, 0, now,
+        );
+        // served_rung = None (all rungs errored).
+        let dec = update_after_serve(&sessions, ctx, None, None, 0, 0, 0, None, &prices, now);
+
+        // Pin must stay on haiku.
+        assert_eq!(dec.pinned_after, "anthropic/claude-haiku-4-5");
+
+        let feats2 = features_with_boundary(None);
+        let (rung2, _) = decide(
+            &sessions, &cfg, "t", "s", None, &feats2, &ladder, &prices, 0, now,
+        );
+        assert_eq!(rung2, 0);
+    }
+
+    /// A second subagent does not affect the main conversation's pin and vice versa.
+    #[test]
+    fn subagent_and_main_pins_are_mutually_isolated() {
+        let sessions = SessionMeter::default();
+        let cfg = test_cfg();
+        let ladder = ladder();
+        let prices = PriceTable::defaults();
+        let now = Instant::now();
+
+        // Pin main to sonnet (rung 1).
+        pin_to(
+            &sessions,
+            &cfg,
+            "t",
+            "s",
+            None,
+            "anthropic/claude-sonnet-5",
+            1,
+            &ladder,
+            &prices,
+            now,
+        );
+        // Pin subagent "a1" to haiku (rung 0).
+        pin_to(
+            &sessions,
+            &cfg,
+            "t",
+            "s",
+            Some("a1"),
+            "anthropic/claude-haiku-4-5",
+            0,
+            &ladder,
+            &prices,
+            now,
+        );
+
+        // Main stays on sonnet (rung 1).
+        let (rung_main, _) = decide(
+            &sessions,
+            &cfg,
+            "t",
+            "s",
+            None,
+            &features_with_boundary(None),
+            &ladder,
+            &prices,
+            0,
+            now,
+        );
+        assert_eq!(rung_main, 1, "main pin must still be sonnet");
+
+        // Subagent stays on haiku (rung 0).
+        let (rung_sub, _) = decide(
+            &sessions,
+            &cfg,
+            "t",
+            "s",
+            Some("a1"),
+            &features_with_boundary(None),
+            &ladder,
+            &prices,
+            1,
+            now,
+        );
+        assert_eq!(rung_sub, 0, "subagent pin must still be haiku");
+    }
+
+    /// When the session's pin-entry count is at the cap, writing for a new agent is a no-op:
+    /// the new agent's next call is cold.
+    #[test]
+    fn pins_capped_at_max_tracked_agents_per_session() {
+        use firstpass_core::config::MAX_TRACKED_AGENTS;
+        let sessions = SessionMeter::default();
+        let cfg = test_cfg();
+        let ladder = ladder();
+        let prices = PriceTable::defaults();
+        let now = Instant::now();
+
+        // Fill the pin table with MAX_TRACKED_AGENTS distinct agents.
+        for i in 0..MAX_TRACKED_AGENTS {
+            let agent = format!("a{i}");
+            pin_to(
+                &sessions,
+                &cfg,
+                "t",
+                "s",
+                Some(&agent),
+                "anthropic/claude-sonnet-5",
+                1,
+                &ladder,
+                &prices,
+                now,
+            );
+        }
+
+        // One more new agent: write should be silently dropped.
+        let new_agent = "overflow";
+        pin_to(
+            &sessions,
+            &cfg,
+            "t",
+            "s",
+            Some(new_agent),
+            "anthropic/claude-sonnet-5",
+            1,
+            &ladder,
+            &prices,
+            now,
+        );
+
+        // The new agent's read returns None (cold).
+        let stored = sessions.read_pin("t", "s", Some(new_agent));
+        // read_pin returns a default (cold) PinEntry, not a stored one.
+        let stored = stored.expect("read_pin always returns Some");
+        assert!(
+            stored.pinned_rung.is_none(),
+            "dropped agent must have no pinned rung (cold)"
+        );
+    }
+
+    /// Receipt fields must be re-derivable from the recorded numbers alone:
+    /// break_even_calls * (1 + safety_margin) ≤ expected_remaining_calls iff decided_switch.
+    #[test]
+    fn receipt_arithmetic_is_self_consistent() {
+        use firstpass_core::switch::BreakEven;
+        let sessions = SessionMeter::default();
+        let cfg = SessionConfig {
+            expected_remaining_calls: Some(10.0),
+            safety_margin: 0.5,
+            ..test_cfg()
+        };
+        let ladder = ladder();
+        let prices = PriceTable::defaults();
+        let now = Instant::now();
+
+        pin_to(
+            &sessions,
+            &cfg,
+            "t",
+            "s",
+            None,
+            "anthropic/claude-sonnet-5",
+            1,
+            &ladder,
+            &prices,
+            now,
+        );
+        inject_warm(
+            &sessions,
+            "t",
+            "s",
+            None,
+            "anthropic/claude-sonnet-5",
+            50_000,
+            now,
+        );
+
+        let feats = features_with_boundary(Some(true));
+        let (_, ctx) = decide(
+            &sessions, &cfg, "t", "s", None, &feats, &ladder, &prices, 0, now,
+        );
+        let sw = ctx
+            .switch_arith
+            .as_ref()
+            .expect("arithmetic must be present");
+
+        // Re-derive the break-even from recorded fields.
+        match sw.break_even_calls {
+            BreakEven::After(n) => {
+                let would_switch = sw.expected_remaining_calls > n * (1.0 + sw.safety_margin);
+                assert_eq!(
+                    would_switch, sw.decided_switch,
+                    "re-derived switch decision must match"
+                );
+            }
+            BreakEven::Immediate => assert!(sw.decided_switch, "Immediate always switches"),
+            BreakEven::Never => assert!(!sw.decided_switch, "Never never switches"),
+        }
     }
 }
