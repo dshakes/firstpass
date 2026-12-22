@@ -158,9 +158,12 @@ pub(crate) fn decide(
     }
 
     // ── Rule 3: Turn boundary — consider downgrade. ───────────────────────────────────────────
+    // Not after an escalation: the cheaper rung already failed this session's gate, and going
+    // back for the saving would fail again and pay the cache penalty both ways.
     if cfg.downgrade == DowngradePolicy::AtTurnBoundary
         && features.turn_boundary == Some(true)
         && pinned_idx > 0
+        && !entry.escalated
     {
         // Target: cheapest rung at or below bandit suggestion (but always below current pin).
         let target_idx = bandit_start.min(pinned_idx - 1) as usize;
@@ -376,6 +379,10 @@ pub(crate) fn update_after_serve(
                 .unwrap_or_default(),
         ),
     };
+
+    if served_rung.is_some_and(|si| si > start_rung) {
+        entry.escalated = true;
+    }
 
     // Update the pin.
     entry.pinned_rung = Some(new_pin.clone());
@@ -1068,6 +1075,80 @@ mod tests {
 
     /// `update_after_serve` with served_rung > start_rung and UpgradeSignal::GateFail fires
     /// UpgradeGateFail; the receipt's `pinned_after` advances to the served rung.
+    #[test]
+    fn no_downgrade_after_a_gate_failure_escalated_the_session() {
+        let sessions = SessionMeter::default();
+        let cfg = SessionConfig {
+            expected_remaining_calls: Some(10.0),
+            ..test_cfg()
+        };
+        let ladder = ladder();
+        let prices = PriceTable::defaults();
+        let now = Instant::now();
+        pin_to(
+            &sessions,
+            &cfg,
+            "t",
+            "s",
+            None,
+            "anthropic/claude-haiku-4-5",
+            0,
+            &ladder,
+            &prices,
+            now,
+        );
+        // Haiku fails its gate; sonnet serves.
+        let (_, ctx) = decide(
+            &sessions,
+            &cfg,
+            "t",
+            "s",
+            None,
+            &features_with_boundary(None),
+            &ladder,
+            &prices,
+            0,
+            now,
+        );
+        update_after_serve(
+            &sessions,
+            ctx,
+            Some(1),
+            Some("anthropic/claude-sonnet-5"),
+            0,
+            1000,
+            500,
+            None,
+            &prices,
+            now,
+        );
+        // Same warm cache and turn boundary that authorise a downgrade in
+        // `downgrade_fires_at_turn_boundary_when_arithmetic_says_yes`.
+        inject_warm(
+            &sessions,
+            "t",
+            "s",
+            None,
+            "anthropic/claude-sonnet-5",
+            50_000,
+            now,
+        );
+        let (rung, ctx) = decide(
+            &sessions,
+            &cfg,
+            "t",
+            "s",
+            None,
+            &features_with_boundary(Some(true)),
+            &ladder,
+            &prices,
+            0,
+            now,
+        );
+        assert_eq!(rung, 1, "haiku already failed this session");
+        assert_eq!(ctx.rule, PinRule::Stay);
+    }
+
     #[test]
     fn update_records_upgrade_and_repins_to_served_rung() {
         let sessions = SessionMeter::default();

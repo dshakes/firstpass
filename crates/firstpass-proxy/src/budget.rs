@@ -54,6 +54,8 @@ pub(crate) struct PinEntry {
     pub(crate) sum_calls_per_turn: f64,
     /// Number of completed turns observed.
     pub(crate) completed_turns: u64,
+    /// A cheaper rung failed its gate in this session, so cost alone must not send it back down.
+    pub(crate) escalated: bool,
 }
 
 #[derive(Debug)]

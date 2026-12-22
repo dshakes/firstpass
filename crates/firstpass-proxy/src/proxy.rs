@@ -3702,6 +3702,8 @@ async fn enforce_pipeline_inner(
         && pin.is_none()
         && has_session
         && !on_challenger
+        // Titles, classifiers and other side calls share the session id but not its cache.
+        && features.request_class != firstpass_core::RequestClass::Auxiliary
         && let Some(cfg) = route
             .session
             .as_ref()
@@ -17693,6 +17695,30 @@ mod tests {
             "pinned to haiku from call 1"
         );
         assert_eq!(pin2.pinned_after, HAIKU, "still pinned to haiku");
+    }
+
+    /// A side call (title, classifier) carries the session id but must neither read nor move
+    /// the conversation's pin.
+    #[tokio::test]
+    async fn auxiliary_request_leaves_the_session_pin_alone() {
+        let (state, mut rx) = pin_enforce_state(true, "sonnet");
+        let aux = [
+            ("x-firstpass-session", "sess-pin-aux"),
+            ("x-claude-code-request-class", "auxiliary"),
+        ];
+        let _ = post(&state, "/v1/messages", &aux, ANTHROPIC_PLAIN).await;
+        let t = next_trace(&mut rx).await;
+        assert_eq!(
+            t.request.features.request_class,
+            firstpass_core::RequestClass::Auxiliary,
+            "the header must be read, or this test proves nothing"
+        );
+        assert!(t.session_pin.is_none());
+        // The conversation's own first call is still cold: the side call set no pin.
+        let main = [("x-firstpass-session", "sess-pin-aux")];
+        let _ = post(&state, "/v1/messages", &main, ANTHROPIC_PLAIN).await;
+        let pin = next_trace(&mut rx).await.session_pin.expect("pin route");
+        assert_eq!(pin.rule, firstpass_core::trace::PinRule::Cold);
     }
 
     /// Cold-start with gate fail: rule is `Cold` (not `UpgradeGateFail`) because there is no

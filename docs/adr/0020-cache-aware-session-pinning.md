@@ -90,6 +90,17 @@ The conservative choice is for challengers to follow the Cold rule on every call
 `effort_keeps_cache = true`) is **reserved** for a future pass once provider effort semantics are
 stable. The rule enum already defines `UpgradeEffort`; it is never emitted by the current code.
 
+**After an escalation, no downgrade.** Once a cheaper rung has failed its gate in a session, the
+session is not sent back down for the saving: it would fail again and pay the cache penalty in
+both directions. The block lasts until the pin resets (idle past the table TTL, or a ladder change).
+
+**Auxiliary requests** (`request_class = auxiliary`: titles, classifiers) carry the session id
+but neither read nor move the pin.
+
+**No provider cache, no protection.** When the provider reports no cached tokens for the pinned
+model, the penalty is zero and any positive saving authorises a downgrade at the next turn
+boundary. That equals the route's behaviour without pinning.
+
 ### Receipt field
 
 ```json
