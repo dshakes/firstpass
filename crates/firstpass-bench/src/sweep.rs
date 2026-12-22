@@ -64,7 +64,7 @@ impl Signal {
     }
 
     /// Score one outcome under this signal.
-    fn score(self, o: &RungOutcome) -> f64 {
+    pub(crate) fn score(self, o: &RungOutcome) -> f64 {
         match self {
             Self::TestOnly => o.gate_score,
             Self::Combined => {

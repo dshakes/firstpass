@@ -38,6 +38,34 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+  scorecard:
+    name: evaluation scorecard (current · no regression)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.93.1"
+      - uses: Swatinem/rust-cache@v2
+      - name: Committed scorecard matches this commit
+        run: |
+          cargo build --release -p firstpass-bench
+          target/release/firstpass-bench --suite --json | diff docs/benchmarks/scorecard.json -
+          target/release/firstpass-bench --suite | diff docs/benchmarks/scorecard.md -
+      # The step above is satisfied by regenerating the file, so also compare with the base
+      # branch's copy: a worse number has to be seen to be merged.
+      - name: No regression against the base branch
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          git fetch --depth=1 origin "$BASE"
+          if git show FETCH_HEAD:docs/benchmarks/scorecard.json > /tmp/base.json 2>/dev/null; then
+            target/release/firstpass-bench --suite --check /tmp/base.json
+          else
+            echo "no scorecard on $BASE yet: nothing to compare with"
+          fi
+
   deny:
     name: cargo-deny (licenses + advisories)
     runs-on: ubuntu-latest
