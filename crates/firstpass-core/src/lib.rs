@@ -64,6 +64,6 @@ pub use select::{Arm, Experiment, Report as ExperimentReport, Status as Experime
 pub use trace::{
     Attempt, BreakerAction, BreakerKind, BreakerTrip, BudgetCap, DeferredVerdict, ElasticAction,
     ElasticDecision, ExperimentRecord, FinalOutcome, PolicyRef, ProbeRegime, ProbeSignal,
-    RequestInfo, ServedFrom, Trace,
+    RequestInfo, ServedFrom, SkippedRung, Trace,
 };
 pub use verdict::{GateResult, Score, Verdict};

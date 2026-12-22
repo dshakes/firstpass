@@ -373,6 +373,7 @@ auth        = &quot;api_key&quot;            # api_key (default) | aws_sigv4 | g
 model           = &quot;myllm/local-7b&quot;
 input_per_mtok  = 0.0    # USD per 1M input tokens
 output_per_mtok = 0.0    # USD per 1M output tokens</code></pre></div>
+<p><code>context_window</code> is optional: the model's context window in tokens, input plus output. A rung whose window is smaller than a conservative lower bound for the request (text bytes / 8, plus the request's output cap; base64 images ignored) is skipped before it is called, recorded in the receipt's <code>skipped_rungs</code>, and counted in <code>firstpass_preflight_skips_total</code>. A pin to such a rung is a 400 unless <code>condense</code> is set. There are no built-in windows: unset means unknown, which is never skipped.</p>
 <p><code>cache_read_multiplier</code> is optional: the fraction of the input rate billed for prompt-cache reads. Omit it to keep the model's built-in value, which is <code>0.1</code> except for the built-in <code>google/gemini-2.5-pro</code> at <code>0.25</code> (that figure is not checked against Google's live pricing page; pin your own if it matters). Values must be finite and non-negative.</p>
 <div class="recap">One block per custom provider; reference it in a route's ladder as <code>id/model-id</code>. Every rung needs a price — built in or declared, even <code>0.0</code>. See <a href="providers.html#custom">Providers</a> for API key wiring.</div>
 

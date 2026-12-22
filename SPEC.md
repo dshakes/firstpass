@@ -704,6 +704,11 @@ A suffixed rung prices as its base model, `@batch` at 0.5x. An `@batch` rung is 
 attempt recorded, unless the request sends `x-firstpass-latency` (`<int>s|m|h|d`, clamped to 24h);
 only the Anthropic provider has a batch path.
 
+A `[[price]]` block may set `context_window` (tokens, input plus output; no built-in values). A rung
+whose window the request cannot fit, by a lower bound of text bytes / 8 plus the output cap, is not
+called: it is listed in the receipt's `skipped_rungs` (not an attempt) and counted in
+`firstpass_preflight_skips_total{reason}`. Unknown windows are never skipped.
+
 ```toml
 # Replay an answer that already passed the route's gates. Absent = no cache.
 [escalation.verified_cache]

@@ -625,6 +625,10 @@ pub struct PriceDef {
     /// built-in value (0.1, or 0.25 for Gemini 2.5).
     #[serde(default)]
     pub cache_read_multiplier: Option<f64>,
+    /// Context window in tokens (input plus output). A rung whose window the request cannot fit
+    /// is skipped before it is called. Omit when unsure: unknown is never skipped.
+    #[serde(default)]
+    pub context_window: Option<u64>,
 }
 /// Gate ids the proxy provides without a `[[gate]]` block. Any other id in a route's `gates` or in
 /// `escalation.elastic.expensive_gates` must be defined by a `[[gate]]` block, or
@@ -2019,6 +2023,16 @@ impl Config {
                 )));
             }
         }
+        if let Some(p) = config
+            .price_defs
+            .iter()
+            .find(|p| p.context_window == Some(0))
+        {
+            return Err(Error::InvalidConfig(format!(
+                "price for {:?}: context_window must be greater than 0",
+                p.model
+            )));
+        }
         config.validate_ladders_are_priced()?;
         config.validate_challenger_ladders()?;
         if let Some(b) = &config.escalation.bandit {
@@ -2203,12 +2217,14 @@ impl Config {
         self.price_defs
             .iter()
             .fold(crate::cost::PriceTable::defaults(), |table, p| {
-                table.with_rates(
-                    &p.model,
-                    p.input_per_mtok,
-                    p.output_per_mtok,
-                    p.cache_read_multiplier,
-                )
+                table
+                    .with_rates(
+                        &p.model,
+                        p.input_per_mtok,
+                        p.output_per_mtok,
+                        p.cache_read_multiplier,
+                    )
+                    .with_context_window(&p.model, p.context_window)
             })
     }
 
@@ -3190,6 +3206,15 @@ decision = { provider = "typesafe", timeout_ms = 0 }
 
     #[test]
     fn price_cache_read_multiplier_is_optional_and_validated() {
+        let block = "[[price]]\nmodel = \"a/b\"\ninput_per_mtok = 1.0\noutput_per_mtok = 1.0\n";
+        let none = Config::parse(block).expect("no window");
+        assert_eq!(none.price_table().context_window("a/b"), None);
+        let set = Config::parse(&format!("{block}context_window = 1000\n")).expect("window");
+        assert_eq!(
+            set.price_table().context_window("a/b@low@batch"),
+            Some(1000)
+        );
+        assert!(Config::parse(&format!("{block}context_window = 0\n")).is_err());
         let toml = r#"
 [[route]]
 match = {}

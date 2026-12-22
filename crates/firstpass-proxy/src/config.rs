@@ -353,12 +353,14 @@ fn hash_of(toml: &str) -> String {
 fn price_table(routing: Option<&RoutingConfig>) -> PriceTable {
     let mut prices = PriceTable::defaults();
     for p in routing.iter().flat_map(|c| &c.price_defs) {
-        prices = prices.with_rates(
-            &p.model,
-            p.input_per_mtok,
-            p.output_per_mtok,
-            p.cache_read_multiplier,
-        );
+        prices = prices
+            .with_rates(
+                &p.model,
+                p.input_per_mtok,
+                p.output_per_mtok,
+                p.cache_read_multiplier,
+            )
+            .with_context_window(&p.model, p.context_window);
     }
     prices
 }
