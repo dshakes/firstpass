@@ -1337,33 +1337,6 @@ pub struct Escalation {
     /// [`ElasticConfig`].
     #[serde(default)]
     pub elastic: Option<ElasticConfig>,
-    /// Audit/exploration slice (ADR 0019 §D): a config-gated, session-level random sample of
-    /// enforce traffic that is ALSO evaluated against the top (strongest) rung off the serving
-    /// path. The served answer is unchanged. The top rung's gate verdict is recorded with the
-    /// sampling propensity (= `rate`) so counterfactual "would the strong model have passed?"
-    /// estimates are possible. `None` (default) = off = no extra calls = byte-identical to today.
-    ///
-    /// Must respect virtual-key restrictions: skipped for virtual keys (like shadow/probe).
-    /// Spend is tracked via the shadow ledger and must not be attributed to the served request.
-    #[serde(default)]
-    pub audit: Option<AuditConfig>,
-}
-
-/// Audit slice configuration (ADR 0019 §D). A session-level random sample of enforce traffic
-/// that is ALSO evaluated against the top rung off the serving path.
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AuditConfig {
-    /// Fraction of SESSIONS to audit, in `(0, 1]`. Validated by [`Config::parse`].
-    pub rate: f64,
-    /// Hard ceiling on audit spend per UTC day, in USD. Audit stops when exhausted.
-    /// Defaults to 1.0 USD per day if unset.
-    #[serde(default = "default_audit_max_usd_per_day")]
-    pub max_usd_per_day: f64,
-}
-
-fn default_audit_max_usd_per_day() -> f64 {
-    1.0
 }
 
 /// Per-query gate-pass predictor configuration (ADR 0008 Phase 2). The model is an online
@@ -1782,7 +1755,6 @@ impl Default for Escalation {
             predictor: None,
             prior: None,
             elastic: None,
-            audit: None,
         }
     }
 }
@@ -2383,20 +2355,6 @@ impl Config {
                 return Err(Error::InvalidConfig(format!(
                     "escalation.elastic.lambda must be finite and in [0, 1], got {}",
                     elastic.lambda
-                )));
-            }
-        }
-        if let Some(audit) = &config.escalation.audit {
-            if !audit.rate.is_finite() || !(0.0..=1.0).contains(&audit.rate) || audit.rate == 0.0 {
-                return Err(Error::InvalidConfig(format!(
-                    "escalation.audit.rate must be finite and in (0, 1], got {}",
-                    audit.rate
-                )));
-            }
-            if !audit.max_usd_per_day.is_finite() || audit.max_usd_per_day < 0.0 {
-                return Err(Error::InvalidConfig(format!(
-                    "escalation.audit.max_usd_per_day must be finite and >= 0, got {}",
-                    audit.max_usd_per_day
                 )));
             }
         }
@@ -4307,49 +4265,5 @@ discount = 0.98
         let err = Config::parse(&toml("stream = \"window\"")).unwrap_err();
         assert!(err.to_string().contains("not yet supported"), "{err}");
         assert!(Config::parse(&toml("stream = \"tail\"")).is_err());
-    }
-
-    /// `[escalation.audit]` (ADR 0019 §D): absent by default; rate and max_usd_per_day validated.
-    #[test]
-    fn audit_config_parses_and_validates() {
-        let base = "[[route]]\nmatch = {}\nmode = \"enforce\"\nladder = [\"anthropic/claude-haiku-4-5\"]\n";
-
-        // Off by default.
-        let none = Config::parse(base).unwrap();
-        assert!(
-            none.escalation.audit.is_none(),
-            "audit must be off by default"
-        );
-
-        // Valid config parses.
-        let ok = Config::parse(&format!(
-            "{base}[escalation.audit]\nrate = 0.05\nmax_usd_per_day = 2.0\n"
-        ))
-        .unwrap();
-        let a = ok.escalation.audit.expect("audit parsed");
-        assert!((a.rate - 0.05).abs() < f64::EPSILON);
-        assert!((a.max_usd_per_day - 2.0).abs() < f64::EPSILON);
-
-        // Default max_usd_per_day = 1.0.
-        let with_default =
-            Config::parse(&format!("{base}[escalation.audit]\nrate = 0.10\n")).unwrap();
-        let a2 = with_default
-            .escalation
-            .audit
-            .expect("audit with default limit parsed");
-        assert!((a2.max_usd_per_day - 1.0).abs() < f64::EPSILON);
-
-        // Invalid rates rejected at parse.
-        for bad in [
-            "rate = 0.0\nmax_usd_per_day = 1.0",   // zero rate
-            "rate = 1.5\nmax_usd_per_day = 1.0",   // rate > 1
-            "rate = -0.1\nmax_usd_per_day = 1.0",  // negative rate
-            "rate = 0.05\nmax_usd_per_day = -1.0", // negative max
-        ] {
-            assert!(
-                Config::parse(&format!("{base}[escalation.audit]\n{bad}\n")).is_err(),
-                "invalid audit config accepted: {bad}"
-            );
-        }
     }
 }

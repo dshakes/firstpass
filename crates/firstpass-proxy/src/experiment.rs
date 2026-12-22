@@ -1930,11 +1930,6 @@ pub enum Recommendation {
     ChallengerStopped,
     /// Not enough evidence yet.
     KeepRunning,
-    /// Certified inferior or certified futile (ADR 0019 §A): do not deploy this challenger.
-    /// Used in multi-challenger selection when the certification fold rejects a candidate that
-    /// looked promising on the selection fold. Currently returned only by split-sample paths;
-    /// the single-challenger path continues to return `ChallengerStopped`.
-    DoNotDeploy,
 }
 
 /// The recommendation for a report. Cost is compared as dollars per served request on each arm;
@@ -2082,7 +2077,7 @@ pub fn render(views: &[ExperimentView]) -> String {
             Recommendation::CertifiedNoSaving => {
                 let _ = writeln!(out, "  certified, but no saving — keep incumbent");
             }
-            Recommendation::ChallengerStopped | Recommendation::DoNotDeploy => {
+            Recommendation::ChallengerStopped => {
                 let _ = writeln!(out, "  challenger stopped: worse by more than the margin");
             }
             Recommendation::KeepRunning => {
@@ -2176,7 +2171,6 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
-            audit: None,
         }
     }
 

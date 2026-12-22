@@ -518,6 +518,9 @@ pub struct EvalsSummary {
     pub gates: std::collections::BTreeMap<String, (u64, u64, u64)>,
     /// rung index → times an attempt at that rung was the served one.
     pub served_by_rung: std::collections::BTreeMap<u32, u64>,
+    /// Served, gate-passed answers that later got a downstream Pass/Fail (`/v1/feedback` or a
+    /// deferred gate): `(labelled, failed)`. The only measure here the gate did not grade itself.
+    pub gate_passed_labelled: (u64, u64),
 }
 
 /// Aggregate gate verdicts + routing behavior over `traces` (enforce only).
@@ -595,6 +598,7 @@ pub fn summarize_evals(traces: &[Trace]) -> EvalsSummary {
         escalations: 0,
         gates: std::collections::BTreeMap::new(),
         served_by_rung: std::collections::BTreeMap::new(),
+        gate_passed_labelled: (0, 0),
     };
     for t in traces {
         if t.mode != Mode::Enforce {
@@ -604,6 +608,23 @@ pub fn summarize_evals(traces: &[Trace]) -> EvalsSummary {
         s.escalations += u64::from(t.final_.escalations);
         if let Some(rung) = t.final_.served_rung {
             *s.served_by_rung.entry(rung).or_insert(0) += 1;
+            let gate_passed = t
+                .attempts
+                .iter()
+                .any(|a| a.rung == rung && a.verdict == firstpass_core::Verdict::Pass);
+            // Any downstream Fail counts as a failure; Abstain is not a label.
+            let failed = t
+                .deferred
+                .iter()
+                .any(|d| d.verdict == firstpass_core::Verdict::Fail);
+            let passed = t
+                .deferred
+                .iter()
+                .any(|d| d.verdict == firstpass_core::Verdict::Pass);
+            if gate_passed && (failed || passed) {
+                s.gate_passed_labelled.0 += 1;
+                s.gate_passed_labelled.1 += u64::from(failed);
+            }
         }
         for attempt in &t.attempts {
             for g in &attempt.gates {
@@ -636,6 +657,22 @@ pub fn format_evals(s: &EvalsSummary) -> String {
     out.push_str("served by rung:\n");
     for (rung, n) in &s.served_by_rung {
         out.push_str(&format!("  rung {rung:<2} {n:>6}\n"));
+    }
+    let (n, k) = s.gate_passed_labelled;
+    if n == 0 {
+        out.push_str(
+            "gate false accepts: unmeasured (no downstream outcomes; post them to /v1/feedback)\n",
+        );
+    } else {
+        let (lo, hi) = firstpass_core::clopper_pearson_95(k as usize, n as usize);
+        out.push_str(&format!(
+            "gate false accepts: {k} of {n} gate-passed answers failed downstream = {:.1}% \
+             (95% exact interval {:.1}-{:.1}%)\n  \
+             over the answers that got an outcome, which is not a random sample of all answers\n",
+            100.0 * k as f64 / n as f64,
+            100.0 * lo,
+            100.0 * hi,
+        ));
     }
     out.trim_end().to_owned()
 }
@@ -2084,7 +2121,6 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
-            audit: None,
         };
         let t0 = mk(GENESIS_HASH, "s0");
         let t1 = mk(&t0.hash().unwrap(), "s1");
@@ -2133,6 +2169,42 @@ mod tests {
             parse_receipt_jsonl("\n\n").unwrap().is_empty(),
             "blank lines skipped"
         );
+    }
+
+    /// The gate's false-accept count comes from downstream outcomes, never from the gate itself.
+    #[test]
+    fn evals_counts_gate_passed_answers_that_failed_downstream() {
+        let labelled = |v: firstpass_core::Verdict| {
+            let mut t = trace_with_timing(1, &[(1, 0)]);
+            t.deferred.push(firstpass_core::DeferredVerdict {
+                gate_id: "feedback:ci".to_owned(),
+                verdict: v,
+                score: None,
+                reported_at: jiff::Timestamp::UNIX_EPOCH,
+                reporter: "ci".to_owned(),
+            });
+            t
+        };
+        use firstpass_core::Verdict::{Abstain, Fail, Pass};
+        let mut gate_failed = labelled(Fail);
+        gate_failed.attempts[0].verdict = Fail;
+        let traces = [
+            labelled(Pass),
+            labelled(Pass),
+            labelled(Fail),
+            labelled(Abstain),               // not a label
+            trace_with_timing(1, &[(1, 0)]), // no outcome
+            gate_failed,                     // served best-effort, not a gate pass
+        ];
+        let s = summarize_evals(&traces);
+        assert_eq!(s.gate_passed_labelled, (3, 1));
+        let out = format_evals(&s);
+        assert!(
+            out.contains("1 of 3 gate-passed answers failed downstream"),
+            "{out}"
+        );
+        assert!(out.contains("not a random sample"), "{out}");
+        assert!(format_evals(&summarize_evals(&traces[4..5])).contains("unmeasured"));
     }
 
     fn trace_with_timing(total_ms: u64, attempts: &[(u64, u64)]) -> Trace {
@@ -2214,7 +2286,6 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
-            audit: None,
         }
     }
 
@@ -2383,7 +2454,6 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
-            audit: None,
         };
 
         let rows = export_training_jsonl(&[mk(Some(0.25), true), mk(None, false)]);
@@ -2497,7 +2567,6 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
-            audit: None,
         };
         let ex = explain_trace(&t);
         assert_eq!(
