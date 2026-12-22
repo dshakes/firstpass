@@ -200,7 +200,9 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
             -- DEFAULT 2 = InLogStatus::Unknown: a missed write surfaces as Unknown,
             -- not as InLog (1) or NotInLog (0), so tests can detect missing explicit writes.
             -- Production code always writes this field explicitly.
-            in_log INTEGER NOT NULL DEFAULT 2
+            in_log INTEGER NOT NULL DEFAULT 2,
+            -- Session dedup key (ADR 0019 B), the u64 stored as its i64 bit pattern. 0 = unknown.
+            session_hash INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS exp_pairs_tenant_idx ON experiment_pairs(tenant, route_ix, fingerprint);
         -- MCP tool-call receipts (ADR 0018 D6): their OWN global hash chain, separate from
@@ -249,6 +251,12 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
     if !has_column("in_log")? {
         conn.execute_batch(
             "ALTER TABLE experiment_pairs ADD COLUMN in_log INTEGER NOT NULL DEFAULT 2;",
+        )?;
+    }
+    // Rows written before this column carry no session, so replay counts each of them (0).
+    if !has_column("session_hash")? {
+        conn.execute_batch(
+            "ALTER TABLE experiment_pairs ADD COLUMN session_hash INTEGER NOT NULL DEFAULT 0;",
         )?;
     }
     migrate_virtual_keys(conn)
@@ -806,23 +814,65 @@ pub fn load_deferred(
     trace_id: &str,
 ) -> Result<Vec<DeferredVerdict>, StoreError> {
     let conn = connect(db_path.as_ref())?;
-    let mut stmt = conn.prepare(
-        "SELECT gate_id, verdict, score, reported_at, reporter
+    let stmt = conn.prepare(
+        "SELECT trace_id, gate_id, verdict, score, reported_at, reporter
          FROM deferred_verdicts WHERE trace_id = ?1 ORDER BY id ASC",
     )?;
-    let rows = stmt.query_map([trace_id], |row| {
+    Ok(read_deferred(stmt, trace_id)?
+        .into_iter()
+        .map(|(_, d)| d)
+        .collect())
+}
+
+/// Like [`load_tenant_traces`], with each trace's posted outcomes merged into `deferred`. A view
+/// for analysis, as [`load_trace_view`] is: never feed it to `verify_chain`.
+///
+/// # Errors
+/// Returns [`StoreError::Sqlite`] / [`StoreError::Json`] on database or decode errors.
+pub fn load_tenant_trace_views(
+    db_path: impl AsRef<Path>,
+    tenant: &str,
+) -> Result<Vec<Trace>, StoreError> {
+    let mut traces = load_tenant_traces(db_path.as_ref(), tenant)?;
+    let conn = connect(db_path.as_ref())?;
+    let stmt = conn.prepare(
+        "SELECT trace_id, gate_id, verdict, score, reported_at, reporter
+         FROM deferred_verdicts
+         WHERE trace_id IN (SELECT trace_id FROM traces WHERE tenant = ?1) ORDER BY id ASC",
+    )?;
+    let mut by_trace: std::collections::HashMap<String, Vec<DeferredVerdict>> =
+        std::collections::HashMap::new();
+    for (id, d) in read_deferred(stmt, tenant)? {
+        by_trace.entry(id).or_default().push(d);
+    }
+    for t in &mut traces {
+        if let Some(d) = by_trace.remove(&t.trace_id.to_string()) {
+            t.deferred = d;
+        }
+    }
+    Ok(traces)
+}
+
+/// Rows of `(trace_id, gate_id, verdict, score, reported_at, reporter)` from a statement with one
+/// string parameter. Malformed rows are skipped and logged.
+fn read_deferred(
+    mut stmt: rusqlite::Statement<'_>,
+    param: &str,
+) -> Result<Vec<(String, DeferredVerdict)>, StoreError> {
+    let rows = stmt.query_map([param], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
-            row.get::<_, Option<f64>>(2)?,
-            row.get::<_, String>(3)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<f64>>(3)?,
             row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
         ))
     })?;
 
     let mut out = Vec::new();
     for row in rows {
-        let (gate_id, verdict_s, score, reported_s, reporter) = row?;
+        let (trace_id, gate_id, verdict_s, score, reported_s, reporter) = row?;
         let verdict = match verdict_s.as_str() {
             "pass" => Verdict::Pass,
             "fail" => Verdict::Fail,
@@ -836,13 +886,14 @@ pub fn load_deferred(
             tracing::warn!(%trace_id, "skipping deferred row with bad timestamp");
             continue;
         };
-        out.push(DeferredVerdict {
+        let d = DeferredVerdict {
             gate_id,
             verdict,
             score: score.and_then(|s| Score::new(s).ok()),
             reported_at,
             reporter,
-        });
+        };
+        out.push((trace_id, d));
     }
     Ok(out)
 }
@@ -1007,6 +1058,9 @@ pub struct ExperimentPairRow {
     pub ts: jiff::Timestamp,
     /// Whether this row's evidence reached the shared log. See [`InLogStatus`].
     pub in_log: InLogStatus,
+    /// SHA-256 prefix of the session, for the first-pair-per-session rule on replay (ADR 0019 §B).
+    /// `0` on rows written before it was stored.
+    pub session_hash: u64,
 }
 
 /// Append one experiment pair to the `experiment_pairs` table.
@@ -1021,8 +1075,8 @@ pub fn append_experiment_pair(
     conn.execute(
         "INSERT INTO experiment_pairs \
          (tenant, route_ix, fingerprint, trace_id, x_inc, x_ch, challenger_cost_usd, \
-          ch_error, ch_truncated, ts, in_log) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+          ch_error, ch_truncated, ts, in_log, session_hash) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         rusqlite::params![
             row.tenant,
             row.route_ix as i64,
@@ -1035,6 +1089,7 @@ pub fn append_experiment_pair(
             row.ch_truncated as i64,
             row.ts.to_string(),
             row.in_log as i64,
+            row.session_hash.cast_signed(),
         ],
     )?;
     Ok(())
@@ -1053,7 +1108,7 @@ pub fn load_all_experiment_pairs(
     let conn = connect(db_path.as_ref())?;
     let mut stmt = conn.prepare(
         "SELECT tenant, route_ix, fingerprint, trace_id, x_inc, x_ch, challenger_cost_usd, \
-                ch_error, ch_truncated, ts, in_log \
+                ch_error, ch_truncated, ts, in_log, session_hash \
          FROM experiment_pairs ORDER BY id ASC",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -1069,6 +1124,7 @@ pub fn load_all_experiment_pairs(
             row.get::<_, i64>(8)?,
             row.get::<_, String>(9)?,
             row.get::<_, i64>(10)?,
+            row.get::<_, i64>(11)?,
         ))
     })?;
     let mut out = Vec::new();
@@ -1085,6 +1141,7 @@ pub fn load_all_experiment_pairs(
             ch_truncated_i,
             ts_s,
             in_log_i,
+            session_hash_i,
         ) = row?;
         let Ok(trace_id) = trace_id_s.parse::<uuid::Uuid>() else {
             tracing::warn!(
@@ -1112,6 +1169,7 @@ pub fn load_all_experiment_pairs(
             ch_truncated: u64::try_from(ch_truncated_i).unwrap_or(0),
             ts,
             in_log: InLogStatus::from_i64(in_log_i),
+            session_hash: session_hash_i.cast_unsigned(),
         });
     }
     Ok(out)
@@ -1342,6 +1400,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            audit: None,
         };
         trace.recompute_savings();
         trace
@@ -1619,6 +1678,20 @@ mod tests {
                 .is_none()
         );
 
+        // The whole-tenant view (`firstpass evals`) merges the same outcome onto the same trace.
+        let views = load_tenant_trace_views(&db_path, "acme").unwrap();
+        let seen: Vec<(String, usize)> = views
+            .iter()
+            .map(|t| (t.trace_id.to_string(), t.deferred.len()))
+            .collect();
+        assert_eq!(seen, [(id0.clone(), 1), (id1.clone(), 0)]);
+        assert_eq!(views[0].deferred, view.deferred);
+        assert!(
+            load_tenant_trace_views(&db_path, "other-tenant")
+                .unwrap()
+                .is_empty()
+        );
+
         // THE INVARIANT: the sealed bodies are untouched, so the chain still verifies. A late
         // outcome can never alter a past decision's hash.
         let traces = load_all_traces(&db_path).unwrap();
@@ -1800,6 +1873,12 @@ mod tests {
             InLogStatus::Unknown,
             "legacy row defaults to Unknown"
         );
+        assert_eq!(rows[0].session_hash, 0, "legacy row has no session");
+        // A hash with the top bit set survives SQLite's signed integers.
+        let mut row = rows[0].clone();
+        row.session_hash = u64::MAX - 1;
+        append_experiment_pair(&db_path, &row).unwrap();
+        assert_eq!(load_all_experiment_pairs(&db_path).unwrap()[1], row);
         let _ = std::fs::remove_file(&db_path);
     }
 

@@ -226,6 +226,7 @@ fn cache_hit_trace(
         ungated_reason: None,
         skipped_rungs: Vec::new(),
         session_pin: None,
+        audit: None,
     }
 }
 
@@ -327,11 +328,17 @@ pub fn build_paired_ledger(config: &ProxyConfig, shared_log: bool) -> crate::sha
     let any_paired = config.routing.as_ref().is_some_and(|r| {
         r.routes
             .iter()
-            .any(|route| route.challenger.as_ref().is_some_and(|c| c.is_paired()))
+            .any(|route| route.challenger.iter().any(|c| c.is_paired()))
     });
     if !any_paired {
         return ledger;
     }
+    // Spend is capped per challenger; the monitor knows which slot a row's fingerprint is.
+    let slots = config
+        .routing
+        .as_ref()
+        .map(crate::experiment::ExperimentMonitor::from_config)
+        .unwrap_or_default();
     match crate::store::load_all_experiment_pairs(&config.db_path) {
         Ok(rows) => {
             let now = jiff::Timestamp::now();
@@ -349,7 +356,7 @@ pub fn build_paired_ledger(config: &ProxyConfig, shared_log: bool) -> crate::sha
             {
                 ledger.seed(
                     &row.tenant,
-                    row.route_ix,
+                    slots.slot(row.route_ix, &row.fingerprint),
                     row.challenger_cost_usd,
                     row.ts,
                     now,
@@ -385,7 +392,8 @@ pub async fn build_experiment_log(
         .routing
         .iter()
         .flat_map(|r| &r.routes)
-        .filter_map(|r| r.challenger.as_ref()?.redis_url.as_deref())
+        .flat_map(|r| &r.challenger)
+        .filter_map(|c| c.redis_url.as_deref())
         .collect();
 
     // Destructure into (first_url, rest) without unwrap: the set is non-empty at this point.
@@ -1273,6 +1281,8 @@ async fn receipts(
                     "percent": e.percent,
                     "bucket": e.bucket,
                 })),
+                // Set when the session is in the randomized audit slice: label these first.
+                "audit": t.audit,
                 "deferred": t.deferred.iter().map(|d| serde_json::json!({
                     "gate_id": d.gate_id,
                     "verdict": d.verdict,
@@ -1329,8 +1339,12 @@ async fn experiments(
         .routes
         .iter()
         .enumerate()
-        .filter_map(|(ix, r)| r.challenger.as_ref().map(|c| (ix, r, c)))
-        .map(|(ix, r, c)| {
+        .flat_map(|(ix, r)| (0..r.challenger.len()).map(move |c_ix| (ix, r, c_ix)))
+        .filter_map(|(route_ix, r, c_ix)| {
+            let c = r.challenger.get(c_ix)?;
+            let fp =
+                firstpass_core::Challenger::family_fingerprint(&r.challenger, c_ix, &r.ladder)?;
+            let ix = state.experiments.slot(route_ix, &fp);
             let status = state.experiments.status(&tenant, ix);
             // Paired runs the challenger off-path on sampled requests under a daily cap, so the
             // panel shows that cap and today's spend against it instead of a session percent.
@@ -1345,8 +1359,9 @@ async fn experiments(
                     ),
                 })
             });
-            serde_json::json!({
-                "route_ix": ix,
+            Some(serde_json::json!({
+                "route_ix": route_ix,
+                "challenger_ix": c_ix,
                 "incumbent_ladder": r.ladder,
                 "challenger_ladder": c.ladder,
                 "mode": if c.is_paired() { "paired" } else { "live" },
@@ -1356,7 +1371,7 @@ async fn experiments(
                 "alpha": c.alpha,
                 "unavailable": state.experiments.challenger_blocked(&tenant, ix)
                     && status != firstpass_core::ExperimentStatus::Halted,
-            })
+            }))
         })
         .collect();
     axum::Json(serde_json::json!({ "experiments": views, "configured": configured }))
@@ -2093,11 +2108,14 @@ fn spawn_paired_challenger(
         return;
     };
 
+    // The monitor and the spend ledger are per challenger; the durable row keeps the route index.
+    let slot = state.experiments.slot(route_ix, &fingerprint);
+
     // Pre-spawn fast path: check local halt state before cloning. If local state is empty (cold
     // start with a shared log) this may incorrectly allow a spawn; `ensure_synced` inside the
     // task is the authoritative cluster-wide check. The unconditional guard here catches the
     // common steady-state case cheaply.
-    if state.experiments.challenger_blocked(&tenant, route_ix) {
+    if state.experiments.challenger_blocked(&tenant, slot) {
         return;
     }
 
@@ -2125,7 +2143,7 @@ fn spawn_paired_challenger(
         // shared log is configured. Returns false on a log read error → fail closed: skip eval.
         if !state
             .experiments
-            .ensure_synced(&tenant, route_ix, &fingerprint)
+            .ensure_synced(&tenant, slot, &fingerprint)
             .await
         {
             tracing::debug!(
@@ -2137,7 +2155,7 @@ fn spawn_paired_challenger(
         }
 
         // Re-check halt status after ensure_synced: a halt from another replica is now visible.
-        if state.experiments.challenger_blocked(&tenant, route_ix) {
+        if state.experiments.challenger_blocked(&tenant, slot) {
             return;
         }
 
@@ -2148,7 +2166,7 @@ fn spawn_paired_challenger(
         let now = jiff::Timestamp::now();
         if !state
             .paired_ledger
-            .may_spend(&tenant, route_ix, max_usd_per_day, now)
+            .may_spend(&tenant, slot, max_usd_per_day, now)
         {
             tracing::debug!(
                 tenant,
@@ -2241,10 +2259,10 @@ fn spawn_paired_challenger(
         // through the log and tally them in `apply_log_record`.
         state
             .paired_ledger
-            .debit(&tenant, route_ix, challenger_cost, pair_ts);
+            .debit(&tenant, slot, challenger_cost, pair_ts);
         state.experiments.observe_health(
             &tenant,
-            route_ix,
+            slot,
             &fingerprint,
             firstpass_core::Arm::Challenger,
             ch_errored,
@@ -2278,6 +2296,7 @@ fn spawn_paired_challenger(
         //   A missed pair only delays a decision; evidence without a durable record could
         //   mislead a halt after restart.  If the SQLite write fails, withhold evidence.
 
+        let session_hash = crate::experiment::session_hash(&session_id);
         // Try to append to the shared log (no-op if no log configured).
         // `record_pair` returns true iff the record is now in the log.
         // Evidence for InLog records is applied inside `record_pair` via sync_from_backend.
@@ -2286,7 +2305,7 @@ fn spawn_paired_challenger(
             .experiments
             .record_pair(
                 &tenant,
-                route_ix,
+                slot,
                 &fingerprint,
                 x_inc,
                 x_ch,
@@ -2298,7 +2317,7 @@ fn spawn_paired_challenger(
                 ch_trace.trace_id,
                 incumbent_trace_id,
                 // ADR 0019 §B: pass session hash for first-pair-per-session dedup.
-                crate::experiment::session_hash(&session_id),
+                session_hash,
             )
             .await;
 
@@ -2313,6 +2332,7 @@ fn spawn_paired_challenger(
             ch_error: ch_errored,
             ch_truncated: ch_trunc,
             ts: pair_ts,
+            session_hash,
             // `in_log` is always set explicitly (never relying on the schema DEFAULT=Unknown):
             //   InLog    → appended to Redis; evidence arrives via sync (already done above)
             //   NotInLog → local-only; SQLite is the durable record; evidence applied below
@@ -2340,14 +2360,14 @@ fn spawn_paired_challenger(
                     // log-sync path later sees the same record it will be a no-op.
                     state.experiments.apply_pair_locally(
                         &tenant,
-                        route_ix,
+                        slot,
                         &fingerprint,
                         x_inc,
                         x_ch,
                         challenger_cost,
                         ch_trace.trace_id,
                         // ADR 0019 §B: session-level dedup.
-                        crate::experiment::session_hash(&session_id),
+                        session_hash,
                     );
                 }
                 Err(e) => {
@@ -2680,7 +2700,7 @@ fn enforce_can_handle_route(
         &route.ladder,
         providers,
         inbound,
-    ) && route.challenger.as_ref().is_none_or(|c| {
+    ) && route.challenger.iter().all(|c| {
         enforce_can_handle(
             features,
             body,
@@ -3463,6 +3483,14 @@ async fn enforce_pipeline_inner(
     let has_session = session_header.is_some();
     let session_id = session_header.unwrap_or_else(|| Uuid::now_v7().to_string());
 
+    // Randomized audit slice (ADR 0019 §D): marks the receipt, and nothing below reads it.
+    let audit = state
+        .config
+        .routing
+        .as_ref()
+        .and_then(|cfg| cfg.escalation.audit)
+        .and_then(|a| a.assign(&state.config.prompt_salt, &session_id));
+
     // Certified model selection (ADR 0014). A challenger route assigns each SESSION to an arm by a
     // salted hash of its key (the `x-firstpass-session` header, else the fresh per-request id
     // generated just above, which the trace records — each unsessioned request is its own
@@ -3487,7 +3515,7 @@ async fn enforce_pipeline_inner(
     // On sync failure (log error): fail closed — treat as halted (serve incumbent only).
     let live_arm_info: Option<(firstpass_core::Arm, String)> = route
         .challenger
-        .as_ref()
+        .first()
         .filter(|ch| allow_challenger && !ch.is_paired())
         .map(|ch| {
             let bucket = firstpass_core::Challenger::bucket(&state.config.prompt_salt, &session_id);
@@ -3502,7 +3530,7 @@ async fn enforce_pipeline_inner(
 
     let experiment = route
         .challenger
-        .as_ref()
+        .first()
         .filter(|_| allow_challenger)
         .map(|ch| {
             let bucket = firstpass_core::Challenger::bucket(&state.config.prompt_salt, &session_id);
@@ -3516,13 +3544,28 @@ async fn enforce_pipeline_inner(
             } else {
                 assigned
             };
+            let fingerprints: Vec<String> = (0..route.challenger.len())
+                .filter_map(|c| {
+                    firstpass_core::Challenger::family_fingerprint(
+                        &route.challenger,
+                        c,
+                        &route.ladder,
+                    )
+                })
+                .collect();
             (
                 ch,
                 firstpass_core::trace::ExperimentRecord {
                     arm,
                     percent: ch.percent,
                     bucket,
-                    fingerprint: ch.fingerprint(&route.ladder),
+                    fingerprint: fingerprints.first().cloned().unwrap_or_default(),
+                    // Several challengers (paired only): this request is the control for all.
+                    family: (fingerprints.len() > 1).then(|| firstpass_core::FamilyRecord {
+                        k: u32::try_from(fingerprints.len()).unwrap_or(u32::MAX),
+                        alpha: ch.alpha,
+                        fingerprints,
+                    }),
                 },
             )
         });
@@ -3985,6 +4028,7 @@ async fn enforce_pipeline_inner(
     if let Some((entry, similar, kind)) = hit {
         metrics::counter!("firstpass_cache_hits_total", "kind" => kind).increment(1);
         let mut trace = cache_hit_trace(&ctx, &entry, mode_now(), cache_key.clone());
+        trace.audit = audit;
         if let Some((j, rg)) = similar {
             // The receipt shows what was checked: one attempt (cached model, $0 model cost) with
             // the real gate results; the only spend is the gates', and `cache_source` still names
@@ -4003,12 +4047,13 @@ async fn enforce_pipeline_inner(
             // the right experiment.
             trace.route_ix = Some(u32::try_from(route_ix).unwrap_or(0));
             trace.experiment = Some(rec.clone());
-            state.experiments.observe_cost(
+            state.experiments.observe_served(
                 &trace.tenant_id,
                 route_ix,
-                &rec.fingerprint,
-                rec.arm,
+                rec,
                 trace.final_.total_cost_usd,
+                false,
+                0,
             );
         }
         // A verified-cache hit is admitted like any request and debits its (gate-only) cost.
@@ -4078,24 +4123,18 @@ async fn enforce_pipeline_inner(
     // None whenever `[escalation.prior]` is off — absent from JSON, byte-identical to before.
     trace.decision_prior = decision_prior;
     trace.risk = risk;
+    trace.audit = audit;
     // Certified selection: stamp the arm on EVERY request of a challenger route (the incumbent arm
     // is the control) and tally its cost.
     if let Some((_, rec)) = &experiment
         // A refusal before any call says nothing about the arm's cost or health.
         && !(budget_stop.is_some() && trace.attempts.is_empty())
     {
-        state.experiments.observe_cost(
+        state.experiments.observe_served(
             &trace.tenant_id,
             route_ix,
-            &rec.fingerprint,
-            rec.arm,
+            rec,
             trace.final_.total_cost_usd,
-        );
-        state.experiments.observe_health(
-            &trace.tenant_id,
-            route_ix,
-            &rec.fingerprint,
-            rec.arm,
             // A budget refusal is the operator's cap, not an arm failure.
             trace.final_.served_from == firstpass_core::ServedFrom::Error && budget_stop.is_none(),
             crate::experiment::truncated_attempts(&trace),
@@ -4321,16 +4360,20 @@ async fn enforce_pipeline_inner(
         && budget_stop.is_none()
     {
         let trace_id_str = trace.trace_id.to_string();
-        if ch.paired_sampled(&state.config.prompt_salt, &trace_id_str)
-            && let Some((spawn_feats, spawn_tenant, spawn_session)) = paired_spawn_data
-        {
+        for (ch, fingerprint) in route.challenger.iter().zip(rec.fingerprints()) {
+            if !ch.paired_sampled(&state.config.prompt_salt, &trace_id_str) {
+                continue;
+            }
+            let Some((spawn_feats, spawn_tenant, spawn_session)) = paired_spawn_data.clone() else {
+                break;
+            };
             let served_from = trace.final_.served_from;
             let incumbent_cost = trace.final_.total_cost_usd;
             spawn_paired_challenger(
                 state,
                 route,
                 ch,
-                rec.fingerprint.clone(),
+                fingerprint.to_owned(),
                 route_ix,
                 body.clone(),
                 auth.clone(),
@@ -4557,8 +4600,8 @@ async fn enforce_pipeline_openai_as(
     // two ladders, never on the arm, so it cannot bias the comparison.
     let allow_challenger = route
         .challenger
-        .as_ref()
-        .is_none_or(|c| all_openai_of(&c.ladder) == all_openai);
+        .iter()
+        .all(|c| all_openai_of(&c.ladder) == all_openai);
     let Some(base_request) = crate::loss::inbound(|| parse_openai_request(body, all_openai)) else {
         return Err(ProxyError::BadRequest(
             "request body is not a valid OpenAI Chat Completions request".to_owned(),
@@ -6261,6 +6304,7 @@ fn base_trace(
         ungated_reason: None,
         skipped_rungs: Vec::new(),
         session_pin: None,
+        audit: None,
     }
 }
 
@@ -7707,7 +7751,7 @@ fn route_serves_responses(route: &Route, providers: &crate::provider::ProviderRe
                 providers.get(pid).is_some_and(|p| p.serves_responses())
             })
     };
-    all(&route.ladder) && route.challenger.as_ref().is_none_or(|c| all(&c.ladder))
+    all(&route.ladder) && route.challenger.iter().all(|c| all(&c.ladder))
 }
 
 /// Native Responses enforce: the same inner pipeline (gates, ladder, budget, receipt) as every
@@ -8378,8 +8422,8 @@ async fn enforce_pipeline_gemini_as(
     let all_openai = all_openai_of(&route.ladder);
     let allow_challenger = route
         .challenger
-        .as_ref()
-        .is_none_or(|c| all_openai_of(&c.ladder) == all_openai);
+        .iter()
+        .all(|c| all_openai_of(&c.ladder) == all_openai);
     let Some(base_request) = crate::loss::inbound(|| parse_openai_request(chat_body, all_openai))
     else {
         return Err(ProxyError::BadRequest(
@@ -9679,7 +9723,7 @@ mod tests {
             routing_mode: None,
             rollout: None,
             shadow: None,
-            challenger: None,
+            challenger: Vec::new(),
             session: None,
         }
     }
@@ -12465,7 +12509,7 @@ mod tests {
     fn session_in_arm(state: &AppState, want: firstpass_core::Arm, nth: usize) -> String {
         let ch = state.config.routing.as_ref().unwrap().routes[0]
             .challenger
-            .as_ref()
+            .first()
             .unwrap();
         (0..)
             .map(|i| format!("sess-{i}"))
@@ -13000,6 +13044,7 @@ mod tests {
             ch_truncated: 0,
             ts,
             in_log: crate::store::InLogStatus::InLog,
+            session_hash: 0,
         };
         let two_days_ago = now - jiff::SignedDuration::from_hours(48);
         for r in [
@@ -13071,6 +13116,7 @@ mod tests {
             ch_truncated: 0,
             ts: now,
             in_log: crate::store::InLogStatus::NotInLog,
+            session_hash: 0,
         };
         let log_row = crate::store::ExperimentPairRow {
             in_log: crate::store::InLogStatus::InLog,
@@ -13136,6 +13182,7 @@ mod tests {
             ch_truncated: 0,
             ts: now,
             in_log: crate::store::InLogStatus::Unknown,
+            session_hash: 0,
         };
         let log_row = crate::store::ExperimentPairRow {
             in_log: crate::store::InLogStatus::InLog,
@@ -13269,6 +13316,180 @@ mod tests {
             crate::store::InLogStatus::NotInLog,
             "no shared log is configured, so the pair cannot be in one"
         );
+        let _ = std::fs::remove_file(&db);
+    }
+
+    /// Several challengers on a route: each runs on the same request, gets its own row, spend and
+    /// report, and the receipt names the whole family. The audit mark rides on the same receipt.
+    #[tokio::test]
+    async fn several_paired_challengers_are_each_recorded() {
+        let db = std::env::temp_dir().join(format!("firstpass-family-{}.db", Uuid::now_v7()));
+        crate::store::ensure_migrated(&db).unwrap();
+        let (mut state, mut rx) = challenger_state(50.0, &db.to_string_lossy());
+        const OTHER: &str = "anthropic/claude-opus-4-8";
+        let paired = "mode = \"paired\"\nmax_usd_per_day = 5.0\n";
+        let toml = format!(
+            "[[route]]\nmatch = {{}}\nmode = \"enforce\"\n\
+             ladder = [\"{INCUMBENT}\"]\ngates = [\"json-valid\"]\n\
+             [[route.challenger]]\nladder = [\"{CHALLENGER}\"]\n{paired}\
+             [[route.challenger]]\nladder = [\"{OTHER}\"]\n{paired}\
+             [escalation.audit]\nrate = 1.0\n"
+        );
+        let routing = firstpass_core::Config::parse(&toml).expect("family config parses");
+        let mut cfg = (*state.config).clone();
+        state.experiments = Arc::new(crate::experiment::ExperimentMonitor::from_config(&routing));
+        cfg.routing = Some(routing);
+        state.config = Arc::new(cfg);
+        let mut outs = HashMap::new();
+        for (m, text) in [
+            (INCUMBENT, "{\"ok\": 1}"),
+            (CHALLENGER, "not json"),
+            (OTHER, "{\"ok\": 2}"),
+        ] {
+            outs.insert(m.to_owned(), Ok(model_resp(m, text)));
+        }
+        let mut map: HashMap<String, Arc<dyn Provider>> = HashMap::new();
+        map.insert(
+            "anthropic".to_owned(),
+            Arc::new(MockProvider::new("anthropic", outs)),
+        );
+        state.providers = ProviderRegistry::from_map(map);
+
+        let t = serve_session(&state, &mut rx, "run-1").await;
+        assert_eq!(t.attempts[0].model, INCUMBENT, "no challenger ever serves");
+        assert!((t.audit.expect("audited at rate 1").propensity - 1.0).abs() < 1e-12);
+        let rec = t.experiment.expect("experiment recorded");
+        let family = rec.family.expect("family recorded");
+        assert_eq!((family.k, family.fingerprints.len()), (2, 2));
+        assert_eq!(rec.fingerprint, family.fingerprints[0]);
+
+        let mut rows = Vec::new();
+        for _ in 0..500 {
+            rows = crate::store::load_all_experiment_pairs(&db).unwrap_or_default();
+            if rows.len() == 2
+                && state
+                    .experiments
+                    .reports()
+                    .iter()
+                    .all(|s| s.report.pairs == 1)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(rows.len(), 2);
+        let want = crate::experiment::session_hash("run-1");
+        for (fp, x_ch) in family.fingerprints.iter().zip([0.0, 1.0]) {
+            let row = rows.iter().find(|r| r.fingerprint == *fp).expect("row");
+            assert_eq!((row.route_ix, row.x_ch, row.session_hash), (0, x_ch, want));
+            // Startup rebuilds each challenger's own spend.
+            let slot = state.experiments.slot(0, fp);
+            let seeded = build_paired_ledger(&state.config, false);
+            let now = jiff::Timestamp::now();
+            let spent = seeded.spent_today("default", slot, now);
+            assert!((spent - row.challenger_cost_usd).abs() < 1e-12);
+            let live = state.paired_ledger.spent_today("default", slot, now);
+            assert!((live - spent).abs() < 1e-12);
+        }
+        let reports = state.experiments.reports();
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[1].report.challenger.outcome_sum, 1.0);
+
+        let resp = experiments(
+            State(state.clone()),
+            Extension(TenantId("default".to_owned())),
+        )
+        .await;
+        let b = body_json(resp).await;
+        for (ix, ladder) in [(0, CHALLENGER), (1, OTHER)] {
+            for list in ["experiments", "configured"] {
+                assert_eq!(b[list][ix]["route_ix"], 0, "{b}");
+                assert_eq!(b[list][ix]["challenger_ix"], ix, "{b}");
+                assert_eq!(b[list][ix]["challenger_ladder"][0], ladder, "{b}");
+            }
+            assert_eq!(b["experiments"][ix]["report"]["family"]["k"], 2);
+        }
+        let _ = std::fs::remove_file(&db);
+    }
+
+    /// The audit slice marks receipts and changes nothing else: the same sessions are marked for
+    /// the same salt, whatever the request says, and the rest carry no mark.
+    #[tokio::test]
+    async fn audit_slice_marks_whole_sessions_and_changes_nothing_else() {
+        let run = async |rate: Option<f64>| {
+            let (mut state, mut rx) = challenger_state(50.0, "unused.db");
+            let mut cfg = (*state.config).clone();
+            if let Some(r) = cfg.routing.as_mut() {
+                r.escalation.audit = rate.map(|rate| firstpass_core::AuditConfig { rate });
+            }
+            state.config = Arc::new(cfg);
+            let mut out = Vec::new();
+            for i in 0..40 {
+                let mut t = serve_session(&state, &mut rx, &format!("s{}", i / 2)).await;
+                let audit = t.audit.take();
+                let model = t.attempts[0].model.clone();
+                out.push((audit, model, t.final_.served_rung, t.policy));
+            }
+            out
+        };
+        let off = run(None).await;
+        let on = run(Some(0.5)).await;
+        assert!(off.iter().all(|r| r.0.is_none()));
+        for (a, b) in off.iter().zip(&on) {
+            assert_eq!((&a.1, a.2, &a.3), (&b.1, b.2, &b.3));
+        }
+        let marked = on.iter().filter(|r| r.0.is_some()).count();
+        assert!((1..40).contains(&marked), "{marked}");
+        assert!(on.chunks(2).all(|s| s[0].0 == s[1].0), "a session is whole");
+        assert!(on.iter().flat_map(|r| r.0).all(|a| a.propensity == 0.5));
+    }
+
+    /// An outcome posted for an audited session reaches the audit line of the evals summary, and a
+    /// verified-cache replay carries the mark too.
+    #[tokio::test]
+    async fn an_audited_outcome_reaches_the_evals_summary() {
+        let db = std::env::temp_dir().join(format!("firstpass-audit-{}.db", Uuid::now_v7()));
+        let path = db.to_string_lossy().into_owned();
+        let (mut state, mut rx) = challenger_state(50.0, &path);
+        let mut cfg = (*state.config).clone();
+        if let Some(r) = cfg.routing.as_mut() {
+            r.escalation.audit = Some(firstpass_core::AuditConfig { rate: 1.0 });
+        }
+        state.config = Arc::new(cfg);
+        state.verified_cache = Some(Arc::new(crate::verified_cache::VerifiedCache::new(
+            Duration::from_secs(60),
+            100,
+        )));
+        let served = serve_session(&state, &mut rx, "run-1").await;
+        let replay = serve_session(&state, &mut rx, "run-1").await;
+        assert!(!served.attempts.is_empty() && replay.attempts.is_empty());
+        assert!(served.audit.is_some());
+        assert_eq!(replay.audit, served.audit);
+
+        let id = served.trace_id.to_string();
+        let (tx, handle) = crate::store::open(&db).unwrap();
+        tx.try_send(served).unwrap();
+        drop(tx);
+        handle.await.unwrap();
+        let outcome = serde_json::json!({
+            "trace_id": id, "gate_id": "tests", "verdict": "fail", "reporter": "ci"
+        });
+        let resp = feedback(
+            State(state.clone()),
+            Extension(TenantId("default".to_owned())),
+            Bytes::from(outcome.to_string()),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::ACCEPTED);
+
+        let call = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "get_evals", "arguments": {} } });
+        let out = crate::mcp::handle_rpc(&call, &path, "default").unwrap();
+        let text = out["result"]["content"][0]["text"].as_str().unwrap();
+        let evals: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(evals["gate_passed_labelled"], serde_json::json!([1, 1]));
+        assert_eq!(evals["audit"]["sessions"], 1, "{evals}");
+        assert_eq!(evals["audit"]["failed"], 1, "{evals}");
         let _ = std::fs::remove_file(&db);
     }
 

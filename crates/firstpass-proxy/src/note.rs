@@ -239,7 +239,7 @@ pub(crate) fn apply_pin(
         let _ = n.pin.set(u32::try_from(ix).unwrap_or(u32::MAX));
     });
     route.ladder = vec![rung];
-    route.challenger = None;
+    route.challenger.clear();
     Ok(route)
 }
 

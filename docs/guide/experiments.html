@@ -144,7 +144,7 @@ certificate: non-inferior within 5.0pp on gate verdicts (not independently label
   <li><b>Gate verdicts are not task outcomes.</b> A paired certificate says the challenger passes your gates about as often. If the gate passes bad answers, the certificate inherits that. Live mode uses the outcomes you post.</li>
   <li><b>Measure the gate.</b> <code>firstpass evals</code> counts served, gate-passed answers that later failed downstream, with an exact 95% interval, and prints <code>unmeasured</code> when there are no outcomes (<a href="guarantee.html#false-accept">details</a>).</li>
 </ul>
-<div class="note warn"><span class="nt">Not built</span> One challenger per route. Testing several, or tuning margin or alpha on experiment data, needs separate selection and certification folds and a family-wise correction, and neither is implemented. A randomized audit slice is designed but not built. Workload shift after certification is not covered.</div>
+<div class="note warn"><span class="nt">Not covered</span> Tuning <code>margin</code> or <code>alpha</code>, or picking which challengers to test, on the experiment's own data needs separate selection and certification folds, which is not implemented. Workload shift after certification is not covered.</div>
 
 <h2 id="retirement">Preparing for a model retirement<a class="anchor" href="#retirement" aria-label="Link to this section">#</a></h2>
 <ol>
@@ -161,6 +161,27 @@ mode            = &quot;paired&quot;
 sample_rate     = 0.25   # share of requests re-run on the challenger
 max_usd_per_day = 5.0    # required: the challenger makes real calls</code></pre></div>
 <p>The panel card says <b>paired</b>, shows the sample rate and today's challenger spend against the cap, and counts <em>requests compared</em> instead of sessions. Today's spend is rebuilt from the store at startup, so a restart does not reset the cap. What gets certified is <b>gate-pass</b> non-inferiority, so it is only as good as your gate: a route gated only by <code>non-empty</code> is rejected.</p>
+
+<h2 id="several">Several challengers at once<a class="anchor" href="#several" aria-label="Link to this section">#</a></h2>
+<p>In paired mode a route can test more than one challenger. Repeat the table, in double brackets. Each needs a different ladder and all must share one <code>alpha</code>.</p>
+<div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[[route.challenger]]
+ladder          = ["anthropic/claude-haiku-4-5"]
+mode            = "paired"
+max_usd_per_day = 5.0
+
+[[route.challenger]]
+ladder          = ["openai/gpt-4.1-mini"]
+mode            = "paired"
+max_usd_per_day = 5.0</code></pre></div>
+<p>Testing more models gives luck more chances, so the bar rises. Challengers are ranked by evidence (the largest e-value each has reached). With <code>K</code> challengers the best needs <code>K/alpha</code>, the next <code>(K-1)/alpha</code>, down to <code>1/alpha</code>, stopping as soon as one falls short (Holm's rule). The chance of certifying <em>any</em> challenger that is worse by the margin is then at most <code>alpha</code>, however often you look. You may adopt any certified one.</p>
+<p><code>firstpass experiment</code> prints <code>K</code>, the rank and the threshold for each, so the decision can be recomputed. For example:</p>
+<pre><code>certify rule: Holm over K = 2 &middot; rank 1 by largest e-value so far 41.207 &middot; needs (K - rank + 1)/alpha = 40.0, and every higher rank to pass</code></pre>
+<ul>
+  <li><b>Fix the list before you start.</b> Adding, dropping or changing a challenger restarts all of them, because dropping a loser after looking would lower the bar for the rest.</li>
+  <li><b>Halting is not corrected.</b> Each challenger halts on its own evidence at <code>1/alpha</code>, so with many of them a wrong halt is more likely. That costs an opportunity, not quality.</li>
+  <li><b>Cost scales with the list.</b> Every sampled request runs once per challenger, each under its own <code>max_usd_per_day</code>.</li>
+</ul>
+<p>Why this holds, with the simulation: <a href="https://github.com/dshakes/firstpass/blob/main/docs/adr/0019-certificate-v2.md">ADR 0019</a>.</p>
 
 <h2 id="time">Defaults and how long it takes<a class="anchor" href="#time" aria-label="Link to this section">#</a></h2>
 <p>These figures come from replaying the design on the 500 real runs per model (incumbent opus-4.5, 50/50 split, 400 replays, capped at 20,000 sessions), not from a live run. At the default <code>margin = 0.05</code>:</p>
@@ -191,7 +212,7 @@ max_usd_per_day = 5.0    # required: the challenger makes real calls</code></pre
 
 <nav class="pager" aria-label="Pagination"><a class="prev" href="benchmarks.html"><span class="dir">← Previous</span><span class="t">Benchmarks</span></a><a class="next" href="agents.html"><span class="dir">Next →</span><span class="t">Coding agents</span></a></nav>
 </main>
-<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#why" class="">What and why</a><a href="#config" class="">1. Configure</a><a href="#feedback" class="">2. Post outcomes</a><a href="#read" class="">3. Read the result</a><a href="#states" class="">The three states</a><a href="#certificate" class="">The certificate</a><a href="#paired" class="">Paired mode</a><a href="#time" class="">How long it takes</a><a href="#limits" class="">Limits</a></nav>
+<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#why" class="">What and why</a><a href="#config" class="">1. Configure</a><a href="#feedback" class="">2. Post outcomes</a><a href="#read" class="">3. Read the result</a><a href="#states" class="">The three states</a><a href="#certificate" class="">The certificate</a><a href="#paired" class="">Paired mode</a><a href="#several" class="">Several challengers</a><a href="#time" class="">How long it takes</a><a href="#limits" class="">Limits</a></nav>
 </div>
 <footer class="foot"><div class="wrap">
   <div class="cols">

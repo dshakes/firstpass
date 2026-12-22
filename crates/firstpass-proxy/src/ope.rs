@@ -826,6 +826,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            audit: None,
         };
         trace.recompute_savings();
         trace
@@ -936,6 +937,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            audit: None,
         };
         trace.recompute_savings();
         trace
@@ -1371,6 +1373,7 @@ serve_threshold = 0.75
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            audit: None,
         };
         trace.recompute_savings();
         trace
@@ -1493,6 +1496,7 @@ serve_threshold = 0.75
                     percent: 50.0,
                     bucket: 0,
                     fingerprint: "0123456789abcdef".to_owned(),
+                    family: None,
                 });
             }
             tx.try_send(t).unwrap();
@@ -1504,6 +1508,7 @@ serve_threshold = 0.75
                 percent: 50.0,
                 bucket: 0,
                 fingerprint: "0123456789abcdef".to_owned(),
+                family: None,
             });
             tx.try_send(t).unwrap();
         }

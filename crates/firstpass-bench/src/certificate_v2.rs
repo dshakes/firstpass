@@ -23,7 +23,7 @@
 //! This module is intentionally I/O-free and deterministic (seeded) so the result is reproducible
 //! without any network or file access.
 
-use firstpass_core::select::{DEFAULT_ALPHA, DEFAULT_MARGIN, Experiment, Status};
+use firstpass_core::select::{DEFAULT_ALPHA, DEFAULT_MARGIN, Experiment, Status, holm_step_down};
 
 /// Number of challenger candidates.  20 gives ~64% same-data false-adopt rate at α=0.05, making
 /// the inflation clearly visible.
@@ -254,9 +254,155 @@ pub fn gate(reps: &[Replication]) -> Result<(), String> {
     Ok(())
 }
 
+// ── Family-wise error of several pre-registered challengers (ADR 0019 §A) ─────────────────────
+
+/// How often a family of challengers certified one it should not have.
+#[derive(Debug, Clone, Copy)]
+pub struct FamilyRates {
+    /// Challengers registered together.
+    pub k: usize,
+    /// How many of them are truly as good as the incumbent; the rest sit on the null boundary.
+    pub good: usize,
+    /// Replications.
+    pub reps: usize,
+    /// Share of replications certifying at least one null challenger, with the shipped rule
+    /// ([`holm_step_down`], `(K − i + 1)/α`).
+    pub holm: f64,
+    /// The same, on the same evidence, with `K/(α·i)`: not family-wise valid. The contrast.
+    pub loose: f64,
+}
+
+impl FamilyRates {
+    /// `α + 3σ` for a rate of `α` over `reps` replications.
+    #[must_use]
+    pub fn limit(&self) -> f64 {
+        #[allow(clippy::cast_precision_loss)]
+        let n = self.reps as f64;
+        DEFAULT_ALPHA + 3.0 * (DEFAULT_ALPHA * (1.0 - DEFAULT_ALPHA) / n).sqrt()
+    }
+}
+
+/// Simulate `reps` families of `k` challengers for up to `n_pairs` pairs each. The leading `good`
+/// always match the incumbent; the others are exactly `margin` worse, so certifying one is an
+/// error. The incumbent always passes (as on an enforce route), which keeps the null challengers
+/// independent of each other: the arrangement in which a union bound is closest to tight.
+///
+/// A certification counts whenever it was reached, because the running maxima are what is tested.
+///
+/// With `good = 0` both rules need `K/α` from the largest e-value and stop there otherwise, so they
+/// reject on exactly the same data. Only a family with some good challengers can tell them apart.
+///
+/// # Errors
+/// If the experiment parameters are rejected (they are constants, so never in practice).
+pub fn family_wise(
+    k: usize,
+    good: usize,
+    reps: usize,
+    n_pairs: usize,
+    seed: u64,
+) -> Result<FamilyRates, String> {
+    let family = u32::try_from(k).map_err(|e| e.to_string())?;
+    let (mut holm, mut loose) = (0usize, 0usize);
+    for rep in 0..reps {
+        let mut peaks = Vec::with_capacity(k);
+        for c in 0..k {
+            let stream = (rep * k + c) as u64 + 1;
+            let mut rng = Rng(seed ^ stream.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut exp = Experiment::in_family(DEFAULT_MARGIN, DEFAULT_ALPHA, family)?;
+            for _ in 0..n_pairs {
+                let x_ch = if c < good {
+                    1.0
+                } else {
+                    rng.bern(1.0 - DEFAULT_MARGIN)
+                };
+                exp.observe_pair(1.0, x_ch);
+                if exp.status() != Status::Undecided {
+                    break;
+                }
+            }
+            peaks.push(exp.peak_certify());
+        }
+        let steps = holm_step_down(&peaks, DEFAULT_ALPHA);
+        holm += usize::from(steps[good..].iter().any(|s| s.certified));
+        loose += usize::from(loose_certifies_a_null(&peaks, good));
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let rate = |n: usize| n as f64 / reps as f64;
+    Ok(FamilyRates {
+        k,
+        good,
+        reps,
+        holm: rate(holm),
+        loose: rate(loose),
+    })
+}
+
+/// The step-down walk with `K/(α·i)` in place of Holm's thresholds.
+fn loose_certifies_a_null(peaks: &[f64], good: usize) -> bool {
+    let mut order: Vec<usize> = (0..peaks.len()).collect();
+    order.sort_by(|&a, &b| peaks[b].total_cmp(&peaks[a]));
+    #[allow(clippy::cast_precision_loss)]
+    let needs = |i: usize| peaks.len() as f64 / (DEFAULT_ALPHA * i as f64);
+    (1..)
+        .zip(order)
+        .take_while(|&(i, ix)| peaks[ix] >= needs(i))
+        .any(|(_, ix)| ix >= good)
+}
+
+/// Markdown for [`family_wise`] results.
+#[must_use]
+pub fn render_family(rates: &[FamilyRates]) -> String {
+    let mut out = String::from(
+        "\n## Several challengers — family-wise false certification (ADR 0019 §A)\n\n\
+         Simulated. Rate of certifying at least one challenger that is exactly the margin worse.\n\n\
+         | K | truly good | reps | Holm (K-i+1)/alpha, shipped | K/(alpha*i), invalid | limit alpha+3sigma |\n\
+         |---|---|---|---|---|---|\n",
+    );
+    for r in rates {
+        out.push_str(&format!(
+            "| {} | {} | {} | {:.4} | {:.4} | {:.4} |\n",
+            r.k,
+            r.good,
+            r.reps,
+            r.holm,
+            r.loose,
+            r.limit()
+        ));
+    }
+    out.push_str(
+        "\nWith no good challenger the two rules coincide (both need K/alpha first). The invalid \
+         rule leaks once some challengers are certified and it lowers the bar too far for the rest.\n",
+    );
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// All K challengers on the null boundary: the chance of certifying any is at most alpha.
+    #[test]
+    fn family_wise_error_is_controlled_when_every_challenger_is_null() {
+        let r = family_wise(5, 0, 1_000, 3_000, 0x5EED_0001).unwrap();
+        println!("global null: {r:?} limit {:.4}", r.limit());
+        assert!(r.holm <= r.limit(), "{r:?}");
+        // The simulation must be able to certify a null at all, or the bound is vacuous.
+        assert!(r.holm > 0.0, "{r:?}");
+    }
+
+    /// Half the family is truly good. This is the case that separates Holm from `K/(alpha*i)`: the
+    /// good ones certify, and the looser rule then drops the bar for the nulls below what a union
+    /// bound over them allows. The all-null case above cannot catch that rule.
+    #[test]
+    fn family_wise_error_is_controlled_when_some_challengers_are_good() {
+        let r = family_wise(10, 5, 1_000, 3_000, 0x5EED_0002).unwrap();
+        println!("partial null: {r:?} limit {:.4}", r.limit());
+        assert!(r.holm <= r.limit(), "{r:?}");
+        assert!(
+            r.loose > r.limit(),
+            "the contrast must fail the same bound: {r:?}"
+        );
+    }
 
     /// Split-fold false-adopt rate must be ≤ α+3σ at the certification null boundary.
     /// Same-data rate must be clearly inflated (> α+3σ) demonstrating multiple-testing inflation.

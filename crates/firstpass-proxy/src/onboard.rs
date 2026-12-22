@@ -1507,7 +1507,7 @@ mod tests {
             assert!(
                 cfg.routes
                     .iter()
-                    .all(|r| r.shadow.is_none() && r.challenger.is_none() && r.rollout.is_none())
+                    .all(|r| r.shadow.is_none() && r.challenger.is_empty() && r.rollout.is_none())
             );
         }
         // An Anthropic effort change resets the prompt cache; OpenAI gets effort rungs.

@@ -1022,6 +1022,19 @@ says nothing about independently labelled task quality. `firstpass evals` report
 gate-passed answers that later failed downstream with an exact 95% interval, or `unmeasured`; the
 labelled set is not a random sample.
 
+**Several challengers.** `[[route.challenger]]` may repeat (paired mode, one shared `alpha`, distinct
+ladders). Certification then uses Holm's step-down over the running maxima of the `K` e-processes:
+the `i`-th largest needs `(K − i + 1)/alpha`, and the walk stops where one falls short. The chance of
+certifying any challenger that is worse by the margin or more is at most `alpha`, at any reading time;
+halting is per challenger at `1/alpha`. Receipts carry `experiment.family = {k, alpha,
+fingerprints}`; the report's `family = {k, rank, threshold, e_max}` is enough to recompute the
+decision. Changing any member starts every experiment in the family over.
+
+**Audit slice.** `[escalation.audit] rate` (default off) marks a random share of sessions, by salted
+hash of the session id, with `audit = {propensity, bucket}` on each enforce receipt. Serving is
+unchanged. `firstpass evals` reports the false-accept rate over marked sessions separately, one
+labelled answer per session, as a random-sample estimate, with the number still unlabelled.
+
 ## 10. The tier-clearance benchmark (Milestone 0 — before any product code beyond a harness)
 
 The whole business rests on one empirical question: **what fraction of real agentic

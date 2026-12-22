@@ -223,7 +223,7 @@ fn check_reloadable(old: &Config, new: &Config) -> Result<(), ReloadError> {
             .routes
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.challenger.is_some())
+            .filter(|(_, r)| !r.challenger.is_empty())
             .collect();
         if routes.is_empty() {
             String::new()

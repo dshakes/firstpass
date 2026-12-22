@@ -192,14 +192,11 @@ It is not a hosted service, a prompt-based classifier, or a multi-replica gatewa
 - Session-pinning savings on live traffic.
 - Effort rungs on current Claude models against the live API.
 - The non-Anthropic provider adapters against live endpoints.
-- The Helm chart on a real cluster.
-- OpenTelemetry `gen_ai.*` names against the live conventions registry.
+- OpenTelemetry `gen_ai.*` attribute names against the conventions registry (export itself is checked against a real collector).
 - Proxy overhead against a real provider (there is a [mock-upstream benchmark](docs/benchmarks/proxy-overhead.md)).
 
 **Not built:**
 - Streaming while verifying. Enforced answers are buffered, checked, then sent.
-- More than one challenger per route.
-- A randomized audit slice, so gate false accepts are measured only on answers that received an outcome.
 
 **Status:** pre-1.0. No external security audit or soak period yet. The GA checklist is public ([ADR 0003](docs/adr/0003-production-ga-readiness.md)).
 

@@ -67,7 +67,7 @@ pub enum OutcomeSource {
     GateVerdict,
     /// Deferred feedback from `/v1/feedback` (live mode with operator-posted outcomes).
     DeferredFeedback,
-    /// Independent labels from an audit slice (ADR 0019 §D/E — not yet implemented).
+    /// Independent labels from an audit slice (ADR 0019 §D). Reserved: no experiment uses it yet.
     AuditLabel,
     /// Both gate verdicts and deferred feedback are present. If they disagree, the conservative
     /// recommendation applies (see ADR 0019 §C).
@@ -215,9 +215,11 @@ pub struct Report {
     pub alpha: f64,
     /// Pairs consumed by the test.
     pub pairs: u64,
-    /// Pair at which the decision was reached, if it has been.
+    /// Pair at which the decision was reached, if it has been. `None` for a challenger certified
+    /// at Holm rank 2 or later: that crossing also depends on the other challengers' pairs.
     pub decided_at_pair: Option<u64>,
-    /// E-value against "challenger is worse by ≥ m". Certifies at `1/alpha`.
+    /// E-value against "challenger is worse by ≥ m". Certifies at `1/alpha` for a single
+    /// challenger; see [`Self::family`] for several.
     pub e_certify: f64,
     /// E-value against "challenger is worse by ≤ m". Halts at `1/alpha`.
     pub e_halt: f64,
@@ -232,6 +234,10 @@ pub struct Report {
     /// Plain-English guarantee descriptor (ADR 0019 §C). Absent on pre-v2 reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guarantee: Option<GuaranteeDescriptor>,
+    /// Multiplicity correction (ADR 0019 §A). Absent on reports from before it existed and on a
+    /// bare [`Experiment::report`], which cannot see the rest of its family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<FamilyCertificate>,
 }
 
 /// A sequential non-inferiority experiment between two arms. Pure and deterministic: the same
@@ -249,6 +255,96 @@ pub struct Experiment {
     decided_at_pair: Option<u64>,
     incumbent: ArmStats,
     challenger: ArmStats,
+    /// Challengers tested together (`K`). `1` is the plain ADR 0014 test.
+    #[serde(default = "one_u32")]
+    family: u32,
+    /// Running maximum of the certify e-process. `1.0` (its starting value) before any evidence.
+    #[serde(default = "one_f64")]
+    peak_certify: f64,
+}
+
+fn one_u32() -> u32 {
+    1
+}
+
+fn one_f64() -> f64 {
+    1.0
+}
+
+/// The e-value the `rank`-th largest of `k` must reach under Holm's step-down:
+/// `(k − rank + 1) / alpha`, with `rank` in `1..=k`.
+#[must_use]
+pub fn holm_threshold(rank: u32, k: u32, alpha: f64) -> f64 {
+    f64::from(k.saturating_sub(rank) + 1) / alpha
+}
+
+/// One hypothesis's place in a Holm step-down. See [`holm_step_down`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HolmStep {
+    /// 1-based position when the e-values are sorted in descending order.
+    pub rank: u32,
+    /// The value required at that position: [`holm_threshold`].
+    pub threshold: f64,
+    /// Whether this hypothesis, and every larger one, reached its threshold.
+    pub certified: bool,
+}
+
+/// Holm's step-down over the `K` running-maximum e-values of one family, in input order.
+///
+/// Sort descending; the `i`-th largest is certified only if it is at least `(K − i + 1)/alpha`, and
+/// the walk stops at the first one that is not. The probability of certifying **any** challenger
+/// whose null is true is at most `alpha`, under any dependence between them (they share incumbent
+/// outcomes) and at any stopping time:
+///
+/// - Ville: a true null's running maximum `M` satisfies `P(M ≥ x) ≤ 1/x`, over the whole run.
+/// - With `m` true nulls, a union bound gives `P(some true null reaches m/alpha) ≤ alpha`.
+/// - Otherwise take the highest-ranked true null: at most `K − m` false ones precede it, so its
+///   threshold is at least `m/alpha`, which it did not reach. Nothing true is certified.
+/// - Running maxima only grow, and a larger input never removes a certification, so reading the
+///   result repeatedly cannot certify anything the final reading would not.
+///
+/// The looser `K/(alpha·i)` is the e-BH threshold. It controls the false discovery rate, not this.
+///
+/// `K` must be the number of challengers registered, including ones with no evidence yet
+/// (pass `1.0`), or the thresholds are too low.
+#[must_use]
+pub fn holm_step_down(peaks: &[f64], alpha: f64) -> Vec<HolmStep> {
+    let k = u32::try_from(peaks.len()).unwrap_or(u32::MAX);
+    let mut order: Vec<usize> = (0..peaks.len()).collect();
+    order.sort_by(|&a, &b| peaks[b].total_cmp(&peaks[a]));
+    let mut out = vec![
+        HolmStep {
+            rank: 0,
+            threshold: f64::INFINITY,
+            certified: false,
+        };
+        peaks.len()
+    ];
+    let mut walking = true;
+    for (rank, ix) in (1u32..).zip(order) {
+        let threshold = holm_threshold(rank, k, alpha);
+        walking = walking && peaks[ix] >= threshold;
+        out[ix] = HolmStep {
+            rank,
+            threshold,
+            certified: walking,
+        };
+    }
+    out
+}
+
+/// How a certification was corrected for the number of challengers tested together (ADR 0019 §A).
+/// With [`Report::alpha`] it is enough to recompute the decision.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FamilyCertificate {
+    /// Challengers registered on the route (`K`), whether or not they have evidence yet.
+    pub k: u32,
+    /// This challenger's rank among the `K` running maxima, largest first.
+    pub rank: u32,
+    /// The e-value required at that rank: `(k − rank + 1) / alpha`.
+    pub threshold: f64,
+    /// Running maximum of this challenger's certify e-process, the value compared to `threshold`.
+    pub e_max: f64,
 }
 
 impl Experiment {
@@ -258,6 +354,24 @@ impl Experiment {
     /// If `margin` is not in `(0, 0.5]` or `alpha` is not in `(0, 0.5)`. A zero margin can never
     /// certify and a margin above half is not a quality bar; an `alpha` of a half or more is a coin.
     pub fn new(margin: f64, alpha: f64) -> Result<Self, String> {
+        Self::in_family(margin, alpha, 1)
+    }
+
+    /// A new experiment that is one of `family` challengers tested together at family-wise error
+    /// `alpha`.
+    ///
+    /// On its own it certifies only at `family/alpha`, which is sufficient whatever the others do.
+    /// Between `1/alpha` and that it stays undecided and keeps accumulating; whether it is
+    /// certified then depends on the others, through [`holm_step_down`] over
+    /// [`Self::peak_certify`]. Halting is a per-challenger conclusion at `1/alpha`, uncorrected: a
+    /// wrong halt costs an opportunity, never quality.
+    ///
+    /// # Errors
+    /// As [`Self::new`], or if `family` is 0.
+    pub fn in_family(margin: f64, alpha: f64, family: u32) -> Result<Self, String> {
+        if family == 0 {
+            return Err("a challenger family needs at least one member".to_owned());
+        }
         if !margin.is_finite() || margin <= 0.0 || margin > 0.5 {
             return Err(format!("margin must be in (0, 0.5], got {margin}"));
         }
@@ -276,6 +390,8 @@ impl Experiment {
             decided_at_pair: None,
             incumbent: ArmStats::default(),
             challenger: ArmStats::default(),
+            family,
+            peak_certify: 1.0,
         })
     }
 
@@ -301,21 +417,7 @@ impl Experiment {
         ) {
             self.pending_incumbent.pop_front();
             self.pending_challenger.pop_front();
-            self.pairs += 1;
-            // Once decided, the totals keep moving for the report but the test is closed.
-            if self.status == Status::Undecided {
-                let d = x_inc - x_ch;
-                self.certify.step(d, self.margin);
-                self.halt.step(d, self.margin);
-                let level = 1.0 / self.alpha;
-                if self.certify.e_value() >= level {
-                    self.status = Status::Certified;
-                    self.decided_at_pair = Some(self.pairs);
-                } else if self.halt.e_value() >= level {
-                    self.status = Status::Halted;
-                    self.decided_at_pair = Some(self.pairs);
-                }
-            }
+            self.step(x_inc - x_ch);
         }
         true
     }
@@ -343,21 +445,28 @@ impl Experiment {
         self.incumbent.outcome_sum += x_inc;
         self.challenger.outcomes += 1;
         self.challenger.outcome_sum += x_ch;
-        self.pairs += 1;
-        if self.status == Status::Undecided {
-            let d = x_inc - x_ch;
-            self.certify.step(d, self.margin);
-            self.halt.step(d, self.margin);
-            let level = 1.0 / self.alpha;
-            if self.certify.e_value() >= level {
-                self.status = Status::Certified;
-                self.decided_at_pair = Some(self.pairs);
-            } else if self.halt.e_value() >= level {
-                self.status = Status::Halted;
-                self.decided_at_pair = Some(self.pairs);
-            }
-        }
+        self.step(x_inc - x_ch);
         true
+    }
+
+    /// Feed one pair difference to both e-processes. Once decided, the totals keep moving for the
+    /// report but the test is closed.
+    fn step(&mut self, d: f64) {
+        self.pairs += 1;
+        if self.status != Status::Undecided {
+            return;
+        }
+        self.certify.step(d, self.margin);
+        self.halt.step(d, self.margin);
+        let e = self.certify.e_value();
+        self.peak_certify = self.peak_certify.max(e);
+        if e >= holm_threshold(1, self.family, self.alpha) {
+            self.status = Status::Certified;
+            self.decided_at_pair = Some(self.pairs);
+        } else if self.halt.e_value() >= 1.0 / self.alpha {
+            self.status = Status::Halted;
+            self.decided_at_pair = Some(self.pairs);
+        }
     }
 
     /// Record the cost of one request served by `arm`. Negative or non-finite costs are ignored.
@@ -374,6 +483,12 @@ impl Experiment {
     #[must_use]
     pub fn status(&self) -> Status {
         self.status
+    }
+
+    /// Running maximum of the certify e-process: the input to [`holm_step_down`].
+    #[must_use]
+    pub fn peak_certify(&self) -> f64 {
+        self.peak_certify
     }
 
     /// A summary of the experiment as it stands.
@@ -394,6 +509,7 @@ impl Experiment {
             challenger: self.challenger,
             outcome_source: None,
             guarantee: None,
+            family: None,
         }
     }
 
@@ -708,6 +824,88 @@ mod tests {
     }
 
     // ── Certificate-v2 tests (ADR 0019) ───────────────────────────────────────
+
+    fn certified(peaks: &[f64]) -> Vec<bool> {
+        holm_step_down(peaks, 0.05)
+            .iter()
+            .map(|s| s.certified)
+            .collect()
+    }
+
+    /// K = 3 at alpha 0.05 needs 60, then 40, then 20, and stops at the first miss.
+    #[test]
+    fn holm_walks_down_and_stops_at_the_first_failure() {
+        assert_eq!(certified(&[45.0, 70.0, 25.0]), [true, true, true]);
+        // 45 and 25 clear their own thresholds, but the largest does not.
+        assert_eq!(certified(&[59.0, 45.0, 25.0]), [false; 3]);
+        assert_eq!(certified(&[70.0, 39.0, 39.0]), [true, false, false]);
+        assert_eq!(certified(&[60.0, 40.0, 20.0]), [true; 3]);
+        // One challenger is the plain test, and the family size counts silent members.
+        assert_eq!(certified(&[20.0]), [true]);
+        assert_eq!(certified(&[20.0, 1.0]), [false, false]);
+        assert_eq!(certified(&[f64::NAN, 1e9]), [false, false]);
+        assert!(certified(&[]).is_empty());
+        let s = holm_step_down(&[45.0, 70.0, 25.0], 0.05);
+        assert_eq!((s[0].rank, s[1].rank, s[2].rank), (2, 1, 3));
+        assert!((s[0].threshold - 40.0).abs() < 1e-9, "{s:?}");
+    }
+
+    /// Reading after every pair certifies exactly what one reading at the end does.
+    #[test]
+    fn holm_on_running_maxima_is_unchanged_by_peeking() {
+        for seed in 1..=40u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut family: Vec<Experiment> = (0..3)
+                .map(|_| Experiment::in_family(0.05, 0.05, 3).expect("valid"))
+                .collect();
+            let read = |f: &[Experiment]| {
+                certified(&f.iter().map(Experiment::peak_certify).collect::<Vec<_>>())
+            };
+            let mut ever = [false; 3];
+            for _ in 0..1_500 {
+                for (e, p) in family.iter_mut().zip([0.995, 0.97, 0.95]) {
+                    e.observe_pair(1.0, rng.bern(p));
+                }
+                for (seen, now) in ever.iter_mut().zip(read(&family)) {
+                    *seen |= now;
+                }
+            }
+            assert_eq!(ever.to_vec(), read(&family), "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn a_family_member_needs_k_over_alpha_on_its_own_and_keeps_its_peak() {
+        assert!(Experiment::in_family(0.05, 0.05, 0).is_err());
+        let mut alone = Experiment::new(0.05, 0.05).expect("valid");
+        let mut member = Experiment::in_family(0.05, 0.05, 3).expect("valid");
+        while alone.status() == Status::Undecided {
+            alone.observe_pair(1.0, 1.0);
+            member.observe_pair(1.0, 1.0);
+        }
+        assert_eq!(alone.status(), Status::Certified);
+        assert_eq!(member.status(), Status::Undecided, "20 is not 60");
+        let peak = member.peak_certify();
+        assert!((20.0..60.0).contains(&peak), "{peak}");
+        member.observe_pair(1.0, 0.0);
+        assert!(member.report().e_certify < peak);
+        assert!((member.peak_certify() - peak).abs() < 1e-12);
+        while member.status() == Status::Undecided {
+            member.observe_pair(1.0, 1.0);
+        }
+        assert_eq!(member.status(), Status::Certified);
+        assert!(member.peak_certify() >= 60.0);
+        // Halting is per challenger: the family size does not delay it.
+        let pairs_to_halt = |family| {
+            let mut e = Experiment::in_family(0.05, 0.05, family).expect("valid");
+            while e.status() == Status::Undecided {
+                e.observe_pair(1.0, 0.0);
+            }
+            (e.status(), e.report().pairs)
+        };
+        assert_eq!(pairs_to_halt(1), pairs_to_halt(3));
+        assert_eq!(pairs_to_halt(3).0, Status::Halted);
+    }
 
     // ── Session-clustered vs request-level type-I error (ADR 0019 §B) ─────────
 

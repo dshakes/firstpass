@@ -217,7 +217,15 @@
 <div class="tldr">A bound built on gate verdicts is a bound on the gate's opinion. <code>firstpass evals</code> compares that opinion with the downstream outcomes you post to <code>/v1/feedback</code> (or that deferred gates report).</div>
 <pre><code>gate false accepts: K of N gate-passed answers failed downstream = P% (95% exact interval L-H%)
   over the answers that got an outcome, which is not a random sample of all answers</code></pre>
-<p>With no outcomes it prints <code>unmeasured</code>, never zero. The interval (Clopper-Pearson) is valid for the labelled answers only; a rate for all traffic would need a randomized audit slice, which is not built.</p>
+<p>With no outcomes it prints <code>unmeasured</code>, never zero. The interval (Clopper-Pearson) is valid for the labelled answers, which are not a random sample.</p>
+<p class="subh">A random sample: the audit slice</p>
+<p>To estimate the rate for all gated traffic, let Firstpass draw the sample. It marks a random share of sessions on their receipts, by salted hash of the session id, and serves them exactly like the rest.</p>
+<pre><code>[escalation.audit]
+rate = 0.01   # 1% of sessions; absent = off</code></pre>
+<p>Find the marked sessions in <code>GET /v1/receipts</code> (<code>audit</code> is not null), label a gate-passed answer in each, and post the outcome to <code>/v1/feedback</code>. <code>firstpass evals</code> then adds a separate line:</p>
+<pre><code>gate false accepts, audit slice (random-sample estimate): K of N sessions failed downstream = P% (95% exact interval L-H%)
+  sessions drawn at random, propensity 0.01; one gate-passed answer per session</code></pre>
+<p>Label every marked session. If some have no outcome the report says how many, because labelling just the easy ones brings the bias back. Verified-cache replays are not counted.</p>
 <p>The <a href="experiments.html#certificate">experiment certificate</a> states separately which kind of outcome it rests on.</p>
 
 <h2 id="repro">Reproduce it<a class="anchor" href="#repro" aria-label="Link to this section">#</a></h2>

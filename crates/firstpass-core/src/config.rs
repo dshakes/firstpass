@@ -906,8 +906,11 @@ pub struct Route {
     /// challenger ladder, collect task outcomes through the feedback API, and let a sequential
     /// non-inferiority test decide certified / halted / undecided. Requires `mode = "enforce"`.
     /// Absent (the default) leaves the route exactly as it was.
-    #[serde(default)]
-    pub challenger: Option<crate::rollout::Challenger>,
+    ///
+    /// One `[route.challenger]` table, or several `[[route.challenger]]` tables (paired mode only),
+    /// certified together with Holm's family-wise correction (ADR 0019 §A).
+    #[serde(default, deserialize_with = "one_or_many_challengers")]
+    pub challenger: Vec<crate::rollout::Challenger>,
     /// Cache-aware session pinning (ADR 0020). `None` (default) = today's per-request routing,
     /// byte-identical receipts for existing configs.
     #[serde(default)]
@@ -1334,6 +1337,9 @@ pub struct Escalation {
     /// deterministic policy — byte-identical to today. See [`ExplorationConfig`].
     #[serde(default)]
     pub exploration: Option<ExplorationConfig>,
+    /// Randomized session-level audit slice (ADR 0019 §D). Absent (the default) marks nothing.
+    #[serde(default)]
+    pub audit: Option<crate::rollout::AuditConfig>,
     /// Shadow probe (ADR 0008 Phase 1): measure the k-sample gate-pass-count signal on a
     /// sampled fraction of enforce requests without changing serving or the served cost.
     /// `None` (default) = off = zero extra provider calls = byte-identical to today.
@@ -1490,6 +1496,70 @@ pub struct AdaptiveConfig {
 
 fn default_adaptive_gamma() -> f64 {
     0.02
+}
+
+/// `challenger` as one table or an array of tables. A visitor rather than an untagged enum, so an
+/// unknown or missing key still names itself in the error.
+fn one_or_many_challengers<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Vec<crate::rollout::Challenger>, D::Error> {
+    use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
+    struct OneOrMany;
+    impl<'de> serde::de::Visitor<'de> for OneOrMany {
+        type Value = Vec<crate::rollout::Challenger>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a [route.challenger] table or [[route.challenger]] tables")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            Deserialize::deserialize(MapAccessDeserializer::new(map)).map(|c| vec![c])
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            Deserialize::deserialize(SeqAccessDeserializer::new(seq))
+        }
+    }
+    d.deserialize_any(OneOrMany)
+}
+
+/// Rules for several challengers on one route. A single challenger always passes.
+fn validate_challenger_family(
+    family: &[crate::rollout::Challenger],
+) -> std::result::Result<(), String> {
+    let [head, rest @ ..] = family else {
+        return Ok(());
+    };
+    if rest.is_empty() {
+        return Ok(());
+    }
+    if family.iter().any(|c| !c.is_paired()) {
+        return Err(
+            "several challengers on one route all need mode = \"paired\": live mode splits \
+             sessions between two arms"
+                .to_owned(),
+        );
+    }
+    #[expect(clippy::float_cmp, reason = "the operator must write the same number")]
+    if rest.iter().any(|c| c.alpha != head.alpha) {
+        return Err(
+            "every [[route.challenger]] on a route must set the same alpha: it is the \
+                    family-wise error rate they share"
+                .to_owned(),
+        );
+    }
+    for (i, c) in family.iter().enumerate() {
+        if family[..i].iter().any(|o| o.ladder == c.ladder) {
+            return Err(format!(
+                "two [[route.challenger]] tables have the same ladder {:?}",
+                c.ladder
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Epsilon-greedy start-rung exploration: a fraction `epsilon` of requests start at a
@@ -1771,6 +1841,7 @@ impl Default for Escalation {
             prompt_cache: false,
             verified_cache: None,
             exploration: None,
+            audit: None,
             probe: None,
             predictor: None,
             prior: None,
@@ -1952,7 +2023,9 @@ impl Config {
                 sh.validate()
                     .map_err(|e| Error::InvalidConfig(format!("route[{i}]: {e}")))?;
             }
-            if let Some(ch) = &route.challenger {
+            validate_challenger_family(&route.challenger)
+                .map_err(|e| Error::InvalidConfig(format!("route[{i}]: {e}")))?;
+            for ch in &route.challenger {
                 ch.validate()
                     .map_err(|e| Error::InvalidConfig(format!("route[{i}]: {e}")))?;
                 if route.mode != Mode::Enforce {
@@ -2282,6 +2355,9 @@ impl Config {
                 )));
             }
         }
+        if let Some(audit) = &config.escalation.audit {
+            audit.validate().map_err(Error::InvalidConfig)?;
+        }
         if let Some(exp) = &config.escalation.exploration
             && (!exp.epsilon.is_finite() || exp.epsilon <= 0.0 || exp.epsilon > 0.5)
         {
@@ -2439,7 +2515,7 @@ impl Config {
         };
         for route in &mut self.routes {
             route.ladder.iter_mut().for_each(swap);
-            if let Some(ch) = &mut route.challenger {
+            for ch in &mut route.challenger {
                 ch.ladder.iter_mut().for_each(swap);
             }
         }
@@ -2521,10 +2597,7 @@ impl Config {
     fn validate_challenger_ladders(&self) -> Result<()> {
         let prices = self.price_table();
         for (i, route) in self.routes.iter().enumerate() {
-            let Some(ch) = &route.challenger else {
-                continue;
-            };
-            for rung in &ch.ladder {
+            for rung in route.challenger.iter().flat_map(|ch| &ch.ladder) {
                 let m = ModelRef::parse(rung).map_err(|_| {
                     Error::InvalidConfig(format!(
                         "route[{i}] challenger rung {rung:?} is not a `provider/model` string"
@@ -3943,6 +4016,127 @@ discount = 0.98
         assert!(Config::parse(&format!("{base}[route.rollout]\npercent = 140.0\n")).is_err());
     }
 
+    /// Several `[[route.challenger]]` tables (ADR 0019 §A).
+    #[test]
+    fn several_challengers_parse_and_incoherent_families_are_rejected() {
+        let route = "[[route]]\nmatch = {}\nmode = \"enforce\"\n\
+                     ladder = [\"anthropic/claude-sonnet-5\"]\ngates = [\"json-valid\"]\n";
+        let ch = |ladder: &str, rest: &str| {
+            format!("[[route.challenger]]\nladder = [\"{ladder}\"]\n{rest}\n")
+        };
+        let paired = "mode = \"paired\"\nmax_usd_per_day = 1.0";
+        let (haiku, gpt) = ("anthropic/claude-haiku-4-5", "openai/gpt-4.1-mini");
+        let ok = Config::parse(&format!("{route}{}{}", ch(haiku, paired), ch(gpt, paired)));
+        let ok = ok.expect("two paired challengers");
+        assert_eq!(ok.routes[0].challenger.len(), 2);
+        assert_eq!(ok.routes[0].challenger[1].ladder, [gpt]);
+
+        // One table and a one-element array are the same config, with the original fingerprint.
+        let table = format!(
+            "{route}{}",
+            ch(haiku, paired).replace("[[", "[").replace("]]", "]")
+        );
+        let one = Config::parse(&table).expect("table");
+        let arr = Config::parse(&format!("{route}{}", ch(haiku, paired))).expect("array of one");
+        assert_eq!(one.routes[0].challenger, arr.routes[0].challenger);
+        let r = &one.routes[0];
+        let fp = crate::rollout::Challenger::family_fingerprint(&r.challenger, 0, &r.ladder);
+        assert_eq!(fp, Some(r.challenger[0].fingerprint(&r.ladder)));
+
+        let err = |body: String| {
+            Config::parse(&format!("{route}{body}"))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(err(ch(haiku, "percent = 5.0") + &ch(gpt, "percent = 5.0")).contains("paired"));
+        assert!(
+            err(ch(haiku, paired) + &ch(gpt, &format!("{paired}\nalpha = 0.1")))
+                .contains("same alpha")
+        );
+        assert!(err(ch(haiku, paired) + &ch(haiku, paired)).contains("same ladder"));
+        // The second table gets every check the first one does.
+        assert!(err(ch(haiku, paired) + &ch("groq/unpriced", paired)).contains("no price"));
+        assert!(err(ch(haiku, paired) + &ch(gpt, "mode = \"paired\"")).contains("max_usd_per_day"));
+        for shape in ["[route.challenger]", "[[route.challenger]]"] {
+            let e = err(format!("{shape}\nladder = [\"{haiku}\"]\nbogus = 1\n"));
+            assert!(e.contains("bogus"), "{shape}: {e}");
+        }
+    }
+
+    /// Evidence belongs to a fixed family: membership changes start over, order does not matter.
+    #[test]
+    fn family_fingerprints_cover_every_member() {
+        use crate::rollout::Challenger;
+        let parse = |ladders: &[&str]| -> Vec<Challenger> {
+            ladders
+                .iter()
+                .map(|l| {
+                    toml::from_str(&format!(
+                        "ladder = [\"{l}\"]\nmode = \"paired\"\nmax_usd_per_day = 1.0"
+                    ))
+                    .unwrap()
+                })
+                .collect()
+        };
+        let inc = ["p/top".to_owned()];
+        let fp = |f: &[Challenger], ix| Challenger::family_fingerprint(f, ix, &inc).unwrap();
+        let ab = parse(&["p/a", "p/b"]);
+        let ba = parse(&["p/b", "p/a"]);
+        assert_ne!(fp(&ab, 0), fp(&ab, 1));
+        assert_eq!(fp(&ab, 0), fp(&ba, 1));
+        assert_ne!(fp(&ab, 0), fp(&parse(&["p/a"]), 0));
+        assert_ne!(fp(&ab, 0), fp(&parse(&["p/a", "p/b", "p/c"]), 0));
+        assert_eq!(Challenger::family_fingerprint(&ab, 2, &inc), None);
+    }
+
+    #[test]
+    fn audit_slice_is_off_by_default_and_validated() {
+        assert!(Config::parse("").unwrap().escalation.audit.is_none());
+        let audit = |rate: &str| Config::parse(&format!("[escalation.audit]\nrate = {rate}\n"));
+        assert!(audit("0.01").unwrap().escalation.audit.is_some());
+        for bad in ["-0.1", "1.1", "nan", "0.00001"] {
+            assert!(
+                audit(bad).unwrap_err().to_string().contains("rate"),
+                "{bad}"
+            );
+        }
+        assert!(Config::parse("[escalation.audit]\nrate = 0.1\narm = \"top\"\n").is_err());
+    }
+
+    /// The TOML in ADR 0019, and the guide pages that repeat it, parses.
+    #[test]
+    fn adr_0019_examples_parse() {
+        let doc = include_str!("../../../docs/adr/0019-certificate-v2.md");
+        let blocks: Vec<&str> = doc
+            .split("```toml\n")
+            .skip(1)
+            .filter_map(|b| b.split("```").next())
+            .collect();
+        assert!(!blocks.is_empty());
+        for b in blocks {
+            Config::parse(b).unwrap_or_else(|e| panic!("{e}\n{b}"));
+        }
+        // The guide's copies: one continues a route, the other stands alone.
+        let html = |doc: &'static str, start: &str| {
+            let at = doc.find(start).unwrap_or_else(|| panic!("{start} is gone"));
+            doc[at..].split("</code>").next().unwrap_or_default()
+        };
+        let guide = html(
+            include_str!("../../../docs/guide/experiments.html"),
+            "[[route.challenger]]\nladder",
+        );
+        let route = "[[route]]\nmode = \"enforce\"\nladder = [\"anthropic/claude-sonnet-5\"]\n\
+                     gates = [\"json-valid\"]\n";
+        let c = Config::parse(&format!("{route}{guide}")).expect("experiments.html");
+        assert_eq!(c.routes[0].challenger.len(), 2);
+        let guide = html(
+            include_str!("../../../docs/guide/guarantee.html"),
+            "[escalation.audit]\n",
+        );
+        let c = Config::parse(guide).expect("guarantee.html");
+        assert!(c.escalation.audit.is_some());
+    }
+
     /// `[route.challenger]` (ADR 0014): one accept and every rejection the brief names.
     #[test]
     fn challenger_config_parses_and_rejects_incoherent_setups() {
@@ -3952,12 +4146,16 @@ discount = 0.98
             "[[route]]\nmatch = {}\nmode = \"observe\"\nladder = [\"anthropic/claude-sonnet-5\"]\n";
         let ch = |body: &str| format!("{route}[route.challenger]\n{body}\n");
 
-        assert!(Config::parse(route).unwrap().routes[0].challenger.is_none());
+        assert!(
+            Config::parse(route).unwrap().routes[0]
+                .challenger
+                .is_empty()
+        );
         let ok = Config::parse(&ch(
             "ladder = [\"anthropic/claude-haiku-4-5\"]\npercent = 10.0",
         ))
         .unwrap();
-        let c = ok.routes[0].challenger.as_ref().expect("parsed");
+        let c = ok.routes[0].challenger.first().expect("parsed");
         assert!((c.margin - crate::select::DEFAULT_MARGIN).abs() < f64::EPSILON);
         assert!((c.alpha - crate::select::DEFAULT_ALPHA).abs() < f64::EPSILON);
 
