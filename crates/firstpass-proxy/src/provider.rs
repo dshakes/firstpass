@@ -3781,7 +3781,8 @@ mod tests {
             Some("interleaved-thinking-2025-05-14")
         );
         assert_eq!(auth.anthropic_version.as_deref(), Some("2024-01-01"));
-        assert!(auth.openai_key.is_none());
+        // Not `is_none()`: the operator's ambient OPENAI_API_KEY may legitimately fill it.
+        assert_ne!(auth.openai_key.as_deref(), Some("sk-ant-key"));
         assert!(auth.anthropic_bearer.is_none());
     }
 
@@ -3797,8 +3798,9 @@ mod tests {
         );
         let auth = Auth::from_headers(&h, Dialect::Anthropic);
         assert!(auth.anthropic_key.is_none(), "no x-api-key header");
-        assert!(
-            auth.openai_key.is_none(),
+        assert_ne!(
+            auth.openai_key.as_deref(),
+            Some("claude-oauth-token"),
             "Bearer on Anthropic path must NOT populate openai_key"
         );
         assert_eq!(
