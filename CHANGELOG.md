@@ -43,6 +43,8 @@
   on the old config; a refused file changes nothing. Logged and counted in `/metrics`.
 
 ### Changed
+- The proxy shuts down gracefully on SIGTERM as well as Ctrl-C. It used to ignore SIGTERM, so
+  `docker stop` and Kubernetes waited out the grace period and killed it.
 - With `FIRSTPASS_CONFIG` set, SIGHUP no longer terminates the proxy.
 
 ## [0.11.0] - 2026-12-18

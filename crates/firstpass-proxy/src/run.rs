@@ -355,10 +355,30 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
+/// Resolves on Ctrl-C or, on unix, SIGTERM: what `docker stop` and a Kubernetes pod termination
+/// send. Without it the process ignores the request and is killed when the grace period ends.
 async fn shutdown_signal() {
-    if let Err(err) = tokio::signal::ctrl_c().await {
-        tracing::warn!(%err, "failed to install Ctrl-C handler; shutting down anyway");
+    let ctrl_c = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::warn!(%err, "failed to install Ctrl-C handler; shutting down anyway");
+        }
+    };
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => tokio::select! {
+                () = ctrl_c => {}
+                _ = term.recv() => {}
+            },
+            Err(err) => {
+                tracing::warn!(%err, "failed to install SIGTERM handler; Ctrl-C still works");
+                ctrl_c.await;
+            }
+        }
     }
+    #[cfg(not(unix))]
+    ctrl_c.await;
 }
 
 #[cfg(test)]

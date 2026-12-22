@@ -39,9 +39,8 @@ batches (up to 512 spans or 1 s) with a 5 s deadline, and are never retried. Wat
 - `firstpass_otel_export_failures_total`: batches discarded after a failed POST (details at
   `RUST_LOG=debug`, at most once a minute).
 
-On Ctrl-C (SIGINT) the queue is flushed with a 3 s deadline. The proxy has no SIGTERM handler, so
-under Docker or Kubernetes **the last batch can be lost** at shutdown. The SQLite receipt, not the
-span, is the record of truth.
+On Ctrl-C (SIGINT) or SIGTERM the queue is flushed with a 3 s deadline; a batch still unsent after
+that is lost. The SQLite receipt, not the span, is the record of truth.
 
 ## Span model
 

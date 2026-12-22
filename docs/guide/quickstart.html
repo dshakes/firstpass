@@ -178,7 +178,7 @@ helm install fp deploy/helm/firstpass \
 <ul>
   <li><strong>One replica.</strong> The receipt store is SQLite and each replica would keep its own hash chain. Updates recreate the pod, so expect a short outage.</li>
   <li><strong>Who can spend your key.</strong> A provider key in the Secret is used for requests that bring none. Keep the Service cluster-internal, restrict it with a NetworkPolicy, or turn on tenant auth.</li>
-  <li><strong>Slow termination.</strong> The proxy does not handle SIGTERM, so a terminating pod is killed after its 30&nbsp;s grace period.</li>
+  <li><strong>Termination.</strong> SIGTERM starts a graceful shutdown. A stream still open when the grace period ends is cut off.</li>
   <li><strong>Uninstall keeps the receipts.</strong> The volume claim is not deleted by <code>helm uninstall</code>.</li>
   <li><strong>Metrics and traces.</strong> <code>serviceMonitor.enabled=true</code> for the Prometheus Operator; set <code>OTEL_EXPORTER_OTLP_ENDPOINT</code> under <code>env</code> for <a href="https://github.com/dshakes/firstpass/blob/main/docs/observability/opentelemetry.md" rel="noopener">trace export</a>.</li>
 </ul>
