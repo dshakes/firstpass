@@ -203,6 +203,14 @@ fn publish_hash(old: Option<&str>, new: Option<&str>) {
 
 /// Refuse changes whose running state cannot be rebuilt or carried over consistently.
 fn check_reloadable(old: &Config, new: &Config) -> Result<(), ReloadError> {
+    // An empty file parses. Swapping it in would turn off every route, gate, budget and breaker
+    // and log a successful reload, which is what a truncated write looks like.
+    if !old.routes.is_empty() && new.routes.is_empty() {
+        return Err(ReloadError::RestartRequired(
+            "the new config has no routes (an empty or truncated file?); removing every route \
+             needs a restart",
+        ));
+    }
     // Experiment evidence, its sync task and paired spend are keyed by route position and ladder.
     let experiments = |c: &Config| {
         let routes: Vec<_> = c
@@ -642,6 +650,19 @@ mod tests {
         let mcp =
             "[[mcp_server]]\nid = \"x\"\nurl = \"https://example.com/mcp\"\ntenants = [\"t\"]\n";
         check_reloadable(&parse(&a), &parse(&format!("{a}{mcp}"))).unwrap_err();
+    }
+
+    #[test]
+    fn a_file_with_no_routes_is_refused_when_routes_were_serving() {
+        let parse = |s: &str| Config::parse(s).unwrap();
+        let routes = parse(
+            "[[route]]\nmatch = {}\nmode = \"enforce\"\n\
+             ladder = [\"anthropic/claude-sonnet-5\"]\ngates = []\n",
+        );
+        check_reloadable(&routes, &parse("")).unwrap_err();
+        check_reloadable(&routes, &parse("[budget]\nper_day_usd = 1.0\n")).unwrap_err();
+        check_reloadable(&parse(""), &routes).unwrap();
+        check_reloadable(&parse(""), &parse("")).unwrap();
     }
 
     #[tokio::test]
