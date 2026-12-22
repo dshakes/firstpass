@@ -577,7 +577,13 @@ fn spans(
         out.push(span(
             span_id(n + 1),
             Some(root.clone()),
-            format!("{operation} {model}"),
+            // In observe mode the model is the client's string: keep it out of the span name, so
+            // a client cannot mint unbounded span names in the operator's tracing backend.
+            if trace.mode == firstpass_core::Mode::Enforce {
+                format!("{operation} {model}")
+            } else {
+                operation.to_owned()
+            },
             KIND_CLIENT,
             at,
             to,
@@ -817,6 +823,16 @@ mod tests {
         t.attempts[1].reported_model = Some("echo: SECRET".to_owned());
         let out = json!(spans(&t, None, None, None, "")).to_string();
         assert!(!out.contains("SECRET"), "{out}");
+    }
+
+    #[test]
+    fn observe_mode_span_names_do_not_carry_the_client_model() {
+        let mut t = receipt();
+        t.mode = firstpass_core::Mode::Observe;
+        let out = spans(&t, None, None, None, "");
+        let names: Vec<_> = out.iter().map(|s| s["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["firstpass.route", "chat", "chat"]);
+        assert_eq!(out[1]["attributes"][3]["value"]["stringValue"], "llama");
     }
 
     fn lookup<'a>(vars: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<String> + 'a {

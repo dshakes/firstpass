@@ -84,6 +84,12 @@
 - With `FIRSTPASS_CONFIG` set, SIGHUP no longer terminates the proxy.
 
 ### Fixed
+- **Cancelled speculative calls count against caps.** With `speculation > 0`, a prefetch cancelled
+  in flight is debited to `per_session_usd` / `per_day_usd` at its worst case. The receipt still
+  records only known cost, so capped spend can exceed the sum of receipts.
+- **The 10,000 distinct-keys-per-day limit is per tenant,** so one tenant cannot use it up for others.
+- **OTel span names in observe mode** are the operation only (`chat`); the client's model string
+  stays in `gen_ai.request.model`.
 - **Security: repeat-tool-call breaker.** Matching each tool result to its call scanned every earlier
   call, so one large request cost quadratic time on a worker thread. The search is now bounded.
 - **Security: enforce-mode `per_day_usd`.** The cap was bucketed by the caller's credential header

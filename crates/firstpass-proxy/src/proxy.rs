@@ -654,9 +654,8 @@ fn observe_meter(
 ) -> Result<crate::vk::Meter, Box<Response>> {
     let meter = match vk {
         Some(grant) => crate::vk::Meter::Vk(grant),
-        None => {
-            byok_gate(state, headers, creds)?.map_or(crate::vk::Meter::None, crate::vk::Meter::Byok)
-        }
+        None => byok_gate(state, call.tenant, headers, creds)?
+            .map_or(crate::vk::Meter::None, crate::vk::Meter::Byok),
     };
     let Some(budget) = state
         .config
@@ -5719,6 +5718,7 @@ fn ladder_spends_caller_key(
 /// [`crate::byok::gate`] against this deployment's `[budget] per_day_usd`, applied per BYOK key.
 fn byok_gate(
     state: &AppState,
+    tenant: &str,
     headers: &HeaderMap,
     creds: &[&str],
 ) -> Result<Option<crate::byok::Admit>, Box<Response>> {
@@ -5727,7 +5727,7 @@ fn byok_gate(
         .routing
         .as_ref()
         .and_then(|r| r.budget.per_day_usd);
-    crate::byok::gate(&state.byok, cap, headers, creds)
+    crate::byok::gate(&state.byok, tenant, cap, headers, creds)
 }
 
 /// Session id for the trace: the caller-supplied header, or the trace's own id when absent.
@@ -16364,7 +16364,7 @@ mod tests {
         let t = byok_trace(&config);
         assert!(t.final_.total_cost_usd > 0.0, "fixture must cost something");
         let rec = |k: &str| {
-            let admit = meter.admit(k.to_owned(), None, t.ts).unwrap().unwrap();
+            let admit = meter.admit("t", k.to_owned(), None, t.ts).unwrap().unwrap();
             meter.record(&admit, &t).unwrap()
         };
 
@@ -16388,18 +16388,76 @@ mod tests {
         );
     }
 
+    /// A cancelled speculative call still counts against the session and day caps.
+    #[test]
+    fn a_cancelled_prefetch_is_debited_to_the_caps_at_its_worst_case() {
+        let config = ProxyConfig::from_lookup(|_| None).unwrap();
+        let trace = byok_trace(&config);
+        let prices = firstpass_core::cost::PriceTable::new().with_rates("a/x", 0.0, 1000.0, None);
+        let models = ["a/x".to_owned()];
+        // Each call's worst case is $1. One more call fits after the receipt's cost alone.
+        let cap = Some(1.5 + trace.final_.total_cost_usd);
+        for (budget, session, day_key) in [
+            (
+                firstpass_core::config::Budget {
+                    per_session_usd: cap,
+                    ..Default::default()
+                },
+                Some("s"),
+                None,
+            ),
+            (
+                firstpass_core::config::Budget {
+                    per_day_usd: cap,
+                    ..Default::default()
+                },
+                None,
+                Some("k".to_owned()),
+            ),
+        ] {
+            let (sessions, days) = (Arc::default(), Arc::default());
+            let hold = || {
+                crate::budget::Hold::new(
+                    &budget,
+                    &sessions,
+                    &days,
+                    &prices,
+                    crate::budget::HoldRequest {
+                        tenant: "t",
+                        session,
+                        day_key: day_key.clone(),
+                        models: &models,
+                        body: br#"{"max_tokens":1000}"#,
+                    },
+                )
+                .expect("a cap makes a hold")
+            };
+            let first = hold();
+            assert_eq!(first.reserve("a/x", 0.0), Ok(()));
+            first.cancelled("a/x");
+            first.settle(&trace);
+            assert!(hold().reserve("a/x", 0.0).is_err(), "{budget:?}");
+        }
+    }
+
     #[test]
     fn byok_budget_and_chain_reset_on_a_new_utc_day() {
         let config = ProxyConfig::from_lookup(|_| None).unwrap();
         let meter = crate::byok::ByokMeter::default();
         let mut t = byok_trace(&config);
         let cap = Some(t.final_.total_cost_usd);
-        let admit = meter.admit("ka".into(), cap, t.ts).unwrap().unwrap();
+        let admit = meter.admit("t", "ka".into(), cap, t.ts).unwrap().unwrap();
         meter.record(&admit, &t).unwrap();
-        assert!(meter.admit("ka".into(), cap, t.ts).is_err(), "cap reached");
-        assert!(meter.admit("kb".into(), cap, t.ts).is_ok(), "per key");
+        assert!(
+            meter.admit("t", "ka".into(), cap, t.ts).is_err(),
+            "cap reached"
+        );
+        assert!(meter.admit("t", "kb".into(), cap, t.ts).is_ok(), "per key");
         let tomorrow = t.ts + jiff::SignedDuration::from_hours(24);
-        let admit = meter.admit("ka".into(), cap, tomorrow).unwrap().unwrap();
+        let admit = meter
+            .admit("t", "ka".into(), cap, tomorrow)
+            .unwrap()
+            .unwrap();
         t.ts = tomorrow;
         let r = meter.record(&admit, &t).unwrap();
         assert!(
@@ -16422,10 +16480,10 @@ mod tests {
         let yesterday = t.ts;
         let today = yesterday + jiff::SignedDuration::from_hours(24);
         t.ts = today;
-        let a = meter.admit("ka".into(), None, today).unwrap().unwrap();
+        let a = meter.admit("t", "ka".into(), None, today).unwrap().unwrap();
         meter.record(&a, &t).unwrap();
         // A stream admitted yesterday, recorded after midnight.
-        let late = meter.admit("kb".into(), None, today).unwrap().unwrap();
+        let late = meter.admit("t", "kb".into(), None, today).unwrap().unwrap();
         t.ts = yesterday;
         let r = meter.record(&late, &t).unwrap();
         assert_eq!(
@@ -16433,7 +16491,7 @@ mod tests {
             crate::shadow::day_of(today),
             "debited to the current day"
         );
-        let a = meter.admit("ka".into(), None, today).unwrap().unwrap();
+        let a = meter.admit("t", "ka".into(), None, today).unwrap().unwrap();
         t.ts = today;
         let r = meter.record(&a, &t).unwrap();
         assert!(
@@ -17047,6 +17105,7 @@ mod tests {
         );
         rx.recv().await.expect("trace of the admitted request");
         let last = state.byok.admit(
+            "t",
             firstpass_core::hashchain::sha256_hex(b"key-a"),
             Some(cap),
             jiff::Timestamp::now(),

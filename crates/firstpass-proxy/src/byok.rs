@@ -81,14 +81,16 @@ impl Chained for Receipt {
 #[derive(Debug, Clone)]
 pub struct Admit {
     key: String,
+    tenant: String,
     reserved_usd: f64,
 }
 
 impl Admit {
     /// An admission holding nothing yet, grown by [`ByokMeter::hold`].
-    pub(crate) fn new(key: String) -> Self {
+    pub(crate) fn new(tenant: &str, key: String) -> Self {
         Self {
             key,
+            tenant: tenant.to_owned(),
             reserved_usd: 0.0,
         }
     }
@@ -143,6 +145,8 @@ struct Entry {
 struct Ledger {
     day: i64,
     keys: HashMap<String, Entry>,
+    /// Distinct keys first seen from each tenant today, so one tenant cannot fill the table.
+    per_tenant: HashMap<String, usize>,
     last_cost: f64,
 }
 
@@ -154,7 +158,21 @@ impl Ledger {
         if today > self.day {
             self.day = today;
             self.keys.clear();
+            self.per_tenant.clear();
         }
+    }
+
+    /// Whether `tenant` may be metered on `key`: a known key, or room for one more of its own.
+    fn admits(&mut self, tenant: &str, key: &str) -> bool {
+        if self.keys.contains_key(key) {
+            return true;
+        }
+        let n = self.per_tenant.entry(tenant.to_owned()).or_default();
+        if *n >= MAX_KEYS_PER_DAY {
+            return false;
+        }
+        *n += 1;
+        true
     }
 
     fn entry(&mut self, key: &str) -> &mut Entry {
@@ -196,6 +214,7 @@ impl ByokMeter {
     /// [`Refusal`] when a cap is configured and the request must not be forwarded.
     pub fn admit(
         &self,
+        tenant: &str,
         key: String,
         cap_usd: Option<f64>,
         now: jiff::Timestamp,
@@ -204,7 +223,7 @@ impl ByokMeter {
             return cap_usd.map_or(Ok(None), |_| Err(Refusal::Exhausted));
         };
         g.roll(crate::shadow::day_of(now));
-        if !g.keys.contains_key(&key) && g.keys.len() >= MAX_KEYS_PER_DAY {
+        if !g.admits(tenant, &key) {
             return cap_usd.map_or(Ok(None), |_| Err(Refusal::TooManyKeys));
         }
         let global = g.last_cost;
@@ -222,6 +241,7 @@ impl ByokMeter {
         e.t.reserved += est;
         Ok(Some(Admit {
             key,
+            tenant: tenant.to_owned(),
             reserved_usd: est,
         }))
     }
@@ -233,7 +253,7 @@ impl ByokMeter {
             return false;
         };
         g.roll(crate::shadow::day_of(now));
-        if !g.keys.contains_key(&admit.key) && g.keys.len() >= MAX_KEYS_PER_DAY {
+        if !g.admits(&admit.tenant, &admit.key) {
             return false;
         }
         let e = g.entry(&admit.key);
@@ -252,6 +272,15 @@ impl ByokMeter {
             g.entry(&admit.key)
                 .t
                 .settle(admit.reserved_usd, admit.reserved_usd);
+        }
+    }
+
+    /// Debit `usd` to `admit`'s key with no receipt: spend the proxy cannot measure.
+    pub(crate) fn charge(&self, admit: &Admit, usd: f64) {
+        if usd > 0.0
+            && let Ok(mut g) = self.inner.lock()
+        {
+            g.entry(&admit.key).t.spent += usd;
         }
     }
 
@@ -302,6 +331,7 @@ pub(crate) fn meter(meter: &ByokMeter, admit: &Admit, trace: &Trace) {
 /// Emits an over-budget event for every blocked request.
 pub(crate) fn gate(
     meter: &ByokMeter,
+    tenant: &str,
     cap_usd: Option<f64>,
     headers: &HeaderMap,
     creds: &[&str],
@@ -309,7 +339,7 @@ pub(crate) fn gate(
     let Some(key) = key_hash(headers, creds) else {
         return Ok(None);
     };
-    let refusal = match meter.admit(key.clone(), cap_usd, jiff::Timestamp::now()) {
+    let refusal = match meter.admit(tenant, key.clone(), cap_usd, jiff::Timestamp::now()) {
         Ok(admit) => return Ok(admit),
         Err(r) => r,
     };
@@ -393,7 +423,7 @@ mod tests {
             ("authorization", "Bearer real"),
             ("x-api-key", "fresh-stray"),
         ]);
-        let resp = gate(&meter, Some(1.0), &h, OPENAI_CREDS).unwrap_err();
+        let resp = gate(&meter, "t", Some(1.0), &h, OPENAI_CREDS).unwrap_err();
         assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
     }
 
@@ -402,25 +432,31 @@ mod tests {
         let meter = ByokMeter::default();
         let now = jiff::Timestamp::now();
         for i in 0..MAX_KEYS_PER_DAY {
-            meter.admit(format!("k{i}"), Some(1.0), now).unwrap();
+            meter.admit("t", format!("k{i}"), Some(1.0), now).unwrap();
         }
         assert_eq!(
-            meter.admit("new".into(), Some(1.0), now).unwrap_err(),
+            meter.admit("t", "new".into(), Some(1.0), now).unwrap_err(),
             Refusal::TooManyKeys,
             "fail closed when full and a cap is set"
         );
         assert!(
-            meter.admit("k0".into(), Some(1.0), now).is_ok(),
+            meter.admit("t", "k0".into(), Some(1.0), now).is_ok(),
             "known key still admitted"
         );
         assert!(
-            meter.admit("new".into(), None, now).unwrap().is_none(),
+            meter
+                .admit("other", "theirs".into(), Some(1.0), now)
+                .is_ok(),
+            "one tenant filling its share does not lock out another"
+        );
+        assert!(
+            meter.admit("t", "new".into(), None, now).unwrap().is_none(),
             "no cap: served unmetered rather than blocked"
         );
         let tomorrow = now + jiff::SignedDuration::from_hours(24);
         assert!(
             meter
-                .admit("new".into(), Some(1.0), tomorrow)
+                .admit("t", "new".into(), Some(1.0), tomorrow)
                 .unwrap()
                 .is_some()
         );

@@ -8,8 +8,9 @@
 //! **Overshoot bound.** Model spend cannot pass a cap unless a provider bills more than the worst
 //! case. Gate spend (judge, consistency) is not in the estimate, so a cap can be passed by the gate
 //! cost of the last attempt of each in-flight request. A rung with no price estimates to 0.
-//! With `speculation > 0`, a prefetch cancelled because an earlier rung passed is not charged:
-//! its cost is unknown and the provider may still bill part of it.
+//! With `speculation > 0`, a prefetch cancelled because an earlier rung passed is debited to the
+//! caps at its worst case: its real cost is unknown and the provider may still bill part of it.
+//! The receipt records only known cost, so capped spend can exceed the sum of receipts.
 //!
 //! State is per process and in memory: N replicas allow up to N times each cap, and a restart
 //! forgets session spend and today's spend.
@@ -368,6 +369,8 @@ struct Held {
     session: f64,
     day: Option<Admit>,
     settled: bool,
+    /// Worst case of speculative calls cancelled in flight (see [`Hold::cancelled`]).
+    cancelled: f64,
 }
 
 /// One request's claim on the session and day caps. Dropped unsettled (the caller went away
@@ -417,7 +420,9 @@ impl Hold {
                 .collect()
         });
         let held = Held {
-            day: day.as_ref().map(|(_, key)| Admit::new((*key).clone())),
+            day: day
+                .as_ref()
+                .map(|(_, key)| Admit::new(req.tenant, (*key).clone())),
             ..Held::default()
         };
         Some(Self {
@@ -474,6 +479,14 @@ impl Hold {
         Ok(())
     }
 
+    /// A speculative call to `model` was cancelled in flight. What the provider bills for it is
+    /// unknown, so the caps are debited its worst case; the receipt records only known cost.
+    pub(crate) fn cancelled(&self, model: &str) {
+        if let Ok(mut h) = self.held.lock() {
+            h.cancelled += self.estimate(model);
+        }
+    }
+
     /// Release the reservations and debit what the receipt records. Only the first call counts.
     pub(crate) fn settle(&self, trace: &Trace) {
         let Ok(mut h) = self.held.lock() else {
@@ -488,11 +501,12 @@ impl Hold {
             ..
         }) = &self.session
         {
-            let cost = billable(trace.final_.total_cost_usd);
+            let cost = billable(trace.final_.total_cost_usd) + h.cancelled;
             meter.settle(key, h.session, cost, Instant::now());
         }
         if let (Some(d), Some(admit)) = (&self.day, &h.day) {
             crate::byok::meter(&d.meter, admit, trace);
+            d.meter.charge(admit, h.cancelled);
         }
     }
 }

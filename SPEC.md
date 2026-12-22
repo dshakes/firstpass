@@ -825,7 +825,7 @@ The observe `per_day_usd` check can overshoot by more. All state is in memory, p
 
 On observe passthrough, `per_day_usd` is also applied per caller key (identified by a SHA-256 of
 the credential that path forwards): a key whose spend for the UTC day reaches the cap gets
-HTTP 402 with `{"error":{"type":"budget_exceeded", ...}}`. With a cap set, a new key beyond 10,000
+HTTP 402 with `{"error":{"type":"budget_exceeded", ...}}`. With a cap set, a new key beyond 10,000 for its tenant
 distinct keys in a day is refused the same way. The meter is in memory and resets on restart.
 
 **Circuit breakers (`[breaker]`).** Deterministic, non-monetary limits that stop a runaway agent

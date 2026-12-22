@@ -1026,8 +1026,8 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
 
     // Speculative rungs we never gated: those already finished DID bill us (honest waste, recorded
     // in `spent`); those still in flight are cancelled — `abort()` drops the in-flight reqwest.
-    // ponytail: harvest is best-effort — a call that finishes between is_finished() and abort() is
-    // dropped uncounted; exact wasted-spend under cancellation is unknowable, don't fabricate it.
+    // ponytail: harvest is best-effort — exact wasted spend under cancellation is unknowable, so
+    // the receipt does not invent it; session and day caps are debited the call's worst case.
     for (j, handle) in inflight.drain() {
         if handle.is_finished() {
             if let Ok((Ok(resp), ..)) = handle.await {
@@ -1048,6 +1048,9 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                     .unwrap_or(0.0);
             }
         } else {
+            if let Some(hold) = ctx.hold {
+                hold.cancelled(&ctx.ladder[j]);
+            }
             handle.abort();
         }
     }
