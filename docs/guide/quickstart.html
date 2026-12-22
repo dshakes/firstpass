@@ -167,6 +167,61 @@ firstpass doctor           # confirm config, keys, connectivity</code></pre></di
 <div class="codeblock"><div class="cb-head"><span>bash</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>firstpass offboard   # or just: unset ANTHROPIC_BASE_URL</code></pre></div>
 <div class="recap">Install → onboard → <b>observe first</b> (byte-identical, receipts off the hot path) → enforce when ready. One env var to leave, ever.</div>
 
+<h2 id="agent-interface">Driving setup from an agent<a class="anchor" href="#agent-interface" aria-label="Link to this section">#</a></h2>
+<div class="tldr">Every onboarding command has a stable <code>--json</code> flag and meaningful exit codes. An agent can complete the full setup — detect, plan, apply, verify — without scraping prose.</div>
+<p>All three setup commands emit structured output your agent can parse, and every failed check names the fix command:</p>
+<div class="codeblock"><div class="cb-head"><span>bash</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>firstpass handshake          # JSON snapshot: provider, config state, route command, offboard
+firstpass onboard --json     # JSON plan: steps, config TOML, activate, offboard, next_command
+firstpass doctor  --json     # JSON health: healthy bool, checks[].fix_cmd on every failure</code></pre></div>
+<p>Exit codes: <code>0</code> healthy / plan printed; <code>1</code> failed or config error. No interactive prompts when stdin is not a TTY or <code>--yes</code> is set — defaults are used instead.</p>
+
+<p class="subh"><code>firstpass handshake --json</code></p>
+<p>A one-shot report: which keys are detected, whether a config exists, and the exact commands to route your agent and to undo that routing. Nothing is written.</p>
+<div class="codeblock"><div class="cb-head"><span>json · firstpass handshake --json (shape)</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>{
+  "product": "firstpass",
+  "version": "0.11.0",
+  "provider": { "picked": "anthropic", "key_env": "ANTHROPIC_API_KEY", "keys_present": ["ANTHROPIC_API_KEY"] },
+  "config": { "exists": false },
+  "route_your_agent": {
+    "env": { "ANTHROPIC_BASE_URL": "http://127.0.0.1:8080" },
+    "export_cmd": "export ANTHROPIC_BASE_URL=http://127.0.0.1:8080"
+  },
+  "offboard": { "unset": ["ANTHROPIC_BASE_URL"], "cmd": "unset ANTHROPIC_BASE_URL" },
+  "selftest": { "ok": null }
+}</code></pre></div>
+<p>Key values never appear — only env var <em>names</em>. The <code>env</code> key inside <code>route_your_agent</code> and the <code>unset</code> array both adapt to the detected provider: OpenAI installs show <code>OPENAI_BASE_URL</code> instead.</p>
+
+<p class="subh"><code>firstpass onboard --json</code></p>
+<p>The plan in one object: every step the proxy would take, the config TOML it would write, the shell command to activate, and the undo command. <code>dry_run: true</code> means nothing has been applied yet — pass <code>--apply</code> to execute and get <code>dry_run: false</code>.</p>
+<div class="codeblock"><div class="cb-head"><span>json · firstpass onboard --json (shape)</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>{
+  "dry_run": true,
+  "environment": { "shell": "zsh", "proxy_running": false, "bind": "127.0.0.1:8080" },
+  "steps": [
+    { "action": "write_config", "path": "firstpass.toml" },
+    { "action": "start_proxy", "config": "firstpass.toml", "mode": "observe" },
+    { "action": "wire_shell", "rc": "~/.zshrc", "line": "export ANTHROPIC_BASE_URL=http://127.0.0.1:8080" }
+  ],
+  "config_toml": "# firstpass.toml ...",
+  "activate": "FIRSTPASS_MODE=observe FIRSTPASS_CONFIG=./firstpass.toml firstpass up",
+  "route_env_var": "ANTHROPIC_BASE_URL",
+  "route_env_value": "http://127.0.0.1:8080",
+  "offboard": "unset ANTHROPIC_BASE_URL",
+  "next_command": "firstpass onboard --apply"
+}</code></pre></div>
+
+<p class="subh"><code>firstpass doctor --json</code></p>
+<p>Structured health report. <code>healthy</code> is false if any check has <code>"status": "fail"</code>. Every failed check includes <code>fix_cmd</code> — the exact shell command to fix it, ready to run.</p>
+<div class="codeblock"><div class="cb-head"><span>json · firstpass doctor --json (shape)</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>{
+  "healthy": false,
+  "checks": [
+    { "name": "anthropic-key", "status": "warn",   "detail": "ANTHROPIC_API_KEY not set", "fix_cmd": "export ANTHROPIC_API_KEY=&lt;your-key&gt;" },
+    { "name": "provider:groq",  "status": "fail",   "detail": "GROQ_API_KEY not set",      "fix_cmd": "export GROQ_API_KEY=&lt;your-key&gt;" },
+    { "name": "gate:schema",    "status": "ok",     "detail": "found" }
+  ]
+}</code></pre></div>
+<p>Key values never appear in the output. Status values are always one of <code>"ok"</code>, <code>"warn"</code>, or <code>"fail"</code>. <code>fix_cmd</code> is omitted on passing checks. Exit code is <code>1</code> if any check is <code>"fail"</code>.</p>
+<div class="recap">Every setup command speaks JSON and exits <code>1</code> on failure. <code>fix_cmd</code> on each failed check means your agent always knows what to run next — no prose scraping required.</div>
+
 <h2 id="coding-agent">Coding agents in one command<a class="anchor" href="#coding-agent" aria-label="Link to this section">#</a></h2>
 <div class="tldr">One preset for Claude Code or Codex: routes on the agent's own request labels, pins the main loop to one model per session, runs the breakers in dry run, and leaves everything experimental off.</div>
 <div class="codeblock"><div class="cb-head"><span>bash</span></div><pre><code>firstpass onboard --preset coding-agent          # dry run: prints the file and the plan
@@ -286,7 +341,7 @@ helm install fp deploy/helm/firstpass \
 
 <nav class="pager" aria-label="Pagination"><a class="prev" href="index.html"><span class="dir">← Previous</span><span class="t">Overview</span></a><a class="next" href="requests-101.html"><span class="dir">Next →</span><span class="t">Requests 101</span></a></nav>
 </main>
-<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#demo" class="">See it prove one decision</a><a href="#receipt" class="">Read the receipt</a><a href="#what-happened" class="">What just happened</a><a href="#your-agent" class="">Point your own agent at it</a><a href="#kubernetes" class="">Deploying on Kubernetes</a><a href="#next" class="">Where to go next</a></nav>
+<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#demo" class="">See it prove one decision</a><a href="#receipt" class="">Read the receipt</a><a href="#what-happened" class="">What just happened</a><a href="#your-agent" class="">Point your own agent at it</a><a href="#agent-interface" class="">Driving setup from an agent</a><a href="#coding-agent" class="">Coding agents in one command</a><a href="#kubernetes" class="">Deploying on Kubernetes</a><a href="#next" class="">Where to go next</a></nav>
 </div>
 <footer class="foot"><div class="wrap">
   <div class="cols">

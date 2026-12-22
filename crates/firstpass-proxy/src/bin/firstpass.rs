@@ -215,13 +215,28 @@ fn cmd_modes() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// `firstpass doctor` — a config error is itself a finding, so report it and exit non-zero rather
-/// than bubbling a raw error.
+/// `firstpass doctor [--json]` — a config error is itself a finding, so report it and exit
+/// non-zero rather than bubbling a raw error.
+///
+/// `--json` emits a stable document:
+/// ```json
+/// { "healthy": true, "checks": [
+///     { "name": "config", "status": "ok", "detail": "..." },
+///     { "name": "provider:openai", "status": "fail",
+///       "detail": "OPENAI_API_KEY not set ...",
+///       "fix_cmd": "export OPENAI_API_KEY=<your-key>" }
+/// ]}
+/// ```
 fn cmd_doctor() -> Result<(), Box<dyn std::error::Error>> {
+    let json = std::env::args().any(|a| a == "--json");
     match ProxyConfig::from_env() {
         Ok(config) => {
             let report = cli::doctor(&config, |k| std::env::var(k).ok());
-            print!("{}", report.render());
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", report.render());
+            }
             if report.healthy() {
                 Ok(())
             } else {
@@ -229,7 +244,20 @@ fn cmd_doctor() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Err(e) => {
-            println!("✗ config: {e}\n\nnot healthy — fix the config error above.");
+            if json {
+                let v = serde_json::json!({
+                    "healthy": false,
+                    "checks": [{
+                        "name": "config",
+                        "status": "fail",
+                        "detail": e.to_string(),
+                        "fix_cmd": "check FIRSTPASS_CONFIG points at a valid firstpass.toml",
+                    }]
+                });
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                println!("✗ config: {e}\n\nnot healthy — fix the config error above.");
+            }
             std::process::exit(1);
         }
     }
@@ -453,11 +481,35 @@ fn coding_agent_plan(
     }
 }
 
-/// `firstpass onboard [--apply]` — agentic setup: detect the environment, ask the three questions
-/// that decide a starting ladder, plan the exact steps, execute them under `--apply` (dry run
-/// otherwise), and verify end-to-end.
+/// `firstpass onboard [--apply] [--json]` — agentic setup: detect the environment, ask the three
+/// questions that decide a starting ladder, plan the exact steps, execute them under `--apply`
+/// (dry run otherwise), and verify end-to-end.
+///
+/// `--json` emits a stable document (key values are NEVER included — only env var names):
+/// ```json
+/// { "dry_run": true,
+///   "environment": { "shell": "zsh", "proxy_running": false, "already_routed": false,
+///                    "has_api_key": false, "has_claude_cli": true, "bind": "127.0.0.1:8080" },
+///   "steps": [
+///     { "action": "write_config", "path": "firstpass.toml" },
+///     { "action": "start_proxy", "config": "firstpass.toml", "mode": "observe" },
+///     { "action": "wire_shell", "rc": "~/.zshrc",
+///       "line": "export ANTHROPIC_BASE_URL=http://127.0.0.1:8080  ..." },
+///     { "action": "verify" }
+///   ],
+///   "config_toml": "...",
+///   "activate": "FIRSTPASS_MODE=observe FIRSTPASS_CONFIG=./firstpass.toml firstpass up",
+///   "route_env_var": "ANTHROPIC_BASE_URL",
+///   "route_env_value": "http://127.0.0.1:8080",
+///   "offboard": "unset ANTHROPIC_BASE_URL",
+///   "next_command": "firstpass onboard --apply"
+/// }
+/// ```
 fn cmd_onboard(apply: bool) -> Result<(), Box<dyn std::error::Error>> {
     use firstpass_proxy::onboard;
+    let args: Vec<String> = std::env::args().collect();
+    let json = args.iter().any(|a| a == "--json");
+
     let env = onboard::detect(
         |k| std::env::var(k).ok(),
         |bin| {
@@ -478,20 +530,23 @@ fn cmd_onboard(apply: bool) -> Result<(), Box<dyn std::error::Error>> {
     // Config generation. Skipped entirely with --no-config, and never when a firstpass.toml is
     // already there — onboarding must be safe to re-run, and clobbering an operator's routing
     // file is the one mistake there is no undo for.
-    let args: Vec<String> = std::env::args().collect();
     let cfg_path = std::path::PathBuf::from("firstpass.toml");
     let config = if args.iter().any(|a| a == "--no-config") {
         None
     } else if cfg_path.exists() {
-        println!("firstpass.toml already present — leaving it alone (--no-config to silence).\n");
+        if !json {
+            println!(
+                "firstpass.toml already present — leaving it alone (--no-config to silence).\n"
+            );
+        }
         None
     } else {
-        let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin());
+        let interactive = !json && std::io::IsTerminal::is_terminal(&std::io::stdin());
         if wants_coding_agent(&args, interactive) {
             Some(coding_agent_plan(&args, cfg_path))
         } else {
             let (choice, asked) = resolve_choice(&args, interactive);
-            if !asked {
+            if !json && !asked {
                 println!(
                     "config: provider={} shape={} mode={} \
                  (set with --provider/--shape/--mode; asked interactively on a terminal)\n",
@@ -520,9 +575,27 @@ fn cmd_onboard(apply: bool) -> Result<(), Box<dyn std::error::Error>> {
         // The OpenAI file is not for Claude Code, so do not point it at the proxy.
         steps.retain(|s| !matches!(s, onboard::Step::WireShell { .. }));
     }
+
+    if json {
+        // In JSON mode: emit the plan document and execution report together.
+        // Key values are never printed: only env var names appear.
+        let plan_doc = onboard::render_json(&env, &steps, apply);
+        if apply {
+            let _exec_report = onboard::execute(&env, &steps)?;
+            // Re-emit with dry_run:false to signal completion
+            let done_doc = onboard::render_json(&env, &steps, true);
+            println!("{}", serde_json::to_string_pretty(&done_doc)?);
+        } else {
+            println!("{}", serde_json::to_string_pretty(&plan_doc)?);
+        }
+        return Ok(());
+    }
+
     print!("{}", onboard::render(&env, &steps, apply));
     if apply {
         print!("\n{}", onboard::execute(&env, &steps)?);
+        // First-value moment: tell new users what just happened and where their numbers are.
+        print_first_value_summary(&env, &steps);
     }
     if agent.is_some() {
         if openai {
@@ -551,6 +624,35 @@ fn cmd_onboard(apply: bool) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     Ok(())
+}
+
+/// Print a brief summary after a successful `firstpass onboard --apply`, so a first-time user
+/// knows what just happened, what mode they are in, and where to find their numbers.
+fn print_first_value_summary(
+    env: &firstpass_proxy::onboard::Environment,
+    steps: &[firstpass_proxy::onboard::Step],
+) {
+    use firstpass_proxy::onboard::Step;
+    let enforcing = steps.iter().any(|s| matches!(s, Step::WriteConfig { toml, .. } if firstpass_core::Config::parse(toml).is_ok_and(|c| c.routes.iter().any(|r| r.mode == firstpass_core::Mode::Enforce))));
+    let mode_line = if enforcing {
+        "enforce mode: requests route through the ladder, receipts record every decision."
+    } else {
+        "observe mode: requests forward unchanged, receipts written off-path. Nothing changes yet."
+    };
+    println!("\n── what happens next ───────────────────────────────────────");
+    println!("  {mode_line}");
+    println!();
+    println!("  firstpass spend     — costs by session, model, and agent");
+    println!("  firstpass savings   — your numbers vs always using the top model");
+    println!("  firstpass doctor    — verify config, keys, and gates");
+    println!("  firstpass verify    — re-derive the receipt chain from scratch");
+    println!(
+        "  GET http://{}/panel — live receipts in your browser",
+        env.bind
+    );
+    println!();
+    println!("  To leave: unset ANTHROPIC_BASE_URL");
+    println!("────────────────────────────────────────────────────────────");
 }
 
 /// `firstpass offboard` — the mirror: strip the marked rc line(s), stop the proxy onboard started,
