@@ -58,7 +58,10 @@ pub use cost::{ModelPrice, PriceTable};
 pub use error::{Error, Result};
 pub use features::{AgentType, FEATURE_VERSION, Features, RequestClass, TaskKind};
 pub use guardrail::{Guardrail, GuardrailAction, GuardrailVerdict};
-pub use hashchain::{Chained, GENESIS_HASH, canonical_json, record_hash, verify_chain};
+pub use hashchain::{
+    Chained, Checkpoint, CheckpointStatus, GENESIS_HASH, TOOL_RECEIPT_CHAIN, TRACE_CHAIN,
+    canonical_json, record_hash, verify_chain,
+};
 pub use ltt::{LttDiagnostic, LttResult};
 pub use predictor::PassPredictor;
 pub use prior::cumulative_pass;

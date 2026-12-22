@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Added
+- **Chain checkpoints:** `firstpass checkpoint` prints each receipt chain's head, and
+  `firstpass verify --checkpoint` detects truncation (exit 3) and whole-chain rewrites (exit 4)
+  against a published line. Plain `verify` detects neither.
 - **Helm chart** (`deploy/helm/firstpass`): single-replica Deployment with a persistent receipt
   store, non-root read-only-root security context, referenced (never templated) key Secret and an
   optional ServiceMonitor.

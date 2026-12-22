@@ -2,7 +2,7 @@
 //! audit trail. Every subcommand reads the same environment as the server, so onboarding is one
 //! `base_url` swap and offboarding is one `unset`.
 
-use firstpass_core::RoutingMode;
+use firstpass_core::{Checkpoint, CheckpointStatus, RoutingMode, TOOL_RECEIPT_CHAIN, TRACE_CHAIN};
 use firstpass_proxy::calibrate::{
     calibrate_from_store, calibrate_from_store_eprocess, calibrate_from_store_ltt,
 };
@@ -52,8 +52,10 @@ USAGE:
                                   write the sealed receipt log as JSONL (hand to an auditor), or
                                   with --format rl, flat training rows carrying the logged
                                   propensity that offline RL needs
-    firstpass verify [--file F] [--json]
-                                   independently re-derive the receipt hash chain; exit 1 if broken
+    firstpass checkpoint [--json]  print each chain's head, to publish somewhere you do not control alone
+    firstpass verify [--file F] [--json] [--checkpoint LINE|FILE]...
+                                   independently re-derive the receipt hash chain; exit 1 if broken,
+                                   2 bad input, 3 truncated or 4 rewritten since a checkpoint
     firstpass calibrate [--alpha A] [--delta D] [--min-n N] [--method conformal|ltt|eprocess]
                                    recalibrate the serving threshold from deferred feedback
                                    (default method: conformal; ltt = Learn-then-Test / RCPS;
@@ -111,6 +113,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "explain" => cmd_explain(&args),
         "export" => cmd_export(&args),
         "verify" => cmd_verify(&args),
+        "checkpoint" => cmd_checkpoint(&args),
         "calibrate" => cmd_calibrate(&args),
         "ope" => cmd_ope(&args),
         "experiment" => cmd_experiment(&args),
@@ -672,13 +675,107 @@ fn cmd_export(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// `firstpass checkpoint [--json]` — print the head of each non-empty chain in the local store.
+/// Read-only. Refuses (exit 1) to checkpoint a chain that does not verify.
+fn cmd_checkpoint(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let config = ProxyConfig::from_env()?;
+    let db = std::path::Path::new(&config.db_path);
+    // Opening a missing path would create it, and an empty store has nothing to checkpoint.
+    if !db.exists() {
+        return Err(format!("no trace store at {}", db.display()).into());
+    }
+    let traces = store::load_all_traces(db)?;
+    let tools = store::load_all_tool_receipts(db)?;
+    let trace_ok = cli::verify_receipts(&traces).valid;
+    if !trace_ok || !(tools.is_empty() || cli::verify_tool_receipts(&tools).valid) {
+        eprintln!("chain does not verify; run `firstpass verify`. No checkpoint written.");
+        std::process::exit(1);
+    }
+    let tools: Vec<_> = tools.into_iter().map(|(r, _)| r).collect();
+    let mut out = Vec::new();
+    if let Some(cp) = Checkpoint::of(TRACE_CHAIN, &traces)? {
+        let head = traces.last();
+        out.push((
+            cp,
+            head.map(|t| t.ts),
+            head.map(|t| t.request.features.version),
+        ));
+    }
+    if let Some(cp) = Checkpoint::of(TOOL_RECEIPT_CHAIN, &tools)? {
+        out.push((cp, tools.last().map(|r| r.ts), None));
+    }
+    if args.iter().any(|a| a == "--json") {
+        let v: Vec<_> = out
+            .iter()
+            .map(|(cp, ts, feature_version)| {
+                serde_json::json!({
+                    "chain": cp.chain,
+                    "records": cp.records,
+                    "head_hash": cp.head_hash,
+                    "head_ts": ts.map(|t| t.to_string()),
+                    "feature_version": feature_version,
+                    "line": cp.to_string(),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&v)?);
+    } else {
+        if out.is_empty() {
+            eprintln!("no receipts yet; nothing to checkpoint");
+        }
+        for (cp, ..) in &out {
+            println!("{cp}");
+        }
+    }
+    Ok(())
+}
+
+/// Every `--checkpoint` value: a checkpoint line, or a file of them (`#` comments allowed).
+fn checkpoint_args(args: &[String]) -> Result<Vec<Checkpoint>, String> {
+    let mut out = Vec::new();
+    for (i, _) in args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| *a == "--checkpoint")
+    {
+        let value = args
+            .get(i + 1)
+            .ok_or("--checkpoint needs a line or a file")?;
+        let text = if value.starts_with("firstpass-checkpoint") {
+            value.clone()
+        } else {
+            std::fs::read_to_string(value).map_err(|e| format!("{value}: {e}"))?
+        };
+        let before = out.len();
+        for line in text.lines().map(str::trim) {
+            if !line.is_empty() && !line.starts_with('#') {
+                out.push(Checkpoint::parse(line).map_err(|e| e.to_string())?);
+            }
+        }
+        if out.len() == before {
+            return Err(format!("{value}: no checkpoint lines"));
+        }
+    }
+    Ok(out)
+}
+
 // ponytail: `--file` verifies a trace export only; MCP tool receipts are verified from the DB.
 // Add a tool-receipt export + `--file` support when the gateway serves traffic.
-/// `firstpass verify [--file FILE] [--json]` — independently re-derive the receipt hash chain
+/// `firstpass verify [--file FILE] [--json] [--checkpoint LINE|FILE]...` — independently re-derive the receipt hash chain
 /// from genesis and report whether it is intact. With `--file` it verifies an exported JSONL
 /// log (the auditor's path: no proxy, no database, no trust); without it, the local store.
-/// **Exits 1 if the chain is broken** so it drops straight into CI / compliance gates.
+/// **Exits 1 if the chain is broken** so it drops straight into CI / compliance gates. Against
+/// checkpoints it also exits 3 (truncated) or 4 (rewritten); 2 means it could not check.
 fn cmd_verify(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let checkpoints = checkpoint_args(args).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
+    let from_file = args.iter().any(|a| a == "--file");
+    if from_file && checkpoints.iter().any(|c| c.chain == TOOL_RECEIPT_CHAIN) {
+        eprintln!("--file holds only the traces chain; cannot check a tool-receipts checkpoint");
+        std::process::exit(2);
+    }
     let mut tool_rows = Vec::new();
     let traces = match args
         .iter()
@@ -695,16 +792,48 @@ fn cmd_verify(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             // MCP tool receipts (ADR 0018 D6) are their own chain; an absent table is just empty.
             tool_rows = store::load_all_tool_receipts(db)
                 .map_err(|e| format!("tool receipts unreadable: {e}"))?;
-            store::load_all_traces(db).unwrap_or_default()
+            match store::load_all_traces(db) {
+                Ok(t) => t,
+                // Against a checkpoint, "could not read" must not look like an empty chain.
+                Err(e) if !checkpoints.is_empty() => {
+                    eprintln!("trace store unreadable: {e}");
+                    std::process::exit(2);
+                }
+                Err(_) => Vec::new(),
+            }
         }
     };
     let report = cli::verify_receipts(&traces);
+    let tool_receipts: Vec<_> = tool_rows.iter().map(|(r, _)| r.clone()).collect();
+    let mut checks = Vec::new();
+    for cp in &checkpoints {
+        let status = if cp.chain == TRACE_CHAIN {
+            cp.check(&traces)?
+        } else {
+            cp.check(&tool_receipts)?
+        };
+        checks.push((cp, status));
+    }
     // Reported only when tool receipts exist, so output is unchanged for anyone not using the gateway.
     let tool_report = (!tool_rows.is_empty()).then(|| cli::verify_tool_receipts(&tool_rows));
     if args.iter().any(|a| a == "--json") {
         let mut v = serde_json::to_value(&report)?;
         if let (Some(t), Some(obj)) = (&tool_report, v.as_object_mut()) {
             obj.insert("tool_receipts".to_owned(), serde_json::to_value(t)?);
+        }
+        if let (false, Some(obj)) = (checks.is_empty(), v.as_object_mut()) {
+            let list: Vec<_> = checks
+                .iter()
+                .map(|(cp, status)| {
+                    let status = match status {
+                        CheckpointStatus::Holds => "holds",
+                        CheckpointStatus::Truncated { .. } => "truncated",
+                        CheckpointStatus::Rewritten { .. } => "rewritten",
+                    };
+                    serde_json::json!({ "line": cp.to_string(), "status": status })
+                })
+                .collect();
+            obj.insert("checkpoints".to_owned(), list.into());
         }
         println!("{}", serde_json::to_string_pretty(&v)?);
     } else {
@@ -735,8 +864,35 @@ fn cmd_verify(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+    // Text results go to stdout; with --json the document above already carries them.
+    if !args.iter().any(|a| a == "--json") {
+        for (cp, status) in &checks {
+            let (chain, n) = (&cp.chain, cp.records);
+            match status {
+                CheckpointStatus::Holds => {
+                    println!("OK: checkpoint holds for {chain} record {n}");
+                }
+                CheckpointStatus::Truncated { have } => println!(
+                    "TRUNCATED: {chain} has {have} receipts, checkpoint recorded {n} — records were removed"
+                ),
+                CheckpointStatus::Rewritten { found } => println!(
+                    "REWRITTEN: {chain} record {n} hashes to {found}, checkpoint recorded {} — history was changed",
+                    cp.head_hash
+                ),
+            }
+        }
+    }
     if !report.valid || tool_report.as_ref().is_some_and(|t| !t.valid) {
         std::process::exit(1);
+    }
+    if checks
+        .iter()
+        .any(|(_, s)| matches!(s, CheckpointStatus::Truncated { .. }))
+    {
+        std::process::exit(3);
+    }
+    if checks.iter().any(|(_, s)| *s != CheckpointStatus::Holds) {
+        std::process::exit(4);
     }
     Ok(())
 }
