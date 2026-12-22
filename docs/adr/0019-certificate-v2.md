@@ -1,6 +1,6 @@
 # ADR 0019 — Certificate v2: split-sample certification, session-clustered analysis, explicit guarantee statements, and audit-slice design
 
-Status: **accepted — implemented: B, C, the bench scenario F, and the feedback-based part of E. A is a rule with no code yet; D is designed only.**
+Status: **accepted — implemented: A (several pre-registered challengers, Holm), B, C, D (session-level audit slice that marks receipts), E, and the bench scenario F. Not implemented: a selection fold for tuning margin or alpha on experiment data, and serving audited sessions from a different arm.**
 Date: 2026-12-22
 
 Related: [ADR 0014](0014-certified-model-selection.md), [ADR 0011](0011-anytime-valid-risk-control.md),
@@ -41,27 +41,102 @@ propensities but is per-request; a session-level audit slice is the correct unit
 
 ## Decision
 
-This ADR is implemented in four parts (A–C, F) and two written designs (D, E). The
-split is explicit: all four implemented parts are in this branch; D and E are
-specified precisely below and left unimplemented pending operator spending approval.
+Six parts, A–F. Each section states what is built and what is not.
 
 ---
 
-## A. Split-sample certification (rule only, no code)
+## A. Several challengers: Holm's step-down over e-values (implemented)
 
-### When the split applies
+### Configuration
 
-For exactly one pre-registered challenger and no tuning of margin/alpha, **no split is needed and
-behaviour is unchanged.** That is the only case the config supports today (one challenger per route).
+Repeat the challenger table. Every challenger must use paired mode and the same `alpha`; ladders must
+differ. Margins, sample rates and daily caps are per challenger.
 
-Testing several challengers on one route, or tuning margin/alpha on experiment data, needs a
-selection fold and a disjoint certification fold (split by session), plus a family-wise correction
-across challengers. **Neither is implemented.** A first draft shipped a fold function and an
-"e-Holm" routine with no caller; review found the routine's thresholds (`K/(α·i)` for the i-th
-largest e-value) are looser than Holm's (`(K−i+1)/α`, stopping at the first failure) and do not
-control family-wise error, so both were removed. When multi-challenger config is built, it must
-use the Holm thresholds and ship with a null-hypothesis simulation that fails for the looser rule.
-The bench scenario in F shows why the split is required.
+```toml
+[[route]]
+mode   = "enforce"
+ladder = ["anthropic/claude-sonnet-5"]
+gates  = ["json-valid"]
+
+[[route.challenger]]
+ladder          = ["anthropic/claude-haiku-4-5"]
+mode            = "paired"
+max_usd_per_day = 5.0
+
+[[route.challenger]]
+ladder          = ["openai/gpt-4.1-mini"]
+mode            = "paired"
+max_usd_per_day = 5.0
+```
+
+### Rule
+
+Each challenger `j` has its own certify e-process against `H_j` ("worse than the incumbent by at
+least the margin"), its own set of sessions already counted and its own spend cap. Let `M_j` be the
+running maximum of its e-process, starting at 1. Sort the `K` maxima in descending order. The `i`-th
+largest is certified if it is at least `(K − i + 1)/α` and every larger one passed too.
+`K` is the number of challengers in the config, including those with no evidence yet.
+
+Halting stays per challenger at `1/α`, uncorrected: with `K` challengers the chance of some wrong
+halt can reach `K·α`. A wrong halt loses an opportunity, never quality. A halted challenger is never
+reported certified, even if it once cleared its threshold.
+
+### Why it is valid under optional stopping
+
+1. **One true null.** If `H_j` is true its e-process is a nonnegative supermartingale started at 1,
+   so by Ville's inequality `P(M_j ≥ x) ≤ 1/x`, where `M_j` is the maximum over the whole run, not
+   at a chosen time. Equivalently `1/M_j` is a valid p-value.
+2. **All true nulls at once.** Let `m` of the `K` nulls be true. By a union bound,
+   `P(some true null has M_j ≥ m/α) ≤ m · α/m = α`. No independence is needed, which matters
+   because challengers share the incumbent's outcomes.
+3. **The step-down adds nothing.** Suppose no true null reached `m/α`, and take the true null ranked
+   highest. At most `K − m` false nulls precede it, so its rank is `i ≤ K − m + 1` and its threshold
+   `(K − i + 1)/α ≥ m/α`. It fails, and the walk stops there, so no true null is certified.
+4. **Reading it repeatedly is free.** Running maxima never decrease, and raising any input never
+   removes a certification, so everything certified at any time is still certified by the maxima at
+   the end of the run. Step 3 applied to those bounds the chance of *ever* certifying a true null.
+   Withholding certification from halted challengers can remove certifications, never add one.
+
+This is Holm (1979) on the p-values `1/M_j`. What is not claimed: that averaging or merging e-values
+would be valid on running maxima (it would not), or that the bound covers several routes, tenants or
+successive experiments together. It is per route, per tenant, per experiment.
+
+The argument needs `K` fixed in advance. Dropping a losing challenger after looking would lower the
+thresholds for the rest, so each fingerprint covers every member's ladder and margin: any change to
+the family starts all of its experiments over. The decision is a function of each challenger's own
+pairs, so replicas and replays agree however the challengers' pairs interleave.
+
+### No split is needed for this
+
+Any or all of the certified challengers can be adopted, including the cheapest, because the bound is
+simultaneous. A selection fold is needed to tune margin or alpha, or to choose which challengers
+to test, on the same data. That is **not implemented**; do not do it by editing the config against the
+experiment's own results.
+
+### Simulation
+
+`firstpass-bench --certificate-v2` and the tests `family_wise_error_*` in
+`crates/firstpass-bench/src/certificate_v2.rs`: seeded, 1,000 families, up to 3,000 pairs each,
+`α = 0.05`, limit `α + 3σ = 0.0707`. A null challenger is exactly the margin worse.
+
+| Family | Holm `(K−i+1)/α` | Looser `K/(α·i)` |
+|---|---|---|
+| K = 5, all null | 0.032 | 0.032 |
+| K = 10, 5 null and 5 as good as the incumbent | 0.043 | **0.122** (fails) |
+
+An earlier draft of this ADR shipped the looser thresholds and was removed. Its successor was to be
+checked with every challenger null. **That check cannot catch the error:** both rules need `K/α`
+from the largest e-value and stop if it falls short, so with all nulls they reject on exactly the same
+data. The leak appears when some challengers are genuinely good, are certified, and pull the bar
+down for the rest. The second row is therefore the test that guards the rule.
+
+### On the receipt and in the report
+
+Receipts of such a route carry `experiment.family = {k, alpha, fingerprints}`. The report and
+`firstpass experiment` state `K`, the challenger's rank, its running maximum and the threshold it
+needs, which is enough to recompute the decision.
+
+---
 
 ## B. Session-clustered paired analysis
 
@@ -119,7 +194,7 @@ pub enum OutcomeSource {
     GateVerdict,
     /// Deferred feedback from /v1/feedback (live mode with operator-posted outcomes).
     DeferredFeedback,
-    /// Independent labels from an audit slice (not yet implemented — see ADR 0019 §E).
+    /// Independent labels from an audit slice (reserved: no experiment uses it yet).
     AuditLabel,
     /// Both gate verdicts and deferred feedback are present.
     Mixed,
@@ -181,55 +256,52 @@ config model supports it.
 
 ---
 
-## D. Audit/exploration slice with logged propensity (designed, code not started)
+## D. Randomized session-level audit slice (implemented)
 
 ### Motivation
 
-The existing `[escalation.exploration]` epsilon-greedy mechanism already logs propensities per
-**request**. For IPS/SNIPS estimates of an alternative policy, this is valid when requests are
-exchangeable. For session-level comparisons, using per-request propensities conflates within-session
-correlations with between-session variation.
+The gate's false-accept rate in E is measured on whichever answers happened to get an outcome. To
+speak for all gated traffic, the labelled answers must be a random sample. The session is the unit
+drawn, because answers within one are correlated.
 
-### Design
-
-Add `[escalation.audit]` config section:
+### Behaviour
 
 ```toml
 [escalation.audit]
-rate = 0.01        # fraction of SESSIONS routed to the audit arm (default: 0.0, off)
-arm = "top"        # which arm to route to: "top" (strongest model), "uniform" (random rung)
-                   # "top" recovers the counterfactual "would the strong model have done better?"
-                   # on a gate PASS — the cascade never observes this.
+rate = 0.01        # share of sessions drawn; absent = off
 ```
 
-Behavior:
-- Per **session** (not per request), with probability `rate`, all requests in that session are served
-  from `arm`. This respects session coherence and prompt caches.
-- The receipt carries `audit: { arm, propensity: rate, seed, policy_version }` on every request of
-  an audit session.
-- The non-audit arm's propensity is recorded as `1 − rate`.
-- `ope.rs` IPS/SNIPS already reads `policy.propensity` from receipts. The deliverable here is to
-  make the existing epsilon-exploration into a session-level mechanism and add the `arm = "top"`
-  option, which ε-greedy does not currently support.
+- A session is drawn when `sha256(salt, "audit", session_id)` falls below the rate, the salted-hash
+  bucketing that rollout and challenger arms use, under its own domain tag so the draws are
+  independent. Nothing else about the request is read. A request with no session is its own session.
+- Every enforce-route receipt of a drawn session carries `audit = {propensity, bucket}`. The
+  propensity is the one applied, to a resolution of 0.0001; a positive rate below that is rejected.
+  Receipts of other sessions are byte-identical to before.
+- **Drawn sessions are served exactly like the rest.** Nothing in the serving path reads the mark.
+- The operator labels them: `GET /v1/receipts` shows `audit`, and outcomes go to `/v1/feedback` as
+  usual. `firstpass evals` then reports, next to the existing figure, how many drawn sessions'
+  earliest labelled, gate-passed answer failed downstream, with the exact Clopper-Pearson interval and
+  the label "random-sample estimate".
 
-**Reuse:** `bandit.rs` already supports session-level arm assignment by salted hash. The audit slice
-uses the same mechanism as the rollout and challenger arm assignment, with a different domain tag
-(`audit`) to prevent cross-contamination of bucket assignments.
+**What the interval assumes.** Every drawn session with a gate-passed answer gets a label. The
+report prints how many did not, because labelling just the convenient ones brings the bias back. If
+the rate changed over the period, the report says so: the pooled figure then weighs each period by
+its rate. Verified-cache replays had no fresh gate run and are not counted.
 
-**Tests required (not yet written):**
-1. Seeded simulation: IPS/SNIPS using logged propensities recovers the true value of an alternative
-   policy within its CI (seed deterministic).
-2. Mutation: with propensities mis-logged (all set to 1.0 instead of `rate`), the IPS estimate
-   is biased and the CI excludes the true value.
+### Changes from the original design
 
-**Why not started:** requires a config change (`[escalation.audit]`), a proxy serving-path change
-(session-level arm assignment for audit), and proxy.rs serving-path changes. That is a wider change
-to the hot path than is appropriate in the same PR as the statistical fixes. The design is precise
-enough to implement in a follow-on PR without further design work.
+- **No `arm`.** The design served drawn sessions from the top model, or from a random rung. That
+  answers a different question (would the strong model have done better?) and would make the
+  false-accept figure describe the top model's answers instead of the traffic. It also changes what
+  a session is served. Not built; `[escalation.exploration]` remains the source of propensities for
+  IPS/SNIPS.
+- **`bucket` instead of `seed`.** The seed is the deployment's secret salt. The bucket lets an
+  auditor who holds the salt re-derive the draw.
+- The non-audit propensity `1 − rate` is not written on other receipts, which stay unchanged.
 
 ---
 
-## E. Delivered-error estimate independent of the gate (feedback-based part implemented)
+## E. Delivered-error estimate independent of the gate (implemented)
 
 A certificate built on gate verdicts certifies the gate's opinion. If the gate passes bad answers,
 the certificate misleads. The number an operator needs is how often a *served, gate-passed* answer
@@ -242,8 +314,12 @@ downstream Pass/Fail (`/v1/feedback` or a deferred gate) and prints how many fai
 
 **Limit, printed with the number:** the answers that receive an outcome are whichever ones the
 operator's systems reported, not a random sample. The interval is valid for that labelled set and
-says nothing certain about the rest. A rate for all traffic needs the randomized audit slice in D,
-which gives every session a known chance of being labelled. Not built.
+says nothing certain about the rest. A rate for all traffic comes from the audit slice in D, which
+gives every session a known chance of being drawn; `firstpass evals` prints it on its own line.
+
+Until this change `firstpass evals` and the `get_evals` MCP tool read the sealed trace bodies, which
+never contain posted outcomes, so both numbers always printed "unmeasured". They now merge the
+outcomes from the feedback table, without touching the sealed records.
 
 ---
 
@@ -268,7 +344,11 @@ result. The claim is about the method, not about a specific workload.
 
 ---
 
-## Precise guarantee statement for the adopt decision (single-challenger case)
+4. **Several challengers:** the family-wise simulation described in section A.
+
+---
+
+## Precise guarantee statement for the adopt decision
 
 > **What is certified:** Under the ADR 0014 paired or live experiment design with a single
 > pre-registered challenger and no post-hoc tuning, `status = Certified` means: the sequential
@@ -278,6 +358,11 @@ result. The claim is about the method, not about a specific workload.
 > regardless of when the report is read. The unit is the **session** (live mode) or the
 > **first-pair-per-session** (paired mode, post this ADR). The outcomes are gate verdicts (paired
 > mode) or operator-posted deferred feedback (live mode), as stated in `outcome_source`.
+>
+> With `K` challengers registered on the route, `status = Certified` means the challenger passed the
+> Holm step-down of section A, and the probability that **any** truly worse challenger of that route
+> is ever certified is at most `alpha`. `family` in the report carries `K`, the rank and the
+> threshold.
 
 > **What is NOT certified:** task outcome quality on traffic not seen during the experiment; workload
 > shifts after certification; cost (reported, not tested); the gate's false-accept rate; quality on
@@ -293,7 +378,14 @@ result. The claim is about the method, not about a specific workload.
 - `select::Report` gains two optional serde fields (`outcome_source`, `guarantee`). Absent on
   reports reconstructed from pre-v2 data. The hash chain is unaffected (Report is not on-chain).
 - `firstpass experiment` output gains a one-line guarantee statement below each experiment's status.
-- The `certificate_v2` bench scenario shows why A's split is required before multi-challenger config ships.
+- `[[route.challenger]]` accepts several tables. A single `[route.challenger]` parses, fingerprints
+  and decides as before, and its receipts are byte-identical.
+- `ExperimentRecord` gains `family`, `Trace` gains `audit`, and `Report` gains `family`: optional,
+  omitted when absent. Receipts without them re-derive the same hash.
+- `experiment_pairs` gains `session_hash`. Before it, a restart or the `firstpass experiment` CLI
+  rebuilt paired evidence without the one-pair-per-session rule of section B, so the replayed
+  e-values could exceed the live ones. Rows written earlier have no session and still count singly.
+- The bench scenario in F shows why tuning on the certification data needs a split.
 
 ## Open questions requiring a paid live run
 
@@ -302,6 +394,6 @@ result. The claim is about the method, not about a specific workload.
    negligible. Measure on a real paired experiment with multi-request sessions.
 2. **What is the gate's false-accept rate on a real workload?** `firstpass evals` reports it once
    outcomes are posted. It is the most important open question for the product's honesty claim.
-3. **Is 50% the right split?** For the multi-challenger case a larger certification fold gives more
-   power per challenger; a larger selection fold reduces selection noise. The replay in
+3. **Is 50% the right split?** Relevant if tuning on experiment data is ever built. A larger
+   certification fold gives more power; a larger selection fold reduces selection noise. The replay in
    `scripts/sim-certified-selection.py` can be re-run to find the optimal split for a real workload.

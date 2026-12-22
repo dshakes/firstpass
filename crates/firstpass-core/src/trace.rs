@@ -161,6 +161,42 @@ pub struct ExperimentRecord {
     /// Identity of the experiment configuration this request ran under (ladders, margin, alpha;
     /// see `Challenger::fingerprint`). Evidence is only pooled across receipts that share it.
     pub fingerprint: String,
+    /// The family of challengers this request is evidence for, when the route has more than one
+    /// (ADR 0019 §A); `fingerprint` is then the first of them. Absent for a single challenger, so
+    /// those receipts serialize byte-identically to before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<FamilyRecord>,
+}
+
+/// The challengers registered together on a route, and the family-wise error they share. The Holm
+/// certify threshold at rank `i` is `(k − i + 1) / alpha`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FamilyRecord {
+    /// Number of challengers registered (`K`).
+    pub k: u32,
+    /// Family-wise error rate of certification.
+    pub alpha: f64,
+    /// Each challenger's fingerprint, in config order (see `Challenger::family_fingerprint`).
+    pub fingerprints: Vec<String>,
+}
+
+impl ExperimentRecord {
+    /// The fingerprint of every experiment this request is evidence for.
+    pub fn fingerprints(&self) -> impl Iterator<Item = &str> {
+        let one = self.family.is_none().then_some(self.fingerprint.as_str());
+        let many = self.family.iter().flat_map(|f| &f.fingerprints);
+        one.into_iter().chain(many.map(String::as_str))
+    }
+}
+
+/// The randomized audit mark on a request (ADR 0019 §D).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AuditRecord {
+    /// Probability with which this session was drawn into the slice.
+    pub propensity: f64,
+    /// The session's bucket within `0..10_000` (domain-tagged `audit`); drawn when below
+    /// `propensity × 10_000`.
+    pub bucket: u32,
 }
 
 /// A single routing decision, start to finish.
@@ -240,6 +276,10 @@ pub struct Trace {
     /// a `[route.challenger]` — byte-identical to earlier traces and hash-chain compatible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub experiment: Option<ExperimentRecord>,
+    /// Present when this request's session is in the randomized audit slice (ADR 0019 §D). Absent
+    /// otherwise — byte-identical to earlier traces and hash-chain compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<AuditRecord>,
     /// The upstream provider that was contacted when the request ended in an error and there
     /// are no attempts to read the provider from. Absent (empty) on successful traces — the
     /// provider is then authoritative on the attempt. `skip_serializing_if` keeps old hashes
@@ -993,6 +1033,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            audit: None,
         };
         t.recompute_savings();
         t
@@ -1264,6 +1305,7 @@ mod tests {
             percent: 10.0,
             bucket: 42,
             fingerprint: "0123456789abcdef".to_owned(),
+            family: None,
         });
         assert_ne!(with.hash().unwrap(), t.hash().unwrap());
         let jw = serde_json::to_string(&with).unwrap();
@@ -1274,6 +1316,48 @@ mod tests {
         }
         let rt: Trace = serde_json::from_str(&jw).unwrap();
         assert_eq!(rt, with);
+    }
+
+    /// The ADR 0019 additions are omitted when absent, so receipts without them hash as before,
+    /// and are inside the chain when present.
+    #[test]
+    fn family_and_audit_are_absent_unless_set() {
+        let mut t = sample_trace(GENESIS_HASH, 1);
+        t.experiment = Some(ExperimentRecord {
+            arm: Arm::Incumbent,
+            percent: 0.0,
+            bucket: 42,
+            fingerprint: "aa".to_owned(),
+            family: None,
+        });
+        let j = serde_json::to_string(&t).unwrap();
+        assert!(!j.contains("family") && !j.contains("audit"), "{j}");
+        let one: Vec<&str> = t.experiment.as_ref().unwrap().fingerprints().collect();
+        assert_eq!(one, ["aa"]);
+
+        let mut with = t.clone();
+        with.audit = Some(AuditRecord {
+            propensity: 0.01,
+            bucket: 7,
+        });
+        with.experiment.as_mut().unwrap().family = Some(FamilyRecord {
+            k: 2,
+            alpha: 0.05,
+            fingerprints: vec!["aa".to_owned(), "bb".to_owned()],
+        });
+        assert_ne!(with.hash().unwrap(), t.hash().unwrap());
+        let j = serde_json::to_string(&with).unwrap();
+        assert!(
+            j.contains(r#""family":{"k":2,"alpha":0.05,"fingerprints":["aa","bb"]}"#),
+            "{j}"
+        );
+        assert!(
+            j.contains(r#""audit":{"propensity":0.01,"bucket":7}"#),
+            "{j}"
+        );
+        assert_eq!(serde_json::from_str::<Trace>(&j).unwrap(), with);
+        let all: Vec<&str> = with.experiment.as_ref().unwrap().fingerprints().collect();
+        assert_eq!(all, ["aa", "bb"], "each fingerprint once");
     }
 
     // ── key_id backward-compat ───────────────────────────────────────────────

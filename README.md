@@ -71,7 +71,7 @@ The preset routes on the agent's own request labels, pins the main loop to one m
 | **Prove** | Gates | Tests, schema, judge, consistency on the real output | [Gates](https://dshakes.github.io/firstpass/guide/gates.html) |
 | | Served-failure bound | A serve threshold with a stated risk level | [Guarantee](https://dshakes.github.io/firstpass/guide/guarantee.html) |
 | | Challenger experiments | Certified, halted or undecided, per session | [Experiments](https://dshakes.github.io/firstpass/guide/experiments.html#certificate) |
-| | Gate false accepts | Measured from downstream outcomes, or "unmeasured" | [Guarantee](https://dshakes.github.io/firstpass/guide/guarantee.html#false-accept) |
+| | Gate false accepts | Measured from downstream outcomes, or "unmeasured"; optional random audit slice | [Guarantee](https://dshakes.github.io/firstpass/guide/guarantee.html#false-accept) |
 | | Checkpoints | Detect truncation and whole-chain rewrites | [Receipts](https://dshakes.github.io/firstpass/guide/receipts.html#checkpoints) |
 | | Loss ledger | What translation dropped or changed | [Providers](https://dshakes.github.io/firstpass/guide/providers.html#loss) |
 
@@ -182,8 +182,6 @@ Related approaches and what is borrowed versus new (the verified cascade itself 
 **Not built:**
 
 - Streaming while verifying. Enforced answers are buffered and gated, then sent; `stream = "window"` is rejected.
-- Multi-challenger certification (one challenger per route).
-- A randomized audit slice, so gate false accepts are measured only on answers that happened to get an outcome.
 
 ---
 

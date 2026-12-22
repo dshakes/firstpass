@@ -536,6 +536,27 @@ pub struct EvalsSummary {
     /// Served, gate-passed answers that later got a downstream Pass/Fail (`/v1/feedback` or a
     /// deferred gate): `(labelled, failed)`. The only measure here the gate did not grade itself.
     pub gate_passed_labelled: (u64, u64),
+    /// The same measure over the randomized audit slice (ADR 0019 §D). Absent when no audited
+    /// session has a gate-passed answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit: Option<AuditEvals>,
+}
+
+/// Gate false accepts among sessions drawn at random. The session is the unit: answers within one
+/// are correlated, so each session contributes its first labelled, gate-passed answer and the exact
+/// interval applies to the count.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct AuditEvals {
+    /// Audited sessions with at least one served, gate-passed answer.
+    pub sessions: u64,
+    /// Those with a downstream Pass/Fail on such an answer.
+    pub labelled: u64,
+    /// Labelled sessions whose answer failed downstream.
+    pub failed: u64,
+    /// Smallest and largest logged propensity; they differ if the rate was changed.
+    pub propensity_min: f64,
+    /// See `propensity_min`.
+    pub propensity_max: f64,
 }
 
 /// Aggregate gate verdicts + routing behavior over `traces` (enforce only).
@@ -614,7 +635,11 @@ pub fn summarize_evals(traces: &[Trace]) -> EvalsSummary {
         gates: std::collections::BTreeMap::new(),
         served_by_rung: std::collections::BTreeMap::new(),
         gate_passed_labelled: (0, 0),
+        audit: None,
     };
+    // Audited sessions with a gate-passed answer → the outcome of the first labelled one.
+    let mut audited: std::collections::BTreeMap<(&str, &str), Option<bool>> =
+        std::collections::BTreeMap::new();
     for t in traces {
         if t.mode != Mode::Enforce {
             continue;
@@ -640,6 +665,22 @@ pub fn summarize_evals(traces: &[Trace]) -> EvalsSummary {
                 s.gate_passed_labelled.0 += 1;
                 s.gate_passed_labelled.1 += u64::from(failed);
             }
+            if gate_passed && let Some(a) = &t.audit {
+                let label = (failed || passed).then_some(failed);
+                let seen = audited
+                    .entry((t.tenant_id.as_str(), t.session_id.as_str()))
+                    .or_default();
+                *seen = seen.or(label);
+                let e = s.audit.get_or_insert(AuditEvals {
+                    sessions: 0,
+                    labelled: 0,
+                    failed: 0,
+                    propensity_min: a.propensity,
+                    propensity_max: a.propensity,
+                });
+                e.propensity_min = e.propensity_min.min(a.propensity);
+                e.propensity_max = e.propensity_max.max(a.propensity);
+            }
         }
         for attempt in &t.attempts {
             for g in &attempt.gates {
@@ -652,7 +693,53 @@ pub fn summarize_evals(traces: &[Trace]) -> EvalsSummary {
             }
         }
     }
+    if let Some(a) = &mut s.audit {
+        a.sessions = audited.len() as u64;
+        a.labelled = audited.values().flatten().count() as u64;
+        a.failed = audited.values().flatten().filter(|f| **f).count() as u64;
+    }
     s
+}
+
+/// The audit-slice lines of `firstpass evals`: the gate's false-accept rate on sessions drawn at
+/// random, and what is missing from it.
+fn format_audit(a: &AuditEvals) -> String {
+    let drawn = if a.propensity_min < a.propensity_max {
+        // Pooling periods sampled at different rates over-weights the busier-sampled ones.
+        format!(
+            "propensity changed ({} to {}), so periods weigh by their rate",
+            a.propensity_min, a.propensity_max
+        )
+    } else {
+        format!("propensity {}", a.propensity_min)
+    };
+    if a.labelled == 0 {
+        return format!(
+            "gate false accepts, audit slice: unmeasured ({} audited sessions, none with an \
+             outcome; {drawn})\n",
+            a.sessions
+        );
+    }
+    let (lo, hi) = firstpass_core::clopper_pearson_95(a.failed as usize, a.labelled as usize);
+    let mut out = format!(
+        "gate false accepts, audit slice (random-sample estimate): {} of {} sessions failed \
+         downstream = {:.1}% (95% exact interval {:.1}-{:.1}%)\n  \
+         sessions drawn at random, {drawn}; one gate-passed answer per session\n",
+        a.failed,
+        a.labelled,
+        100.0 * a.failed as f64 / a.labelled as f64,
+        100.0 * lo,
+        100.0 * hi,
+    );
+    let missing = a.sessions - a.labelled;
+    if missing > 0 {
+        out.push_str(&format!(
+            "  {missing} of {} audited sessions have no outcome: label every one, or this is a \
+             random sample only of the sessions you label\n",
+            a.sessions
+        ));
+    }
+    out
 }
 
 /// Render an [`EvalsSummary`] for humans (`--json` callers serialize the struct instead).
@@ -688,6 +775,9 @@ pub fn format_evals(s: &EvalsSummary) -> String {
             100.0 * lo,
             100.0 * hi,
         ));
+    }
+    if let Some(a) = &s.audit {
+        out.push_str(&format_audit(a));
     }
     out.trim_end().to_owned()
 }
@@ -1330,7 +1420,7 @@ pub fn experiment_next_step(
 ) -> String {
     const SNIPPET: &str = "  [[route]]\n  mode   = \"enforce\"\n  ladder = [\"anthropic/claude-opus-4-5\"]   # what you run today\n\n  [route.challenger]\n  ladder  = [\"openrouter/minimax-m2.5\"]    # what you would like to switch to\n  percent = 10                              # % of sessions served by it\n";
     let challengers = routing.map_or(0, |c| {
-        c.routes.iter().filter(|r| r.challenger.is_some()).count()
+        c.routes.iter().filter(|r| !r.challenger.is_empty()).count()
     });
     if challengers == 0 {
         let why = if routing.is_none() {
@@ -2169,6 +2259,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            audit: None,
         };
         let t0 = mk(GENESIS_HASH, "s0");
         let t1 = mk(&t0.hash().unwrap(), "s1");
@@ -2255,6 +2346,69 @@ mod tests {
         assert!(format_evals(&summarize_evals(&traces[4..5])).contains("unmeasured"));
     }
 
+    /// The audit slice is counted by session, only over marked receipts, and says what is missing.
+    #[test]
+    fn evals_reports_the_audit_slice_per_session() {
+        use firstpass_core::Verdict::{Fail, Pass};
+        let t = |session: &str, p: Option<f64>, label: Option<firstpass_core::Verdict>| {
+            let mut t = trace_with_timing(1, &[(1, 0)]);
+            t.session_id = session.to_owned();
+            t.audit = p.map(|propensity| firstpass_core::AuditRecord {
+                propensity,
+                bucket: 0,
+            });
+            t.deferred
+                .extend(label.map(|verdict| firstpass_core::DeferredVerdict {
+                    gate_id: "feedback:ci".to_owned(),
+                    verdict,
+                    score: None,
+                    reported_at: jiff::Timestamp::UNIX_EPOCH,
+                    reporter: "ci".to_owned(),
+                }));
+            t
+        };
+        let p = Some(0.01);
+        let mut best_effort = t("d", p, Some(Fail));
+        best_effort.attempts[0].verdict = Fail;
+        let traces = [
+            t("a", p, None), // unlabelled turn, then the labelled one counts
+            t("a", p, Some(Fail)),
+            t("a", p, Some(Pass)), // later label of the same session: ignored
+            t("b", p, Some(Pass)),
+            t("c", p, None),
+            best_effort, // not a gate pass, so not a false accept candidate
+            t("e", None, Some(Fail)),
+        ];
+        let s = summarize_evals(&traces);
+        assert_eq!(
+            s.gate_passed_labelled,
+            (4, 2),
+            "the old measure is unchanged"
+        );
+        let a = s.audit.expect("audited sessions");
+        assert_eq!((a.sessions, a.labelled, a.failed), (3, 2, 1));
+        let out = format_evals(&s);
+        for want in [
+            "not a random sample",
+            "audit slice (random-sample estimate): 1 of 2 sessions failed downstream = 50.0% \
+             (95% exact interval 1.3-98.7%)",
+            "propensity 0.01",
+            "1 of 3 audited sessions have no outcome",
+        ] {
+            assert!(out.contains(want), "missing {want:?} in\n{out}");
+        }
+
+        let none = format_evals(&summarize_evals(&traces[4..5]));
+        assert!(
+            none.contains("audit slice: unmeasured (1 audited"),
+            "{none}"
+        );
+        let off = summarize_evals(&traces[6..]);
+        assert!(off.audit.is_none() && !format_evals(&off).contains("audit slice"));
+        let mixed = summarize_evals(&[t("a", p, Some(Pass)), t("b", Some(0.1), Some(Pass))]);
+        assert!(format_evals(&mixed).contains("propensity changed (0.01 to 0.1)"));
+    }
+
     fn trace_with_timing(total_ms: u64, attempts: &[(u64, u64)]) -> Trace {
         use firstpass_core::{
             Attempt, Features, FinalOutcome, GENESIS_HASH, GateResult, PolicyRef, RequestInfo,
@@ -2335,6 +2489,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            audit: None,
         }
     }
 
@@ -2504,6 +2659,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            audit: None,
         };
 
         let rows = export_training_jsonl(&[mk(Some(0.25), true), mk(None, false)]);
@@ -2619,6 +2775,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            audit: None,
         };
         let ex = explain_trace(&t);
         assert_eq!(

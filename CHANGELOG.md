@@ -24,8 +24,16 @@
   records proxy overhead; it is not a provider measurement.
 - **Certificate v2 (ADR 0019):** paired experiments count the first pair per session, and
   `firstpass experiment` prints what each certificate covers. `firstpass evals` reports gate false
-  accepts from downstream outcomes with an exact interval, or "unmeasured". Limit: one challenger
-  per route, and the labelled answers are not a random sample.
+  accepts from downstream outcomes with an exact interval, or "unmeasured". Limit: those labelled
+  answers are not a random sample (see the audit slice below).
+- **Several challengers per route (ADR 0019 §A):** repeat `[[route.challenger]]` (paired mode).
+  Certification uses Holm's step-down, so the chance of certifying any challenger that is worse by
+  the margin is at most `alpha` across all of them; reports state K, rank and threshold. Halts are
+  not corrected. Limit: each challenger is a full extra model call on sampled requests.
+- **Randomized audit slice (ADR 0019 §D):** `[escalation.audit] rate` marks a random share of
+  sessions on their receipts without changing how they are served; `firstpass evals` reports the
+  gate's false-accept rate on them as a random-sample estimate. Limit: you must label every marked
+  session, and the report counts the ones you have not.
 - **`firstpass onboard --preset coding-agent`:** one commented `firstpass.toml` for Claude Code or
   Codex with request-class routes, session pinning on the main loop, breakers in warn mode and
   budgets left commented out. `firstpass doctor` now reports the share of recent requests that
@@ -84,6 +92,11 @@
 - With `FIRSTPASS_CONFIG` set, SIGHUP no longer terminates the proxy.
 
 ### Fixed
+- **`firstpass evals` and `get_evals` never saw posted outcomes.** They read sealed receipts, which do
+  not contain feedback, so gate false accepts always printed "unmeasured". Outcomes are now merged.
+- **Paired experiments counted extra pairs per session after a restart.** The replay (also used by
+  `firstpass experiment`) skipped the one-pair-per-session rule, so its e-values could exceed the
+  live ones. Pairs now store a session hash; pairs stored before this still count singly.
 - **Security: repeat-tool-call breaker.** Matching each tool result to its call scanned every earlier
   call, so one large request cost quadratic time on a worker thread. The search is now bounded.
 - **Security: enforce-mode `per_day_usd`.** The cap was bucketed by the caller's credential header

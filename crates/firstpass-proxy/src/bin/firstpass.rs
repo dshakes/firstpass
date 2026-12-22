@@ -652,7 +652,7 @@ fn cmd_spend(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 fn cmd_evals(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let config = ProxyConfig::from_env()?;
     let tenant = tenant_arg(args, &config);
-    let traces = store::load_tenant_traces(std::path::Path::new(&config.db_path), &tenant)
+    let traces = store::load_tenant_trace_views(std::path::Path::new(&config.db_path), &tenant)
         .unwrap_or_default();
     let summary = cli::summarize_evals(&traces);
     if args.iter().any(|a| a == "--json") {
@@ -1104,7 +1104,7 @@ fn cmd_experiment(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let has_shared_log = routing
         .routes
         .iter()
-        .any(|r| r.challenger.as_ref().is_some_and(|c| c.redis_url.is_some()));
+        .any(|r| r.challenger.iter().any(|c| c.redis_url.is_some()));
     if has_shared_log {
         pairs.retain(|r| r.in_log != store::InLogStatus::Unknown);
     }

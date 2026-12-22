@@ -457,6 +457,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            audit: None,
         };
         trace.recompute_savings();
         trace
@@ -595,6 +596,7 @@ mod tests {
                     percent: 50.0,
                     bucket: 0,
                     fingerprint: "0123456789abcdef".to_owned(),
+                    family: None,
                 });
             }
             ids.push(t.trace_id.to_string());

@@ -150,6 +150,67 @@ impl Shadow {
     }
 }
 
+/// Randomized session-level audit slice (ADR 0019 §D). Off unless `[escalation.audit]` is present.
+///
+/// A share of *sessions*, chosen by salted hash of the session id, is marked on its receipts. They
+/// are served exactly like every other session; the mark says which sessions form a random sample,
+/// so outcomes posted for them estimate the gate's false-accept rate on all gated traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditConfig {
+    /// Probability that a session is audited, in `[0, 1]`, to a resolution of `0.0001`.
+    pub rate: f64,
+}
+
+impl AuditConfig {
+    /// Buckets out of [`BUCKETS`] that are audited. Rounded, not truncated: `0.0003` as a float is
+    /// just under 3 buckets.
+    fn cutoff(self) -> u32 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "rate is validated finite in [0,1]"
+        )]
+        let cutoff = (self.rate * f64::from(BUCKETS)).round() as u32;
+        cutoff
+    }
+
+    /// Whether this config is coherent.
+    ///
+    /// # Errors
+    /// If `rate` is outside `[0, 1]`, or positive but too small to select any bucket.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.rate.is_finite() || !(0.0..=1.0).contains(&self.rate) {
+            return Err(format!(
+                "escalation.audit.rate must be finite and within [0, 1], got {}",
+                self.rate
+            ));
+        }
+        if self.rate > 0.0 && self.cutoff() == 0 {
+            return Err(format!(
+                "escalation.audit.rate {} is below the resolution of 0.0001, so no session would \
+                 ever be audited",
+                self.rate
+            ));
+        }
+        Ok(())
+    }
+
+    /// The audit mark for a session, or `None` when it is not audited. A pure function of the salt
+    /// and the session id. The propensity is the probability actually applied (whole buckets), not
+    /// the configured number.
+    #[must_use]
+    pub fn assign(&self, salt: &str, session_id: &str) -> Option<crate::trace::AuditRecord> {
+        // Distinct tag: independent of rollout, shadow and challenger assignment.
+        let bucket = tagged_bucket(salt, "audit", session_id);
+        let cutoff = self.cutoff();
+        (bucket < cutoff).then(|| crate::trace::AuditRecord {
+            propensity: f64::from(cutoff) / f64::from(BUCKETS),
+            bucket,
+        })
+    }
+}
+
 /// Whether a challenger runs as a live arm or as a paired shadow (ADR 0014).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -326,6 +387,32 @@ impl Challenger {
         hex::encode(&digest[..8])
     }
 
+    /// Fingerprint of `family[ix]` among the challengers registered together on one route.
+    ///
+    /// Alone it is [`Self::fingerprint`], unchanged. In a family of several it also covers every
+    /// member's ladder and margin: the Holm thresholds depend on how many are tested, so adding or
+    /// dropping one after looking at the data must start over rather than loosen the bar for the
+    /// rest. Order in the config does not matter. `None` if `ix` is out of range.
+    #[must_use]
+    pub fn family_fingerprint(
+        family: &[Self],
+        ix: usize,
+        incumbent_ladder: &[String],
+    ) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let own = family.get(ix)?.fingerprint(incumbent_ladder);
+        if family.len() == 1 {
+            return Some(own);
+        }
+        let mut members: Vec<String> = family
+            .iter()
+            .map(|c| c.fingerprint(incumbent_ladder))
+            .collect();
+        members.sort_unstable();
+        let digest = Sha256::digest(serde_json::json!([own, members]).to_string().as_bytes());
+        Some(hex::encode(&digest[..8]))
+    }
+
     /// The bucket `session_key` falls in, within `0..`[`BUCKETS`], under the `challenger` domain
     /// tag.
     #[must_use]
@@ -368,11 +455,15 @@ impl Challenger {
 /// who can choose their own session id.
 #[must_use]
 pub fn bucket_of(salt: &str, key: RolloutKey, key_value: &str) -> u32 {
+    tagged_bucket(salt, key.tag(), key_value)
+}
+
+fn tagged_bucket(salt: &str, tag: &str, key_value: &str) -> u32 {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(salt.as_bytes());
     h.update([0u8]); // separator: salt||tag must not collide with a different split
-    h.update(key.tag().as_bytes());
+    h.update(tag.as_bytes());
     h.update([0u8]);
     h.update(key_value.as_bytes());
     let d = h.finalize();
@@ -848,5 +939,40 @@ mod tests {
             fp,
             base.fingerprint(&["anthropic/claude-opus-4-8".to_owned()])
         );
+    }
+
+    #[test]
+    fn audit_assignment_is_deterministic_and_logs_the_applied_propensity() {
+        let audit = |rate| AuditConfig { rate };
+        assert_eq!(audit(0.0).assign("salt", "s"), None);
+        assert!((audit(1.0).assign("salt", "s").unwrap().propensity - 1.0).abs() < 1e-12);
+
+        // 0.0003 * 10_000 is 2.9999… in floating point; truncating would apply 0.0002.
+        let hits = |rate, salt: &str| {
+            (0..200_000)
+                .filter_map(|i| audit(rate).assign(salt, &format!("s{i}")))
+                .collect::<Vec<_>>()
+        };
+        for rate in [0.0003, 0.05] {
+            let h = hits(rate, "salt");
+            assert!(h.iter().all(|a| (a.propensity - rate).abs() < 1e-12));
+            let n = h.len() as f64;
+            let want = 200_000.0 * rate;
+            assert!(
+                (n - want).abs() < 4.0 * want.sqrt(),
+                "{rate}: {n} vs {want}"
+            );
+            assert_eq!(h, hits(rate, "salt"), "same salt and session, same draw");
+        }
+        assert_ne!(hits(0.05, "salt"), hits(0.05, "other"));
+
+        // Independent of the challenger arm: a shared hash would put the slice inside one arm.
+        let same = (0..1_000)
+            .filter(|i| {
+                let s = format!("s{i}");
+                audit(1.0).assign("salt", &s).unwrap().bucket == Challenger::bucket("salt", &s)
+            })
+            .count();
+        assert!(same < 5, "{same}");
     }
 }

@@ -112,6 +112,22 @@ fn main() {
             eprintln!("GATE FAIL: {e}");
             std::process::exit(1);
         }
+        let families = [(5, 0), (10, 5)].map(|(k, good)| {
+            firstpass_bench::certificate_v2::family_wise(k, good, n, 5_000, 0xFA31_11E5)
+        });
+        match families.into_iter().collect::<Result<Vec<_>, _>>() {
+            Ok(rates) => {
+                print!("{}", firstpass_bench::certificate_v2::render_family(&rates));
+                if let Some(r) = rates.iter().find(|r| r.holm > r.limit()) {
+                    eprintln!("GATE FAIL: family-wise error above alpha: {r:?}");
+                    std::process::exit(1);
+                }
+            }
+            Err(e) => {
+                eprintln!("GATE FAIL: {e}");
+                std::process::exit(1);
+            }
+        }
         return;
     }
 
