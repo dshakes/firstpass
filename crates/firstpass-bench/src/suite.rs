@@ -1123,6 +1123,24 @@ mod tests {
         assert!(check(&committed(), &committed()).is_empty());
     }
 
+    /// The guide quotes intervals by hand. Each must be one this scorecard prints.
+    #[test]
+    fn the_evaluation_page_quotes_the_scorecard() {
+        let page = std::fs::read_to_string(data().join("../guide/evaluation.html")).unwrap();
+        let md = committed().to_markdown();
+        let quoted: Vec<&str> = page
+            .split(['<', '>'])
+            .filter(|t| t.ends_with(']') && t.contains(" [") && !t.contains('\n'))
+            .collect();
+        assert!(quoted.len() > 20, "found only {}", quoted.len());
+        for q in quoted {
+            assert!(
+                md.contains(q),
+                "evaluation.html quotes {q:?}, not in scorecard.md"
+            );
+        }
+    }
+
     /// The suite and the older per-artifact tools must not disagree about the same file.
     #[test]
     fn replay_rows_match_the_original_harness() {

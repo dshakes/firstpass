@@ -52,6 +52,7 @@
 <a href="benchmarks.html"><span class="num">15</span>Benchmarks</a>
 <a href="experiments.html"><span class="num">16</span>Choose by proof</a>
 <a href="agents.html"><span class="num">17</span>Coding agents</a>
+<a href="evaluation.html"><span class="num">18</span>Evaluation</a>
 </div>
 </nav></aside>
 <main class="content" id="main">
@@ -118,6 +119,7 @@ firstpass up</code></pre></div>
   <tbody>
     <tr><td><code>firstpass trace [--limit N] [--tenant ID]</code></td><td>Print recent audit traces as JSON lines (default 20): rungs, gate verdicts, cost, chain link.</td></tr>
     <tr><td><code>firstpass explain &lt;trace-id&gt; [--json]</code></td><td>Explain why one request routed the way it did.</td></tr>
+    <tr><td><code>firstpass scorecard [--since 7d|&lt;RFC3339&gt;] [--route N] [--json] [--tenant ID]</code></td><td>One screen: is it saving money, and are the answers right. Says <code>unmeasured</code> until you post outcomes (<a href="evaluation.html#yours">example and JSON</a>).</td></tr>
     <tr><td><code>firstpass savings</code></td><td>Net savings vs always-top-rung, with gate cost already subtracted.</td></tr>
     <tr><td><code>firstpass spend</code></td><td>Who burned the tokens: cost and the cache read/write split by session, agent, request class, model or key (<a href="#spend">below</a>).</td></tr>
     <tr><td><code>firstpass latency [--json]</code></td><td>p50, p95 and p99 of the time this proxy adds, then per route: proxy overhead, gate time, time to first byte and escalation tax (p50/p95). From your own receipts.</td></tr>

@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Evaluation — Firstpass docs</title>
+<meta name="description" content="Check the published Firstpass numbers with one command, and measure savings and wrong answers on your own traffic.">
+<meta name="theme-color" content="#ffffff">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7.5' fill='%2319E3B1'/><path d='M6.5 25.2H14.4V17.2H22.2V9.2H26.4' fill='none' stroke='%23041410' stroke-width='2.5' stroke-opacity='.38' stroke-linecap='round' stroke-linejoin='round'/><path d='M6.5 25.2H14.4' stroke='%23041410' stroke-width='4.6' stroke-linecap='round'/></svg>">
+<link rel="stylesheet" href="../assets/docs.css?v=5">
+<script>(function(){try{var t=localStorage.getItem('fp-theme');if(t==='dark'||t==='light'){document.documentElement.setAttribute('data-theme',t);}}catch(e){}})();</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="topnav"><div class="bar">
+  <a class="brand" href="../index.html"><svg class="fp-mark" width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7.5" fill="#19E3B1"/><path class="st" d="M6.5 25.2H14.4V17.2H22.2V9.2H26.4" fill="none" stroke="#041410" stroke-width="2.5" stroke-opacity=".38" stroke-linecap="round" stroke-linejoin="round"/><path class="lit" d="M6.5 25.2H14.4" stroke="#041410" stroke-width="4.6" stroke-linecap="round"/></svg>Firstpass</a>
+  <nav class="navlinks" aria-label="Primary"><a href="../guide/index.html" aria-current="page">Docs</a><a href="../guide/guarantee.html">Guarantee</a><a href="../guide/benchmarks.html">Benchmarks</a><a href="../guide/cli.html">CLI</a></nav>
+  <span class="nav-sp"></span>
+  <div class="nav-right">
+    <a class="gh-link" href="https://github.com/dshakes/firstpass" rel="noopener"><svg width="17" height="17" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span class="txt">GitHub</span></a>
+    <button class="icon-btn theme-toggle" aria-label="Switch to dark theme" aria-pressed="false" type="button"><svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19"/></svg><svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1111.2 3 7 7 0 0021 12.8z"/></svg></button>
+    <button class="icon-btn menu-btn" aria-label="Open menu" aria-expanded="false" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg></button>
+  </div>
+</div>
+<div class="mobile-nav"><a href="../guide/index.html">Docs</a><a href="../guide/guarantee.html">Guarantee</a><a href="../guide/benchmarks.html">Benchmarks</a><a href="../guide/cli.html">CLI</a><a href="https://github.com/dshakes/firstpass">GitHub</a></div>
+</header>
+<div class="scrim"></div>
+<div class="docs">
+<aside class="sidebar" aria-label="Docs navigation"><nav>
+<div class="grp"><p class="grp-t">Getting started</p>
+<a href="index.html"><span class="num">01</span>Overview</a>
+<a href="quickstart.html"><span class="num">02</span>Quickstart</a>
+<a href="requests-101.html"><span class="num">03</span>How agents talk</a>
+<a href="how-it-works.html"><span class="num">04</span>How it works</a>
+<a href="request-flow.html"><span class="num">05</span>Every scenario, end to end</a>
+</div>
+<div class="grp"><p class="grp-t">Core mechanics</p>
+<a href="gates.html"><span class="num">06</span>Gates</a>
+<a href="routing.html"><span class="num">07</span>Routing &amp; escalation</a>
+<a href="guarantee.html"><span class="num">08</span>The guarantee</a>
+<a href="receipts.html"><span class="num">09</span>Receipts &amp; audit</a>
+</div>
+<div class="grp"><p class="grp-t">Reference</p>
+<a href="providers.html"><span class="num">10</span>Providers</a>
+<a href="configuration.html"><span class="num">11</span>Configuration</a>
+<a href="cli.html"><span class="num">12</span>CLI reference</a>
+<a href="api.html"><span class="num">13</span>API &amp; MCP</a>
+</div>
+<div class="grp"><p class="grp-t">Research &amp; data</p>
+<a href="elastic-verification.html"><span class="num">14</span>Elastic verification</a>
+<a href="benchmarks.html"><span class="num">15</span>Benchmarks</a>
+<a href="experiments.html"><span class="num">16</span>Choose by proof</a>
+<a href="agents.html"><span class="num">17</span>Coding agents</a>
+<a href="evaluation.html" aria-current="page"><span class="num">18</span>Evaluation</a>
+</div>
+</nav></aside>
+<main class="content" id="main">
+<button class="btn sidebar-toggle" aria-label="Open docs menu" aria-expanded="false" type="button" style="margin-bottom:18px">☰ Menu</button>
+<p class="crumb"><a href="index.html">Docs</a> / Evaluation</p>
+<h1>Evaluation</h1>
+<p class="page-sub">How to check what Firstpass claims, and how to measure it on your own traffic.</p>
+
+<h2 id="questions">Three questions<a class="anchor" href="#questions" aria-label="Link to this section">#</a></h2>
+<div class="tblwrap"><table>
+  <thead><tr><th>Question</th><th>Command</th><th>Needs</th></tr></thead>
+  <tbody>
+    <tr><td>Do the published numbers hold?</td><td><code>cargo run --release -p firstpass-bench -- --suite</code></td><td>This repository. No key, no network.</td></tr>
+    <tr><td>Did a change make the product worse?</td><td><code>firstpass-bench --suite --check docs/benchmarks/scorecard.json</code></td><td>Same. CI runs it on every pull request.</td></tr>
+    <tr><td>Is it working on my traffic?</td><td><code>firstpass scorecard --since 7d</code></td><td>Your receipts. Posted outcomes for the quality row.</td></tr>
+  </tbody>
+</table></div>
+
+<h2 id="scorecard">The product scorecard<a class="anchor" href="#scorecard" aria-label="Link to this section">#</a></h2>
+<div class="tldr">On recorded coding tasks, gating cost less per success than always calling the top model when the price gap was wide, and lost about a point of success. When every answer also paid for judge calls, it cost more.</div>
+<div class="figure"><svg class="fp-svg" viewBox="0 0 1000 300" role="img" aria-labelledby="evT">
+<title id="evT">Cost per success and success rate against always calling the top model, with 95 percent intervals, for four replays. The table below holds the same figures.</title>
+<text x="20" y="74" class="ink" font-size="12" font-weight="600">Coding tasks</text><text x="20" y="89" class="ink-mut" font-size="10.5">haiku to opus</text>
+<text x="20" y="124" class="ink" font-size="12" font-weight="600">Coding tasks</text><text x="20" y="139" class="ink-mut" font-size="10.5">haiku to sonnet</text>
+<text x="20" y="174" class="ink" font-size="12" font-weight="600">Coding tasks</text><text x="20" y="189" class="ink-mut" font-size="10.5">haiku to sonnet, judge billed</text>
+<text x="20" y="224" class="ink" font-size="12" font-weight="600">SWE-bench</text><text x="20" y="239" class="ink-mut" font-size="10.5">60 tasks, haiku to sonnet</text>
+<text x="260" y="30" class="ink" font-size="13" font-weight="640">Cost per success (left is cheaper)</text>
+<line x1="293" y1="46" x2="293" y2="262" class="grid" stroke-width="1" stroke-dasharray="2 4"/><text x="293" y="280" text-anchor="middle" class="ink-mut m" font-size="10">-60%</text>
+<line x1="359" y1="46" x2="359" y2="262" class="grid" stroke-width="1" stroke-dasharray="2 4"/><text x="359" y="280" text-anchor="middle" class="ink-mut m" font-size="10">-40%</text>
+<line x1="425" y1="46" x2="425" y2="262" class="grid" stroke-width="1" stroke-dasharray="2 4"/><text x="425" y="280" text-anchor="middle" class="ink-mut m" font-size="10">-20%</text>
+<line x1="491" y1="46" x2="491" y2="262" class="grid" stroke-width="1.8"/><text x="491" y="280" text-anchor="middle" class="ink-mut m" font-size="10">0%</text>
+<line x1="557" y1="46" x2="557" y2="262" class="grid" stroke-width="1" stroke-dasharray="2 4"/><text x="557" y="280" text-anchor="middle" class="ink-mut m" font-size="10">+20%</text>
+<rect x="286.4" y="73" width="23.1" height="6" rx="3" class="pass" opacity=".45"/><circle cx="299.6" cy="76" r="6" class="pass"/><text x="260" y="63" class="ink-mut" font-size="11">-58% [-62, -55]</text>
+<rect x="398.6" y="123" width="33.0" height="6" rx="3" class="pass" opacity=".45"/><circle cx="415.1" cy="126" r="6" class="pass"/><text x="260" y="113" class="ink-mut" font-size="11">-23% [-28, -18]</text>
+<rect x="514.1" y="173" width="39.6" height="6" rx="3" class="fail" opacity=".45"/><circle cx="533.9" cy="176" r="6" class="fail"/><text x="260" y="163" class="ink-mut" font-size="11">+13% [+7, +19]</text>
+<rect x="283.1" y="223" width="257.4" height="6" rx="3" class="ink-mut" opacity=".45"/><circle cx="425.0" cy="226" r="6" class="ink-mut"/><text x="260" y="213" class="ink-mut" font-size="11">-20% [-63, +15]</text>
+<text x="640" y="30" class="ink" font-size="13" font-weight="640">Success, points (right is better)</text>
+<line x1="640" y1="46" x2="640" y2="262" class="grid" stroke-width="1" stroke-dasharray="2 4"/><text x="640" y="280" text-anchor="middle" class="ink-mut m" font-size="10">-4</text>
+<line x1="734" y1="46" x2="734" y2="262" class="grid" stroke-width="1.8"/><text x="734" y="280" text-anchor="middle" class="ink-mut m" font-size="10">0</text>
+<line x1="829" y1="46" x2="829" y2="262" class="grid" stroke-width="1" stroke-dasharray="2 4"/><text x="829" y="280" text-anchor="middle" class="ink-mut m" font-size="10">+4</text>
+<line x1="923" y1="46" x2="923" y2="262" class="grid" stroke-width="1" stroke-dasharray="2 4"/><text x="923" y="280" text-anchor="middle" class="ink-mut m" font-size="10">+8</text>
+<rect x="687.1" y="73" width="44.8" height="6" rx="3" class="fail" opacity=".45"/><circle cx="710.7" cy="76" r="6" class="fail"/><text x="640" y="63" class="ink-mut" font-size="11">-1.0 pts [-2.0, -0.1]</text>
+<rect x="684.8" y="123" width="58.9" height="6" rx="3" class="ink-mut" opacity=".45"/><circle cx="715.4" cy="126" r="6" class="ink-mut"/><text x="640" y="113" class="ink-mut" font-size="11">-0.8 pts [-2.1, +0.4]</text>
+<rect x="682.4" y="173" width="54.2" height="6" rx="3" class="ink-mut" opacity=".45"/><circle cx="710.7" cy="176" r="6" class="ink-mut"/><text x="640" y="163" class="ink-mut" font-size="11">-1.0 pts [-2.2, +0.1]</text>
+<rect x="734.3" y="223" width="195.6" height="6" rx="3" class="ink-mut" opacity=".45"/><circle cx="812.1" cy="226" r="6" class="ink-mut"/><text x="640" y="213" class="ink-mut" font-size="11">+3.3 pts [+0.0, +8.3]</text>
+</svg><figcaption>Firstpass against always calling the top model, on the same recorded answers. Bars are 95% intervals. Green is better, red is worse, grey is not separated from zero. Replays, n = 974 and n = 60.</figcaption></div>
+<div class="tblwrap"><table>
+  <thead><tr><th>Scenario</th><th>Provenance</th><th>Wrong answers served</th><th>Cost per success vs always-top</th><th>Success vs always-top</th></tr></thead>
+  <tbody>
+    <tr><td>Coding tasks, haiku to opus<br><code>mbpp-974-haiku-opus</code></td><td><span class="badge ok">replay</span><br>n = 974</td><td>6.7% [5.2, 8.4]</td><td>-58% [-62, -55]</td><td>-1.0 pts [-2.0, -0.1]</td></tr>
+    <tr><td>Coding tasks, haiku to sonnet<br><code>mbpp-974-haiku-sonnet-turn1</code></td><td><span class="badge ok">replay</span><br>n = 974</td><td>8.0% [6.4, 9.9]</td><td>-23% [-28, -18]</td><td>-0.8 pts [-2.1, +0.4]</td></tr>
+    <tr><td>Coding tasks, haiku to sonnet, judge billed<br><code>mbpp-974-haiku-sonnet-judged</code></td><td><span class="badge ok">replay</span><br>n = 974</td><td>7.7% [6.1, 9.6]</td><td>+13% [+7, +19]</td><td>-1.0 pts [-2.2, +0.1]</td></tr>
+    <tr><td>SWE-bench, 60 tasks, haiku to sonnet<br><code>swebench-60-stratified-turn1</code></td><td><span class="badge ok">replay</span><br>n = 60</td><td>86.7% [75.4, 94.1]</td><td>-20% [-63, +15]</td><td>+3.3 pts [+0.0, +8.3]</td></tr>
+    <tr><td>Three-rung simulation<br><code>sim-default</code></td><td><span class="badge">simulation</span><br>n = 500</td><td>15.8% [12.7, 19.3]</td><td>-65% [-70, -61]</td><td>+15.0 pts [+11.2, +19.0]</td></tr>
+  </tbody>
+</table></div>
+<p>All rows are <code>firstpass-bench --suite</code>, which takes seconds and prints the same bytes for the same commit. The <a href="https://github.com/dshakes/firstpass/blob/main/docs/benchmarks/scorecard.md">full scorecard</a> adds gate precision and recall, escalation, held-out bounds, data hashes and the caveats to read before quoting a row. The <a href="https://github.com/dshakes/firstpass/blob/main/docs/benchmarks/README.md">benchmarks README</a> gives a second command for each row that has one.</p>
+<div class="note warn"><span class="nt">Read the bounds table too</span> With the suite's held-out split, the default <code>conformal</code> method certified no threshold on these replays: about 487 calibration items are too few for it at a 10% target. The exact-binomial <code>ltt</code> method certified one on each 974-task replay. Neither certified one on SWE-bench.</div>
+
+<h2 id="labels">What the labels mean<a class="anchor" href="#labels" aria-label="Link to this section">#</a></h2>
+<div class="tblwrap"><table>
+  <thead><tr><th>Label</th><th>Means</th><th>Does not mean</th></tr></thead>
+  <tbody>
+    <tr><td><code>simulation</code></td><td>A seeded model of models and gates. Tests the method.</td><td>Anything about real model quality.</td></tr>
+    <tr><td><code>replay</code></td><td>Real model answers, recorded once and re-scored offline. The file and its hash are listed.</td><td>Today's model, price or latency.</td></tr>
+    <tr><td><code>live</code></td><td>Real calls made for that run. No row in the suite is live.</td><td>That a rerun gives the same figure.</td></tr>
+    <tr><td><code>held-out</code></td><td>The threshold was chosen on one half of the data and measured on the other.</td><td>A result on your data.</td></tr>
+    <tr><td>recorded, not re-scored</td><td>A past result whose raw data is not in the repository.</td><td>That we can reproduce it offline.</td></tr>
+  </tbody>
+</table></div>
+
+<h2 id="yours">Measure your own traffic<a class="anchor" href="#yours" aria-label="Link to this section">#</a></h2>
+<div class="tldr"><code>firstpass scorecard</code> reads your receipts and answers two things: is it saving money, and are the answers right. Without posted outcomes it says the second is unmeasured. It never treats a gate pass as proof.</div>
+<div class="codeblock"><div class="cb-head"><span>synthetic receipts, to show the format</span></div><pre><code>$ firstpass scorecard --since 7d
+Saving about 64% against always calling the top model. At most 24.9% of gate-passed answers are wrong (95% confidence, random audit).
+  requests                 400 (400 routed)
+  spend                    $1.7106, always-top would be about $4.7200 (-63.8%)
+  served by cheapest rung  83.2% (333 of 400)
+  needed escalation        16.8% (67 of 400)
+  gate tests               400 pass, 67 fail, 0 abstain
+  wrong answers served     5.0% [0.1, 24.9] (1 of 20 audited sessions, drawn at random)
+  prompt cache reads       85.0% of input tokens
+  time this proxy adds     p50 1 ms, p95 2 ms
+  stops                    breaker 0 refused, 0 warned; budget 0 refused, 7 stopped early</code></pre></div>
+<p>To get the quality row:</p>
+<ol>
+  <li>Set <code>[escalation.audit] rate</code> so a random share of sessions is marked (<a href="guarantee.html#false-accept">details</a>).</li>
+  <li>Check those answers and post each result to <code>/v1/feedback</code>.</li>
+  <li>Run the scorecard again. More labels narrow the interval: 20 is enough to see the row, not to rely on it.</li>
+</ol>
+<p>Saving is an estimate: always-top never ran, so its cost is worked out from the recorded tokens.</p>
+
+<h2 id="json">The JSON<a class="anchor" href="#json" aria-label="Link to this section">#</a></h2>
+<p><code>--json</code> prints one object with <code>schema_version</code> 1. Fields may be added; a change to an existing one raises the version.</p>
+<div class="tblwrap"><table>
+  <thead><tr><th>Field</th><th>Holds</th></tr></thead>
+  <tbody>
+    <tr><td><code>verdict</code></td><td><code>no_data</code>, <code>observe_only</code>, <code>not_saving</code>, <code>saving_quality_unmeasured</code> or <code>saving_quality_measured</code></td></tr>
+    <tr><td><code>summary</code></td><td>The first line above.</td></tr>
+    <tr><td><code>since</code>, <code>route</code></td><td>The filters used, or <code>null</code>.</td></tr>
+    <tr><td><code>requests</code>, <code>enforced</code></td><td>Receipts in the window, and how many were routed.</td></tr>
+    <tr><td><code>savings</code></td><td><code>spent_usd</code>, <code>gate_usd</code>, <code>baseline_usd</code>, <code>savings_usd</code>, <code>savings_pct</code>, <code>traces</code>, <code>enforce_traces</code></td></tr>
+    <tr><td><code>served_failure</code></td><td><code>{"status": "unmeasured"}</code>, or <code>"measured"</code> with <code>sample</code>, <code>n</code>, <code>failed</code>, <code>rate</code>, <code>lo</code>, <code>hi</code>. <code>sample</code> is <code>random_audit</code>, <code>partial_audit</code> or <code>labelled_answers</code>; only the first is a random sample.</td></tr>
+    <tr><td><code>cheapest_rung</code>, <code>escalated</code></td><td><code>count</code> and <code>of</code></td></tr>
+    <tr><td><code>gates</code></td><td><code>gate_id</code>, <code>pass</code>, <code>fail</code>, <code>abstain</code> for each gate</td></tr>
+    <tr><td><code>cache_read_share</code></td><td>Share of input tokens read from the prompt cache, or <code>null</code>.</td></tr>
+    <tr><td><code>proxy_overhead</code></td><td><code>p50_ms</code> and <code>p95_ms</code>, or <code>null</code>.</td></tr>
+    <tr><td><code>stops</code></td><td><code>breaker_refused</code>, <code>breaker_warned</code>, <code>budget_refused</code>, <code>budget_stopped_early</code></td></tr>
+  </tbody>
+</table></div>
+
+<h2 id="operate">Watch it in production<a class="anchor" href="#operate" aria-label="Link to this section">#</a></h2>
+<div class="tblwrap"><table>
+  <thead><tr><th>File</th><th>Use</th></tr></thead>
+  <tbody>
+    <tr><td><a href="https://github.com/dshakes/firstpass/blob/main/docs/observability/metrics.md">Metrics reference</a></td><td>Every metric on <code>/metrics</code>. A test fails if it and the code disagree.</td></tr>
+    <tr><td><a href="https://github.com/dshakes/firstpass/blob/main/deploy/observability/grafana-firstpass.json">Grafana dashboard</a></td><td>Import it. Quality, money, gates, limits, upstreams, overhead.</td></tr>
+    <tr><td><a href="https://github.com/dshakes/firstpass/blob/main/deploy/observability/firstpass-alerts.yml">Alert rules</a></td><td>Load in Prometheus. Set the thresholds marked TUNE first.</td></tr>
+  </tbody>
+</table></div>
+
+<h2 id="not-measured">What is not measured<a class="anchor" href="#not-measured" aria-label="Link to this section">#</a></h2>
+<ul>
+  <li><b>Quality without a check.</b> Prose, chat and open-ended agent work have no executable grader here.</li>
+  <li><b>Live quality or price today.</b> The suite makes no network calls.</li>
+  <li><b>Provider latency.</b> The recordings hold no timings, so added latency is simulated only.</li>
+  <li><b>An independent gate on MBPP.</b> The gate shares two of the grader's three asserts, so real gate precision is likely lower.</li>
+  <li><b>Other vendors.</b> The recordings are haiku, sonnet and opus.</li>
+  <li><b>Whole agent sessions.</b> On 500 recorded SWE-bench runs, per-run cascades did not beat always calling the top model (<a href="https://github.com/dshakes/firstpass/blob/main/docs/benchmarks/agentic-real-runs.md">numbers</a>).</li>
+</ul>
+
+<nav class="pager" aria-label="Pagination"><a class="prev" href="agents.html"><span class="dir">← Previous</span><span class="t">Coding agents</span></a></nav>
+</main>
+<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#questions" class="">Three questions</a><a href="#scorecard" class="">The product scorecard</a><a href="#labels" class="">What the labels mean</a><a href="#yours" class="">Measure your own traffic</a><a href="#json" class="">The JSON</a><a href="#operate" class="">Watch it in production</a><a href="#not-measured" class="">What is not measured</a></nav>
+</div>
+<footer class="foot"><div class="wrap">
+  <div class="cols">
+    <div><a class="brand" href="../index.html" style="margin-bottom:14px"><svg class="fp-mark" width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7.5" fill="#19E3B1"/><path class="st" d="M6.5 25.2H14.4V17.2H22.2V9.2H26.4" fill="none" stroke="#041410" stroke-width="2.5" stroke-opacity=".38" stroke-linecap="round" stroke-linejoin="round"/><path class="lit" d="M6.5 25.2H14.4" stroke="#041410" stroke-width="4.6" stroke-linecap="round"/></svg>Firstpass</a>
+      <p class="about">An open-source adaptive LLM router. Proof over prediction — the cheapest model takes the first pass, and it proves the output before it serves it.</p></div>
+    <div><h4>Product</h4><a href="index.html">Overview</a><a href="how-it-works.html">How it works</a><a href="guarantee.html">The guarantee</a><a href="benchmarks.html">Benchmarks</a></div>
+    <div><h4>Reference</h4><a href="configuration.html">Configuration</a><a href="cli.html">CLI</a><a href="api.html">API & MCP</a><a href="providers.html">Providers</a></div>
+    <div><h4>Project</h4><a href="https://github.com/dshakes/firstpass">GitHub</a><a href="https://github.com/dshakes/firstpass/releases">Releases</a><a href="https://github.com/dshakes/firstpass/blob/main/LICENSE">License</a></div>
+  </div>
+  <div class="legal"><span>Firstpass · Apache-2.0 · open source</span><span>Proof over prediction.</span></div>
+</div></footer>
+<script src="../assets/docs.js?v=5"></script>
+</body></html>

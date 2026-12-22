@@ -10,8 +10,9 @@ into an SLA, and points at the mechanism that holds it.
 > threshold), no more than **α** are wrong, at confidence **1 − δ**, distribution-free.
 
 - **α** (target served-failure rate) and **δ** (confidence) are yours to set. The published
-  benchmark uses α = 0.10, δ = 0.05 and earns it empirically at 5.5% calibrated risk on 974
-  real MBPP tasks ([artifact](../benchmarks/mbpp-live-base.txt)).
+  benchmark uses α = 0.10, δ = 0.05. On 974 real MBPP tasks served failure was 7.7%, measured on
+  the set used to calibrate ([artifact](../benchmarks/mbpp-live-base.txt),
+  [correction](../benchmarks/README.md#corrections)).
 - **Distribution-free** means no assumption about your traffic's shape — the bound comes from
   conformal / Learn-then-Test finite-sample statistics, not a model of your workload.
 - "Wrong" is defined by *your* gate. The guarantee is about the gate's served-failure rate;

@@ -2,7 +2,28 @@
 
 ## [Unreleased]
 
+### Fixed
+- **Conformal calibration could certify part of a tied group.** When many answers share a gate score,
+  `firstpass calibrate --method conformal` could stop partway through them and report a lower risk than
+  the threshold really has. It now takes a tied score whole or not at all. **Recalibrate** if your gate
+  gives few distinct scores, as test gates do. `ltt` was not affected. Published figures this changes
+  are listed in `docs/benchmarks/README.md`.
+- **Every lost receipt is counted.** `firstpass_traces_dropped_total` missed receipts lost to a dead
+  writer or a refused database write.
+- **Two latency queries never returned data.** The shipped alert and dashboard panel read histogram
+  buckets the proxy does not export.
+
 ### Added
+- **`firstpass scorecard`:** one screen, or `--json`, from your own receipts: saving, wrong answers with
+  an exact interval or "unmeasured", escalation, gate results, overhead and stops.
+- **One evaluation suite:** `firstpass-bench --suite` scores every offline scenario on the same metrics
+  with intervals and provenance, and `--check` fails on a regression. CI runs both. See
+  `docs/benchmarks/scorecard.md`. Limit: simulations and replays only, no live calls.
+- **Metrics reference, dashboard and alerts:** `docs/observability/metrics.md` is checked against the
+  code by a test. The dashboard and 19 alert rules moved from `docs/observability/` to
+  `deploy/observability/`. **Breaking for rule files you loaded by path**, and
+  `FirstpassFalsePassSLOBreach`, `FirstpassTracesDropped` and others were renamed. New metrics:
+  `firstpass_gate_auto_disabled_total` and `firstpass_served_failure_target`.
 - **Agent-first onboarding UX:** `firstpass onboard --json` emits a stable JSON plan (steps,
   config TOML, activate command, offboard command, next_command) so an agent can complete setup
   without scraping prose. `firstpass doctor --json` serializes the health report to `{"healthy":
