@@ -550,6 +550,33 @@ fn native_responses_body(raw: &serde_json::Map<String, Value>, model: &str) -> V
     body
 }
 
+/// Claude models that spell reasoning as `thinking.budget_tokens`. From Claude 4.6 on it is
+/// `output_config.effort` with adaptive thinking, and from 4.7 on a budget is a 400.
+/// An unnamed model keeps the budget spelling.
+fn anthropic_takes_budget(model: &str) -> bool {
+    model.is_empty()
+        || [
+            "claude-3",
+            "-4-0",
+            "-4-1",
+            "-4-5",
+            "claude-opus-4-2",
+            "claude-sonnet-4-2",
+        ]
+        .iter()
+        .any(|old| model.contains(old))
+}
+
+fn set_anthropic_effort(body: &mut serde_json::Map<String, Value>, effort: Effort) {
+    if let Some(cfg) = body
+        .entry("output_config")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()))
+        .as_object_mut()
+    {
+        cfg.insert("effort".to_owned(), Value::from(effort.as_str()));
+    }
+}
+
 /// Apply a rung's pinned effort to a wire body, replacing whatever reasoning the caller asked
 /// for and spelling it the way `wire` expects. No-op for a rung without an effort suffix.
 fn pin_effort(body: &mut serde_json::Map<String, Value>, model: &str, wire: Wire) {
@@ -562,6 +589,15 @@ fn pin_effort(body: &mut serde_json::Map<String, Value>, model: &str, wire: Wire
         usize::from(asked.is_some_and(|a| a != effort)),
         None,
     );
+    // The caller already thinks adaptively: only the effort word changes, so their `display`
+    // setting survives.
+    if wire == Wire::Anthropic
+        && !anthropic_takes_budget(wire_model(model))
+        && body.get("thinking").and_then(|t| t.get("type")) == Some(&Value::from("adaptive"))
+    {
+        set_anthropic_effort(body, effort);
+        return;
+    }
     body.remove("thinking");
     body.remove("thinkingConfig");
     body.insert(
@@ -1271,6 +1307,19 @@ fn respell_reasoning(body: &mut serde_json::Map<String, Value>, target: Wire) ->
                 "reasoning_effort".to_owned(),
                 Value::String(effort.as_str().to_owned()),
             );
+        }
+        Wire::Anthropic
+            if !anthropic_takes_budget(
+                body.get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            ) =>
+        {
+            body.insert(
+                "thinking".to_owned(),
+                serde_json::json!({ "type": "adaptive" }),
+            );
+            set_anthropic_effort(body, effort);
         }
         Wire::Anthropic => {
             // Anthropic requires `max_tokens > budget_tokens`, and a budget of at least 1024.
@@ -2483,7 +2532,7 @@ mod tests {
         // set `reasoning_effort` gets escalated onto an Anthropic rung. Forwarded verbatim that
         // is a 400 on a request the caller wrote correctly.
         let mut body = obj(serde_json::json!({
-            "model": "claude-sonnet-5", "max_tokens": 8192, "reasoning_effort": "high",
+            "model": "claude-haiku-4-5", "max_tokens": 8192, "reasoning_effort": "high",
         }));
 
         normalize_reasoning(&mut body, Wire::Anthropic);
@@ -2517,7 +2566,7 @@ mod tests {
         // effort with max_tokens=500 cannot have both; sending it anyway is a 400. Serving
         // without extended thinking is the answer the caller can actually use.
         let mut body = obj(serde_json::json!({
-            "model": "claude-sonnet-5", "max_tokens": 500, "reasoning_effort": "high",
+            "model": "claude-haiku-4-5", "max_tokens": 500, "reasoning_effort": "high",
         }));
 
         normalize_reasoning(&mut body, Wire::Anthropic);
@@ -2534,7 +2583,7 @@ mod tests {
         // Extended thinking rejects any temperature but the default. The caller set it before the
         // router decided to enable thinking, so keeping it would 400.
         let mut body = obj(serde_json::json!({
-            "model": "claude-sonnet-5", "max_tokens": 8192,
+            "model": "claude-haiku-4-5", "max_tokens": 8192,
             "reasoning_effort": "medium", "temperature": 0.2, "top_p": 0.9,
         }));
 
@@ -3898,8 +3947,23 @@ mod tests {
         };
         let a = anthropic_wire_body(&req);
         assert_eq!(a["model"], "claude-sonnet-5");
-        assert_eq!(a["thinking"]["budget_tokens"], 16384, "rung effort wins");
+        // Claude 4.7+ rejects `budget_tokens`: effort is a word beside adaptive thinking.
+        assert_eq!(a["output_config"]["effort"], "high", "rung effort wins");
+        assert_eq!(a["thinking"], serde_json::json!({"type": "adaptive"}));
         assert!(a.get("reasoning_effort").is_none());
+        // A caller already on adaptive thinking keeps its `display`.
+        req.raw["thinking"] = serde_json::json!({"type": "adaptive", "display": "summarized"});
+        req.raw["output_config"] = serde_json::json!({"effort": "low", "format": {"type": "x"}});
+        let a = anthropic_wire_body(&req);
+        assert_eq!(a["thinking"]["display"], "summarized");
+        assert_eq!(a["output_config"]["effort"], "high");
+        assert_eq!(a["output_config"]["format"]["type"], "x");
+        // Haiku 4.5 still takes a budget, and rejects `effort`.
+        req.model = "anthropic/claude-haiku-4-5@high".to_owned();
+        req.raw = serde_json::json!({"messages": [], "max_tokens": 32_000});
+        let a = anthropic_wire_body(&req);
+        assert_eq!(a["thinking"]["budget_tokens"], 16384);
+        assert!(a.get("output_config").is_none());
 
         req.model = "openai/gpt-5.5@low".to_owned();
         req.raw = serde_json::json!({"messages": [], "reasoning_effort": "high"});
@@ -4530,7 +4594,7 @@ mod tests {
             "reasoning": { "effort": "high" }
         }));
         let (anthropic, openai) = rung_bodies(&chat);
-        assert_eq!(anthropic["thinking"]["budget_tokens"], 16384, "{anthropic}");
+        assert_eq!(anthropic["output_config"]["effort"], "high", "{anthropic}");
         assert!(anthropic.get("reasoning_effort").is_none(), "{anthropic}");
         assert_eq!(openai["reasoning_effort"], "high", "{openai}");
     }

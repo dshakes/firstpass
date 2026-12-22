@@ -2115,12 +2115,12 @@ async fn translated_inbound_effort_reaches_the_anthropic_rung() {
         "both must be enforced, not passed through: {bodies:?}"
     );
     assert_eq!(
-        bodies[0]["thinking"]["budget_tokens"], 16384,
+        bodies[0]["output_config"]["effort"], "high",
         "{}",
         bodies[0]
     );
     assert_eq!(
-        bodies[1]["thinking"]["budget_tokens"], 4096,
+        bodies[1]["output_config"]["effort"], "medium",
         "{}",
         bodies[1]
     );

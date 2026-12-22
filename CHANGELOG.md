@@ -26,6 +26,12 @@
   `firstpass_otel_export_failures_total`. See `docs/observability/opentelemetry.md`.
 
 ### Fixed
+- **Effort rungs on current Claude models.** An `@low|@medium|@high` rung, or an effort crossing
+  from another dialect, was sent to Anthropic as `thinking.budget_tokens`, which Claude 4.7 and
+  later reject with a 400. It is now `output_config.effort` with adaptive thinking; Haiku 4.5 and
+  older keep the budget form. Not run against the live API.
+- **Session pinning:** a session whose cheaper rung failed its gate is no longer sent back down
+  on cost alone, and auxiliary calls no longer read or move the conversation's pin.
 - An Anthropic-inbound request served by an OpenAI rung sent `system` as an unknown top-level field;
   it is now a leading system message (and `stop_sequences` is sent as `stop`).
 - A block-form `system` prompt was lost when the body was rebuilt (Gemini rung, condensed retry).

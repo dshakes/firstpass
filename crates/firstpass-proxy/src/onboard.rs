@@ -345,8 +345,8 @@ const ANTHROPIC_ROUTES: AgentRoutes = AgentRoutes {
     cheap: "\"anthropic/claude-haiku-4-5\", \"anthropic/claude-sonnet-5\"",
     strongest: "\"anthropic/claude-opus-4-8\"",
     main: "\"anthropic/claude-sonnet-5\", \"anthropic/claude-opus-4-8\"",
-    main_why: "# No @low/@high effort rungs here: an effort rung is sent to Anthropic as\n\
-               # thinking.budget_tokens, which Claude 4.7 and later reject with a 400.\n",
+    main_why: "# No @low/@high effort rungs here: changing effort between calls resets the\n\
+               # conversation's prompt cache, the cost this route's pin exists to avoid.\n",
 };
 
 const OPENAI_ROUTES: AgentRoutes = AgentRoutes {
@@ -1408,7 +1408,7 @@ mod tests {
                     .all(|r| r.shadow.is_none() && r.challenger.is_none() && r.rollout.is_none())
             );
         }
-        // Anthropic effort rungs are rejected upstream by current models; OpenAI gets them.
+        // An Anthropic effort change resets the prompt cache; OpenAI gets effort rungs.
         let effort = |p| {
             agent_config(p).routes[3]
                 .ladder

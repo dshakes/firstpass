@@ -226,8 +226,8 @@ gates  = ["non-empty", "tool-args-valid"]
 
 # Everything else, including the main loop: stay on one model per session so its prompt cache
 # stays warm.
-# No @low/@high effort rungs here: an effort rung is sent to Anthropic as
-# thinking.budget_tokens, which Claude 4.7 and later reject with a 400.
+# No @low/@high effort rungs here: changing effort between calls resets the
+# conversation's prompt cache, the cost this route's pin exists to avoid.
 [[route]]
 match  = {}
 mode   = "enforce"
