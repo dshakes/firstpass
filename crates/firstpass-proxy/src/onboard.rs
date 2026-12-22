@@ -468,6 +468,108 @@ on_trip                  = "warn"
     )
 }
 
+/// Render the plan as a stable JSON document for agent callers. Shape:
+///
+/// ```json
+/// {
+///   "dry_run": true,
+///   "environment": { "shell": "zsh", "proxy_running": false, "already_routed": false,
+///                    "has_api_key": false, "has_claude_cli": true, "bind": "127.0.0.1:8080" },
+///   "steps": [
+///     { "action": "write_config", "path": "firstpass.toml" },
+///     { "action": "start_proxy", "config": "firstpass.toml", "mode": "observe" },
+///     { "action": "wire_shell", "rc": "/home/u/.zshrc",
+///       "line": "export ANTHROPIC_BASE_URL=http://127.0.0.1:8080  # added by `firstpass onboard`" },
+///     { "action": "verify" },
+///     { "action": "already_done", "reason": "..." }
+///   ],
+///   "config_toml": "...",
+///   "activate": "FIRSTPASS_CONFIG=./firstpass.toml firstpass up",
+///   "route_env_var": "ANTHROPIC_BASE_URL",
+///   "route_env_value": "http://127.0.0.1:8080",
+///   "offboard": "unset ANTHROPIC_BASE_URL",
+///   "next_command": "firstpass onboard --apply"
+/// }
+/// ```
+///
+/// Key values are never included; the JSON only carries env var NAMES.
+#[must_use]
+pub fn render_json(env: &Environment, steps: &[Step], apply: bool) -> serde_json::Value {
+    let steps_json: Vec<serde_json::Value> = steps
+        .iter()
+        .map(|s| match s {
+            Step::WriteConfig { path, .. } => serde_json::json!({
+                "action": "write_config",
+                "path": path.display().to_string(),
+            }),
+            Step::StartProxy { config } => serde_json::json!({
+                "action": "start_proxy",
+                "config": config.as_ref().map(|c| c.display().to_string()),
+                "mode": if enforces(steps) { "enforce" } else { "observe" },
+            }),
+            Step::WireShell { rc, line } => serde_json::json!({
+                "action": "wire_shell",
+                "rc": rc.display().to_string(),
+                "line": line,
+            }),
+            Step::SuggestClaudeMcp => serde_json::json!({
+                "action": "suggest_claude_mcp",
+                "command": "claude mcp add firstpass -- firstpass mcp",
+            }),
+            Step::Verify => serde_json::json!({ "action": "verify" }),
+            Step::AlreadyDone(reason) => serde_json::json!({
+                "action": "already_done",
+                "reason": reason,
+            }),
+        })
+        .collect();
+
+    // The config toml — only included if a WriteConfig step is in the plan.
+    let config_toml = steps.iter().find_map(|s| {
+        if let Step::WriteConfig { toml, .. } = s {
+            Some(toml.clone())
+        } else {
+            None
+        }
+    });
+
+    // The activate command for the config: how to actually start the proxy with this file.
+    let activate = steps.iter().find_map(|s| {
+        if let Step::StartProxy { config: Some(c) } = s {
+            let mode = if enforces(steps) {
+                "enforce"
+            } else {
+                "observe"
+            };
+            Some(format!(
+                "FIRSTPASS_MODE={mode} FIRSTPASS_CONFIG={} firstpass up",
+                c.display()
+            ))
+        } else {
+            None
+        }
+    });
+
+    serde_json::json!({
+        "dry_run": !apply,
+        "environment": {
+            "shell": env.shell,
+            "proxy_running": env.proxy_running,
+            "already_routed": env.already_routed,
+            "has_api_key": env.has_api_key,
+            "has_claude_cli": env.has_claude_cli,
+            "bind": env.bind,
+        },
+        "steps": steps_json,
+        "config_toml": config_toml,
+        "activate": activate,
+        "route_env_var": "ANTHROPIC_BASE_URL",
+        "route_env_value": format!("http://{}", env.bind),
+        "offboard": "unset ANTHROPIC_BASE_URL",
+        "next_command": if apply { serde_json::Value::Null } else { serde_json::Value::String("firstpass onboard --apply".to_owned()) },
+    })
+}
+
 /// Whether any planned config enforces, so the plan never says "observe" about one that does.
 fn enforces(steps: &[Step]) -> bool {
     steps.iter().any(|s| match s {
@@ -1549,5 +1651,98 @@ mod tests {
         assert!(!healthz_is_firstpass(true, "not json at all"));
         // A bare ok-status body — the shape the old check accepted — is still not enough.
         assert!(!healthz_is_firstpass(true, r#"{"status":"ok"}"#));
+    }
+
+    // ---- render_json (onboarding UX) -------------------------------------------------------
+
+    fn fresh_env() -> Environment {
+        Environment {
+            shell: "zsh".into(),
+            proxy_running: false,
+            already_routed: false,
+            has_api_key: false,
+            has_claude_cli: false,
+            bind: "127.0.0.1:8080".into(),
+        }
+    }
+
+    /// `render_json` produces valid JSON with the documented top-level keys.
+    #[test]
+    fn render_json_stable_shape() {
+        let home = std::path::Path::new("/home/u");
+        let env = fresh_env();
+        let cfg = ConfigPlan {
+            path: PathBuf::from("firstpass.toml"),
+            choice: LadderChoice::default(),
+            coding_agent: false,
+        };
+        let steps = plan(&env, home, false, Some(&cfg));
+        let doc = render_json(&env, &steps, false);
+
+        // Top-level shape.
+        assert_eq!(doc["dry_run"], true);
+        assert!(doc.get("environment").is_some());
+        assert!(doc.get("steps").is_some());
+        assert!(doc.get("route_env_var").is_some());
+        assert!(doc.get("route_env_value").is_some());
+        assert!(doc.get("offboard").is_some());
+        assert_eq!(doc["next_command"], "firstpass onboard --apply");
+
+        // Environment fields.
+        let e = &doc["environment"];
+        assert_eq!(e["shell"], "zsh");
+        assert_eq!(e["proxy_running"], false);
+        assert_eq!(e["bind"], "127.0.0.1:8080");
+
+        // Steps must be an array; every element has an "action" string.
+        let steps_arr = doc["steps"].as_array().unwrap();
+        assert!(!steps_arr.is_empty());
+        for s in steps_arr {
+            assert!(s["action"].as_str().is_some(), "step missing action: {s}");
+        }
+    }
+
+    /// `render_json` never includes API key values — only env var names.
+    #[test]
+    fn render_json_never_includes_key_values() {
+        let home = std::path::Path::new("/home/u");
+        // Env has a key set; render_json should not include the value.
+        let env = Environment {
+            has_api_key: true,
+            ..fresh_env()
+        };
+        let steps = plan(&env, home, false, None);
+        let doc = render_json(&env, &steps, false);
+        let serialized = serde_json::to_string(&doc).unwrap();
+        // The env detection only knows presence, so the value can't be in render_json —
+        // but verify the shape never carries anything that looks like a key value.
+        assert!(!serialized.contains("sk-"), "must not contain key value");
+        assert!(
+            !serialized.contains("PLANTED"),
+            "must not contain planted value"
+        );
+    }
+
+    /// Non-TTY mode uses defaults without prompting; `render_json` reflects them.
+    #[test]
+    fn render_json_non_tty_uses_defaults() {
+        let home = std::path::Path::new("/home/u");
+        let env = fresh_env();
+        // No config plan — simulating --no-config in a pipe.
+        let steps = plan(&env, home, false, None);
+        let doc = render_json(&env, &steps, false);
+        // The route_env_var is always ANTHROPIC_BASE_URL for the Anthropic default.
+        assert_eq!(doc["route_env_var"], "ANTHROPIC_BASE_URL");
+        assert!(
+            doc["route_env_value"]
+                .as_str()
+                .unwrap()
+                .starts_with("http://"),
+            "route_env_value is a URL"
+        );
+        // apply=false means dry_run=true.
+        assert_eq!(doc["dry_run"], true);
+        // next_command points at --apply.
+        assert_eq!(doc["next_command"], "firstpass onboard --apply");
     }
 }

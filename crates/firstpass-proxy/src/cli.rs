@@ -6,7 +6,8 @@ use crate::config::ProxyConfig;
 use firstpass_core::{AgentType, Mode, RequestClass, TaskKind, Trace};
 
 /// A single doctor check outcome.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum CheckStatus {
     /// Healthy.
     Ok,
@@ -17,7 +18,7 @@ pub enum CheckStatus {
 }
 
 /// One line of the doctor report.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct Check {
     /// Short check name.
     pub name: String,
@@ -25,6 +26,10 @@ pub struct Check {
     pub status: CheckStatus,
     /// Human-readable detail.
     pub detail: String,
+    /// The exact command to run to resolve this check, when it failed or warned. An agent can
+    /// execute this directly; a human can paste it. `None` for informational checks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix_cmd: Option<String>,
 }
 
 impl Check {
@@ -33,25 +38,38 @@ impl Check {
             name: name.into(),
             status,
             detail: detail.into(),
+            fix_cmd: None,
         }
+    }
+
+    fn with_fix(mut self, cmd: impl Into<String>) -> Self {
+        self.fix_cmd = Some(cmd.into());
+        self
     }
 }
 
 /// The result of `firstpass doctor`.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct DoctorReport {
     /// One entry per check, in report order.
     pub checks: Vec<Check>,
+    /// True iff no check failed (warnings do not affect this).
+    pub healthy: bool,
 }
 
 impl DoctorReport {
+    fn new(checks: Vec<Check>) -> Self {
+        let healthy = checks.iter().all(|c| c.status != CheckStatus::Fail);
+        Self { checks, healthy }
+    }
+
     /// Healthy iff no check failed (warnings are fine).
     #[must_use]
     pub fn healthy(&self) -> bool {
-        self.checks.iter().all(|c| c.status != CheckStatus::Fail)
+        self.healthy
     }
 
-    /// Render the report as human-readable lines (a rendering of the structured checks).
+    /// Render the report as human-readable lines. Failed checks print their `fix_cmd` indented.
     #[must_use]
     pub fn render(&self) -> String {
         let mut out = String::new();
@@ -62,8 +80,11 @@ impl DoctorReport {
                 CheckStatus::Fail => "✗",
             };
             out.push_str(&format!("{mark} {}: {}\n", c.name, c.detail));
+            if let Some(fix) = &c.fix_cmd {
+                out.push_str(&format!("     fix: {fix}\n"));
+            }
         }
-        out.push_str(if self.healthy() {
+        out.push_str(if self.healthy {
             "\nhealthy — ready to route.\n"
         } else {
             "\nnot healthy — fix the ✗ items above.\n"
@@ -122,11 +143,14 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
     if env("ANTHROPIC_API_KEY").is_some_and(|k| !k.is_empty()) {
         checks.push(Check::new("anthropic-key", CheckStatus::Ok, "present"));
     } else {
-        checks.push(Check::new(
-            "anthropic-key",
-            CheckStatus::Warn,
-            "ANTHROPIC_API_KEY not set — observe uses the caller's key; enforce needs one reachable",
-        ));
+        checks.push(
+            Check::new(
+                "anthropic-key",
+                CheckStatus::Warn,
+                "ANTHROPIC_API_KEY not set — observe uses the caller's key; enforce needs one reachable",
+            )
+            .with_fix("export ANTHROPIC_API_KEY=<your-key>"),
+        );
     }
 
     // A ladder rung on a built-in provider whose key is absent fails at the first REQUEST, not at
@@ -149,11 +173,14 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
         }
     }
     for (prov, key_env) in missing_keys {
-        checks.push(Check::new(
-            format!("provider:{prov}"),
-            CheckStatus::Fail,
-            format!("{key_env} not set — a rung on `{prov}` will fail at the first request"),
-        ));
+        checks.push(
+            Check::new(
+                format!("provider:{prov}"),
+                CheckStatus::Fail,
+                format!("{key_env} not set — a rung on `{prov}` will fail at the first request"),
+            )
+            .with_fix(format!("export {key_env}=<your-key>")),
+        );
     }
 
     // A rung with no known window is only found too small from the provider's error, a round trip
@@ -186,11 +213,17 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
                 CheckStatus::Ok,
                 format!("`{program}` found"),
             )),
-            Some(program) => checks.push(Check::new(
-                format!("gate:{}", def.id),
-                CheckStatus::Fail,
-                format!("`{program}` not found on PATH"),
-            )),
+            Some(program) => checks.push(
+                Check::new(
+                    format!("gate:{}", def.id),
+                    CheckStatus::Fail,
+                    format!("`{program}` not found on PATH"),
+                )
+                .with_fix(format!(
+                    "install `{program}` and ensure it is on PATH \
+                     (see https://dshakes.github.io/firstpass/guide/gates.html)"
+                )),
+            ),
             None => checks.push(Check::new(
                 format!("gate:{}", def.id),
                 CheckStatus::Fail,
@@ -248,11 +281,17 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
                     format!("{var} is set"),
                 ));
             } else {
-                checks.push(Check::new(
-                    format!("{name}:auth"),
-                    CheckStatus::Fail,
-                    format!("{var} is not set or empty — upstream calls would go out unauthenticated or fail"),
-                ));
+                checks.push(
+                    Check::new(
+                        format!("{name}:auth"),
+                        CheckStatus::Fail,
+                        format!(
+                            "{var} is not set or empty — upstream calls would go out \
+                             unauthenticated or fail"
+                        ),
+                    )
+                    .with_fix(format!("export {var}=<your-token>")),
+                );
             }
         }
         if config.require_auth && s.tenants.iter().any(|t| t == "*") {
@@ -294,14 +333,22 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
             format!("{} is writable", config.db_path),
         ));
     } else {
-        checks.push(Check::new(
-            "trace-store",
-            CheckStatus::Fail,
-            format!("cannot write near {}", config.db_path),
-        ));
+        let dir = std::path::Path::new(&config.db_path)
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(|d| d.display().to_string())
+            .unwrap_or_else(|| ".".to_owned());
+        checks.push(
+            Check::new(
+                "trace-store",
+                CheckStatus::Fail,
+                format!("cannot write near {}", config.db_path),
+            )
+            .with_fix(format!("mkdir -p {dir} && touch {}", config.db_path)),
+        );
     }
 
-    DoctorReport { checks }
+    DoctorReport::new(checks)
 }
 
 /// Receipts `doctor` samples for [`request_class_check`]: one indexed page, so it stays cheap.
@@ -2783,6 +2830,137 @@ mod tests {
             ),
             Channel::Pipx
         );
+    }
+
+    // ---- doctor --json + fix_cmd (onboarding UX) -------------------------------------------
+
+    fn plain_config() -> ProxyConfig {
+        config_with(None, "/tmp/firstpass-test.db")
+    }
+
+    /// `doctor` with a missing API key must carry a `fix_cmd` and serialize to valid JSON.
+    #[test]
+    fn doctor_json_has_fix_cmd_on_missing_key() {
+        let report = doctor(&plain_config(), |_| None);
+        // The anthropic-key warn must carry a fix.
+        let key_check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "anthropic-key")
+            .expect("anthropic-key check present");
+        assert_eq!(key_check.status, CheckStatus::Warn);
+        assert!(
+            key_check.fix_cmd.is_some(),
+            "warn check must carry a fix command"
+        );
+        // The fix must name the env var but never a value.
+        let fix = key_check.fix_cmd.as_deref().unwrap();
+        assert!(
+            fix.contains("ANTHROPIC_API_KEY"),
+            "fix names the env var: {fix}"
+        );
+        // JSON round-trip: the shape must include healthy + checks[].
+        let json_str = serde_json::to_string(&report).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(val["healthy"], true, "healthy field present");
+        let checks = val["checks"].as_array().unwrap();
+        assert!(!checks.is_empty(), "checks array non-empty");
+        // fix_cmd appears only on non-ok checks.
+        for c in checks {
+            if c["status"] == "ok" {
+                assert!(
+                    c.get("fix_cmd").is_none(),
+                    "ok check must not carry fix_cmd"
+                );
+            }
+        }
+    }
+
+    /// A missing provider key must produce a Fail check with a fix command naming the env var.
+    /// Uses groq — an OpenAI-compatible built-in that is checked by `builtin_key_env`.
+    /// (openai and anthropic are handled by separate dedicated checks, not via builtin_key_env.)
+    #[test]
+    fn doctor_provider_key_fail_carries_fix_cmd() {
+        let toml = "[[route]]\nmatch = {}\nmode = \"enforce\"\n\
+                    ladder = [\"groq/llama-3.3-70b-versatile\"]\n\
+                    gates = [\"non-empty\"]\n\
+                    [[price]]\nmodel = \"groq/llama-3.3-70b-versatile\"\n\
+                    input_per_mtok = 0.59\noutput_per_mtok = 0.79\n";
+        let db = std::env::temp_dir().join("firstpass-doctor-groq.db");
+        let cfg = config_with(Some(toml), db.to_str().unwrap());
+        // No keys in env.
+        let report = doctor(&cfg, |_| None);
+        let groq_check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "provider:groq")
+            .expect("provider:groq check present");
+        assert_eq!(groq_check.status, CheckStatus::Fail);
+        let fix = groq_check
+            .fix_cmd
+            .as_deref()
+            .expect("fail check carries fix_cmd");
+        assert!(
+            fix.contains("GROQ_API_KEY"),
+            "fix names the right env var: {fix}"
+        );
+        // Key VALUE must not appear anywhere in fix or detail.
+        assert!(
+            !fix.contains("gsk_") && !fix.contains("secret"),
+            "fix must not contain a key value"
+        );
+        let _ = std::fs::remove_file(&db);
+    }
+
+    /// `DoctorReport` serializes to `{"healthy":..., "checks":[...]}` stable shape.
+    #[test]
+    fn doctor_report_serializes_stable_shape() {
+        let report = doctor(&plain_config(), |k| {
+            (k == "ANTHROPIC_API_KEY").then(|| "sk-test".to_owned())
+        });
+        let val: serde_json::Value = serde_json::to_value(&report).unwrap();
+        // Top-level keys.
+        assert!(val.get("healthy").is_some());
+        assert!(val.get("checks").is_some());
+        // Every check has name, status, detail.
+        for c in val["checks"].as_array().unwrap() {
+            assert!(c.get("name").is_some());
+            assert!(c.get("status").is_some());
+            assert!(c.get("detail").is_some());
+        }
+        // Status values are lowercase strings.
+        let statuses: Vec<&str> = val["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["status"].as_str().unwrap())
+            .collect();
+        for s in &statuses {
+            assert!(
+                ["ok", "warn", "fail"].contains(s),
+                "unexpected status value: {s}"
+            );
+        }
+    }
+
+    /// `render()` shows the fix command indented under a failed check.
+    #[test]
+    fn doctor_render_shows_fix_cmd() {
+        let toml = "[[route]]\nmatch = {}\nmode = \"enforce\"\n\
+                    ladder = [\"groq/llama-3.3-70b-versatile\"]\n\
+                    gates = [\"non-empty\"]\n\
+                    [[price]]\nmodel = \"groq/llama-3.3-70b-versatile\"\n\
+                    input_per_mtok = 0.59\noutput_per_mtok = 0.79\n";
+        let db = std::env::temp_dir().join("firstpass-doctor-render-fix.db");
+        let cfg = config_with(Some(toml), db.to_str().unwrap());
+        let report = doctor(&cfg, |_| None);
+        let rendered = report.render();
+        // The fix line is indented with "     fix:".
+        assert!(
+            rendered.contains("     fix: export GROQ_API_KEY"),
+            "fix shown in render: {rendered}"
+        );
+        let _ = std::fs::remove_file(&db);
     }
 }
 

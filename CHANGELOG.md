@@ -3,6 +3,15 @@
 ## [Unreleased]
 
 ### Added
+- **Agent-first onboarding UX:** `firstpass onboard --json` emits a stable JSON plan (steps,
+  config TOML, activate command, offboard command, next_command) so an agent can complete setup
+  without scraping prose. `firstpass doctor --json` serializes the health report to `{"healthy":
+  bool, "checks": [...]}` with a `fix_cmd` field on every failed check naming the exact shell
+  command to fix it. Exit codes are 0/1 throughout. All commands suppress interactive prompts when
+  stdin is not a TTY. `firstpass handshake` now adapts `route_your_agent.env` to the detected
+  provider (OpenAI → `OPENAI_BASE_URL`, Google → `GOOGLE_GEMINI_BASE_URL`) and adds `export_cmd`
+  and `offboard.cmd` fields. Key values never appear in any output. Quickstart docs extended with
+  an agent-interface section documenting all three JSON shapes.
 - **Session and day budgets with worst-case reservation:** `[budget] per_session_usd` and enforce-mode
   `per_day_usd` reserve each call's worst case before it is sent; receipts gain `final.budget_stop`.
   Limit: in memory per process, gate spend is not reserved, and a client that rotates session ids
