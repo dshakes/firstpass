@@ -257,6 +257,22 @@ pub struct Trace {
     /// before this field existed still deserializes and re-derives the same hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ungated_reason: Option<String>,
+    /// Rungs passed over without an upstream call because the request could not fit them. Not
+    /// attempts: nothing was sent or billed. Absent when empty, so earlier receipts re-derive the
+    /// same hash.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_rungs: Vec<SkippedRung>,
+}
+
+/// A rung the router did not call (see [`Trace::skipped_rungs`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkippedRung {
+    /// Ladder rung (0 = cheapest).
+    pub rung: u32,
+    /// `provider/model`.
+    pub model: String,
+    /// Why, e.g. [`crate::verdict::reason::CONTEXT_OVERFLOW`].
+    pub reason: String,
 }
 
 /// Which controller supplied the serve threshold. Precedence is e-process > ACI > fixed
@@ -776,6 +792,7 @@ mod tests {
             upstream_provider: String::new(),
             key_id: None,
             ungated_reason: None,
+            skipped_rungs: Vec::new(),
         };
         t.recompute_savings();
         t
@@ -967,6 +984,20 @@ mod tests {
     /// chain.
     #[test]
     fn ungated_reason_none_is_absent_and_some_is_chained() {
+        // Same contract for `skipped_rungs`: empty is absent, recorded is chained.
+        let mut t = sample_trace(GENESIS_HASH, 7);
+        let json = serde_json::to_string(&t).unwrap();
+        assert!(!json.contains("skipped_rungs"));
+        let back: Trace = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.hash().unwrap(), t.hash().unwrap());
+        let plain = t.hash().unwrap();
+        t.skipped_rungs.push(SkippedRung {
+            rung: 0,
+            model: "a/b".to_owned(),
+            reason: crate::verdict::reason::CONTEXT_OVERFLOW.to_owned(),
+        });
+        assert_ne!(t.hash().unwrap(), plain);
+
         let old = sample_trace(GENESIS_HASH, 1);
         let j = serde_json::to_string(&old).unwrap();
         assert!(!j.contains("ungated_reason"), "None must be omitted: {j}");

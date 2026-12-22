@@ -67,6 +67,6 @@ pub use switch::{BreakEven, SwitchCost, SwitchDecision, SwitchTraffic, switch_co
 pub use trace::{
     Attempt, BreakerAction, BreakerKind, BreakerTrip, BudgetCap, DeferredVerdict, ElasticAction,
     ElasticDecision, ExperimentRecord, FinalOutcome, PolicyRef, ProbeRegime, ProbeSignal,
-    RequestInfo, ServedFrom, Trace,
+    RequestInfo, ServedFrom, SkippedRung, Trace,
 };
 pub use verdict::{GateResult, Score, Verdict};

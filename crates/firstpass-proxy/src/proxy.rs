@@ -221,6 +221,7 @@ fn cache_hit_trace(
         upstream_provider: String::new(),
         key_id: None,
         ungated_reason: None,
+        skipped_rungs: Vec::new(),
     }
 }
 
@@ -880,6 +881,10 @@ fn risk_certificate(
 }
 
 fn record_trace_metrics(trace: &Trace) {
+    for s in &trace.skipped_rungs {
+        metrics::counter!("firstpass_preflight_skips_total", "reason" => s.reason.clone())
+            .increment(1);
+    }
     if let Some(reason) = &trace.ungated_reason {
         metrics::counter!("firstpass_ungated_total", "reason" => reason.clone()).increment(1);
     }
@@ -2554,7 +2559,7 @@ async fn messages(
                     return resp;
                 }
             }
-            let route = match pinned_route(&headers, route, Dialect::Anthropic) {
+            let route = match pinned_route(&state, &headers, &body, route, Dialect::Anthropic) {
                 Ok(route) => route,
                 Err(rejected) => return rejected,
             };
@@ -2779,11 +2784,32 @@ fn note_route(routing: &firstpass_core::config::Config, features: &Features) {
 const PIN_UNCARRIABLE: &str =
     "the model named by x-firstpass-model cannot carry this request's content faithfully";
 
-/// [`note::apply_pin`] with the latency declaration read the way the providers read it.
+/// [`note::apply_pin`] with the latency declaration read the way the providers read it. A pinned
+/// rung the request cannot fit is a 400 too, unless `condense` could still shrink the request.
 #[allow(clippy::result_large_err)]
-fn pinned_route(headers: &HeaderMap, route: Route, dialect: Dialect) -> Result<Route, Response> {
+fn pinned_route(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &[u8],
+    route: Route,
+    dialect: Dialect,
+) -> Result<Route, Response> {
     let has_latency = Auth::from_headers(headers, dialect).latency.is_some();
-    note::apply_pin(headers, route, dialect, has_latency)
+    let route = note::apply_pin(headers, route, dialect, has_latency)?;
+    if headers.contains_key(note::PIN_HEADER)
+        && routing_cfg_condense(state).is_none()
+        && let Some(window) = route
+            .ladder
+            .first()
+            .and_then(|m| state.config.prices.context_window(m))
+        && serde_json::from_slice(body).is_ok_and(|b| crate::router::min_body_tokens(&b) > window)
+    {
+        return Err(note::reject_pin(
+            dialect,
+            "x-firstpass-model names a rung whose context window cannot fit this request",
+        ));
+    }
+    Ok(route)
 }
 
 /// For the branches that leave before routing is resolved: record why an enforce route is being
@@ -6045,6 +6071,7 @@ fn base_trace(
         upstream_provider: String::new(),
         key_id: None,
         ungated_reason: None,
+        skipped_rungs: Vec::new(),
     }
 }
 
@@ -6980,7 +7007,7 @@ async fn chat_completions(
                 )
                 .await;
             }
-            let route = match pinned_route(&headers, route, Dialect::Openai) {
+            let route = match pinned_route(&state, &headers, &body, route, Dialect::Openai) {
                 Ok(route) => route,
                 Err(rejected) => return rejected,
             };
@@ -7155,7 +7182,7 @@ async fn responses(
                 note::ungated("mode_observe");
                 route
             } else {
-                match pinned_route(&headers, route, Dialect::Openai) {
+                match pinned_route(&state, &headers, &body, route, Dialect::Openai) {
                     Ok(route) => route,
                     Err(rejected) => return rejected,
                 }
@@ -7808,7 +7835,7 @@ async fn gemini_generate_content(
                     .await;
                 }
             }
-            let route = match pinned_route(&headers, route, Dialect::Gemini) {
+            let route = match pinned_route(&state, &headers, &body, route, Dialect::Gemini) {
                 Ok(route) => route,
                 Err(rejected) => return rejected,
             };
@@ -17197,6 +17224,34 @@ mod tests {
             }
         }
         assert!(rx.try_recv().is_err(), "nothing was served or recorded");
+    }
+
+    #[tokio::test]
+    async fn a_rung_too_small_for_the_request_is_disclosed_and_a_pin_to_it_is_a_400() {
+        let (mut state, mut rx) =
+            disclosure_state("enforce", &[HAIKU, SONNET], "\"non-empty\"", "ok").await;
+        let config = Arc::make_mut(&mut state.config);
+        config.prices = config.prices.clone().with_context_window(HAIKU, Some(1));
+
+        let pinned = post(
+            &state,
+            "/v1/messages",
+            &[("x-firstpass-model", HAIKU)],
+            ANTHROPIC_PLAIN,
+        )
+        .await;
+        assert_eq!(pinned.status(), 400);
+        assert!(rx.try_recv().is_err(), "nothing was served or recorded");
+
+        let resp = post(&state, "/v1/messages", &[], ANTHROPIC_PLAIN).await;
+        assert_eq!(resp.status(), 200);
+        let h = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok());
+        assert_eq!(h("x-firstpass-served-model"), Some(SONNET));
+        assert_eq!(h("x-firstpass-rung"), Some("1"));
+        // As for a skipped @batch rung: nothing below was attempted.
+        assert_eq!(h("x-firstpass-reason"), Some("first_pass"));
+        let trace = next_trace(&mut rx).await;
+        assert_eq!(trace.skipped_rungs.len(), 1);
     }
 
     #[tokio::test]

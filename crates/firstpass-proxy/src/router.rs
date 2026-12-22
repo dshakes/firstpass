@@ -13,7 +13,8 @@ use firstpass_core::config::OnExhausted;
 use firstpass_core::verdict::reason;
 use firstpass_core::{
     Attempt, BudgetCap, ElasticAction, ElasticDecision, Features, FinalOutcome, GENESIS_HASH,
-    GateResult, Mode, ModelRef, PolicyRef, PriceTable, RequestInfo, ServedFrom, Trace, Verdict,
+    GateResult, Mode, ModelRef, PolicyRef, PriceTable, RequestInfo, ServedFrom, SkippedRung, Trace,
+    Verdict,
 };
 use jiff::Timestamp;
 use std::collections::HashMap;
@@ -128,7 +129,7 @@ async fn run_ladder(ctx: &EnforceCtx<'_>) -> LadderRun {
     // condense again, no matter what the provider says.
     let Some(cfg) = ctx.condense else { return run };
     if run.served_rung.is_some()
-        || run.attempts.is_empty()
+        || (run.attempts.is_empty() && run.skipped.is_empty())
         || !run.attempts.iter().all(|a| {
             a.gates
                 .iter()
@@ -178,6 +179,7 @@ async fn run_ladder(ctx: &EnforceCtx<'_>) -> LadderRun {
     merged.append(&mut retry.attempts);
     LadderRun {
         attempts: merged,
+        skipped: run.skipped.into_iter().chain(retry.skipped).collect(),
         spent: run.spent + retry.spent,
         gate_cost_total: run.gate_cost_total + retry.gate_cost_total,
         best: retry.best,
@@ -205,6 +207,7 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
         rate_limits,
         elastic,
         budget_stop,
+        skipped,
     } = run_ladder(&ctx).await;
     // A cap stopped the ladder before anything passed: refuse if the operator asked for errors,
     // or if there is no attempt to serve.
@@ -308,6 +311,7 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
         upstream_provider: String::new(),
         key_id: None,
         ungated_reason: None,
+        skipped_rungs: skipped,
     };
     trace.recompute_savings();
     (outcome, trace)
@@ -327,6 +331,8 @@ struct LadderRun {
     /// Elastic verification decision on the served (or last-attempted) rung, `None` when elastic is
     /// off. Recorded on the trace so an auditor sees *why* the expensive gates were skipped or run.
     elastic: Option<ElasticDecision>,
+    /// Rungs not called because the request could not fit them.
+    skipped: Vec<SkippedRung>,
     /// The cap that kept a further rung from being called.
     budget_stop: Option<BudgetCap>,
 }
@@ -508,7 +514,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
     let mut last_elastic: Option<ElasticDecision> = None;
     let mut budget_stop: Option<BudgetCap> = None;
 
-    let rungs = eligible_rungs(ctx);
+    let (rungs, skipped) = eligible_rungs(ctx);
     for (pos, &j) in rungs.iter().enumerate() {
         let idx = j as u32;
         let model_str = &ctx.ladder[j];
@@ -725,6 +731,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
         rate_limits,
         elastic: last_elastic,
         budget_stop,
+        skipped,
     }
 }
 
@@ -742,7 +749,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
     let mut rate_limits = RateLimits::default();
     let mut budget_stop: Option<BudgetCap> = None;
 
-    let rungs = eligible_rungs(ctx);
+    let (rungs, skipped) = eligible_rungs(ctx);
     let speculation = ctx.speculation as usize;
     let mut inflight: HashMap<usize, JoinHandle<RungCall>> = HashMap::new();
 
@@ -998,6 +1005,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
         // bound-safe); no skip decision to record.
         elastic: None,
         budget_stop,
+        skipped,
     }
 }
 
@@ -1019,13 +1027,100 @@ fn spawn_rung(ctx: &EnforceCtx<'_>, j: usize) -> Option<JoinHandle<RungCall>> {
 }
 
 /// Ladder indices this request may attempt, in order: from `start_rung`, ineligible `@batch` rungs
-/// dropped, THEN capped at `max_rungs` — so a skipped rung never uses up a slot of the cap.
-fn eligible_rungs(ctx: &EnforceCtx<'_>) -> Vec<usize> {
+/// and rungs the request cannot fit dropped, THEN capped at `max_rungs` — so a skipped rung never
+/// uses up a slot of the cap. The second value records the too-small rungs passed over.
+fn eligible_rungs(ctx: &EnforceCtx<'_>) -> (Vec<usize>, Vec<SkippedRung>) {
     let start = (ctx.start_rung as usize).min(ctx.ladder.len().saturating_sub(1));
-    (start..ctx.ladder.len())
+    let mut skipped = Vec::new();
+    // Sized once, and only if some rung has a known window.
+    let mut needed: Option<u64> = None;
+    let rungs = (start..ctx.ladder.len())
         .filter(|&j| !batch_ineligible(ctx, &ctx.ladder[j]))
+        .filter(|&j| {
+            let model = &ctx.ladder[j];
+            let Some(window) = ctx.prices.context_window(model) else {
+                return true;
+            };
+            let fits = *needed.get_or_insert_with(|| min_tokens(ctx.base_request)) <= window;
+            if !fits {
+                skipped.push(SkippedRung {
+                    rung: j as u32,
+                    model: model.clone(),
+                    reason: reason::CONTEXT_OVERFLOW.to_owned(),
+                });
+            }
+            fits
+        })
         .take(ctx.max_rungs as usize)
-        .collect()
+        .collect();
+    (rungs, skipped)
+}
+
+/// Bytes of text per token assumed by the pre-flight LOWER bound. English and code run about 3-4
+/// and CJK about 3, so 8 under-counts real prompts by half. A skip costs quality or money, while a
+/// missed skip only costs the round trip the reactive overflow detection already handles.
+/// ponytail: long single-character runs can tokenize denser than this; a tokenizer is the upgrade.
+const BYTES_PER_TOKEN: u64 = 8;
+
+/// Keys whose string values are prompt text. An allow-list: anything else (base64 image `data`,
+/// data URLs, signatures, encrypted reasoning) counts as nothing, which only lowers the bound.
+const TEXT_KEYS: &[&str] = &[
+    "text",
+    "content",
+    "system",
+    "instructions",
+    "input",
+    "output",
+    "arguments",
+    "description",
+];
+
+fn text_bytes(v: &serde_json::Value, is_text: bool) -> u64 {
+    use serde_json::Value;
+    match v {
+        Value::String(s) if is_text => s.len() as u64,
+        Value::Array(a) => a.iter().map(|x| text_bytes(x, is_text)).sum(),
+        Value::Object(o) => o
+            .iter()
+            .map(|(k, x)| text_bytes(x, TEXT_KEYS.contains(&k.as_str())))
+            .sum(),
+        _ => 0,
+    }
+}
+
+/// Lower bound on the tokens a wire body needs: its text plus the output cap it names.
+pub(crate) fn min_body_tokens(body: &serde_json::Value) -> u64 {
+    // The provider may trim history server-side, so the body says nothing about the real size.
+    if body.get("context_management").is_some() || body["truncation"] == "auto" {
+        return 0;
+    }
+    let cap = [
+        "/max_tokens",
+        "/max_completion_tokens",
+        "/max_output_tokens",
+        "/generationConfig/maxOutputTokens",
+    ]
+    .iter()
+    .filter_map(|p| body.pointer(p).and_then(serde_json::Value::as_u64))
+    .max()
+    .unwrap_or(0);
+    (text_bytes(body, false) / BYTES_PER_TOKEN).saturating_add(cap)
+}
+
+/// [`min_body_tokens`] for a rung's request: the raw body when there is one, else the normalized
+/// fields (translated and condensed requests), whose `max_tokens` is what gets sent.
+fn min_tokens(req: &ModelRequest) -> u64 {
+    if !req.raw.is_null() {
+        return min_body_tokens(&req.raw);
+    }
+    let bytes = req.system.as_ref().map_or(0, |s| s.len() as u64)
+        + req
+            .messages
+            .iter()
+            .map(|m| text_bytes(&m.content, true))
+            .sum::<u64>()
+        + text_bytes(&req.tools, false);
+    (bytes / BYTES_PER_TOKEN).saturating_add(u64::from(req.max_tokens))
 }
 
 /// An `@batch` rung only runs when the caller declared latency tolerance (`x-firstpass-latency`);
@@ -3388,5 +3483,154 @@ mod tests {
         .await;
         assert!(matches!(out, EngineOutcome::Served(_)));
         assert_eq!(trace.attempts[0].gates[0].verdict, Verdict::Abstain);
+    }
+
+    fn windows(rungs: &[(&str, u64)]) -> PriceTable {
+        rungs.iter().fold(PriceTable::defaults(), |t, (m, w)| {
+            t.with_context_window(m, Some(*w))
+        })
+    }
+
+    /// Every rung answers; the returned attempts show which were actually called.
+    async fn run_sized(req: &ModelRequest, prices: &PriceTable, speculation: u32) -> Trace {
+        let ladder = vec![HAIKU.to_owned(), SONNET.to_owned()];
+        let gates: Vec<Box<dyn Gate>> = vec![Box::new(NonEmptyGate)];
+        let calls = Arc::new(CallLog::default());
+        let providers = ProviderRegistry::from_map(HashMap::from([(
+            "anthropic".to_owned(),
+            calls.clone() as Arc<dyn Provider>,
+        )]));
+        let auth = Auth::default();
+        let health = GateHealthRegistry::new();
+        let mut c = ctx(
+            &ladder, &gates, req, &providers, &auth, prices, None, &health,
+        );
+        c.speculation = speculation;
+        let (_, trace) = route_enforce(c).await;
+        // Upstream calls, not attempts: a skipped rung must never reach the provider.
+        let called = calls.0.lock().unwrap().clone();
+        for skip in &trace.skipped_rungs {
+            assert!(!called.contains(&skip.model), "called a skipped rung");
+        }
+        trace
+    }
+
+    #[derive(Debug, Default)]
+    struct CallLog(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl Provider for CallLog {
+        fn id(&self) -> &str {
+            "anthropic"
+        }
+        async fn complete(
+            &self,
+            req: &ModelRequest,
+            _auth: &Auth,
+        ) -> Result<ModelResponse, ProviderError> {
+            self.0.lock().unwrap().push(req.model.clone());
+            Ok(resp(&req.model, "ok"))
+        }
+    }
+
+    fn sized_request(text_len: usize, max_tokens: u64) -> ModelRequest {
+        let mut req = base_request();
+        req.raw = serde_json::json!({
+            "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": "a".repeat(text_len)}],
+        });
+        req
+    }
+
+    #[tokio::test]
+    async fn a_rung_the_request_cannot_fit_is_skipped_without_a_call() {
+        let prices = windows(&[(HAIKU, 1000)]);
+        for speculation in [0, 1] {
+            // 7208 bytes / 8 = 901 tokens, plus max_tokens 100 = 1001 > 1000.
+            let trace = run_sized(&sized_request(7208, 100), &prices, speculation).await;
+            assert_eq!(trace.attempts.len(), 1, "speculation={speculation}");
+            assert_eq!(trace.attempts[0].model, SONNET);
+            assert_eq!(trace.final_.served_rung, Some(1));
+            assert_eq!(trace.final_.escalations, 0);
+            assert_eq!(
+                trace.skipped_rungs,
+                [SkippedRung {
+                    rung: 0,
+                    model: HAIKU.to_owned(),
+                    reason: reason::CONTEXT_OVERFLOW.to_owned(),
+                }]
+            );
+            // Exactly the window fits, even though the bytes upper bound is far over it.
+            let trace = run_sized(&sized_request(7200, 100), &prices, speculation).await;
+            assert_eq!(trace.attempts[0].model, HAIKU);
+            assert!(trace.skipped_rungs.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_window_is_never_skipped() {
+        let trace = run_sized(&sized_request(10_000_000, 100), &PriceTable::defaults(), 0).await;
+        assert_eq!(trace.attempts[0].model, HAIKU);
+        assert!(trace.skipped_rungs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn every_rung_too_small_takes_the_overflow_path_including_condense() {
+        let prices = windows(&[(HAIKU, 500), (SONNET, 500)]);
+        let trace = run_sized(&sized_request(8000, 100), &prices, 0).await;
+        assert!(trace.attempts.is_empty());
+        assert_eq!(trace.skipped_rungs.len(), 2);
+        assert_eq!(trace.final_.served_from, ServedFrom::Error);
+
+        // With condense, the smaller retry fits the last rung and is served.
+        let mut req = base_request();
+        req.messages = (0..20)
+            .map(|i| crate::provider::ChatMessage {
+                role: if i % 2 == 0 { "user" } else { "assistant" }.into(),
+                content: "a".repeat(400).into(),
+            })
+            .collect();
+        let ladder = vec![HAIKU.to_owned(), SONNET.to_owned()];
+        let gates: Vec<Box<dyn Gate>> = vec![Box::new(NonEmptyGate)];
+        let providers = registry(vec![("anthropic", SONNET, Ok(resp(SONNET, "ok")))]);
+        let auth = Auth::default();
+        let health = GateHealthRegistry::new();
+        let cfg = firstpass_core::config::CondenseConfig {
+            keep_head: 1,
+            keep_tail: 1,
+        };
+        let mut c = ctx(
+            &ladder, &gates, &req, &providers, &auth, &prices, None, &health,
+        );
+        c.condense = Some(&cfg);
+        let (out, trace) = route_enforce(c).await;
+        assert!(matches!(out, EngineOutcome::Served(r) if r.model == SONNET));
+        assert_eq!(trace.attempts.len(), 1);
+        assert_eq!(trace.skipped_rungs.len(), 2);
+    }
+
+    #[test]
+    fn the_lower_bound_ignores_base64_payloads() {
+        let blob = "A".repeat(80_000);
+        for body in [
+            serde_json::json!({"messages": [{"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "data": blob}},
+                {"type": "text", "text": "12345678"}]}]}),
+            serde_json::json!({"messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{blob}")}},
+                {"type": "text", "text": "12345678"}]}]}),
+            serde_json::json!({"contents": [{"parts": [
+                {"inlineData": {"mimeType": "image/png", "data": blob}},
+                {"text": "12345678"}]}]}),
+        ] {
+            assert_eq!(min_body_tokens(&body), 1, "{}", &body.to_string()[..60]);
+            // The translated path (no raw body) ignores them too.
+            let mut req = base_request();
+            req.max_tokens = 0;
+            req.messages[0].content = body["messages"][0]["content"].clone();
+            assert!(min_tokens(&req) <= 1);
+        }
+        let trimmed = serde_json::json!({"context_management": {}, "system": "a".repeat(80)});
+        assert_eq!(min_body_tokens(&trimmed), 0);
     }
 }

@@ -105,6 +105,9 @@ pub fn split_rung(rung: &str) -> (&str, Option<&'static str>, bool) {
 #[derive(Debug, Clone, Default)]
 pub struct PriceTable {
     prices: HashMap<String, ModelPrice>,
+    /// Context window (input plus output tokens) per model, from `[[price]] context_window`.
+    /// No built-in entries: an absent model means "unknown", which is never acted on.
+    windows: HashMap<String, u64>,
 }
 
 impl PriceTable {
@@ -151,7 +154,29 @@ impl PriceTable {
         if let Some(p) = prices.get_mut("google/gemini-2.5-pro") {
             p.cache_read_multiplier = 0.25;
         }
-        Self { prices }
+        Self {
+            prices,
+            windows: HashMap::new(),
+        }
+    }
+
+    /// Record `model`'s context window; `None` leaves it as it was.
+    #[must_use]
+    pub fn with_context_window(mut self, model: &str, tokens: Option<u64>) -> Self {
+        if let Some(t) = tokens {
+            self.windows.insert(model.to_owned(), t);
+        }
+        self
+    }
+
+    /// The context window for a model or ladder rung (an exact entry wins over the base model's),
+    /// or `None` when unknown.
+    #[must_use]
+    pub fn context_window(&self, model: &str) -> Option<u64> {
+        self.windows
+            .get(model)
+            .or_else(|| self.windows.get(split_rung(model).0))
+            .copied()
     }
 
     /// Insert or replace a model's price, returning `self` for chaining.
