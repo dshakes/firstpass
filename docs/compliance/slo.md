@@ -31,9 +31,10 @@ into an SLA, and points at the mechanism that holds it.
 
 ## Making it contractual
 
-- **Instrument the SLO**: alert when `firstpass_realized_served_failure` exceeds α over your
-  measurement window (the committed [Grafana dashboard](../observability/grafana-firstpass.json)
-  colors this panel red at 0.10).
+- **Instrument the SLO**: alert when `firstpass_realized_served_failure` exceeds
+  `firstpass_served_failure_target` (the shipped
+  [alert rules](../../deploy/observability/firstpass-alerts.yml) do this, and the
+  [Grafana dashboard](../../deploy/observability/grafana-firstpass.json) plots both).
 - **Prove compliance after the fact**: the served-failure rate is computed from the same sealed,
   hash-chained receipts an auditor can independently verify (`firstpass export` +
   `firstpass verify`, see [receipt-audit.md](receipt-audit.md)). The number in the SLA and the

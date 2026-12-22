@@ -514,6 +514,7 @@ pub(crate) fn offer_trace(
         }
         Err(TrySendError::Closed(_)) => {
             tracing::warn!("trace writer is gone; dropping trace");
+            metrics::counter!("firstpass_traces_dropped_total").increment(1);
         }
     }
 }
@@ -1701,6 +1702,7 @@ async fn feedback(
                 metrics::gauge!("firstpass_serve_threshold").set(g.threshold());
                 metrics::gauge!("firstpass_realized_served_failure")
                     .set(g.realized_served_failure());
+                metrics::gauge!("firstpass_served_failure_target").set(g.alpha());
             }
 
             // The same outcome also feeds the anytime-valid controller (ADR 0011). It needs the

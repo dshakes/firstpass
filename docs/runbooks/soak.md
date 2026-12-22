@@ -28,27 +28,26 @@ whatever the gate picked.
 
 ## 2. What to watch during the soak
 
-**Load the alert rules before you start.** `docs/observability/firstpass-alerts.yml` encodes
+**Load the alert rules before you start.** `deploy/observability/firstpass-alerts.yml` encodes
 every check in this runbook that can be expressed as a metric — the false-pass SLO, dropped
 receipts, guardrail trips, abstaining gates, escalation spikes, and spend above the counterfactual
 baseline. A thirty-day soak policed by grepping logs by hand is a soak that quietly stops being
 policed around day three.
 
 ```
-promtool check rules docs/observability/firstpass-alerts.yml
+promtool check rules deploy/observability/firstpass-alerts.yml
 # then add to prometheus.yml:  rule_files: [ "firstpass-alerts.yml" ]
 ```
 
-Two thresholds are deployment-specific and must be set from your own config before the soak
-begins: `FirstpassFalsePassSLOBreach` (your `[escalation]` alpha) and
-`FirstpassEscalationRateHigh`. They are marked TUNE in the file.
+The thresholds marked TUNE in the file depend on your deployment. Set them before the soak begins,
+`FirstpassDailySpendHigh` first.
 
 A Prometheus `/metrics` endpoint ships today (`firstpass_enforce_latency_ms`,
 `firstpass_escalations_total`, `firstpass_served_total{served_from}`,
 `firstpass_upstream_failures_total`, `firstpass_traces_dropped_total`) — scrape
-it into your monitoring stack and alert on it. **Alerting rules themselves are
-the operator's to wire** (the proxy exposes the signal; it does not ship
-thresholds). Alongside the scrape, watch these signals by tailing structured
+it into your monitoring stack. Every metric is in the
+[metrics reference](../observability/metrics.md), and a dashboard and alert rules are in
+[`deploy/observability/`](../../deploy/observability/). Alongside the scrape, watch these signals by tailing structured
 `tracing` output and querying the trace store directly:
 
 | Signal | How to check | What "healthy" looks like |

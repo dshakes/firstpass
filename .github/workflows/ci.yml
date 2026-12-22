@@ -66,6 +66,20 @@ jobs:
             echo "no scorecard on $BASE yet: nothing to compare with"
           fi
 
+  alert-rules:
+    name: alert rules (promtool)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check and unit-test
+        run: |
+          promtool() {
+            docker run --rm --network none -v "$PWD/deploy/observability:/r:ro" -w /r \
+              --entrypoint promtool prom/prometheus:v3.17.0 "$@"
+          }
+          promtool check rules firstpass-alerts.yml
+          promtool test rules firstpass-alerts.test.yml
+
   deny:
     name: cargo-deny (licenses + advisories)
     runs-on: ubuntu-latest

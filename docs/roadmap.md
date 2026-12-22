@@ -149,7 +149,7 @@ GA is an audit + soak + process stamp, not a code stamp (ADR 0003).
       not by traffic. The existing aggregate series are unchanged, so the committed dashboard's
       panels keep their meaning (`sum(...)` over a new label reproduces the old total).
       False-pass SLO alarm and the rest of the soak's checks:
-      `docs/observability/firstpass-alerts.yml` (10 rules, every expression verified against a
+      `deploy/observability/firstpass-alerts.yml` (10 rules, every expression verified against a
       series the proxy actually emits — an alert on a non-existent metric is permanently green and
       reads as safety).
       **Not yet done:** dashboard *panels* for the new per-attempt and per-gate series — the
