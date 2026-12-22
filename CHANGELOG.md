@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Added
+- **Model aliases and sunset warnings:** `[[model_alias]]` names a model so one line retargets
+  every ladder; `[[price]] sunset` (operator-supplied) drives startup/reload warnings,
+  `firstpass doctor`, `firstpass_model_sunset_days` and an `x-firstpass-model-sunset` response header.
 - **Chain checkpoints:** `firstpass checkpoint` prints each receipt chain's head, and
   `firstpass verify --checkpoint` detects truncation (exit 3) and whole-chain rewrites (exit 4)
   against a published line. Plain `verify` detects neither.

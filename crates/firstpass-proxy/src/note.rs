@@ -9,7 +9,7 @@ use std::future::Future;
 use std::sync::{Arc, OnceLock};
 
 use axum::Json;
-use axum::extract::Request;
+use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -40,6 +40,8 @@ pub(crate) struct Note {
     served: OnceLock<Served>,
     /// A `[breaker]` in warn mode tripped: stamped on this request's receipt.
     breaker: OnceLock<firstpass_core::BreakerTrip>,
+    /// The config this request is served with, for `x-firstpass-model-sunset`.
+    config: Option<Arc<crate::ProxyConfig>>,
     /// Header signals, so observe traces carry what enforce traces carry.
     wire: crate::wire::WireSignals,
     /// Set only when trace export is on: where to send this request's spans, and its parent.
@@ -51,7 +53,11 @@ tokio::task_local! {
 }
 
 /// Middleware: open a note for the request and stamp what it learned on the response.
-pub(crate) async fn disclose(request: Request, next: Next) -> Response {
+pub(crate) async fn disclose(
+    State(config): State<Arc<crate::ProxyConfig>>,
+    request: Request,
+    next: Next,
+) -> Response {
     let otel = request
         .extensions()
         .get::<crate::otel::Exporter>()
@@ -62,6 +68,7 @@ pub(crate) async fn disclose(request: Request, next: Next) -> Response {
     let note = Arc::new(Note {
         wire: crate::wire::WireSignals::from_headers(request.headers()),
         otel,
+        config: Some(config),
         ..Note::default()
     });
     let mut response = NOTE.scope(note.clone(), next.run(request)).await;
@@ -255,6 +262,10 @@ impl Note {
             }
         }
         if let Some(m) = model.filter(|m| safe(m)) {
+            let routing = self.config.as_ref().and_then(|c| c.routing.as_ref());
+            if let Some(date) = routing.and_then(|r| r.sunset_of(&m)) {
+                out.push(("x-firstpass-model-sunset", date.to_string()));
+            }
             out.push(("x-firstpass-served-model", m));
         }
         if let Some(r) = rung {

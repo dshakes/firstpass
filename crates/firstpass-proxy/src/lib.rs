@@ -68,6 +68,7 @@ pub mod shadow;
 pub mod spend;
 pub mod store;
 pub mod subprocess;
+pub mod sunset;
 pub mod tenant_auth;
 pub mod upstream;
 pub mod verified_cache;
