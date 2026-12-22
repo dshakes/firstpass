@@ -7,6 +7,7 @@
 //! version of the `Firstpass` policy proven in `firstpass-bench`; the semantics are identical.
 
 use crate::calibrate::gate_score;
+use crate::error::UpstreamRejection;
 use crate::gate::{Gate, GateHealthRegistry, aggregate_with_policy, evaluate_all};
 use crate::provider::{Auth, ModelRequest, ModelResponse, ProviderError, ProviderRegistry};
 use firstpass_core::config::OnExhausted;
@@ -33,6 +34,9 @@ pub enum EngineOutcome {
     RateLimited(Option<Duration>),
     /// Nothing could be served — every rung errored, or a hard (non-failover) error occurred.
     Failed(String),
+    /// Nothing could be served because a provider refused the request itself. The ladder stops at
+    /// such a refusal: see [`hard_error_outcome`] for which statuses these are.
+    Rejected(UpstreamRejection),
     /// A `[budget]` cap refused the request.
     OverBudget(BudgetCap),
 }
@@ -130,11 +134,7 @@ async fn run_ladder(ctx: &EnforceCtx<'_>) -> LadderRun {
     let Some(cfg) = ctx.condense else { return run };
     if run.served_rung.is_some()
         || (run.attempts.is_empty() && run.skipped.is_empty())
-        || !run.attempts.iter().all(|a| {
-            a.gates
-                .iter()
-                .any(|g| g.reason.as_deref() == Some(reason::CONTEXT_OVERFLOW))
-        })
+        || !run.attempts.iter().all(overflowed)
     {
         return run;
     }
@@ -264,8 +264,13 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
                 EngineOutcome::Failed(WITHHELD_BY_GUARD.to_owned())
             } else if !attempts.is_empty() && rate_limits.count == attempts.len() {
                 EngineOutcome::RateLimited(rate_limits.retry_after)
+            } else if (!attempts.is_empty() || !skipped.is_empty())
+                && attempts.iter().all(overflowed)
+            {
+                // Every rung was tried or sized, and none fits.
+                EngineOutcome::Rejected(UpstreamRejection::ContextOverflow)
             } else {
-                EngineOutcome::Failed(hard_error.unwrap_or_else(|| "all rungs failed".to_owned()))
+                hard_error.unwrap_or_else(|| EngineOutcome::Failed("all rungs failed".to_owned()))
             };
             (outcome, ServedFrom::Error, (0, 0))
         }
@@ -345,6 +350,13 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
     (outcome, trace)
 }
 
+/// The rung's provider said the prompt does not fit its context window.
+fn overflowed(a: &Attempt) -> bool {
+    a.gates
+        .iter()
+        .any(|g| g.reason.as_deref() == Some(reason::CONTEXT_OVERFLOW))
+}
+
 /// The ladder state both engine variants produce; the shared tail turns it into a served outcome
 /// and audit trace. `spent`/`gate_cost_total` are running USD totals; `best` is the highest attempt
 /// that produced gradable output; `served_rung` is `Some` only when a gate actually passed.
@@ -354,7 +366,7 @@ struct LadderRun {
     gate_cost_total: f64,
     best: Option<(u32, ModelResponse)>,
     served_rung: Option<u32>,
-    hard_error: Option<String>,
+    hard_error: Option<EngineOutcome>,
     rate_limits: RateLimits,
     /// Elastic verification decision on the served (or last-attempted) rung, `None` when elastic is
     /// off. Recorded on the trace so an auditor sees *why* the expensive gates were skipped or run.
@@ -563,7 +575,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
     let mut gate_cost_total = 0.0_f64;
     let mut best: Option<(u32, ModelResponse)> = None;
     let mut served_rung: Option<u32> = None;
-    let mut hard_error: Option<String> = None;
+    let mut hard_error: Option<EngineOutcome> = None;
     let mut rate_limits = RateLimits::default();
     // Elastic decision on the most recent rung; on serve this is the served rung's decision, which
     // is what the trace records. Stays `None` while elastic is off.
@@ -649,13 +661,21 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                         reason::PROVIDER_ERROR,
                         ms,
                     ));
-                    hard_error = Some(RESPONSES_SHAPE_UNSUPPORTED.to_owned());
+                    hard_error = Some(EngineOutcome::Failed(
+                        RESPONSES_SHAPE_UNSUPPORTED.to_owned(),
+                    ));
                     continue;
                 }
                 // Hard error (4xx / decode): do not escalate — the request itself is the problem.
-                let (r, msg) = hard_reason(&err);
-                attempts.push(abstain_attempt(idx, model_str, provider.id(), r, ms));
-                hard_error = Some(msg);
+                let outcome = hard_error_outcome(&err);
+                attempts.push(abstain_attempt(
+                    idx,
+                    model_str,
+                    provider.id(),
+                    reason::PROVIDER_ERROR,
+                    ms,
+                ));
+                hard_error = Some(outcome);
                 break;
             }
             Ok(resp) => {
@@ -808,7 +828,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
     let mut gate_cost_total = 0.0_f64;
     let mut best: Option<(u32, ModelResponse)> = None;
     let mut served_rung: Option<u32> = None;
-    let mut hard_error: Option<String> = None;
+    let mut hard_error: Option<EngineOutcome> = None;
     let mut rate_limits = RateLimits::default();
     let mut budget_stop: Option<BudgetCap> = None;
 
@@ -943,13 +963,21 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                         reason::PROVIDER_ERROR,
                         ms,
                     ));
-                    hard_error = Some(RESPONSES_SHAPE_UNSUPPORTED.to_owned());
+                    hard_error = Some(EngineOutcome::Failed(
+                        RESPONSES_SHAPE_UNSUPPORTED.to_owned(),
+                    ));
                     pos += 1;
                 } else {
                     // Hard error (4xx / decode): do not escalate — the request is the problem.
-                    let (r, msg) = hard_reason(&err);
-                    attempts.push(abstain_attempt(idx as u32, model_str, provider.id(), r, ms));
-                    hard_error = Some(msg);
+                    let outcome = hard_error_outcome(&err);
+                    attempts.push(abstain_attempt(
+                        idx as u32,
+                        model_str,
+                        provider.id(),
+                        reason::PROVIDER_ERROR,
+                        ms,
+                    ));
+                    hard_error = Some(outcome);
                     done = true;
                 }
             }
@@ -1294,12 +1322,6 @@ fn abstain_attempt(rung: u32, model: &str, provider: &str, reason: &str, ms: u64
     }
 }
 
-/// Map a hard (non-failover) provider error to an abstain reason + a caller-facing message.
-///
-/// The caller-facing string stays deliberately generic (an upstream body can echo request
-/// content), but the body is logged server-side first: it is the only thing that says *why*.
-/// A bare "upstream http 404" hid a broken provider for weeks — the body it dropped named the
-/// exact model id that did not exist.
 /// Whether a provider rejection means "this prompt does not fit **this rung**" rather than "this
 /// request is broken".
 ///
@@ -1316,7 +1338,12 @@ fn is_context_overflow(err: &ProviderError) -> bool {
     let ProviderError::Http { status, body, .. } = err else {
         return false;
     };
-    if *status != 400 && *status != 413 {
+    says_overflow(*status, body)
+}
+
+/// [`is_context_overflow`] over a raw status and body.
+fn says_overflow(status: u16, body: &str) -> bool {
+    if status != 400 && status != 413 {
         return false;
     }
     let b = body.to_ascii_lowercase();
@@ -1329,6 +1356,14 @@ fn is_context_overflow(err: &ProviderError) -> bool {
         || b.contains("context window")
         || (b.contains("token count") && b.contains("exceed"))
         || (b.contains("too many tokens"))
+}
+
+/// The class of a refused call, for an upstream answer relayed outside the ladder.
+pub(crate) fn rejection(status: u16, body: &str) -> Option<UpstreamRejection> {
+    if says_overflow(status, body) {
+        return Some(UpstreamRejection::ContextOverflow);
+    }
+    UpstreamRejection::from_status(status)
 }
 
 /// The `EngineOutcome::Failed` message when every rung rejected a native Responses request's shape
@@ -1350,7 +1385,20 @@ fn is_unsupported_shape(err: &ProviderError, base: &ModelRequest) -> bool {
     ) && crate::responses::is_responses_body(&base.raw)
 }
 
-fn hard_reason(err: &ProviderError) -> (&'static str, String) {
+/// What a hard (non-failover) provider error ends the ladder with.
+///
+/// Which upstream errors do what:
+/// - transport errors, 429 and 5xx: fail over to the next rung (429 is retried first)
+/// - 400/413 that names the context window: climb, since a taller rung may fit it
+/// - 400/404/422 on a native Responses request: climb, then fall back to passthrough
+/// - any other 400, 401, 402, 403, 404, 413, 422: stop and return that class to the caller. A
+///   taller rung would hide a broken key, model id or request behind a bigger bill
+/// - every other 4xx (408, 409, ...) and an unreadable 2xx body: stop with a retryable 502
+///
+/// The caller learns only the class (an upstream body can echo request content), so the body is
+/// logged here first: it is the only thing that says *why*. A bare "upstream http 404" hid a
+/// broken provider for weeks — the body it dropped named the exact model id that did not exist.
+fn hard_error_outcome(err: &ProviderError) -> EngineOutcome {
     match err {
         ProviderError::Http { status, body, .. } => {
             tracing::warn!(
@@ -1358,13 +1406,13 @@ fn hard_reason(err: &ProviderError) -> (&'static str, String) {
                 body = %body.chars().take(512).collect::<String>(),
                 "provider rejected the call"
             );
-            (reason::PROVIDER_ERROR, format!("upstream http {status}"))
+            UpstreamRejection::from_status(*status).map_or_else(
+                || EngineOutcome::Failed(format!("upstream http {status}")),
+                EngineOutcome::Rejected,
+            )
         }
-        ProviderError::Decode(_) => (reason::PROVIDER_ERROR, "upstream decode error".to_owned()),
-        ProviderError::Transport(_) => (
-            reason::PROVIDER_ERROR,
-            "upstream transport error".to_owned(),
-        ),
+        ProviderError::Decode(_) => EngineOutcome::Failed("upstream decode error".to_owned()),
+        ProviderError::Transport(_) => EngineOutcome::Failed("upstream transport error".to_owned()),
     }
 }
 
@@ -1955,7 +2003,10 @@ mod tests {
         .await;
 
         assert!(
-            matches!(out, EngineOutcome::Failed(_)),
+            matches!(
+                out,
+                EngineOutcome::Rejected(UpstreamRejection::InvalidRequest)
+            ),
             "4xx is a hard error, not failover"
         );
         assert_eq!(
@@ -2370,7 +2421,7 @@ mod tests {
                 c.speculation = spec;
                 let (out, _) = route_enforce(c).await;
                 assert!(
-                    matches!(&out, EngineOutcome::Failed(m) if m != RESPONSES_SHAPE_UNSUPPORTED),
+                    matches!(&out, EngineOutcome::Rejected(_)),
                     "{s}/spec={spec}: {out:?}"
                 );
                 if spec == 0 {

@@ -1207,7 +1207,7 @@ pub fn sse_from_response(resp: &Value) -> String {
 /// budget tripped): `response.created` then `response.failed`, both under `id`. The SDK requires
 /// `response.created` first; Codex reads `response.error.message` from `response.failed`.
 #[must_use]
-pub fn sse_failed(id: &str, message: &str) -> String {
+pub fn sse_failed(id: &str, code: &str, message: &str) -> String {
     let mut out = String::new();
     let mut seq = 0_u64;
     let base = serde_json::json!({
@@ -1223,7 +1223,7 @@ pub fn sse_failed(id: &str, message: &str) -> String {
     );
     let mut failed = base;
     failed["status"] = "failed".into();
-    failed["error"] = serde_json::json!({ "code": "server_error", "message": message });
+    failed["error"] = serde_json::json!({ "code": code, "message": message });
     push_event(
         &mut out,
         &mut seq,
@@ -1390,7 +1390,7 @@ mod tests {
 
     #[test]
     fn failure_is_created_then_failed_under_one_id() {
-        let ev = frames(&sse_failed("resp_x", "all rungs failed"));
+        let ev = frames(&sse_failed("resp_x", "server_error", "all rungs failed"));
         assert_eq!(types(&ev), ["response.created", "response.failed"]);
         assert_eq!(ev[0]["response"]["id"], "resp_x");
         assert_eq!(ev[1]["response"]["id"], "resp_x");

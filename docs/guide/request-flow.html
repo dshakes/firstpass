@@ -593,7 +593,7 @@ curl localhost:8080/v1/messages \
   }
 }</code></pre></div>
 <div class="note"><span class="nt">The served-failure guarantee, stated precisely</span> You always get bytes back — the strongest answer the budget bought — and the receipt marks it <em>unproven</em> so you can retry, flag, or fall back. It is never a silent bad answer dressed up as a good one. Prefer a hard error over a best-effort serve? Set <code>on_exhausted = "error"</code> and an exhausted ladder returns a structured error with <code>served_from: "error"</code> instead of a body. Either way the outcome is explicit — see <a href="guarantee.html">the guarantee</a>.</div>
-<div class="recap"><code>served_from: "best_attempt"</code> — unproven, flagged, and still real bytes. Never a silent bad answer, never a router error in place of a completion.</div>
+<div class="recap"><code>served_from: "best_attempt"</code> — unproven, flagged, and still real bytes. Never a silent bad answer, and never an error when a rung produced an answer.</div>
 
 <h2 id="failover">A provider is down<a class="anchor" href="#failover" aria-label="Link to this section">#</a></h2>
 <div class="tldr">A provider <code>5xx</code> is an <b>abstain</b>, not a gate failure. The cascade tries the next rung — which can live on a completely different provider. <b>The client sees one ordinary response; only the receipt reveals the failover.</b> A hard <code>4xx</code> stops immediately — the request itself was wrong, and another provider can't fix that.</div>
@@ -683,7 +683,7 @@ curl localhost:8080/v1/messages \
     &quot;escalations&quot;: 1
   }
 }</code></pre></div>
-<div class="note"><span class="nt">A hard 4xx is not a failover</span> A <code>4xx</code> means the request itself was wrong — malformed body, bad auth — and a stronger model on another provider can't fix that. So the ladder stops immediately with <code>served_from: "error"</code> and a structured error to the caller. Failover is only for provider-side faults (<code>5xx</code>, transport), where the <em>same</em> request may well succeed elsewhere.</div>
+<div class="note"><span class="nt">A hard 4xx is not a failover</span> A <code>4xx</code> means the request itself was wrong — malformed body, bad auth — and a stronger model on another provider can't fix that. So the ladder stops immediately with <code>served_from: "error"</code> and the caller gets the same status in its own API's error shape. A prompt too long for one rung is different: the ladder climbs, and only if no rung fits it does the caller get a <code>400</code> saying <code>prompt is too long</code>. Failover is for provider-side faults (<code>429</code>, <code>5xx</code>, transport), where the <em>same</em> request may well succeed elsewhere.</div>
 <div class="recap">Provider fault = <code>abstain</code> = try the next rung. Cross-provider failover is automatic when your ladder spans providers; the client never sees the switch.</div>
 
 <h2 id="observe">Observe mode: shadow, zero change<a class="anchor" href="#observe" aria-label="Link to this section">#</a></h2>

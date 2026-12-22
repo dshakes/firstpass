@@ -513,6 +513,16 @@ A common and fair worry. The precise answer:
 - **Provider outage on rung r** → treat as `abstain` with reason `provider_error`,
   escalate (an outage must never take the customer down — the ladder doubles as
   failover, which is a sellable feature by itself).
+- **Which provider errors fail over, and which are returned.** Transport errors, 429 (after its
+  retries) and 5xx fail over. A 400 or 413 that names the context window climbs, since a taller rung
+  may fit it. A 400, 404 or 422 on a native Responses request climbs, then falls back to passthrough.
+  Any other 400, 401, 402, 403, 404, 413 or 422 stops the ladder and is returned to the caller with
+  that status: a taller rung would hide a broken key, model id or request behind a bigger bill. If no
+  rung fits the prompt the caller gets a 400 starting `prompt is too long` (OpenAI code
+  `context_length_exceeded`). Other 4xx (408, 409) and unreadable answers stay a retryable 502. An
+  earlier attempt that produced output is still served as the best attempt. The error names the class
+  only, never the provider's body or host, and uses the inbound API's envelope; on a stream, whose
+  200 is already sent, it is the final event.
 - **Gate crash/timeout** → `abstain` + configured fail-open/closed. Gate errors are
   metered; a gate exceeding an error budget is auto-disabled with an alert (a broken
   gate silently failing closed would burn money; silently failing open would burn trust

@@ -180,6 +180,19 @@ curl http://localhost:8080/healthz           # 200 when ready</code></pre></div>
     <tr><td><code>x-firstpass-stream-mode</code></td><td><code>buffer</code> on enforced responses: the whole answer is gated before it is sent.</td></tr>
   </tbody>
 </table></div>
+<p class="subh" id="errors">Errors on the model endpoints</p>
+<p>Every error has <code>error.type</code> and <code>error.message</code>, in the inbound API's envelope: Anthropic adds the top-level <code>"type": "error"</code>, OpenAI <code>error.code</code>, Gemini <code>error.code</code> and <code>error.status</code>. When a provider refuses an enforced request, the message names the class and never repeats the provider's body or host; the detail is in the proxy log.</p>
+<div class="tblwrap"><table>
+  <thead><tr><th>Provider answered</th><th>You get</th></tr></thead>
+  <tbody>
+    <tr><td>400, 401, 402, 403, 404, 413, 422</td><td>The same status, at once, with no further rung tried. SDKs do not retry these.</td></tr>
+    <tr><td>400 or 413 naming the context window</td><td>The next rung. If none fits: <code>400</code>, message <code>prompt is too long…</code>, OpenAI code <code>context_length_exceeded</code>.</td></tr>
+    <tr><td>429</td><td>A retry, then the next rung. If every rung is rate limited: <code>429</code> with <code>retry-after</code>.</td></tr>
+    <tr><td>5xx, or no answer</td><td>The next rung. If none answers: <code>502</code> <code>engine_error</code>.</td></tr>
+    <tr><td>408, 409, or an unreadable answer</td><td><code>502</code> <code>engine_error</code>, which SDKs may retry.</td></tr>
+  </tbody>
+</table></div>
+<p>If an earlier rung already produced an answer, that answer is served instead. A streamed request has already received its <code>200</code>, so the error is the last event.</p>
 <p>Streaming enforce responses send headers before the ladder runs, so the same facts arrive as an SSE comment (<code>: firstpass ...</code>) before the first event.</p>
 <p>The proxy also reads the headers coding agents already send (<a href="agents.html#signals">signals</a>).</p>
 <div class="note"><span class="nt">Key idea</span> The mode header is useful for <strong>testing and pinning</strong>: set <code>x-firstpass-mode: observe</code> on a request to run it as a byte-passthrough without touching routing logic, or <code>quality</code> to force the strong rung for a specific call. See <a href="routing.html#precedence">routing precedence</a> for the full override order. Mode headers are not forwarded to the upstream provider — they are consumed by Firstpass and stripped before the call goes out.</div>

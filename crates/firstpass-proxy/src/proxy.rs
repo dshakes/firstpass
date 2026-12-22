@@ -1155,7 +1155,9 @@ pub(crate) fn app_with_limit(
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
-        ));
+        ))
+        // Outermost, so an auth or rate-limit refusal gets the client's envelope too.
+        .layer(axum::middleware::from_fn(crate::error::native_errors));
 
     Ok(Router::new()
         .merge(business)
@@ -4514,6 +4516,7 @@ async fn enforce_pipeline_inner(
             Err(ProxyError::UpstreamRateLimited(retry_after))
         }
         EngineOutcome::Failed(msg) => Err(ProxyError::Engine(msg)),
+        EngineOutcome::Rejected(r) => Err(ProxyError::UpstreamRejected(r)),
         EngineOutcome::OverBudget(cap) => Err(ProxyError::SpendCap(cap)),
     }
 }
@@ -4756,12 +4759,20 @@ fn sse_error_event(e: &ProxyError) -> String {
     sse_event(
         &mut out,
         "error",
-        &serde_json::json!({
-            "type": "error",
-            "error": { "type": "api_error", "message": e.client_message() }
-        }),
+        &match e {
+            ProxyError::UpstreamRejected(_) => e.body(Dialect::Anthropic),
+            _ => serde_json::json!({
+                "type": "error",
+                "error": { "type": "api_error", "message": e.client_message() }
+            }),
+        },
     );
     out
+}
+
+/// A failed Chat Completions stream: a data frame with the `error` object OpenAI's SDKs raise on.
+fn openai_sse_error(e: &ProxyError) -> String {
+    format!("data: {}\n\n", e.body(Dialect::Openai))
 }
 
 /// Parse an Anthropic Messages request body into the normalized [`ModelRequest`]. Returns
@@ -7070,7 +7081,7 @@ async fn handle_enforce_openai(
         return sse_keepalive_response(
             rx,
             Box::new(move |v| openai_sse_from_message(v, include_usage)),
-            sse_error_event,
+            openai_sse_error,
         );
     }
     match enforce_pipeline_openai(
@@ -7782,7 +7793,7 @@ async fn native_fallback_value(
     ),
 ) -> Result<Value, ProxyError> {
     let mut v: Value = serde_json::from_slice(&body)
-        .map_err(|_| ProxyError::Engine("upstream http 400".to_owned()))?;
+        .map_err(|_| ProxyError::BadRequest("request body is not valid JSON".to_owned()))?;
     if let Some(m) = v.as_object_mut() {
         m.remove("stream");
         m.remove("stream_options");
@@ -7802,10 +7813,13 @@ async fn native_fallback_value(
         .await
         .map_err(|_| ProxyError::Engine("upstream read error".to_owned()))?;
     if !status.is_success() {
-        return Err(ProxyError::Engine(format!(
-            "upstream http {}",
-            status.as_u16()
-        )));
+        let code = status.as_u16();
+        return Err(
+            crate::router::rejection(code, &String::from_utf8_lossy(&bytes)).map_or_else(
+                || ProxyError::Engine(format!("upstream http {code}")),
+                ProxyError::UpstreamRejected,
+            ),
+        );
     }
     serde_json::from_slice(&bytes)
         .map_err(|_| ProxyError::Engine("upstream decode error".to_owned()))
@@ -7911,7 +7925,11 @@ async fn enforce_pipeline_responses_native(
 /// A ladder failure on a streaming Responses request, as the `response.failed` event a Responses
 /// client (OpenAI SDK, Codex) treats as terminal. Client-safe message only, as [`sse_error_event`].
 fn responses_sse_error(e: &ProxyError) -> String {
-    crate::responses::sse_failed(&format!("resp_{}", Uuid::now_v7()), &e.client_message())
+    crate::responses::sse_failed(
+        &format!("resp_{}", Uuid::now_v7()),
+        e.responses_code(),
+        &e.client_message(),
+    )
 }
 
 // ─── Gemini inbound (POST /v1beta/models/{model_action}) ──────────────────────
@@ -8493,7 +8511,7 @@ async fn enforce_pipeline_gemini_as(
 /// A ladder failure on a streaming Gemini request: a single SSE data frame containing an error
 /// JSON object that the `@google/genai` SDK surfaces as a thrown `Error`.
 fn gemini_sse_error(e: &ProxyError) -> String {
-    crate::gemini::sse_error_response(&e.client_message())
+    crate::gemini::sse_error_response(&e.body(Dialect::Gemini))
 }
 
 #[cfg(test)]
@@ -17577,6 +17595,194 @@ mod tests {
             }
             assert!(spent() > 0.0, "{uri}: the ladder was never run in shadow");
         }
+    }
+
+    /// A two-rung enforce route over real provider clients whose upstream refuses every call with
+    /// `status` and `body`; the counter is how many calls it saw.
+    async fn refusing_state(
+        status: u16,
+        body: &'static str,
+    ) -> (AppState, Arc<std::sync::atomic::AtomicUsize>) {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&hits);
+        let app = axum::Router::new().fallback(move || {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move { (axum::http::StatusCode::from_u16(status).unwrap(), body) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let (mut state, rx) = enforce_state(&[HAIKU, SONNET], &["non-empty"], vec![]);
+        std::mem::forget(rx);
+        state.providers = ProviderRegistry::new(upstream.clone(), upstream);
+        (state, hits)
+    }
+
+    const REFUSAL_BODY: &str = r#"{"error":{"message":"leaky detail from host.internal"}}"#;
+    const OVERFLOW_BODY: &str =
+        r#"{"error":{"message":"prompt is too long: 9 > 8 maximum, leaky detail"}}"#;
+
+    /// The `error` object of a non-streamed, then of a streamed, answer to the same request.
+    async fn both_errors(state: &AppState, uri: &str, body: &str, status: u16) -> [Value; 2] {
+        let keys = [
+            ("x-api-key", "k"),
+            ("x-goog-api-key", "k"),
+            ("authorization", "Bearer k"),
+        ];
+        let resp = post(state, uri, &keys, body).await;
+        assert_eq!(resp.status().as_u16(), status, "{uri}");
+        let plain = body_json(resp).await;
+        assert_eq!(
+            plain["type"] == "error",
+            uri == "/v1/messages",
+            "{uri}: {plain}"
+        );
+        let resp = if uri == GEMINI_URI {
+            let uri = "/v1beta/models/gemini-2.0-flash:streamGenerateContent?alt=sse";
+            post(state, uri, &keys, body).await
+        } else {
+            let body = body.replacen('{', r#"{"stream":true,"#, 1);
+            post(state, uri, &keys, &body).await
+        };
+        assert_eq!(resp.status(), 200, "{uri}: SSE commits its status early");
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        let data = text.lines().rfind(|l| l.starts_with("data: ")).unwrap();
+        let last: Value = serde_json::from_str(&data[6..]).unwrap();
+        for out in [plain.to_string(), text] {
+            assert!(!out.contains("leaky"), "{uri}: upstream body leaked: {out}");
+            assert!(!out.contains("127.0.0.1"), "{uri}: host leaked: {out}");
+        }
+        let error = |v: &Value| match v.get("response") {
+            Some(r) => r["error"].clone(),
+            None => v["error"].clone(),
+        };
+        [error(&plain), error(&last)]
+    }
+
+    #[tokio::test]
+    async fn an_upstream_4xx_reaches_every_dialect_as_the_same_class() {
+        for (status, anthropic, openai, google) in [
+            (
+                400,
+                "invalid_request_error",
+                "invalid_request",
+                "INVALID_ARGUMENT",
+            ),
+            (
+                401,
+                "authentication_error",
+                "invalid_api_key",
+                "UNAUTHENTICATED",
+            ),
+            (
+                402,
+                "billing_error",
+                "insufficient_quota",
+                "RESOURCE_EXHAUSTED",
+            ),
+            (
+                403,
+                "permission_error",
+                "permission_denied",
+                "PERMISSION_DENIED",
+            ),
+            (404, "not_found_error", "model_not_found", "NOT_FOUND"),
+            (
+                413,
+                "request_too_large",
+                "request_too_large",
+                "INVALID_ARGUMENT",
+            ),
+            (
+                422,
+                "invalid_request_error",
+                "invalid_request",
+                "INVALID_ARGUMENT",
+            ),
+        ] {
+            for (uri, body) in INBOUND {
+                let (state, hits) = refusing_state(status, REFUSAL_BODY).await;
+                let errors = both_errors(&state, uri, body, status).await;
+                // One call each: a refusal does not climb to a costlier rung.
+                assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2, "{uri}");
+                for (streamed, e) in errors.iter().enumerate() {
+                    match uri {
+                        "/v1/messages" => assert_eq!(e["type"], anthropic),
+                        "/v1/responses" if streamed == 1 => assert_eq!(e["code"], "invalid_prompt"),
+                        GEMINI_URI => {
+                            assert_eq!(e["code"], status);
+                            assert_eq!(e["status"], google);
+                        }
+                        _ => {
+                            assert_eq!(e["type"], "invalid_request_error");
+                            assert_eq!(e["code"], openai);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_prompt_no_rung_can_hold_is_a_400_that_says_so() {
+        for (uri, body) in INBOUND {
+            let (state, hits) = refusing_state(413, "too many tokens, leaky").await;
+            both_errors(&state, uri, body, 400).await;
+            assert_eq!(
+                hits.load(std::sync::atomic::Ordering::SeqCst),
+                4,
+                "{uri}: an overflow still climbs"
+            );
+            let (state, _) = refusing_state(400, OVERFLOW_BODY).await;
+            for e in both_errors(&state, uri, body, 400).await {
+                let message = e["message"].as_str().unwrap();
+                assert!(message.starts_with("prompt is too long"), "{uri}: {e}");
+                if uri.starts_with("/v1/chat") || uri == "/v1/responses" {
+                    assert_eq!(e["code"], "context_length_exceeded", "{uri}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn upstream_5xx_and_429_keep_their_statuses() {
+        for (upstream, want) in [(500, 502), (529, 502), (408, 502), (429, 429)] {
+            for (uri, body) in INBOUND {
+                let (mut state, _) = refusing_state(upstream, REFUSAL_BODY).await;
+                let mut cfg = (*state.config).clone();
+                cfg.routing.as_mut().unwrap().escalation.rate_limit_retries = 0;
+                state.config = Arc::new(cfg);
+                both_errors(&state, uri, body, want).await;
+            }
+        }
+    }
+
+    /// Errors raised outside the handlers get the client's envelope; Firstpass's own endpoints
+    /// keep the plain one.
+    #[tokio::test]
+    async fn auth_failures_use_the_inbound_envelope() {
+        let (mut state, _) = refusing_state(400, REFUSAL_BODY).await;
+        let mut cfg = (*state.config).clone();
+        cfg.require_auth = true;
+        state.config = Arc::new(cfg);
+        for (uri, body) in INBOUND {
+            let resp = post(&state, uri, &[], body).await;
+            assert_eq!(resp.status(), 401, "{uri}");
+            let v = body_json(resp).await;
+            assert_eq!(v["error"]["type"], "unauthorized", "{uri}");
+            assert_eq!(v["type"] == "error", uri == "/v1/messages", "{uri}");
+            assert_eq!(v["error"]["code"] == 401, uri == GEMINI_URI, "{uri}");
+        }
+        let v = body_json(post(&state, "/v1/feedback", &[], "{}").await).await;
+        assert_eq!(
+            v,
+            serde_json::json!({ "error": { "type": "unauthorized", "message": "unauthorized" } })
+        );
     }
 
     /// One route per signal under test, each with its own one-rung ladder, then a catch-all.

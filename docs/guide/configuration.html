@@ -474,12 +474,12 @@ routing_mode = &quot;cost&quot;        # observe|cost|balanced|quality|latency|m
 
 <h2 id="progressive">Progressive delivery<a class="anchor" href="#progressive" aria-label="Link to this section">#</a></h2>
 <div class="tldr">Three default-off mechanisms that turn "flip to enforce and hope" into a path you can walk: <b>shadow</b> measures what Firstpass would have done, <b>rollout</b> ramps a slice of traffic, and the <b>guardrail</b> watches the served-failure bound and pulls back if it degrades. Omit them and behavior is byte-identical to before.</div>
-<p>Enforce used to be all-or-nothing, and observe couldn't answer the question it existed for. These three compose into <b>shadow → ramp → guard</b>. Design rationale is in <a href="https://github.com/dshakes/firstpass/blob/main/docs/adr/0009-progressive-delivery.md" rel="noopener">ADR 0009</a>.</p>
+<p>Enforce used to be all-or-nothing, and observe couldn't answer the question it existed for. These three compose into <b>shadow → ramp → guard</b>, and apply the same way to all four inbound APIs (Messages, Chat Completions, Responses, Gemini). Design rationale is in <a href="https://github.com/dshakes/firstpass/blob/main/docs/adr/0009-progressive-delivery.md" rel="noopener">ADR 0009</a>.</p>
 
 <p class="subh">Shadow — get your own number first</p>
-<p>On a sample of <em>observed</em> requests, Firstpass runs the ladder off the hot path and records what it would have served and what that would have cost. The response your caller gets is untouched — shadow work starts only after it has already gone back. It makes <b>real model calls</b>, which is why there is no default sample rate and the daily ceiling is required rather than optional.</p>
+<p>On a sample of the requests a rollout left <em>observed</em> (its control arm), Firstpass runs the ladder off the hot path and records what it would have served and what that would have cost. The response your caller gets is untouched — shadow work starts only after it has already gone back. It makes <b>real model calls</b>, which is why there is no default sample rate and the daily ceiling is required rather than optional.</p>
 <div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[route.shadow]
-sample_rate     = 0.10      # fraction of observed requests scored
+sample_rate     = 0.10      # fraction of control-arm requests scored
 max_usd_per_day = 5.00      # hard ceiling; shadow stops and records that it stopped</code></pre></div>
 
 <p class="subh">Rollout — ramp a slice, not a guess</p>
