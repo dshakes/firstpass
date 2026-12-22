@@ -1375,7 +1375,7 @@ pub fn export_receipts_jsonl(traces: &[Trace]) -> String {
 
 /// Aggregated spend/savings over a set of traces — the number the operator screenshots.
 /// Pure so it's unit-testable; `firstpass savings` feeds it the trace store.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct SavingsSummary {
     /// Traces aggregated.
     pub traces: usize,

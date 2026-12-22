@@ -39,6 +39,10 @@ USAGE:
     firstpass up                  start the proxy (serves until Ctrl-C)
     firstpass doctor              validate config, provider key, and gate binaries
     firstpass trace [--limit N]   print recent audit traces as JSON lines (default 20)
+    firstpass scorecard [--since 7d|<RFC3339>] [--route N] [--json] [--tenant ID]
+                                  is this working for me? one screen from your own receipts:
+                                  savings, escalations, gates, measured wrong answers, overhead,
+                                  stops, and a verdict. Says so where quality is unmeasured.
     firstpass savings [--json]    spend vs the always-top counterfactual, from your own receipts
     firstpass spend [--by session|agent|subagent|class|agent-type|model|key] [--since 7d|<RFC3339>]
                     [--session ID] [--top N] [--json] [--tenant ID]
@@ -111,6 +115,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "spend" => cmd_spend(&args[2..]),
         "latency" => cmd_latency(&args),
         "evals" => cmd_evals(&args),
+        "scorecard" => cmd_scorecard(&args[2..]),
         "predictor-eval" => cmd_predictor_eval(&args),
         "explain" => cmd_explain(&args),
         "export" => cmd_export(&args),
@@ -761,6 +766,34 @@ fn cmd_evals(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", serde_json::to_string_pretty(&summary)?);
     } else {
         println!("{}", cli::format_evals(&summary));
+    }
+    Ok(())
+}
+
+/// `firstpass scorecard …`: one screen over the receipts and outcomes. Usage errors exit 2.
+fn cmd_scorecard(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use firstpass_proxy::scorecard::{Options, Scorecard};
+    let config = ProxyConfig::from_env()?;
+    let opts = match Options::parse(args, jiff::Timestamp::now()) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("firstpass scorecard: {e}");
+            std::process::exit(2);
+        }
+    };
+    let tenant = opts.tenant.as_deref().unwrap_or(&config.tenant_id);
+    let db = std::path::Path::new(&config.db_path);
+    // No store yet is the zero state; an unreadable one is an error, not "nothing to report".
+    let traces = if db.exists() {
+        store::load_tenant_trace_views(db, tenant)?
+    } else {
+        Vec::new()
+    };
+    let card = Scorecard::from_traces(traces, &opts);
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&card)?);
+    } else {
+        println!("{}", card.render());
     }
     Ok(())
 }
