@@ -878,7 +878,7 @@ a wrong promotion costs money, never correctness — and the probe bounds even t
 No prompt text — only derived features:
 `task_kind` (classified: code_edit | test_gen | explore | review | extract | chat | …),
 `language`, `agent` + `subagent`, `request_class`, `agent_type`, `turn_boundary` (new user turn
-vs tool result), `prompt_id` (client UUID), `client_model`, `prompt_token_bucket`, `tool_count`,
+vs tool result), `prompt_id` (client UUID), `agent_id` + `parent_agent_id` (client tokens), `client_model`, `prompt_token_bucket`, `tool_count`,
 `has_images`, `repo_fingerprint` (salted hash), `session_failure_count`,
 `hour_bucket`, `prior_rung_clearance` (per-bucket rolling stats).
 Feature extraction is deterministic and versioned (`features@vN` recorded per trace) —

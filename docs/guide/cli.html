@@ -117,6 +117,7 @@ firstpass up</code></pre></div>
     <tr><td><code>firstpass trace [--limit N] [--tenant ID]</code></td><td>Print recent audit traces as JSON lines (default 20): rungs, gate verdicts, cost, chain link.</td></tr>
     <tr><td><code>firstpass explain &lt;trace-id&gt; [--json]</code></td><td>Explain why one request routed the way it did.</td></tr>
     <tr><td><code>firstpass savings</code></td><td>Net savings vs always-top-rung, with gate cost already subtracted.</td></tr>
+    <tr><td><code>firstpass spend</code></td><td>Who burned the tokens: cost and the cache read/write split by session, agent, request class, model or key (<a href="#spend">below</a>).</td></tr>
     <tr><td><code>firstpass latency [--json]</code></td><td>p50, p95 and p99 of the time this proxy adds, from your own receipts.</td></tr>
     <tr><td><code>firstpass predictor-eval [--json] [--lr L] [--l2 R]</code></td><td>Prequential AUC and Brier score of the per-query P(pass) predictor.</td></tr>
     <tr><td><code>firstpass evals</code></td><td>Aggregate gate outcomes and served-failure across recorded traffic.</td></tr>
@@ -125,6 +126,19 @@ firstpass up</code></pre></div>
 </table></div>
 <div class="note"><span class="nt">Key idea</span> <code>trace</code> prints the raw receipts — rungs attempted, gate verdicts, per-rung cost and latency, hash chain link. <code>explain &lt;trace-id&gt;</code> translates one receipt into a sentence: why the cheap rung, why this gate triggered, why escalation fired. Start with <code>explain</code> for the human answer; use <code>trace</code> when you want to verify the numbers or export the receipt.</div>
 <div class="recap">Use <b><code>trace</code></b> for the raw numbers, <b><code>explain</code></b> for the plain-English why, <b><code>savings</code></b> to see if it's paying off in aggregate.</div>
+
+<h2 id="spend">Spend attribution<a class="anchor" href="#spend" aria-label="Link to this section">#</a></h2>
+<p><code>firstpass spend [--by session|agent|subagent|class|agent-type|model|key] [--since 7d|&lt;RFC3339&gt;] [--session ID] [--top N] [--json] [--tenant ID]</code> groups your receipts (default <code>--by class</code>). <code>--session</code> alone prints that session's agent tree, built from Claude Code's agent-id headers. Example, from synthetic receipts:</p>
+<pre><code>$ firstpass spend --session 9f1c-refactor
+session 9f1c-refactor
+agent                       reqs  cost_usd  fresh_in  cache_read  cache_write  output  read_share  gate_usd  esc  ungated
+main                          41    5.7200    186000     2400000        80000   31000       90.0%    0.0000    0       41
+  a41e (explore)              12    0.1440     36000      144000        48000    4800       63.2%    0.0000    0       12
+    b7d2 (general-purpose)     4    0.5600     20000           0       120000    3600        0.0%    0.0000    0        4
+total                         57    6.4240    242000     2544000       248000   39400       83.8%    0.0000    0       57</code></pre>
+<p>A <code>-</code> (JSON <code>null</code>) means the provider did not report that counter; it is not zero. Anthropic, Bedrock and Vertex report cache reads and writes. OpenAI-compatible and Gemini report reads only, never writes, and a zero read shows as <code>-</code>. In enforce mode the OpenAI-compatible path records no cache split, so cached tokens are inside <code>fresh_in</code>.</p>
+<p>With <code>--by model</code>, cost and tokens follow each attempt, while the request, its escalations and gate cost count under the model that served it. Shadow-probe cost is not included.</p>
+<p><b>Drain alert.</b> <code>--by session</code> marks <code>DRAIN</code> when the latest 10 requests cost at least 3&times; the median of up to 7 earlier 10-request windows and at least $0.50 (<code>--drain-window</code>, <code>--drain-multiple</code>, <code>--drain-floor</code>). The running proxy applies the same defaults live, logs a warning and increments <code>firstpass_spend_drain_alerts_total</code>; its history is in memory, so it restarts with the process. <code>/metrics</code> also has <code>firstpass_spend_usd_total</code> and <code>firstpass_spend_tokens_total</code> by request class and agent type, and <code>/panel</code> shows spend by class and the top sessions.</p>
 
 <h2 id="audit">Audit &amp; calibrate<a class="anchor" href="#audit" aria-label="Link to this section">#</a></h2>
 <div class="tldr"><b><code>export</code></b> seals receipts to portable JSONL; <b><code>verify</code></b> re-derives the hash chain offline (no proxy or database needed); <b><code>calibrate</code></b> computes a statistically-sound serve threshold from your own traffic in two flavors: split-conformal or Learn-then-Test.</div>

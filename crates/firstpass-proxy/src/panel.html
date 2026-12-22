@@ -146,6 +146,7 @@
     <p class="lede">Every routing decision this proxy made for your tenant, and what it cost against always calling the top rung.</p>
     <div class="tiles" id="tiles" aria-live="off"></div>
     <div class="box" id="mixbox"></div>
+    <div id="spendbox"></div>
   </section>
 
   <section id="view-experiments" role="tabpanel" aria-labelledby="tab-experiments" class="hidden">
@@ -194,7 +195,7 @@
   const SNIPPET = '[route.challenger]\nladder  = ["openrouter/minimax-m2.5"]\npercent = 10\n# then restart the proxy';
   const FEEDBACK = 'curl -s localhost:8080/v1/feedback -d \'{"trace_id":"<id>","gate_id":"tests","verdict":"pass","reporter":"ci"}\'';
 
-  const state = { receipts: [], summary: null, experiments: null, view: 'overview', openId: null, key: '', sig: '' };
+  const state = { receipts: [], summary: null, experiments: null, view: 'overview', openId: null, key: '', sig: '', spend: null, spendAt: 0 };
   try { state.key = sessionStorage.getItem('fp-key') || ''; } catch (e) { /* storage may be blocked */ }
 
   // ---- fetching -------------------------------------------------------------------------------
@@ -211,12 +212,14 @@
     timer = null;
     try {
       const [r, x] = await Promise.all([get('/v1/receipts?limit=200'), get('/v1/experiments')]);
+      // Heavier than the other two, so refreshed every 15s rather than every tick.
+      if (Date.now() - state.spendAt >= 15000) { state.spend = await get('/v1/spend'); state.spendAt = Date.now(); }
       state.receipts = r.receipts || [];
       state.summary = r.summary || null;
       state.experiments = x;
       setLive('live', 'on');
       banner(null);
-      const sig = JSON.stringify([r, x]);
+      const sig = JSON.stringify([r, x, state.spend]);
       if (sig !== state.sig) { state.sig = sig; render(); }
     } catch (e) {
       if (e && e.auth) { setLive('auth required', 'err'); banner('auth'); }
@@ -254,7 +257,7 @@
         ev.preventDefault();
         state.key = $('keyin').value.trim();
         try { sessionStorage.setItem('fp-key', state.key); } catch (e) { /* ignore */ }
-        state.sig = ''; el.dataset.k = ''; tick();
+        state.sig = ''; state.spendAt = 0; el.dataset.k = ''; tick();
       });
     } else if (kind === 'down') {
       if (el.dataset.k === 'down') return;
@@ -299,6 +302,23 @@
       <div class="legend"><span class="pass">pass ${esc(num(g.pass))} (${esc(pct(g.pass, total))})</span>
         <span class="fail">fail ${esc(num(g.fail))} (${esc(pct(g.fail, total))})</span>
         <span class="abstain">abstain ${esc(num(g.abstain))} (${esc(pct(g.abstain, total))})</span></div>${h_cut(s.truncated)}`;
+  }
+
+  // ---- spend ----------------------------------------------------------------------------------
+  // Session ids are caller-supplied: every value goes through `esc` or a numeric formatter.
+  const h_tok = n => (n === null || n === undefined ? '-' : esc(num(n)));
+  const h_spendrow = r => `<tr><td class="mono">${esc(r.key)}${h_drain(r)}</td><td>${esc(num(r.requests))}</td><td>${esc(usd(r.cost_usd))}</td><td>${h_tok(r.input_tokens)}</td><td>${h_tok(r.cache_read_tokens)}</td><td>${h_tok(r.cache_write_tokens)}</td><td>${h_tok(r.output_tokens)}</td></tr>`;
+  const h_drain = r => (r.drain ? ' <span class="badge">drain</span>' : '');
+  function h_spendtable(title, col, rows) {
+    return `<div class="box"><h2>${esc(title)}</h2><div class="wrap"><table><thead><tr><th>${esc(col)}</th><th>requests</th><th>cost</th><th>fresh input</th><th>cache read</th><th>cache write</th><th>output</th></tr></thead><tbody>${h_spendrows(rows)}</tbody></table></div></div>`;
+  }
+  const h_spendrows = rows => (rows || []).map(h_spendrow).join('');
+  function h_spend() {
+    const s = state.spend;
+    $('spendbox').innerHTML = s && s.receipts
+      ? h_spendtable('Spend by request class', 'class', s.by_class) + h_spendtable('Top sessions', 'session', s.top_sessions)
+        + `<p class="lede">Over the newest ${esc(num(s.receipts))} receipts. A dash means the provider did not report that number.</p>`
+      : '';
   }
 
   // ---- experiments ----------------------------------------------------------------------------
@@ -496,6 +516,7 @@
   // ---- shell ----------------------------------------------------------------------------------
   function render() {
     h_overview();
+    h_spend();
     $('exp-list').innerHTML = h_experiments();
     renderRows();
   }

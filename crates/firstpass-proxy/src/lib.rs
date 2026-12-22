@@ -61,6 +61,7 @@ pub mod responses;
 pub mod router;
 pub mod run;
 pub mod shadow;
+pub mod spend;
 pub mod store;
 pub mod subprocess;
 pub mod tenant_auth;
