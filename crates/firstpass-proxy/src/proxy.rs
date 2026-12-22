@@ -16568,6 +16568,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pin_runs_the_configured_ladder_even_on_a_challenger_arm() {
+        // Nearly every session is on the challenger arm; the trailing comment swallows the
+        // helper's `]`.
+        let gates = format!(
+            "\"non-empty\"]\n[route.challenger]\nladder = [\"{HAIKU}\"]\npercent = 99.0\n# ["
+        );
+        let (state, mut rx) = disclosure_state("enforce", &[SONNET], &gates, "haiku").await;
+        let session: &[(&str, &str)] = &[("x-firstpass-session", "pin-vs-arm")];
+        let resp = post(&state, "/v1/messages", session, ANTHROPIC_PLAIN).await;
+        assert_eq!(
+            h(&resp, "x-firstpass-served-model"),
+            Some(HAIKU),
+            "this session must be on the challenger arm for the test to mean anything"
+        );
+        assert!(next_trace(&mut rx).await.experiment.is_some());
+
+        let pin: &[(&str, &str)] = &[
+            ("x-firstpass-session", "pin-vs-arm"),
+            ("x-firstpass-model", SONNET),
+        ];
+        let resp = post(&state, "/v1/messages", pin, ANTHROPIC_PLAIN).await;
+        assert_eq!(resp.status(), 200);
+        assert_eq!(h(&resp, "x-firstpass-served-model"), Some(SONNET));
+        let trace = next_trace(&mut rx).await;
+        assert_eq!(trace.attempts[0].model, SONNET);
+        assert!(trace.experiment.is_none(), "a pin is not experiment data");
+    }
+
+    #[tokio::test]
     async fn served_reason_is_derived_from_the_receipt() {
         let (state, mut rx) = disclosure_state("enforce", &[HAIKU], "\"non-empty\"", "").await;
         let resp = post(&state, "/v1/messages", &[], ANTHROPIC_PLAIN).await;
