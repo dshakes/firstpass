@@ -191,8 +191,17 @@ fn check(name: &str, out: &Out, direction: LossDirection, want: &[K]) {
             header.contains(&format!("{kind}=")),
             "{name}: header {header}"
         );
-        let series =
-            format!("firstpass_translation_losses_total{{kind=\"{kind}\",direction=\"{dir}\"}}");
+        let total: u32 = out
+            .trace
+            .attempts
+            .iter()
+            .flat_map(|a| &a.losses)
+            .filter(|l| l.kind.as_str() == kind && l.direction.as_str() == dir)
+            .map(|l| l.count)
+            .sum();
+        let series = format!(
+            "firstpass_translation_losses_total{{kind=\"{kind}\",direction=\"{dir}\"}} {total}\n"
+        );
         assert!(out.metrics.contains(&series), "{name}: {}", out.metrics);
     }
 }
@@ -258,7 +267,8 @@ fn chat_to_anthropic_records_what_the_rebuild_drops() {
                                         {"type":"image_url","image_url":{"url":"data:image/png;base64,AA"}}]},
             {"role":"user","content":[{"type":"text","text":"hi"},
                                       {"type":"input_audio","input_audio":{}}]},
-            {"role":"assistant","content":null,"reasoning_content":"SECRET-THOUGHT","refusal":"no",
+            {"role":"assistant","content":[{"type":"text","text":"x"}],
+             "reasoning_content":"SECRET-THOUGHT","refusal":"no",
              "name":"n",
              "tool_calls":[{"id":"call_1","type":"function","extra_content":{"google":{}},
                             "function":{"name":"t","arguments":"not json"}}]},
@@ -293,6 +303,9 @@ fn chat_to_anthropic_records_what_the_rebuild_drops() {
     assert_eq!(count(&out, K::SamplingDropped, Some("seed")), 1);
     assert_eq!(count(&out, K::FieldDropped, Some("strict")), 1);
     assert_eq!(count(&out, K::FieldDropped, Some("name")), 1);
+    assert_eq!(count(&out, K::ContentPartDropped, Some("system")), 1);
+    assert_eq!(count(&out, K::ContentPartDropped, Some("assistant")), 1);
+    assert_eq!(count(&out, K::ContentPartDropped, Some("audio")), 1);
     // A client-named field is never echoed: not its name, not its value, anywhere.
     assert_eq!(count(&out, K::FieldDropped, Some("other")), 1);
     let disclosed = format!(
@@ -311,7 +324,8 @@ fn chat_parts_and_detail_are_recorded() {
     let body = json!({"model":"x","max_tokens":64,"messages":[{"role":"user","content":[
         {"type":"text","text":"hi","cache_control":{"type":"ephemeral"}},
         {"type":"image_url","image_url":{"url":"data:image/png;base64,AA","detail":"high"}},
-        {"type":"file","file":{}}]}]});
+        {"type":"file","file":{}},
+        {"type":"video","video":{}}]}]});
     let out = run(CHAT, &[HAIKU], &body, anthropic_ok());
     check(
         "chat parts",
@@ -324,6 +338,7 @@ fn chat_parts_and_detail_are_recorded() {
         ],
     );
     assert_eq!(count(&out, K::ContentPartDropped, Some("document")), 1);
+    assert_eq!(count(&out, K::ContentPartDropped, Some("other")), 1);
 }
 
 #[test]
@@ -530,7 +545,8 @@ fn a_condensed_retry_records_the_elided_history() {
     let messages: Vec<Value> = (0..12)
         .map(|i| json!({"role": if i % 2 == 0 {"user"} else {"assistant"}, "content":"m"}))
         .collect();
-    let body = json!({"model":"x","max_tokens":64,"temperature":0.1,"messages":messages});
+    let body = json!({"model":"x","max_tokens":64,"temperature":0.1,"messages":messages,
+        "system":[{"type":"text","text":"s","cache_control":{"type":"ephemeral"}}]});
     let overflow = json!({"__status":400,"error":{"message":"prompt is too long"}});
     let out = run_with(
         MESSAGES,
@@ -543,7 +559,11 @@ fn a_condensed_retry_records_the_elided_history() {
         "condense",
         &out,
         LossDirection::Request,
-        &[K::HistoryCondensed, K::SamplingDropped],
+        &[
+            K::HistoryCondensed,
+            K::SamplingDropped,
+            K::CacheControlDropped,
+        ],
     );
     assert!(out.trace.attempts[0].losses.is_empty(), "sent verbatim");
 }
@@ -676,6 +696,89 @@ fn a_gemini_answer_to_a_chat_client() {
             K::FieldDropped,
             K::UsageDetailDropped,
         ],
+    );
+}
+
+/// An Anthropic client's OpenAI-spelled effort on its own rung: thinking is enabled, which
+/// costs the sampling parameter.
+#[test]
+fn enabling_thinking_on_a_verbatim_body_records_the_sampling_it_removes() {
+    let body = json!({"model":"x","max_tokens":9000,"temperature":0.5,"reasoning_effort":"low",
+                      "messages":[{"role":"user","content":"hi"}]});
+    let out = run(MESSAGES, &[HAIKU], &body, anthropic_ok());
+    check(
+        "verbatim effort",
+        &out,
+        LossDirection::Request,
+        &[K::EffortRewritten, K::SamplingDropped],
+    );
+}
+
+#[test]
+fn counts_and_details_of_an_openai_answer() {
+    let reply = json!({"model":"m","choices":[
+        {"finish_reason":"tool_calls","logprobs":{"content":[]},
+         "message":{"role":"assistant","content":"ok",
+            "tool_calls":[{"id":"c1","type":"function","function":{"arguments":"{}"}}]}},
+        {"message":{"content":"second"}}],
+        "usage":{"prompt_tokens":1,"completion_tokens":1}});
+    let out = run(MESSAGES, &[GPT], &chat_hi(), reply);
+    assert_eq!(count(&out, K::FieldDropped, Some("logprobs")), 1);
+    assert_eq!(count(&out, K::FieldDropped, Some("choices")), 1);
+    assert_eq!(count(&out, K::ContentPartDropped, Some("tool_call")), 1);
+}
+
+#[test]
+fn tool_ids_and_signatures_across_dialects() {
+    let gemini_body = json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}],
+                             "generationConfig":{"maxOutputTokens":64}});
+    let anthropic_tool = json!({"model":"m","stop_reason":"tool_use",
+        "content":[{"type":"tool_use","id":"toolu_1","name":"t","input":{}}],
+        "usage":{"input_tokens":1,"output_tokens":1}});
+    let out = run(GEMINI, &[HAIKU], &gemini_body, anthropic_tool);
+    check(
+        "anthropic->gemini",
+        &out,
+        LossDirection::Response,
+        &[K::ToolIdDropped],
+    );
+
+    let signed = json!({"candidates":[{"finishReason":"STOP","content":{"parts":[
+        {"text":"ok"},
+        {"thoughtSignature":"SIG","functionCall":{"id":"g1","name":"t","args":{}}}]}}],
+        "usageMetadata":{}});
+    let out = run(GEMINI, &[GEM], &gemini_body, signed.clone());
+    check(
+        "gemini->gemini",
+        &out,
+        LossDirection::Response,
+        &[K::ToolIdDropped],
+    );
+    let out = run(MESSAGES, &[GEM], &chat_hi(), signed);
+    check(
+        "gemini->anthropic",
+        &out,
+        LossDirection::Response,
+        &[K::ThinkingSignatureDropped],
+    );
+}
+
+#[test]
+fn the_speculative_engine_records_losses_too() {
+    let body = json!({"model":"x","max_tokens":64,"temperature":0.1,
+                      "messages":[{"role":"user","content":"hi"}]});
+    let out = run_with(
+        CHAT,
+        &[HAIKU, SONNET],
+        "\n[escalation]\nspeculation = 1\n",
+        &body.to_string(),
+        vec![anthropic_ok()],
+    );
+    check(
+        "speculative",
+        &out,
+        LossDirection::Request,
+        &[K::SamplingDropped],
     );
 }
 

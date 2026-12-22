@@ -1337,7 +1337,7 @@ pub fn add_cache_breakpoints(body: &mut serde_json::Map<String, Value>) {
     let had = body_has_cache_control(body);
     insert_cache_breakpoints(body);
     if !had {
-        let added = body.values().map(crate::loss::cache_markers).sum();
+        let added: usize = body.values().map(crate::loss::cache_markers).sum();
         crate::loss::record(Kind::CacheControlSynthesized, added, None);
     }
 }
@@ -1597,9 +1597,6 @@ fn gemini_request_body(req: &ModelRequest) -> Value {
                             .get(&str_at(b, "tool_use_id"))
                             .cloned()
                             .unwrap_or_default();
-                        if b.get("is_error").and_then(Value::as_bool) == Some(true) {
-                            crate::loss::record(Kind::FieldDropped, 1, Some("is_error"));
-                        }
                         for inner in b
                             .get("content")
                             .and_then(Value::as_array)
@@ -1658,14 +1655,6 @@ fn gemini_request_body(req: &ModelRequest) -> Value {
             .iter()
             .map(|t| {
                 let f = t.get("function").unwrap_or(t); // OpenAI wraps, Anthropic does not
-                crate::loss::record(
-                    Kind::CacheControlDropped,
-                    crate::loss::cache_markers(t),
-                    None,
-                );
-                if f.get("strict").and_then(Value::as_bool) == Some(true) {
-                    crate::loss::record(Kind::FieldDropped, 1, Some("strict"));
-                }
                 let mut d =
                     serde_json::json!({ "name": f.get("name").cloned().unwrap_or(Value::Null) });
                 if let Some(desc) = f.get("description") {
