@@ -21,6 +21,7 @@ use firstpass_core::cost::PriceTable;
 use firstpass_core::{BreakerAction, BreakerKind, BudgetCap, Trace};
 
 use crate::byok::{Admit, ByokMeter, Tally, billable};
+use crate::cache_ledger::{CacheIdentity, SessionCache, Touch, WarmState};
 
 /// A session idle this long is forgotten, and starts again from zero spend.
 pub const SESSION_IDLE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -38,6 +39,8 @@ struct Session {
     requests: u32,
     /// Hashed agent id to nesting depth, at most [`MAX_TRACKED_AGENTS`] entries.
     agents: HashMap<u64, u32>,
+    /// What each provider cache last reported for this session.
+    cache: SessionCache,
 }
 
 impl Session {
@@ -47,6 +50,7 @@ impl Session {
             seen,
             requests: 0,
             agents: HashMap::new(),
+            cache: SessionCache::default(),
         }
     }
 
@@ -55,7 +59,7 @@ impl Session {
     }
 }
 
-/// Per-session spend and in-flight reservations.
+/// Per-session spend, in-flight reservations and prompt-cache warmth.
 #[derive(Debug, Default)]
 pub struct SessionMeter {
     /// Tenant -> session key -> spend. Keys are `tenant\x1fsession`.
@@ -150,6 +154,54 @@ impl SessionMeter {
         if tripped.is_empty() || breaker.on_trip == BreakerAction::Warn {
             s.requests = s.requests.saturating_add(1);
         }
+    }
+
+    /// Note what one served request left in the provider caches. A full table skips it: cache
+    /// state is advisory, and a ledger-only session is swept before any new one is refused.
+    pub(crate) fn record_cache(&self, key: &str, touches: Vec<Touch>, now: Instant) {
+        let Ok(mut all) = self.inner.lock() else {
+            return;
+        };
+        let g = all.entry(tenant_of(key).to_owned()).or_default();
+        if g.get(key).is_some_and(|s| s.idle(now)) {
+            g.remove(key);
+        }
+        if !make_room(g, key, now) {
+            return;
+        }
+        let s = g.entry(key.to_owned()).or_insert_with(|| Session::new(now));
+        s.seen = now;
+        for t in touches {
+            s.cache.record(t, now);
+        }
+    }
+
+    /// Whether `session` is warm in the cache `id`, as of `now`. `None` when cold or expired.
+    #[must_use]
+    pub fn warm(
+        &self,
+        tenant: &str,
+        session: &str,
+        id: &CacheIdentity,
+        now: Instant,
+    ) -> Option<WarmState> {
+        let all = self.inner.lock().ok()?;
+        let s = all.get(tenant)?.get(&session_key(tenant, session))?;
+        s.cache.warm(id, now)
+    }
+
+    /// The cache holding the most of `agent`'s conversation (`None`: the main one) in `session`.
+    #[must_use]
+    pub fn warmest(
+        &self,
+        tenant: &str,
+        session: &str,
+        agent: Option<&str>,
+        now: Instant,
+    ) -> Option<(CacheIdentity, WarmState)> {
+        let all = self.inner.lock().ok()?;
+        let s = all.get(tenant)?.get(&session_key(tenant, session))?;
+        s.cache.warmest(agent, now)
     }
 
     fn settle(&self, key: &str, reserved: f64, cost: f64, now: Instant) {

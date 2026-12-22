@@ -16,6 +16,7 @@
 //! - [`tool_receipt`] — the MCP tool-call receipt and its separate hash chain (ADR 0018 D6).
 //! - [`config`] — declarative routing [`Config`] (SPEC §8.4).
 //! - [`cost`] — model pricing and the counterfactual baseline.
+//! - [`switch`] — break-even arithmetic for leaving a warm prompt cache.
 //! - [`conformal`] — split-conformal risk control on the gate threshold (SPEC §10.1).
 //! - [`ltt`] — Learn-then-Test threshold calibration (RCPS, Angelopoulos et al. 2021).
 //! - [`prior`] — verified predictive routing: maps a decision-model's per-rung answer to a
@@ -40,6 +41,7 @@ pub mod predictor;
 pub mod prior;
 pub mod rollout;
 pub mod select;
+pub mod switch;
 pub mod tool_receipt;
 pub mod trace;
 pub mod verdict;
@@ -61,6 +63,7 @@ pub use predictor::PassPredictor;
 pub use prior::cumulative_pass;
 pub use rollout::{Challenger, Rollout, RolloutDecision, RolloutKey};
 pub use select::{Arm, Experiment, Report as ExperimentReport, Status as ExperimentStatus};
+pub use switch::{BreakEven, SwitchCost, SwitchDecision, SwitchTraffic, switch_cost};
 pub use trace::{
     Attempt, BreakerAction, BreakerKind, BreakerTrip, BudgetCap, DeferredVerdict, ElasticAction,
     ElasticDecision, ExperimentRecord, FinalOutcome, PolicyRef, ProbeRegime, ProbeSignal,

@@ -19,6 +19,10 @@ pub enum Error {
     #[error("unknown model {0:?} — add it to the price table")]
     UnknownModel(String),
 
+    /// An input to the model-switch arithmetic was negative, not finite, or overflowed.
+    #[error("invalid switch input: {0} must be finite and non-negative")]
+    InvalidSwitchInput(&'static str),
+
     /// The audit hash chain did not verify.
     #[error("hash chain broken at index {index}: {detail}")]
     ChainBroken {

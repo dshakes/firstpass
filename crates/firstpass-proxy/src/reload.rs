@@ -668,4 +668,19 @@ mod tests {
         let resp = h.reloader.router().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), 402);
     }
+
+    #[tokio::test]
+    async fn cache_warmth_survives_a_reload() {
+        let h = harness(&toml(&["m-a"], "# ledger test")).await;
+        ask(h.reloader.router(), "hi").await;
+        std::fs::write(&h.path, toml(&["m-b"], "# ledger test")).unwrap();
+        h.reloader.reload().await.unwrap();
+        let id = crate::cache_ledger::CacheIdentity::new("anthropic", "anthropic/m-a", None);
+        let state = h.reloader.state();
+        let warm = state
+            .sessions
+            .warm("default", "s", &id, std::time::Instant::now());
+        // No cache traffic reported by an Anthropic-dialect provider: a real zero, not unknown.
+        assert_eq!(warm.and_then(|w| w.cached_tokens), Some(0));
+    }
 }

@@ -2,7 +2,15 @@
 
 ## [Unreleased]
 
+### Fixed
+- Enforce receipts now record OpenAI-compatible `cached_tokens` (Chat and Responses) as cache reads
+  instead of billing them as fresh input; observe does the same for non-streamed Responses bodies.
+
 ### Added
+- Per-session cache ledger (which provider cache is warm, and how large) and the switch
+  break-even arithmetic. Recorded only; routing is unchanged.
+- `[[price]] cache_write_multiplier` (default 1.25) and `[cache_ttl_secs]` (default 300 per
+  provider).
 - Routes can match `request_class`, `agent_type` and `client_model`, read from the headers Claude
   Code and Codex already send. `task_kind` is now set for `explore` and `review` agents, so those
   routes match. `firstpass launch claude` sets `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1`.

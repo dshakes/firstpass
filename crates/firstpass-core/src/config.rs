@@ -200,6 +200,11 @@ pub struct Config {
     /// `[[provider]]` sections; a ladder rung is then `<id>/<model>`.
     #[serde(rename = "provider", default)]
     pub providers: Vec<ProviderDef>,
+    /// `[cache_ttl_secs]`: how long each provider id's prompt cache is assumed to stay warm after
+    /// a response, in seconds (e.g. `openai = 600`). Unlisted providers use 300. Only the
+    /// per-session cache ledger reads it; it changes no routing.
+    #[serde(default)]
+    pub cache_ttl_secs: std::collections::HashMap<String, u64>,
     /// Upstream MCP servers for the (default-off) MCP gateway, ADR 0018 D7. Declared as
     /// `[[mcp_server]]` sections. Parsed and validated here; nothing reads them at request time
     /// until the gateway lands, so an absent table changes no behaviour.
@@ -625,6 +630,10 @@ pub struct PriceDef {
     /// built-in value (0.1, or 0.25 for Gemini 2.5).
     #[serde(default)]
     pub cache_read_multiplier: Option<f64>,
+    /// Fraction of the input rate billed for prompt-cache writes. Omit to keep the model's
+    /// built-in value (1.25); set 1.0 for a provider that charges no write premium.
+    #[serde(default)]
+    pub cache_write_multiplier: Option<f64>,
 }
 /// Gate ids the proxy provides without a `[[gate]]` block. Any other id in a route's `gates` or in
 /// `escalation.elastic.expensive_gates` must be defined by a `[[gate]]` block, or
@@ -2002,6 +2011,15 @@ impl Config {
                 )));
             }
         }
+        if let Some((id, secs)) = config
+            .cache_ttl_secs
+            .iter()
+            .find(|(_, secs)| !(1..=86_400).contains(*secs))
+        {
+            return Err(Error::InvalidConfig(format!(
+                "[cache_ttl_secs] {id}: {secs} must be between 1 and 86400"
+            )));
+        }
         for price in &config.price_defs {
             if price.model.trim().is_empty() {
                 return Err(Error::InvalidConfig(
@@ -2012,6 +2030,7 @@ impl Config {
             if !ok(price.input_per_mtok)
                 || !ok(price.output_per_mtok)
                 || !price.cache_read_multiplier.is_none_or(ok)
+                || !price.cache_write_multiplier.is_none_or(ok)
             {
                 return Err(Error::InvalidConfig(format!(
                     "price for {:?} must be finite and >= 0",
@@ -2203,12 +2222,14 @@ impl Config {
         self.price_defs
             .iter()
             .fold(crate::cost::PriceTable::defaults(), |table, p| {
-                table.with_rates(
-                    &p.model,
-                    p.input_per_mtok,
-                    p.output_per_mtok,
-                    p.cache_read_multiplier,
-                )
+                table
+                    .with_rates(
+                        &p.model,
+                        p.input_per_mtok,
+                        p.output_per_mtok,
+                        p.cache_read_multiplier,
+                    )
+                    .with_cache_write_multiplier(&p.model, p.cache_write_multiplier)
             })
     }
 
@@ -3186,6 +3207,21 @@ id = "verify"
 decision = { provider = "typesafe", timeout_ms = 0 }
 "#;
         assert!(matches!(Config::parse(toml), Err(Error::InvalidConfig(_))));
+    }
+
+    #[test]
+    fn cache_ttl_and_write_multiplier_parse_and_are_validated() {
+        let price = "[[price]]\nmodel = \"x/y\"\ninput_per_mtok = 1.0\noutput_per_mtok = 1.0\n";
+        let c = Config::parse(&format!(
+            "{price}cache_write_multiplier = 1.0\n[cache_ttl_secs]\nopenai = 600\n"
+        ))
+        .expect("valid");
+        assert_eq!(c.cache_ttl_secs.get("openai"), Some(&600));
+        let p = c.price_table().get("x/y").expect("priced");
+        assert!((p.cache_write_multiplier - 1.0).abs() < 1e-12);
+        assert!(Config::parse(&format!("{price}cache_write_multiplier = -1.0\n")).is_err());
+        assert!(Config::parse("[cache_ttl_secs]\nopenai = 0\n").is_err());
+        assert!(Config::parse("[cache_ttl_secs]\nopenai = 86401\n").is_err());
     }
 
     #[test]

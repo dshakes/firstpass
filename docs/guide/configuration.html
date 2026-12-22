@@ -374,6 +374,8 @@ model           = &quot;myllm/local-7b&quot;
 input_per_mtok  = 0.0    # USD per 1M input tokens
 output_per_mtok = 0.0    # USD per 1M output tokens</code></pre></div>
 <p><code>cache_read_multiplier</code> is optional: the fraction of the input rate billed for prompt-cache reads. Omit it to keep the model's built-in value, which is <code>0.1</code> except for the built-in <code>google/gemini-2.5-pro</code> at <code>0.25</code> (that figure is not checked against Google's live pricing page; pin your own if it matters). Values must be finite and non-negative.</p>
+<p><code>cache_write_multiplier</code> is optional: the fraction of the input rate billed for prompt-cache writes, default <code>1.25</code>. Set <code>1.0</code> for a provider that charges no write premium.</p>
+<p><code>[cache_ttl_secs]</code> is an optional table of provider id to seconds (1 to 86400), for example <code>openai = 600</code>: how long the per-session cache ledger assumes that provider's cache stays warm after a response. The default is 300, or one hour when an Anthropic-dialect request asks for <code>"ttl": "1h"</code>. It changes no routing.</p>
 <div class="recap">One block per custom provider; reference it in a route's ladder as <code>id/model-id</code>. Every rung needs a price — built in or declared, even <code>0.0</code>. See <a href="providers.html#custom">Providers</a> for API key wiring.</div>
 
 <h2 id="modes">Routing modes<a class="anchor" href="#modes" aria-label="Link to this section">#</a></h2>

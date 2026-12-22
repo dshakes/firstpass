@@ -206,7 +206,7 @@ pub struct SpendRow {
 /// Whether a zero cache counter from this provider means "none" rather than "not reported".
 /// ponytail: by provider id, since the receipt cannot tell the two apart; a custom
 /// Anthropic-dialect provider shows `-` for zero. Record a presence flag if that matters.
-fn reports_zero_cache(provider: &str) -> bool {
+pub(crate) fn reports_zero_cache(provider: &str) -> bool {
     matches!(provider, "anthropic" | "bedrock" | "vertex")
 }
 

@@ -29,6 +29,7 @@ pub mod bandit;
 mod breaker;
 pub mod budget;
 pub mod byok;
+pub mod cache_ledger;
 pub mod calibrate;
 pub mod cli;
 pub mod condense;
