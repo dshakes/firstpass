@@ -277,6 +277,10 @@ impl SessionMeter {
 
     /// Write back a pin entry for the session identified by `key` (`tenant\x1fsession`),
     /// creating the session row if needed.
+    ///
+    /// When the per-session pin table is full (more than `MAX_TRACKED_AGENTS` distinct agents),
+    /// the write is **silently dropped** for new agents: their next request starts cold, which is
+    /// the conservative safe behavior.
     pub(crate) fn write_pin(&self, key: &str, agent: Option<&str>, entry: PinEntry, now: Instant) {
         let Ok(mut all) = self.inner.lock() else {
             return;
@@ -287,6 +291,11 @@ impl SessionMeter {
         }
         let s = g.entry(key.to_owned()).or_insert_with(|| Session::new(now));
         s.seen = now;
+        // ponytail: cap pins per session; a new agent over the limit is treated as cold next call.
+        let is_new = !s.pins.iter().any(|p| p.agent_id.as_deref() == agent);
+        if is_new && s.pins.len() >= MAX_TRACKED_AGENTS as usize {
+            return;
+        }
         *s.pin_entry(agent) = entry;
     }
 
