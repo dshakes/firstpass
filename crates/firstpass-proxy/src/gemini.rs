@@ -49,6 +49,7 @@
 use serde_json::{Map, Value};
 
 use crate::loss::Kind;
+use crate::provider::StopReason;
 
 // ── inbound (Gemini → Chat) ───────────────────────────────────────────────────
 
@@ -495,6 +496,11 @@ pub fn response_from_chat(chat: &Value) -> Value {
         .and_then(Value::as_str)
         .map(chat_finish_reason_to_gemini)
         .unwrap_or("STOP");
+    let finish_reason = if StopReason::of(chat) == Some(StopReason::Refusal) {
+        "SAFETY"
+    } else {
+        finish_reason
+    };
 
     let mut parts: Vec<Value> = Vec::new();
 
@@ -584,11 +590,8 @@ pub fn sse_from_response(resp: &Value) -> String {
 /// A Gemini SSE stream that failed before any answer could be served — emits an error response
 /// the `@google/genai` SDK will surface as a thrown `Error`.
 #[must_use]
-pub fn sse_error_response(message: &str) -> String {
-    let resp = serde_json::json!({
-        "error": { "code": 500, "message": message, "status": "INTERNAL" }
-    });
-    format!("data: {resp}\n\n")
+pub fn sse_error_response(body: &Value) -> String {
+    format!("data: {body}\n\n")
 }
 
 #[cfg(test)]
@@ -1207,15 +1210,6 @@ mod tests {
         serde_json::from_str::<Value>(json_str).expect("SSE data must be valid JSON");
         // mutant: if we output "data:" without the space, the SDK would still parse it
         // (it trims); but the test confirms the exact format is well-formed
-    }
-
-    #[test]
-    fn sse_error_response_has_error_field() {
-        let sse = sse_error_response("all rungs failed");
-        let json_str = sse.strip_prefix("data: ").unwrap().trim_end();
-        let v: Value = serde_json::from_str(json_str).unwrap();
-        assert_eq!(v["error"]["message"], "all rungs failed");
-        // mutant: if we omit the error field, v["error"]["message"] is null
     }
 
     // ── credential scoping ───────────────────────────────────────────────────

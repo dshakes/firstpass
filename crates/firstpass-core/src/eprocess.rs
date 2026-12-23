@@ -84,6 +84,12 @@ pub struct Certification {
     pub e_value: f64,
     /// Rounds observed when this certification was first reached.
     pub certified_at_round: u64,
+    /// Outcomes the e-value was computed from (every round so far, not only up to
+    /// `certified_at_round`).
+    pub n: u64,
+    /// Commitment to those outcomes and the controller's parameters. See
+    /// [`EProcessRiskControl::digest`].
+    pub digest: String,
 }
 
 /// Default betting fraction. Conservative on purpose: a large bet grows the e-process fast when the
@@ -129,6 +135,8 @@ pub struct EProcessRiskControl {
     /// Served count and failures, for diagnostics only — never part of the guarantee.
     served: u64,
     served_fails: u64,
+    /// See [`EProcessRiskControl::digest`].
+    digest: String,
 }
 
 impl EProcessRiskControl {
@@ -174,6 +182,7 @@ impl EProcessRiskControl {
         grid.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         grid.dedup();
         let n = grid.len();
+        let digest = json_digest(&serde_json::json!([alpha, delta, bet, cap, grid]));
         Self {
             alpha,
             delta,
@@ -185,6 +194,7 @@ impl EProcessRiskControl {
             rounds: 0,
             served: 0,
             served_fails: 0,
+            digest,
         }
     }
 
@@ -210,6 +220,7 @@ impl EProcessRiskControl {
         self.rounds += 1;
         self.served += 1;
         self.served_fails += u64::from(!was_correct);
+        self.digest = json_digest(&serde_json::json!([self.digest, score, was_correct]));
 
         let err = f64::from(!was_correct);
         let level = self.crossing_level();
@@ -264,7 +275,20 @@ impl EProcessRiskControl {
                 threshold,
                 e_value: self.e_values[i],
                 certified_at_round: self.certified_at[i].unwrap_or(self.rounds),
+                n: self.rounds,
+                digest: self.digest.clone(),
             })
+    }
+
+    /// SHA-256 commitment to the calibration set: `d0 = sha256([alpha, delta, bet, cap, grid])`,
+    /// then `d = sha256([d, score, correct])` per outcome, each over compact JSON. Order matters
+    /// because the cap makes the e-value depend on it.
+    ///
+    /// An auditor replays the outcomes through a controller built with the same parameters and
+    /// compares this and the e-value with the receipt.
+    #[must_use]
+    pub fn digest(&self) -> &str {
+        &self.digest
     }
 
     /// Whether `score` clears the certified threshold. `false` while nothing is certified.
@@ -315,9 +339,43 @@ impl EProcessRiskControl {
     }
 }
 
+fn json_digest(value: &serde_json::Value) -> String {
+    crate::hashchain::sha256_hex(value.to_string().as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Replaying the outcomes reproduces the certificate; any other set, order or parameter
+    /// does not.
+    #[test]
+    fn the_digest_commits_to_outcomes_order_and_parameters() {
+        let run = |alpha: f64, outcomes: &[(f64, bool)]| {
+            let mut e = EProcessRiskControl::new(alpha, 0.05, DEFAULT_BET, &[0.5]);
+            for &(score, correct) in outcomes {
+                e.observe_served(score, correct);
+            }
+            e
+        };
+        let mut set = vec![(0.9, true); 60];
+        set[3] = (0.8, false);
+        let cert = run(0.2, &set).certified_threshold().unwrap();
+        assert_eq!(cert.n, 60);
+        assert_eq!(run(0.2, &set).certified_threshold().unwrap(), cert);
+
+        assert_ne!(run(0.21, &set).digest(), cert.digest);
+        assert_ne!(run(0.2, &set[1..]).digest(), cert.digest);
+        let mut other = set.clone();
+        other.swap(3, 4);
+        assert_ne!(run(0.2, &other).digest(), cert.digest);
+        // The documented construction, so another implementation can follow it.
+        let sha = |s: &str| crate::hashchain::sha256_hex(s.as_bytes());
+        let d0 = sha("[0.2,0.05,0.5,10.0,[0.5]]");
+        assert_eq!(run(0.2, &[]).digest(), d0);
+        let d1 = sha(&format!("[\"{d0}\",0.9,true]"));
+        assert_eq!(run(0.2, &set[..1]).digest(), d1);
+    }
 
     /// Deterministic uniform stream in `[0,1)`. A seeded LCG rather than `rand`, so the evidence
     /// these tests produce is reproducible by an auditor on any machine, which is the same reason

@@ -136,13 +136,41 @@
   on the old config; a refused file changes nothing. Logged and counted in `/metrics`.
 
 ### Changed
-- **A rejected provider credential is named in the error.** When every rung fails because the
-  provider answered 401 or 403, the `engine_error` message says the credential was rejected.
+- **An upstream 4xx is returned as that 4xx, not a 502.** When a provider refuses a request (400,
+  401, 402, 403, 404, 413, 422) the client gets the same status, an error type its SDK does not
+  retry and a message naming the class; a prompt that fits no rung is a 400 `prompt is too long`.
+  The provider's own body and host are never echoed. 429, 5xx, 408 and 409 behave as before.
+- **Errors use the inbound API's envelope:** Anthropic gets the top-level `"type": "error"`, OpenAI
+  `code` and `param`, Gemini `code` and `status`. `error.type` and `error.message` keep their place.
+- **Refused, paused and window-limited answers are recognised.** Receipts gain
+  `attempts[].stop_reason`. A refusal is served without climbing by default (new route key
+  `on_refusal = "escalate"` climbs instead) and is no longer cached as a pass; an answer cut off by
+  the model's context window is `truncated` and fails `non-empty`. Translated clients now see
+  `refusal` / `content_filter` / `SAFETY` where they saw a normal stop, and a Gemini answer blocked
+  before any output is no longer an engine error.
+- **Risk certificates can be recomputed:** an e-process certificate on a receipt gains
+  `calibration_n` and `calibration_digest`, a commitment to the outcomes and parameters behind its
+  e-value (ADR 0011 addendum). `aci` and `fixed` thresholds carry neither.
+- **Shutdown waits for the receipt writer,** up to 5 seconds, and warns if receipts are still queued.
+- **Two config keys that did nothing are now rejected at parse:** `match.language` (nothing detects a
+  request's language, so the route never fired) and `upgrade_on = ["repeat_tool_errors"]`. A config
+  that has either no longer starts; remove the key.
 - The proxy shuts down gracefully on SIGTERM as well as Ctrl-C. It used to ignore SIGTERM, so
   `docker stop` and Kubernetes waited out the grace period and killed it.
 - With `FIRSTPASS_CONFIG` set, SIGHUP no longer terminates the proxy.
 
 ### Fixed
+- **`[route.rollout]`, guardrail demotion and `[route.shadow]` now apply to every inbound API.**
+  Chat Completions and Responses ignored all three, so a 5% rollout enforced all of that traffic;
+  Gemini ignored shadow. Expect less enforced traffic on those APIs if you run a rollout. Shadow no
+  longer spends on requests the ladder could not have carried.
+- **Savings on cached traffic.** The always-top baseline left out cached tokens while spend included
+  them, so savings read low or negative with prompt caching. The baseline now prices the same cache
+  reads and writes at the top rung's cache rates, assuming its cache would have been as warm. Stored
+  receipts are unchanged, so totals that span the upgrade mix both.
+- **One-hour cache writes are priced at their own rate.** Anthropic bills them at 2x input; they were
+  priced at the 5-minute 1.25x, understating receipts, caps and pin arithmetic. Receipts gain
+  `attempts[].cache_write_1h_tokens`, `[[price]]` gains `cache_write_1h_multiplier` (default 2.0).
 - **Cancelled speculative calls count against caps.** With `speculation > 0`, a prefetch cancelled
   in flight is debited to `per_session_usd` / `per_day_usd` at its worst case. The receipt still
   records only known cost, so capped spend can exceed the sum of receipts.

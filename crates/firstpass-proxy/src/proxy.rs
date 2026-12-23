@@ -36,7 +36,9 @@ use crate::config::ProxyConfig;
 use crate::error::ProxyError;
 use crate::gate::{GateHealthRegistry, aggregate_with_policy, mark_blocking, resolve_gates};
 use crate::note;
-use crate::provider::{Auth, ChatMessage, ModelRequest, ModelResponse, ProviderRegistry};
+use crate::provider::{
+    Auth, ChatMessage, ModelRequest, ModelResponse, ProviderRegistry, StopReason,
+};
 use crate::router::{EnforceCtx, EngineOutcome, route_enforce};
 use crate::store;
 use crate::tenant_auth::{TenantId, auth_middleware};
@@ -885,12 +887,16 @@ fn risk_certificate(
         delta: None,
         e_value: None,
         certified_at_round: None,
+        calibration_n: None,
+        calibration_digest: None,
     };
     if let Some((c, alpha, delta)) = eprocess {
         return Some(RiskCertificate {
             delta: Some(delta),
             e_value: Some(c.e_value),
             certified_at_round: Some(c.certified_at_round),
+            calibration_n: Some(c.n),
+            calibration_digest: Some(c.digest),
             ..cert(ThresholdSource::Eprocess, c.threshold, Some(alpha))
         });
     }
@@ -1156,7 +1162,9 @@ pub(crate) fn app_with_limit(
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
-        ));
+        ))
+        // Outermost, so an auth or rate-limit refusal gets the client's envelope too.
+        .layer(axum::middleware::from_fn(crate::error::native_errors));
 
     Ok(Router::new()
         .merge(business)
@@ -1882,48 +1890,179 @@ const SESSION_HEADER: &str = "x-firstpass-session";
 const AGENT_HEADER: &str = "x-firstpass-agent";
 /// Header carrying the calling subagent identity.
 pub(crate) const SUBAGENT_HEADER: &str = "x-firstpass-subagent";
-/// Kick off a shadow evaluation for an observed request, detached (ADR 0009 D2).
-///
-/// Called only once the caller's response already exists, so nothing here can change what was
-/// served, how long it took, or whether it succeeded. The join handle is dropped deliberately —
-/// nothing waits on this, because a measurement must never be able to delay a served answer.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors the enforce context it evaluates; a wrapper struct would only move the list"
-)]
-fn spawn_shadow(
-    state: &AppState,
-    route: &firstpass_core::Route,
+/// A sampled control-arm request, to be scored off the hot path (ADR 0009 D2).
+struct ShadowJob {
+    state: AppState,
+    route: Route,
+    shadow: firstpass_core::rollout::Shadow,
+    /// Index of the matched route, so shadow spend is budgeted per route.
     route_ix: usize,
+    /// What the caller sent: hashed on the trace.
     body: Bytes,
+    /// `body` in the shape the ladder is routed on: itself for Anthropic and Chat, the Chat
+    /// translation for Responses and Gemini.
+    wire: Bytes,
+    /// Whose credential headers `auth` was read from.
+    dialect: Dialect,
     auth: Auth,
     features: Features,
     tenant: String,
     session_id: String,
-    api: &str,
-) {
-    let Some(shadow) = route.shadow else {
-        return;
+    api: &'static str,
+}
+
+impl ShadowJob {
+    /// The request the enforce path would have run, or `None` when it would have passed this one
+    /// through (a ladder that cannot carry it) or rejected it.
+    fn request(&self) -> Option<ModelRequest> {
+        let (route, providers) = (&self.route, &self.state.providers);
+        let structured = self
+            .state
+            .config
+            .routing
+            .as_ref()
+            .is_some_and(|r| r.escalation.enforce_structured);
+        // Gemini is routed on its Chat translation, so it is judged as Chat.
+        let shape = match self.dialect {
+            Dialect::Anthropic => Dialect::Anthropic,
+            Dialect::Openai | Dialect::Gemini => Dialect::Openai,
+        };
+        if !enforce_can_handle_route(
+            &self.features,
+            &self.wire,
+            structured,
+            route,
+            providers,
+            shape,
+        ) {
+            return None;
+        }
+        if shape == Dialect::Anthropic {
+            return parse_model_request(&self.wire);
+        }
+        if self.api == "openai.responses" {
+            let parsed = serde_json::from_slice::<Value>(&self.body).ok()?;
+            if crate::responses::native_eligible(&parsed)
+                && route_serves_responses(route, providers)
+            {
+                return Some(native_responses_request(&self.wire, parsed));
+            }
+            if crate::responses::has_untranslatable_content(&parsed) {
+                return None;
+            }
+        }
+        parse_openai_request(&self.wire, all_openai(&route.ladder, providers))
+    }
+}
+
+/// An enforce route's decision to serve this request exactly as it would be without Firstpass.
+struct Bypass(Option<Box<ShadowJob>>);
+
+impl Bypass {
+    /// Serve `passthrough`, then start the shadow evaluation if this request was sampled.
+    ///
+    /// Strictly after the response object exists: shadow cannot affect what was served, only what
+    /// we later know about what we would have served. The join handle is dropped deliberately; a
+    /// measurement must never be able to delay a served answer.
+    async fn serve(self, passthrough: impl Future<Output = Response>) -> Response {
+        let resp = passthrough.await;
+        if let Some(job) = self.0 {
+            tokio::spawn(async move {
+                let signal = evaluate_shadow(*job, 0.0).await;
+                // A shadow failure is data, not an incident: recorded, never surfaced.
+                tracing::debug!(
+                    would_pass = signal.would_pass,
+                    projected_usd = signal.projected_cost_usd,
+                    skipped = ?signal.skipped,
+                    "shadow evaluation complete"
+                );
+            });
+        }
+        resp
+    }
+}
+
+/// Whether a matched enforce route passes this request through instead: observe mode, a guardrail
+/// demotion, or the rollout's control arm. Every inbound handler asks here, so the answer cannot
+/// depend on which API the client speaks.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the request context all four handlers hold; a wrapper struct would only move the list"
+)]
+fn enforce_bypass(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &Bytes,
+    wire: &Bytes,
+    dialect: Dialect,
+    api: &'static str,
+    features: &Features,
+    route: &Route,
+    route_ix: usize,
+    routing_mode: RoutingMode,
+    session: Option<&str>,
+    tenant: &str,
+    vk: bool,
+) -> Option<Bypass> {
+    if routing_mode == RoutingMode::Observe {
+        note::ungated("mode_observe");
+        return Some(Bypass(None));
+    }
+    // Guardrail demotion (ADR 0009 D3). A route whose served-failure bound has breached serves
+    // exactly as it would without Firstpass until the cooldown lapses. Checked BEFORE rollout so
+    // a demotion cannot be partially overridden by an arm.
+    if state
+        .guardrails
+        .is_demoted(tenant, route_ix, jiff::Timestamp::now().as_second())
+    {
+        note::ungated("guardrail_demoted");
+        return Some(Bypass(None));
+    }
+    // Percentage rollout (ADR 0009 D1). Bucketing is a pure function of a STABLE key, so a
+    // conversation stays in one arm for its whole life — a per-request draw would flip a
+    // multi-turn agent mid-thread and, worse, would make the served population an unstable
+    // sample, which is exactly the population the published bound is over.
+    let rollout = route.rollout.as_ref()?;
+    let key_value = match (rollout.key, session) {
+        (firstpass_core::RolloutKey::Tenant, _) => tenant.to_owned(),
+        (firstpass_core::RolloutKey::Session, Some(s)) => s.to_owned(),
+        // No session to hold constant, so each request is bucketed independently. NOTE: unlike
+        // the session and tenant keys — whose values are recorded on the trace — this bucket is
+        // NOT recomputable by an auditor, because the input it hashes is the request body and raw
+        // prompts are deliberately never stored.
+        (firstpass_core::RolloutKey::Session | firstpass_core::RolloutKey::Request, _) => {
+            firstpass_core::rollout::request_identity(body)
+        }
     };
+    let salt = &state.config.prompt_salt;
+    if firstpass_core::rollout::decide(salt, rollout, &key_value).enforced {
+        return None;
+    }
+    note::ungated("rollout_control");
+    // Finding E: no detached, undebited shadow calls for a VK request.
+    let Some(shadow) = route.shadow.filter(|_| !vk) else {
+        return Some(Bypass(None));
+    };
+    let session_id = session.map_or_else(|| Uuid::now_v7().to_string(), str::to_owned);
     // Keyed on the session so a conversation is consistently in or out of the sample, and under
     // its own hash tag so the sample does not correlate with the rollout arm.
-    if !shadow.sampled(&state.config.prompt_salt, &session_id) {
-        return;
+    if !shadow.sampled(salt, &session_id) {
+        return Some(Bypass(None));
     }
-    let (state, route, api) = (state.clone(), route.clone(), api.to_owned());
-    tokio::spawn(async move {
-        let signal = evaluate_shadow(
-            &state, &route, shadow, route_ix, &body, auth, &features, tenant, session_id, &api, 0.0,
-        )
-        .await;
-        // A shadow failure is data, not an incident: recorded, never surfaced to the caller.
-        tracing::debug!(
-            would_pass = signal.would_pass,
-            projected_usd = signal.projected_cost_usd,
-            skipped = ?signal.skipped,
-            "shadow evaluation complete"
-        );
-    });
+    Some(Bypass(Some(Box::new(ShadowJob {
+        state: state.clone(),
+        route: route.clone(),
+        shadow,
+        route_ix,
+        body: body.clone(),
+        wire: wire.clone(),
+        dialect,
+        auth: scoped_auth(state, headers, dialect),
+        features: features.clone(),
+        tenant: tenant.to_owned(),
+        session_id,
+        api,
+    }))))
 }
 
 /// Run one shadow evaluation and return the counterfactual signal (ADR 0009 D2).
@@ -1932,23 +2071,8 @@ fn spawn_shadow(
 /// caller, so nothing here can affect what was served, its timing, or its bytes. Every failure
 /// path returns a signal describing the failure rather than propagating: a measurement must never
 /// be able to take down a request path that already succeeded.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors the enforce context; grouping them into a struct would only move the list"
-)]
-async fn evaluate_shadow(
-    state: &AppState,
-    route: &firstpass_core::Route,
-    shadow: firstpass_core::rollout::Shadow,
-    route_ix: usize,
-    body: &Bytes,
-    auth: Auth,
-    features: &Features,
-    tenant: String,
-    session_id: String,
-    api: &str,
-    actual_cost_usd: f64,
-) -> ShadowSignal {
+async fn evaluate_shadow(job: ShadowJob, actual_cost_usd: f64) -> ShadowSignal {
+    let (state, route, route_ix) = (&job.state, &job.route, job.route_ix);
     let skipped = |why: &str| ShadowSignal {
         would_serve_rung: None,
         would_pass: false,
@@ -1960,15 +2084,15 @@ async fn evaluate_shadow(
     let now = jiff::Timestamp::now();
     if !state
         .shadow_ledger
-        .may_spend(&tenant, route_ix, shadow.max_usd_per_day, now)
+        .may_spend(&job.tenant, route_ix, job.shadow.max_usd_per_day, now)
     {
         // Recorded, not silent: an operator whose projection quietly stopped tracking would keep
         // trusting a number that no longer describes their traffic.
         return skipped("budget_exhausted");
     }
 
-    let Some(base_request) = parse_model_request(body) else {
-        return skipped("unparseable_request");
+    let Some(mut base_request) = job.request() else {
+        return skipped("not_enforceable");
     };
     let gate_defs = state
         .config
@@ -1980,7 +2104,7 @@ async fn evaluate_shadow(
             &route.gates,
             gate_defs,
             &state.providers,
-            &auth,
+            &job.auth,
             &state.config.prices,
             &state.http,
         ),
@@ -1997,7 +2121,6 @@ async fn evaluate_shadow(
             )
         });
 
-    let mut base_request = base_request;
     // Prompt-cache breakpoints on the stable prefix, when the operator has opted in. Off by
     // default: a cache write costs 1.25x and only repays on reuse, which is a fact about their
     // traffic rather than something this code can infer.
@@ -2014,10 +2137,11 @@ async fn evaluate_shadow(
         health: &state.gate_health,
         base_request: &base_request,
         providers: &state.providers,
-        auth: &auth,
+        auth: &job.auth,
         prices: &state.config.prices,
         budget_per_request_usd: budget,
         on_exhausted: Default::default(),
+        on_refusal: route.on_refusal,
         hold: None,
         max_rungs,
         rate_limit_retries,
@@ -2027,18 +2151,18 @@ async fn evaluate_shadow(
         speculation: 0,
         serve_threshold: None,
         elastic: None,
-        features: features.clone(),
+        features: job.features,
         start_rung: 0,
-        tenant_id: tenant.clone(),
-        session_id,
-        prompt_hash: prompt_hash(&state.config.prompt_salt, body),
-        api: api.to_owned(),
+        tenant_id: job.tenant.clone(),
+        session_id: job.session_id,
+        prompt_hash: prompt_hash(&state.config.prompt_salt, &job.body),
+        api: job.api.to_owned(),
         policy_id: "shadow".to_owned(),
     };
 
     let (outcome, trace) = route_enforce(ctx).await;
     let spent = trace.final_.total_cost_usd;
-    state.shadow_ledger.debit(&tenant, route_ix, spent, now);
+    state.shadow_ledger.debit(&job.tenant, route_ix, spent, now);
 
     // The served rung is recorded on the trace's final outcome; read it there rather than
     // re-deriving it from the attempts, so shadow and enforce agree by construction.
@@ -2226,6 +2350,7 @@ fn spawn_paired_challenger(
             prices: &state.config.prices,
             budget_per_request_usd: budget,
             on_exhausted: Default::default(),
+            on_refusal: route.on_refusal,
             hold: None,
             max_rungs,
             rate_limit_retries,
@@ -2529,99 +2654,31 @@ async fn messages(
             let route = route.clone();
             // Resolve routing-mode preset (header > route > global default).
             let routing_mode = resolve_mode(&headers, &route, &state.config);
-            // Observe mode forces the observe passthrough path — no gating, no escalation.
-            if routing_mode == RoutingMode::Observe {
-                note::ungated("mode_observe");
-                return observe_passthrough(
-                    state,
-                    headers,
-                    body,
-                    session_header,
-                    tenant,
-                    vk.clone(),
-                )
-                .await;
-            }
-            // Guardrail demotion (ADR 0009 D3). A route whose served-failure bound has breached
-            // serves exactly as it would without Firstpass until the cooldown lapses. This is
-            // checked BEFORE rollout so a demotion cannot be partially overridden by an arm.
-            if state
-                .guardrails
-                .is_demoted(&tenant, route_ix, jiff::Timestamp::now().as_second())
-            {
-                note::ungated("guardrail_demoted");
-                return observe_passthrough(
-                    state,
-                    headers,
-                    body,
-                    session_header,
-                    tenant,
-                    vk.clone(),
-                )
-                .await;
-            }
-            // Percentage rollout (ADR 0009 D1). Bucketing is a pure function of a STABLE key, so
-            // a conversation stays in one arm for its whole life — a per-request draw would flip
-            // a multi-turn agent mid-thread and, worse, would make the served population an
-            // unstable sample, which is exactly the population the published bound is over.
-            if let Some(rollout) = route.rollout.as_ref() {
-                let key_value = match rollout.key {
-                    firstpass_core::RolloutKey::Session => session_header
-                        .clone()
-                        .unwrap_or_else(|| firstpass_core::rollout::request_identity(&body)),
-                    // No session to hold constant, so each request is bucketed independently.
-                    // NOTE: unlike the session and tenant keys — whose values are recorded on the
-                    // trace — this bucket is recorded but NOT recomputable by an auditor, because
-                    // the input it hashes is the request body and raw prompts are deliberately
-                    // never stored. The recorded `bucket`/`enforced` remain authoritative.
-                    firstpass_core::RolloutKey::Request => {
-                        firstpass_core::rollout::request_identity(&body)
-                    }
-                    firstpass_core::RolloutKey::Tenant => tenant.to_string(),
-                };
-                let decision =
-                    firstpass_core::rollout::decide(&state.config.prompt_salt, rollout, &key_value);
-                if !decision.enforced {
-                    // The control arm. Served exactly as it would be without Firstpass.
-                    note::ungated("rollout_control");
-                    // Finding E: no detached, undebited shadow calls for a VK request.
-                    let shadow_ctx = route.shadow.filter(|_| vk.is_none()).map(|_| {
-                        (
-                            body.clone(),
-                            scoped_auth(&state, &headers, Dialect::Anthropic),
-                            features.clone(),
-                            tenant.clone(),
-                            session_header
-                                .clone()
-                                .unwrap_or_else(|| Uuid::now_v7().to_string()),
-                        )
-                    });
-                    let resp = observe_passthrough(
-                        state.clone(),
+            if let Some(bypass) = enforce_bypass(
+                &state,
+                &headers,
+                &body,
+                &body,
+                Dialect::Anthropic,
+                "anthropic.messages",
+                &features,
+                &route,
+                route_ix,
+                routing_mode,
+                session_header.as_deref(),
+                &tenant,
+                vk.is_some(),
+            ) {
+                return bypass
+                    .serve(observe_passthrough(
+                        state,
                         headers,
                         body,
                         session_header,
                         tenant,
-                        vk.clone(),
-                    )
+                        vk,
+                    ))
                     .await;
-                    // Strictly after the response object exists: shadow cannot affect what was
-                    // served, only what we later know about what we would have served.
-                    if let Some((b, auth, feats, ten, sess)) = shadow_ctx {
-                        spawn_shadow(
-                            &state,
-                            &route,
-                            route_ix,
-                            b,
-                            auth,
-                            feats,
-                            ten,
-                            sess,
-                            "anthropic",
-                        );
-                    }
-                    return resp;
-                }
             }
             let route = match pinned_route(&state, &headers, &body, route, Dialect::Anthropic) {
                 Ok(route) => route,
@@ -3921,6 +3978,7 @@ async fn enforce_pipeline_inner(
             .as_ref()
             .map(|c| c.budget.on_exhausted)
             .unwrap_or_default(),
+        on_refusal: route.on_refusal,
         hold: hold.as_ref(),
         max_rungs,
         rate_limit_retries,
@@ -4251,13 +4309,7 @@ async fn enforce_pipeline_inner(
                     probe_cost_usd += state
                         .config
                         .prices
-                        .cost_usd_with_cache(
-                            &probe_model_str,
-                            probe_resp.in_tokens,
-                            probe_resp.cache_write_tokens,
-                            probe_resp.cache_read_tokens,
-                            probe_resp.out_tokens,
-                        )
+                        .cost_usd_with_cache(&probe_model_str, probe_resp.usage())
                         .unwrap_or(0.0);
 
                     let mut probe_gate_req = base_request.clone();
@@ -4435,8 +4487,15 @@ async fn enforce_pipeline_inner(
                 .final_
                 .served_rung
                 .and_then(|r| trace.attempts.iter().find(|a| a.rung == r));
-            let (cw_tokens, in_tokens, out_tokens) = served_attempt
-                .map(|a| (a.cache_write_tokens, a.in_tokens, a.out_tokens))
+            let (written, in_tokens, out_tokens) = served_attempt
+                .map(|a| {
+                    let written = firstpass_core::TokenUse {
+                        cache_write: a.cache_write_tokens,
+                        cache_write_1h: a.cache_write_1h_tokens,
+                        ..Default::default()
+                    };
+                    (written, a.in_tokens, a.out_tokens)
+                })
                 .unwrap_or_default();
             let pin_decision = crate::session_pinner::update_after_serve(
                 &state.sessions,
@@ -4451,7 +4510,7 @@ async fn enforce_pipeline_inner(
                     a.verdict == firstpass_core::Verdict::Fail
                         && trace.final_.served_rung.is_some_and(|r| a.rung < r)
                 }),
-                cw_tokens,
+                written,
                 in_tokens,
                 out_tokens,
                 trace.request.features.turn_boundary,
@@ -4469,6 +4528,7 @@ async fn enforce_pipeline_inner(
             Err(ProxyError::UpstreamRateLimited(retry_after))
         }
         EngineOutcome::Failed(msg) => Err(ProxyError::Engine(msg)),
+        EngineOutcome::Rejected(r) => Err(ProxyError::UpstreamRejected(r)),
         EngineOutcome::OverBudget(cap) => Err(ProxyError::SpendCap(cap)),
     }
 }
@@ -4587,15 +4647,7 @@ async fn enforce_pipeline_openai_as(
 ) -> Result<Value, ProxyError> {
     // Decide between verbatim raw-carry (all-OpenAI ladder) and translation (Anthropic ladder).
     let providers = &state.providers;
-    let all_openai_of = |ladder: &[String]| {
-        ladder.iter().all(|rung| {
-            let pid = rung.split('/').next().unwrap_or_default();
-            providers
-                .get(pid)
-                .is_some_and(|p| p.carries_structured_verbatim(Dialect::Openai))
-        })
-    };
-    let all_openai = all_openai_of(&route.ladder);
+    let carry_raw = all_openai(&route.ladder, providers);
     // The request is parsed once, for the incumbent ladder's carry mode. A challenger whose carry
     // mode differs could not be served from that parse faithfully, so such requests skip the
     // experiment (they are served by the incumbent, unrecorded). The choice depends only on the
@@ -4603,8 +4655,8 @@ async fn enforce_pipeline_openai_as(
     let allow_challenger = route
         .challenger
         .iter()
-        .all(|c| all_openai_of(&c.ladder) == all_openai);
-    let Some(base_request) = crate::loss::inbound(|| parse_openai_request(body, all_openai)) else {
+        .all(|c| all_openai(&c.ladder, providers) == carry_raw);
+    let Some(base_request) = crate::loss::inbound(|| parse_openai_request(body, carry_raw)) else {
         return Err(ProxyError::BadRequest(
             "request body is not a valid OpenAI Chat Completions request".to_owned(),
         ));
@@ -4719,12 +4771,20 @@ fn sse_error_event(e: &ProxyError) -> String {
     sse_event(
         &mut out,
         "error",
-        &serde_json::json!({
-            "type": "error",
-            "error": { "type": "api_error", "message": e.client_message() }
-        }),
+        &match e {
+            ProxyError::UpstreamRejected(_) => e.body(Dialect::Anthropic),
+            _ => serde_json::json!({
+                "type": "error",
+                "error": { "type": "api_error", "message": e.client_message() }
+            }),
+        },
     );
     out
+}
+
+/// A failed Chat Completions stream: a data frame with the `error` object OpenAI's SDKs raise on.
+fn openai_sse_error(e: &ProxyError) -> String {
+    format!("data: {}\n\n", e.body(Dialect::Openai))
 }
 
 /// Parse an Anthropic Messages request body into the normalized [`ModelRequest`]. Returns
@@ -4784,15 +4844,15 @@ fn parse_model_request(body: &[u8]) -> Option<ModelRequest> {
 /// - `"tool_calls"` → `"tool_use"` (model invoked a tool)
 /// - `"length"` → `"max_tokens"` (output-token limit reached)
 /// - `"stop"` → `"end_turn"` (normal completion)
-/// - `"content_filter"` → `"end_turn"` (conservative: treated as end-of-turn)
+/// - `"content_filter"` → `"refusal"`
+/// - Mistral's `"model_length"` → `"model_context_window_exceeded"`
 /// - anything else → passed through (forward-compatible with future values)
 fn openai_finish_reason_to_anthropic(finish_reason: &str) -> &str {
     match finish_reason {
         "tool_calls" => "tool_use",
         "length" => "max_tokens",
         "stop" => "end_turn",
-        "content_filter" => "end_turn",
-        other => other,
+        other => StopReason::parse(other).map_or(other, |r| r.as_str()),
     }
 }
 
@@ -4855,7 +4915,7 @@ fn gemini_finish_reason_to_anthropic(reason: &str) -> &str {
     match reason {
         "MAX_TOKENS" => "max_tokens",
         "STOP" => "end_turn",
-        other => other,
+        other => StopReason::parse(other).map_or(other, |r| r.as_str()),
     }
 }
 
@@ -4905,6 +4965,9 @@ fn anthropic_response_json(resp: &ModelResponse) -> Value {
                 .and_then(Value::as_str)
                 .map(gemini_finish_reason_to_anthropic)
         })
+        // A refusal named elsewhere than in the stop value.
+        .filter(|r| *r != "end_turn")
+        .or_else(|| resp.stop_reason().map(StopReason::as_str))
         .unwrap_or("end_turn");
     let stop_reason_str = if stop_reason_str == "tool_use" && !has_tool_use {
         "end_turn"
@@ -5431,6 +5494,7 @@ struct SseUsage {
     model: Option<String>,
     in_tokens: u64,
     cache_write_tokens: u64,
+    cache_write_1h_tokens: u64,
     cache_read_tokens: u64,
     out_tokens: u64,
     /// `"max_tokens"` for Anthropic, `"length"` for OpenAI — either means the output was
@@ -5584,7 +5648,9 @@ fn process_sse_line(line: &[u8], usage: &mut SseUsage) {
             // Anthropic: input usage lives inside the nested `message` object.
             let u = |ptr: &str| json.pointer(ptr).and_then(Value::as_u64).unwrap_or(0);
             usage.in_tokens = u("/message/usage/input_tokens");
-            usage.cache_write_tokens = u("/message/usage/cache_creation_input_tokens");
+            (usage.cache_write_tokens, usage.cache_write_1h_tokens) = json
+                .pointer("/message/usage")
+                .map_or((0, 0), crate::provider::anthropic_cache_writes);
             usage.cache_read_tokens = u("/message/usage/cache_read_input_tokens");
         }
         Some("message_delta") => {
@@ -5611,7 +5677,9 @@ fn process_sse_line(line: &[u8], usage: &mut SseUsage) {
                     .and_then(Value::as_str)
                     .map(str::to_owned);
             }
-            if t == "response.incomplete" {
+            if let Some(stop) = json.get("response").and_then(StopReason::of) {
+                usage.stop_reason = Some(stop.as_str().to_owned());
+            } else if t == "response.incomplete" {
                 usage.stop_reason = Some("length".to_owned());
             }
             usage.completed = true;
@@ -5628,6 +5696,11 @@ fn process_sse_line(line: &[u8], usage: &mut SseUsage) {
                 .filter(|fr| !fr.is_empty() && *fr != "FINISH_REASON_UNSPECIFIED")
             {
                 usage.stop_reason = Some(fr.to_owned());
+                usage.completed = true;
+            }
+            // A blocked prompt streams no candidate, only the block reason.
+            if json.pointer("/promptFeedback/blockReason").is_some() {
+                usage.stop_reason = Some(StopReason::Refusal.as_str().to_owned());
                 usage.completed = true;
             }
             if json.pointer("/usageMetadata/promptTokenCount").is_some() {
@@ -5833,6 +5906,7 @@ struct ResponseUsage {
     model: Option<String>,
     in_tokens: u64,
     cache_write_tokens: u64,
+    cache_write_1h_tokens: u64,
     cache_read_tokens: u64,
     out_tokens: u64,
 }
@@ -5859,6 +5933,7 @@ fn response_usage(body: &[u8]) -> ResponseUsage {
             model, // Gemini responses don't carry a top-level model field; caller supplies hint
             in_tokens: u("/usageMetadata/promptTokenCount").saturating_sub(cached),
             cache_write_tokens: 0,
+            cache_write_1h_tokens: 0,
             cache_read_tokens: cached,
             out_tokens: u("/usageMetadata/candidatesTokenCount")
                 + u("/usageMetadata/thoughtsTokenCount"),
@@ -5872,6 +5947,7 @@ fn response_usage(body: &[u8]) -> ResponseUsage {
             model,
             in_tokens: u("/usage/prompt_tokens").saturating_sub(cached),
             cache_write_tokens: 0,
+            cache_write_1h_tokens: 0,
             cache_read_tokens: cached,
             out_tokens: u("/usage/completion_tokens"),
         };
@@ -5879,10 +5955,14 @@ fn response_usage(body: &[u8]) -> ResponseUsage {
     // Responses also reports `input_tokens` INCLUDING cached tokens; Anthropic's excludes them and
     // has no `input_tokens_details`.
     let cached = u("/usage/input_tokens_details/cached_tokens");
+    let (cache_write_tokens, cache_write_1h_tokens) = json
+        .get("usage")
+        .map_or((0, 0), crate::provider::anthropic_cache_writes);
     ResponseUsage {
         model,
         in_tokens: u("/usage/input_tokens").saturating_sub(cached),
-        cache_write_tokens: u("/usage/cache_creation_input_tokens"),
+        cache_write_tokens,
+        cache_write_1h_tokens,
         cache_read_tokens: u("/usage/cache_read_input_tokens") + cached,
         out_tokens: u("/usage/output_tokens"),
     }
@@ -5909,6 +5989,13 @@ fn build_trace(
     let (cache_write_tokens, cache_read_tokens) =
         (usage.cache_write_tokens, usage.cache_read_tokens);
     let (in_tokens, out_tokens) = (usage.in_tokens, usage.out_tokens);
+    let billed = firstpass_core::TokenUse {
+        input: in_tokens,
+        cache_write: cache_write_tokens,
+        cache_write_1h: usage.cache_write_1h_tokens,
+        cache_read: cache_read_tokens,
+        output: out_tokens,
+    };
     // Prefer the response model (authoritative); fall back to the request model, then the
     // caller-supplied hint (e.g. model from URL path for Gemini), then "unknown".
     let model = usage
@@ -5929,10 +6016,7 @@ fn build_trace(
                     .strip_prefix(&format!("{provider}/"))
                     .unwrap_or(&model)
             ),
-            in_tokens,
-            cache_write_tokens,
-            cache_read_tokens,
-            out_tokens,
+            billed,
         )
         .or_else(|_| {
             // Dated model snapshot (e.g. `claude-haiku-4-5-20251001`) may have no price entry;
@@ -5949,19 +6033,16 @@ fn build_trace(
                 .strip_prefix(&format!("{provider}/"))
                 .unwrap_or(&model);
             if is_snapshot_of(bare_resp, bare_req) {
-                config.prices.cost_usd_with_cache(
-                    &format!("{provider}/{bare_req}"),
-                    in_tokens,
-                    cache_write_tokens,
-                    cache_read_tokens,
-                    out_tokens,
-                )
+                config
+                    .prices
+                    .cost_usd_with_cache(&format!("{provider}/{bare_req}"), billed)
             } else {
                 Err(firstpass_core::error::Error::UnknownModel(model.clone()))
             }
         })
         .unwrap_or(0.0);
 
+    let resp_json: Value = serde_json::from_slice(resp_body).unwrap_or_default();
     let attempt = Attempt {
         gate_ms: None,
         losses: Vec::new(),
@@ -5971,6 +6052,8 @@ fn build_trace(
         provider: provider.to_owned(),
         in_tokens,
         cache_write_tokens,
+        cache_write_1h_tokens: billed.cache_write_1h,
+        stop_reason: StopReason::of(&resp_json).map(|r| r.as_str().to_owned()),
         cache_read_tokens,
         out_tokens,
         cost_usd,
@@ -5978,8 +6061,7 @@ fn build_trace(
         gates: Vec::new(),
         verdict: Verdict::Pass,
         rate_limit_retries: 0,
-        truncated: serde_json::from_slice::<Value>(resp_body)
-            .is_ok_and(|v| crate::provider::hit_output_limit(&v)),
+        truncated: crate::provider::hit_output_limit(&resp_json),
     };
 
     let mut trace = base_trace(config, req_body, latency_ms, session_header, api);
@@ -6048,11 +6130,18 @@ fn build_stream_trace_from_usage(
     model_hint: Option<&str>,
 ) -> Trace {
     let (req_model, tool_count, has_images, turn_boundary) = request_features(req_body);
+    let billed = firstpass_core::TokenUse {
+        input: usage.in_tokens,
+        cache_write: usage.cache_write_tokens,
+        cache_write_1h: usage.cache_write_1h_tokens,
+        cache_read: usage.cache_read_tokens,
+        output: usage.out_tokens,
+    };
     let (in_tokens, cache_write_tokens, cache_read_tokens, out_tokens) = (
-        usage.in_tokens,
-        usage.cache_write_tokens,
-        usage.cache_read_tokens,
-        usage.out_tokens,
+        billed.input,
+        billed.cache_write,
+        billed.cache_read,
+        billed.output,
     );
     // Prefer the model name seen in the SSE events (authoritative); fall back to the
     // request-side model field, then the caller-supplied hint (e.g. from URL path for Gemini),
@@ -6075,10 +6164,7 @@ fn build_stream_trace_from_usage(
                     .strip_prefix(&format!("{provider}/"))
                     .unwrap_or(&model)
             ),
-            in_tokens,
-            cache_write_tokens,
-            cache_read_tokens,
-            out_tokens,
+            billed,
         )
         .or_else(|_| {
             // Dated model snapshot (e.g. `claude-haiku-4-5-20251001`) may have no price entry;
@@ -6098,13 +6184,9 @@ fn build_stream_trace_from_usage(
                 .strip_prefix(&format!("{provider}/"))
                 .unwrap_or(&model);
             if is_snapshot_of(bare_resp, bare_req) {
-                config.prices.cost_usd_with_cache(
-                    &format!("{provider}/{bare_req}"),
-                    in_tokens,
-                    cache_write_tokens,
-                    cache_read_tokens,
-                    out_tokens,
-                )
+                config
+                    .prices
+                    .cost_usd_with_cache(&format!("{provider}/{bare_req}"), billed)
             } else {
                 Err(firstpass_core::error::Error::UnknownModel(model.clone()))
             }
@@ -6113,10 +6195,11 @@ fn build_stream_trace_from_usage(
 
     // `"max_tokens"` is Anthropic's stop_reason; `"length"` is OpenAI's finish_reason for
     // the same condition.
+    let stop = usage.stop_reason.as_deref().and_then(StopReason::parse);
     let truncated = matches!(
         usage.stop_reason.as_deref(),
         Some("max_tokens") | Some("length") | Some("MAX_TOKENS")
-    );
+    ) || stop == Some(StopReason::ContextWindow);
 
     let (verdict, served_from, served_rung) = match outcome {
         StreamOutcome::Served => (Verdict::Pass, ServedFrom::Attempt, Some(0u32)),
@@ -6133,6 +6216,8 @@ fn build_stream_trace_from_usage(
         provider: provider.to_owned(),
         in_tokens,
         cache_write_tokens,
+        cache_write_1h_tokens: billed.cache_write_1h,
+        stop_reason: stop.map(|r| r.as_str().to_owned()),
         cache_read_tokens,
         out_tokens,
         cost_usd,
@@ -6834,6 +6919,12 @@ pub(crate) fn openai_response_json(resp: &ModelResponse) -> Value {
     let (content_text, tool_calls) = extract_openai_content_and_tools(&resp.raw, &resp.text);
     let finish_reason = if resp.truncated() {
         "length"
+    } else if resp.stop_reason() == Some(StopReason::Refusal)
+        // OpenAI refuses with `stop` and a `refusal` text; its SDKs read `content_filter` as an
+        // error, so that pair stays as sent.
+        && resp.raw.pointer("/choices/0/finish_reason") != Some(&Value::from("stop"))
+    {
+        "content_filter"
     } else if tool_calls.is_some() {
         "tool_calls"
     } else {
@@ -6845,6 +6936,13 @@ pub(crate) fn openai_response_json(resp: &ModelResponse) -> Value {
     });
     if let Some(tc) = tool_calls {
         message["tool_calls"] = tc;
+    }
+    if let Some(refusal) = resp
+        .raw
+        .pointer("/choices/0/message/refusal")
+        .filter(|r| r.is_string())
+    {
+        message["refusal"] = refusal.clone();
     }
     // OpenAI's `prompt_tokens` includes cached input; `in_tokens` is the uncached remainder.
     let prompt_tokens = resp.in_tokens + resp.cache_read_tokens + resp.cache_write_tokens;
@@ -6934,6 +7032,12 @@ fn openai_sse_from_message(message: &Value, include_usage: bool) -> String {
         let content_chunk = chunk(serde_json::json!({ "content": text }));
         out.push_str("data: ");
         out.push_str(&content_chunk.to_string());
+        out.push_str("\n\n");
+    }
+
+    if let Some(refusal) = msg.and_then(|m| m.get("refusal")) {
+        out.push_str("data: ");
+        out.push_str(&chunk(serde_json::json!({ "refusal": refusal })).to_string());
         out.push_str("\n\n");
     }
 
@@ -7033,7 +7137,7 @@ async fn handle_enforce_openai(
         return sse_keepalive_response(
             rx,
             Box::new(move |v| openai_sse_from_message(v, include_usage)),
-            sse_error_event,
+            openai_sse_error,
         );
     }
     match enforce_pipeline_openai(
@@ -7314,18 +7418,31 @@ async fn chat_completions(
             let route = route.clone();
             // Resolve routing-mode preset (header > route > global default).
             let routing_mode = resolve_mode(&headers, &route, &state.config);
-            // Observe mode forces the observe passthrough path — no gating, no escalation.
-            if routing_mode == RoutingMode::Observe {
-                note::ungated("mode_observe");
-                return observe_passthrough_openai(
-                    state,
-                    headers,
-                    body,
-                    session_header,
-                    tenant,
-                    vk.clone(),
-                )
-                .await;
+            if let Some(bypass) = enforce_bypass(
+                &state,
+                &headers,
+                &body,
+                &body,
+                Dialect::Openai,
+                "openai.chat_completions",
+                &features,
+                &route,
+                route_ix,
+                routing_mode,
+                session_header.as_deref(),
+                &tenant,
+                vk.is_some(),
+            ) {
+                return bypass
+                    .serve(observe_passthrough_openai(
+                        state,
+                        headers,
+                        body,
+                        session_header,
+                        tenant,
+                        vk,
+                    ))
+                    .await;
             }
             let route = match pinned_route(&state, &headers, &body, route, Dialect::Openai) {
                 Ok(route) => route,
@@ -7500,25 +7617,45 @@ async fn responses(
                 .unwrap_or(0);
             let route = route.clone();
             let routing_mode = resolve_mode(&headers, &route, &state.config);
-            let route = if routing_mode == RoutingMode::Observe {
-                note::ungated("mode_observe");
-                route
-            } else {
-                match pinned_route(&state, &headers, &body, route, Dialect::Openai) {
-                    Ok(route) => route,
-                    Err(rejected) => return rejected,
-                }
+            if let Some(bypass) = enforce_bypass(
+                &state,
+                &headers,
+                &body,
+                &chat_body,
+                Dialect::Openai,
+                "openai.responses",
+                &features,
+                &route,
+                route_ix,
+                routing_mode,
+                session_header.as_deref(),
+                &tenant,
+                vk.is_some(),
+            ) {
+                return bypass
+                    .serve(observe_passthrough_openai_path(
+                        state,
+                        headers,
+                        body,
+                        session_header,
+                        tenant,
+                        crate::upstream::OPENAI_RESPONSES_PATH,
+                        vk,
+                    ))
+                    .await;
+            }
+            let route = match pinned_route(&state, &headers, &body, route, Dialect::Openai) {
+                Ok(route) => route,
+                Err(rejected) => return rejected,
             };
-            if routing_mode != RoutingMode::Observe
-                && enforce_can_handle_route(
-                    &features,
-                    &chat_body,
-                    routing.escalation.enforce_structured,
-                    &route,
-                    &state.providers,
-                    Dialect::Openai,
-                )
-            {
+            if enforce_can_handle_route(
+                &features,
+                &chat_body,
+                routing.escalation.enforce_structured,
+                &route,
+                &state.providers,
+                Dialect::Openai,
+            ) {
                 // A served call to a `custom` tool must go back as a `custom_tool_call`.
                 let custom_tools = crate::responses::custom_tool_names(&parsed);
                 // Native path: every rung serves `/v1/responses`, so the client's body goes out
@@ -7667,18 +7804,16 @@ async fn responses(
                     Err(e) => e.into_response(),
                 };
             }
-            if routing_mode != RoutingMode::Observe {
-                if note::pin().is_some() {
-                    return note::reject_pin(Dialect::Openai, PIN_UNCARRIABLE);
-                }
-                note::ungated(ungated_cause(
-                    &chat_body,
-                    routing.escalation.enforce_structured,
-                    &route,
-                    &state.providers,
-                    Dialect::Openai,
-                ));
+            if note::pin().is_some() {
+                return note::reject_pin(Dialect::Openai, PIN_UNCARRIABLE);
             }
+            note::ungated(ungated_cause(
+                &chat_body,
+                routing.escalation.enforce_structured,
+                &route,
+                &state.providers,
+                Dialect::Openai,
+            ));
         }
     }
     observe_passthrough_openai_path(
@@ -7714,7 +7849,7 @@ async fn native_fallback_value(
     ),
 ) -> Result<Value, ProxyError> {
     let mut v: Value = serde_json::from_slice(&body)
-        .map_err(|_| ProxyError::Engine("upstream http 400".to_owned()))?;
+        .map_err(|_| ProxyError::BadRequest("request body is not valid JSON".to_owned()))?;
     if let Some(m) = v.as_object_mut() {
         m.remove("stream");
         m.remove("stream_options");
@@ -7734,13 +7869,26 @@ async fn native_fallback_value(
         .await
         .map_err(|_| ProxyError::Engine("upstream read error".to_owned()))?;
     if !status.is_success() {
-        return Err(ProxyError::Engine(format!(
-            "upstream http {}",
-            status.as_u16()
-        )));
+        let code = status.as_u16();
+        return Err(
+            crate::router::rejection(code, &String::from_utf8_lossy(&bytes)).map_or_else(
+                || ProxyError::Engine(format!("upstream http {code}")),
+                ProxyError::UpstreamRejected,
+            ),
+        );
     }
     serde_json::from_slice(&bytes)
         .map_err(|_| ProxyError::Engine("upstream decode error".to_owned()))
+}
+
+/// Whether every rung carries an OpenAI Chat body verbatim, so the caller's own body is sent.
+fn all_openai(ladder: &[String], providers: &crate::provider::ProviderRegistry) -> bool {
+    ladder.iter().all(|rung| {
+        let pid = rung.split('/').next().unwrap_or_default();
+        providers
+            .get(pid)
+            .is_some_and(|p| p.carries_structured_verbatim(Dialect::Openai))
+    })
 }
 
 /// Whether every rung of the route — and of its challenger, so the choice is arm-independent —
@@ -7754,6 +7902,26 @@ fn route_serves_responses(route: &Route, providers: &crate::provider::ProviderRe
             })
     };
     all(&route.ladder) && route.challenger.iter().all(|c| all(&c.ladder))
+}
+
+/// The [`ModelRequest`] for a native Responses ladder; see [`enforce_pipeline_responses_native`].
+fn native_responses_request(chat_body: &Bytes, parsed: Value) -> ModelRequest {
+    // A history with nothing translatable (compaction items only, say) still runs natively; it
+    // just gives the judge/prior no text to read.
+    let mut base_request = parse_openai_request(chat_body, false).unwrap_or_else(|| ModelRequest {
+        model: String::new(),
+        system: None,
+        messages: Vec::new(),
+        max_tokens: 4096,
+        tools: Value::Null,
+        raw: Value::Null,
+        cache_prefix: false,
+        // Native rungs forward the caller's raw body, which carries its own `reasoning`.
+        reasoning_effort: None,
+    });
+    base_request.tools = crate::responses::native_gate_tools(&parsed);
+    base_request.raw = parsed;
+    base_request
 }
 
 /// Native Responses enforce: the same inner pipeline (gates, ladder, budget, receipt) as every
@@ -7780,21 +7948,7 @@ async fn enforce_pipeline_responses_native(
     routing_mode: RoutingMode,
     vk: Option<Arc<crate::vk::Grant>>,
 ) -> Result<Value, ProxyError> {
-    // A history with nothing translatable (compaction items only, say) still runs natively; it
-    // just gives the judge/prior no text to read.
-    let mut base_request = parse_openai_request(chat_body, false).unwrap_or_else(|| ModelRequest {
-        model: String::new(),
-        system: None,
-        messages: Vec::new(),
-        max_tokens: 4096,
-        tools: Value::Null,
-        raw: Value::Null,
-        cache_prefix: false,
-        // Native rungs forward the caller's raw body, which carries its own `reasoning`.
-        reasoning_effort: None,
-    });
-    base_request.tools = crate::responses::native_gate_tools(&parsed);
-    base_request.raw = parsed;
+    let base_request = native_responses_request(chat_body, parsed);
     let auth = enforce_auth(state, headers, Dialect::Openai, route, vk.as_ref())?;
     let resp = enforce_pipeline_inner(
         state,
@@ -7827,7 +7981,11 @@ async fn enforce_pipeline_responses_native(
 /// A ladder failure on a streaming Responses request, as the `response.failed` event a Responses
 /// client (OpenAI SDK, Codex) treats as terminal. Client-safe message only, as [`sse_error_event`].
 fn responses_sse_error(e: &ProxyError) -> String {
-    crate::responses::sse_failed(&format!("resp_{}", Uuid::now_v7()), &e.client_message())
+    crate::responses::sse_failed(
+        &format!("resp_{}", Uuid::now_v7()),
+        e.responses_code(),
+        &e.client_message(),
+    )
 }
 
 // ─── Gemini inbound (POST /v1beta/models/{model_action}) ──────────────────────
@@ -8088,63 +8246,23 @@ async fn gemini_generate_content(
                 .unwrap_or(0);
             let route = route.clone();
             let routing_mode = resolve_mode(&headers, &route, &state.config);
-            // Observe mode forces the observe passthrough path — no gating, no escalation.
-            if routing_mode == RoutingMode::Observe {
-                note::ungated("mode_observe");
-                return observe_passthrough_gemini(
-                    state,
-                    headers,
-                    body,
-                    session_header,
-                    tenant,
-                    model_action,
-                    is_streaming,
-                    scrubbed_query,
-                    Some(model_owned.clone()),
-                    vk.clone(),
-                )
-                .await;
-            }
-            // Guardrail demotion (ADR 0009 D3). A route whose served-failure bound has
-            // breached serves exactly as it would without Firstpass until cooldown lapses.
-            if state
-                .guardrails
-                .is_demoted(&tenant, route_ix, jiff::Timestamp::now().as_second())
-            {
-                note::ungated("guardrail_demoted");
-                return observe_passthrough_gemini(
-                    state,
-                    headers,
-                    body,
-                    session_header,
-                    tenant,
-                    model_action,
-                    is_streaming,
-                    scrubbed_query,
-                    Some(model_owned.clone()),
-                    vk.clone(),
-                )
-                .await;
-            }
-            // Percentage rollout (ADR 0009 D1).
-            if let Some(rollout) = route.rollout.as_ref() {
-                let key_value = match rollout.key {
-                    firstpass_core::RolloutKey::Session => session_header
-                        .clone()
-                        .unwrap_or_else(|| firstpass_core::rollout::request_identity(&body)),
-                    firstpass_core::RolloutKey::Request => {
-                        firstpass_core::rollout::request_identity(&body)
-                    }
-                    firstpass_core::RolloutKey::Tenant => tenant.to_string(),
-                };
-                let decision =
-                    firstpass_core::rollout::decide(&state.config.prompt_salt, rollout, &key_value);
-                if !decision.enforced {
-                    // Control arm: observe passthrough. No shadow: `evaluate_shadow` reads an
-                    // Anthropic Messages body (the only handler that shadows), same as
-                    // `responses` and `chat_completions`.
-                    note::ungated("rollout_control");
-                    return observe_passthrough_gemini(
+            if let Some(bypass) = enforce_bypass(
+                &state,
+                &headers,
+                &body,
+                &chat_body,
+                Dialect::Gemini,
+                "gemini.generate_content",
+                &features,
+                &route,
+                route_ix,
+                routing_mode,
+                session_header.as_deref(),
+                &tenant,
+                vk.is_some(),
+            ) {
+                return bypass
+                    .serve(observe_passthrough_gemini(
                         state,
                         headers,
                         body,
@@ -8153,11 +8271,10 @@ async fn gemini_generate_content(
                         model_action,
                         is_streaming,
                         scrubbed_query,
-                        Some(model_owned.clone()),
-                        vk.clone(),
-                    )
+                        Some(model_owned),
+                        vk,
+                    ))
                     .await;
-                }
             }
             let route = match pinned_route(&state, &headers, &body, route, Dialect::Gemini) {
                 Ok(route) => route,
@@ -8413,20 +8530,12 @@ async fn enforce_pipeline_gemini_as(
     vk: Option<Arc<crate::vk::Grant>>,
 ) -> Result<Value, ProxyError> {
     let providers = &state.providers;
-    let all_openai_of = |ladder: &[String]| {
-        ladder.iter().all(|rung| {
-            let pid = rung.split('/').next().unwrap_or_default();
-            providers
-                .get(pid)
-                .is_some_and(|p| p.carries_structured_verbatim(Dialect::Openai))
-        })
-    };
-    let all_openai = all_openai_of(&route.ladder);
+    let carry_raw = all_openai(&route.ladder, providers);
     let allow_challenger = route
         .challenger
         .iter()
-        .all(|c| all_openai_of(&c.ladder) == all_openai);
-    let Some(base_request) = crate::loss::inbound(|| parse_openai_request(chat_body, all_openai))
+        .all(|c| all_openai(&c.ladder, providers) == carry_raw);
+    let Some(base_request) = crate::loss::inbound(|| parse_openai_request(chat_body, carry_raw))
     else {
         return Err(ProxyError::BadRequest(
             "Gemini request could not be translated to a valid Chat Completions request".to_owned(),
@@ -8458,7 +8567,7 @@ async fn enforce_pipeline_gemini_as(
 /// A ladder failure on a streaming Gemini request: a single SSE data frame containing an error
 /// JSON object that the `@google/genai` SDK surfaces as a thrown `Error`.
 fn gemini_sse_error(e: &ProxyError) -> String {
-    crate::gemini::sse_error_response(&e.client_message())
+    crate::gemini::sse_error_response(&e.body(Dialect::Gemini))
 }
 
 #[cfg(test)]
@@ -8784,6 +8893,8 @@ mod tests {
             threshold: 0.6,
             e_value: 30.0,
             certified_at_round: 200,
+            n: 240,
+            digest: "d".to_owned(),
         };
         let r = risk_certificate(Some((c, 0.1, 0.05)), Some((0.4, 0.1)), Some(0.9)).unwrap();
         assert_eq!(r.source, ThresholdSource::Eprocess);
@@ -8791,10 +8902,15 @@ mod tests {
             (r.threshold, r.e_value, r.delta, r.certified_at_round),
             (0.6, Some(30.0), Some(0.05), Some(200))
         );
+        assert_eq!(
+            (r.calibration_n, r.calibration_digest.as_deref()),
+            (Some(240), Some("d"))
+        );
 
         let r = risk_certificate(None, Some((0.4, 0.1)), Some(0.9)).unwrap();
         assert_eq!((r.source, r.threshold), (ThresholdSource::Aci, 0.4));
         assert_eq!((r.alpha, r.e_value), (Some(0.1), None));
+        assert_eq!((r.calibration_n, &r.calibration_digest), (None, &None));
 
         let r = risk_certificate(None, None, Some(0.9)).unwrap();
         assert_eq!(
@@ -9203,7 +9319,15 @@ mod tests {
         assert!(a.truncated, "finish_reason length");
         let want = config
             .prices
-            .cost_usd_with_cache("openai/gpt-4.1-mini", 600, 0, 400, 200)
+            .cost_usd_with_cache(
+                "openai/gpt-4.1-mini",
+                firstpass_core::TokenUse {
+                    input: 600,
+                    cache_read: 400,
+                    output: 200,
+                    ..Default::default()
+                },
+            )
             .expect("gpt-4.1-mini is priced");
         assert!(want > 0.0);
         assert!(
@@ -9717,6 +9841,7 @@ mod tests {
         use firstpass_core::config::{Match, Mode};
         Route {
             stream: Default::default(),
+            on_refusal: Default::default(),
             match_: Match::default(),
             mode: Mode::Enforce,
             ladder: vec!["anthropic/claude-haiku-4-5".to_owned()],
@@ -10454,6 +10579,8 @@ mod tests {
             provider: "anthropic".into(),
             in_tokens: 10,
             cache_write_tokens: 0,
+            cache_write_1h_tokens: 0,
+            stop_reason: None,
             cache_read_tokens: 0,
             out_tokens: 5,
             cost_usd: 0.001,
@@ -13975,16 +14102,20 @@ mod tests {
             max_usd_per_day: 5.0,
         };
         let signal = evaluate_shadow(
-            &state,
-            &cfg.routes[0],
-            shadow,
-            0,
-            &user_body(),
-            Auth::from_headers(&HeaderMap::new(), firstpass_core::Dialect::Anthropic),
-            &Features::new(TaskKind::Other),
-            "t".to_owned(),
-            "s".to_owned(),
-            "anthropic.messages",
+            ShadowJob {
+                route: cfg.routes[0].clone(),
+                shadow,
+                route_ix: 0,
+                body: user_body(),
+                wire: user_body(),
+                dialect: Dialect::Anthropic,
+                auth: Auth::from_headers(&HeaderMap::new(), Dialect::Anthropic),
+                features: Features::new(TaskKind::Other),
+                tenant: "t".to_owned(),
+                session_id: "s".to_owned(),
+                api: "anthropic.messages",
+                state,
+            },
             0.0,
         )
         .await;
@@ -15431,7 +15562,8 @@ mod tests {
         let cases = [
             ("length", "max_tokens"),
             ("stop", "end_turn"),
-            ("content_filter", "end_turn"),
+            ("content_filter", "refusal"),
+            ("model_length", "model_context_window_exceeded"),
         ];
         for (finish_reason, expected_stop_reason) in cases {
             let resp = ModelResponse {
@@ -17437,6 +17569,470 @@ mod tests {
             .await
             .expect("a trace")
             .expect("channel open")
+    }
+
+    /// [`disclosure_state`] with progressive-delivery settings on its one enforce route.
+    async fn progressive_state(
+        percent: f64,
+        shadow: Option<firstpass_core::rollout::Shadow>,
+    ) -> AppState {
+        let (mut state, rx) = disclosure_state("enforce", &[HAIKU], "\"non-empty\"", "ok").await;
+        // Nobody reads receipts here; keep the channel open without draining it.
+        std::mem::forget(rx);
+        let mut cfg = (*state.config).clone();
+        let route = &mut cfg.routing.as_mut().unwrap().routes[0];
+        route.rollout = Some(firstpass_core::Rollout {
+            percent,
+            key: firstpass_core::RolloutKey::Session,
+        });
+        route.shadow = shadow;
+        state.config = Arc::new(cfg);
+        state
+    }
+
+    #[tokio::test]
+    async fn rollout_percentage_binds_every_inbound_dialect() {
+        for (uri, body) in INBOUND {
+            let state = progressive_state(30.0, None).await;
+            let route = &state.config.routing.as_ref().unwrap().routes[0];
+            let rollout = route.rollout.unwrap();
+            let mut arms = [0, 0];
+            for i in 0..20 {
+                let session = format!("s{i}");
+                let want =
+                    firstpass_core::rollout::decide(&state.config.prompt_salt, &rollout, &session)
+                        .enforced;
+                arms[usize::from(want)] += 1;
+                let resp = post(&state, uri, &[("x-firstpass-session", &session)], body).await;
+                assert_eq!(resp.status(), 200, "{uri}");
+                let why = h(&resp, "x-firstpass-ungated-reason");
+                assert_eq!(why, (!want).then_some("rollout_control"), "{uri} {session}");
+            }
+            assert!(arms[0] > 0 && arms[1] > 0, "both arms exercised: {arms:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn guardrail_breach_demotes_every_inbound_dialect() {
+        let guardrail = firstpass_core::guardrail::Guardrail {
+            alpha: 0.05,
+            delta: 0.05,
+            window: 1000,
+            min_n: 10,
+            action: Default::default(),
+        };
+        for (uri, body) in INBOUND {
+            let state = progressive_state(100.0, None).await;
+            let resp = post(&state, uri, &[], body).await;
+            assert_eq!(h(&resp, "x-firstpass-gated"), Some("true"), "{uri}");
+            let now = jiff::Timestamp::now().as_second();
+            for _ in 0..200 {
+                let _ = state
+                    .guardrails
+                    .record("default", 0, &guardrail, false, now, 3600);
+            }
+            let resp = post(&state, uri, &[], body).await;
+            assert_eq!(
+                h(&resp, "x-firstpass-ungated-reason"),
+                Some("guardrail_demoted"),
+                "{uri}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn control_arm_shadow_runs_for_every_inbound_dialect() {
+        for (uri, body) in INBOUND {
+            let state = progressive_state(
+                0.0,
+                Some(firstpass_core::rollout::Shadow {
+                    sample_rate: 1.0,
+                    max_usd_per_day: 5.0,
+                }),
+            )
+            .await;
+            let resp = post(&state, uri, &[], body).await;
+            assert_eq!(
+                h(&resp, "x-firstpass-ungated-reason"),
+                Some("rollout_control"),
+                "{uri}"
+            );
+            let spent = || {
+                state
+                    .shadow_ledger
+                    .spent_today("default", 0, jiff::Timestamp::now())
+            };
+            for _ in 0..200 {
+                if spent() > 0.0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(spent() > 0.0, "{uri}: the ladder was never run in shadow");
+        }
+    }
+
+    /// [`canned_state`] for tests that read no receipts.
+    async fn refusing_state(
+        status: u16,
+        body: &'static str,
+    ) -> (AppState, Arc<std::sync::atomic::AtomicUsize>) {
+        let (state, rx, hits) = canned_state(status, body).await;
+        std::mem::forget(rx);
+        (state, hits)
+    }
+
+    /// A two-rung enforce route over real provider clients whose upstream answers every call with
+    /// `status` and `body`; the counter is how many calls it saw.
+    async fn canned_state(
+        status: u16,
+        body: &'static str,
+    ) -> (
+        AppState,
+        mpsc::Receiver<Trace>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&hits);
+        let app = axum::Router::new().fallback(move || {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move { (axum::http::StatusCode::from_u16(status).unwrap(), body) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let (mut state, rx) = enforce_state(&[HAIKU, SONNET], &["non-empty"], vec![]);
+        let mut cfg = (*state.config).clone();
+        cfg.upstream_anthropic.clone_from(&upstream);
+        state.config = Arc::new(cfg);
+        state.providers = ProviderRegistry::new(upstream.clone(), upstream);
+        (state, rx, hits)
+    }
+
+    /// 1000 cache writes, 400 of them one-hour, on both receipt paths, streamed or not.
+    #[tokio::test]
+    async fn one_hour_cache_writes_are_priced_and_recorded_everywhere() {
+        const USAGE: &str = r#""usage":{"input_tokens":10,"output_tokens":20,"cache_creation_input_tokens":1000,"cache_read_input_tokens":500,"cache_creation":{"ephemeral_5m_input_tokens":600,"ephemeral_1h_input_tokens":400}}"#;
+        let plain: &'static str = format!(
+            r#"{{"model":"claude-haiku-4-5","content":[{{"type":"text","text":"hi"}}],"stop_reason":"end_turn",{USAGE}}}"#
+        )
+        .leak();
+        let sse: &'static str = format!(
+            "data: {{\"type\":\"message_start\",\"message\":{{\"model\":\"claude-haiku-4-5\",{USAGE}}}}}\n\n\
+             data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":20}}}}\n\n\
+             data: {{\"type\":\"message_stop\"}}\n\n"
+        )
+        .leak();
+        let streamed = ANTHROPIC_PLAIN.replacen('{', r#"{"stream":true,"#, 1);
+        for (mode, body, upstream) in [
+            ("balanced", ANTHROPIC_PLAIN, plain),
+            ("observe", ANTHROPIC_PLAIN, plain),
+            ("observe", streamed.as_str(), sse),
+        ] {
+            let (state, mut rx, _) = canned_state(200, upstream).await;
+            let headers = [("x-api-key", "k"), ("x-firstpass-mode", mode)];
+            let resp = post(&state, "/v1/messages", &headers, body).await;
+            axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let t = next_trace(&mut rx).await;
+            let a = &t.attempts[0];
+            assert_eq!(
+                (a.cache_write_tokens, a.cache_write_1h_tokens),
+                (1000, 400),
+                "{mode}"
+            );
+            // haiku $1/$5 per M: 10 in, 600 x 1.25, 400 x 2, 500 x 0.1, 20 out.
+            let want = (10.0 + 750.0 + 800.0 + 50.0 + 100.0) / 1e6;
+            assert!((a.cost_usd - want).abs() < 1e-12, "{mode}: {}", a.cost_usd);
+            if mode == "balanced" {
+                // Always-top (sonnet, $3/$15) with an equally warm cache.
+                let base = t.final_.counterfactual_baseline_usd;
+                assert!((base - 3.0 * want).abs() < 1e-12, "{base}");
+                assert!((t.final_.savings_usd - 2.0 * want).abs() < 1e-12);
+            }
+        }
+    }
+
+    /// A refusal reaches each dialect as that API's own refusal value, streamed or not, without a
+    /// second upstream call, and its receipt says why.
+    #[tokio::test]
+    async fn a_refusal_reaches_every_dialect_and_the_receipt() {
+        const REFUSED: &str = r#"{"model":"claude-haiku-4-5","content":[{"type":"text","text":"no"}],"stop_reason":"refusal","usage":{"input_tokens":1,"output_tokens":1}}"#;
+        let keys = [("x-api-key", "k"), ("authorization", "Bearer k")];
+        for (uri, body, want) in [
+            (
+                "/v1/messages",
+                ANTHROPIC_PLAIN,
+                r#""stop_reason":"refusal""#,
+            ),
+            (
+                "/v1/chat/completions",
+                CHAT,
+                r#""finish_reason":"content_filter""#,
+            ),
+            (
+                "/v1/responses",
+                RESPONSES,
+                r#""incomplete_details":{"reason":"content_filter"}"#,
+            ),
+            (GEMINI_URI, GEMINI, r#""finishReason":"SAFETY""#),
+        ] {
+            let (state, mut rx, hits) = canned_state(200, REFUSED).await;
+            let streamed = body.replacen('{', r#"{"stream":true,"#, 1);
+            let bodies = if uri == GEMINI_URI {
+                vec![body]
+            } else {
+                vec![body, &streamed]
+            };
+            for body in &bodies {
+                let resp = post(&state, uri, &keys, body).await;
+                let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(text.contains(want), "{uri}: {text}");
+                let t = next_trace(&mut rx).await;
+                assert_eq!(t.attempts.len(), 1, "{uri}");
+                assert_eq!(t.attempts[0].stop_reason.as_deref(), Some("refusal"));
+            }
+            let calls = hits.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(calls, bodies.len(), "{uri}: one call each");
+        }
+
+        // The route key reaches the engine: every rung is asked.
+        let toml = format!(
+            "[[route]]\nmode = \"enforce\"\nladder = [\"{HAIKU}\", \"{SONNET}\"]\n\
+             gates = [\"non-empty\"]\non_refusal = \"escalate\"\n"
+        );
+        let (mut state, _rx, hits) = canned_state(200, REFUSED).await;
+        let mut cfg = (*state.config).clone();
+        cfg.routing = Some(firstpass_core::Config::parse(&toml).unwrap());
+        state.config = Arc::new(cfg);
+        let resp = post(&state, "/v1/messages", &keys, ANTHROPIC_PLAIN).await;
+        assert_eq!(resp.status(), 200);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// Observe receipts name the stop too, on both of their builders.
+    #[tokio::test]
+    async fn observe_receipts_record_the_stop_reason() {
+        const PLAIN: &str = r#"{"model":"claude-haiku-4-5","content":[],"stop_reason":"model_context_window_exceeded","usage":{"input_tokens":1,"output_tokens":1}}"#;
+        const SSE: &str = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"model_context_window_exceeded\"},\"usage\":{\"output_tokens\":2}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+        let streamed = ANTHROPIC_PLAIN.replacen('{', r#"{"stream":true,"#, 1);
+        for (body, upstream) in [(ANTHROPIC_PLAIN, PLAIN), (streamed.as_str(), SSE)] {
+            let (state, mut rx, _) = canned_state(200, upstream).await;
+            let headers = [("x-api-key", "k"), ("x-firstpass-mode", "observe")];
+            let resp = post(&state, "/v1/messages", &headers, body).await;
+            axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let a = next_trace(&mut rx).await.attempts.remove(0);
+            assert_eq!(
+                a.stop_reason.as_deref(),
+                Some("model_context_window_exceeded")
+            );
+            assert!(a.truncated);
+        }
+        // The other two APIs' streams name it elsewhere.
+        for line in [
+            r#"data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"}}}"#,
+            r#"data: {"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":3}}"#,
+        ] {
+            let mut usage = SseUsage::default();
+            process_sse_line(line.as_bytes(), &mut usage);
+            let stop = usage.stop_reason.as_deref().and_then(StopReason::parse);
+            assert_eq!(stop, Some(StopReason::Refusal), "{line}");
+        }
+    }
+
+    /// OpenAI's own refusal shape survives to a Chat client, streamed or not.
+    #[test]
+    fn an_openai_refusal_text_reaches_a_chat_client() {
+        let resp = ModelResponse {
+            model: "openai/gpt-4o".to_owned(),
+            text: String::new(),
+            in_tokens: 1,
+            cache_write_tokens: 0,
+            cache_read_tokens: 0,
+            out_tokens: 1,
+            raw: serde_json::json!({"choices": [{"finish_reason": "stop",
+                "message": {"content": null, "refusal": "I can't"}}]}),
+        };
+        let out = openai_response_json(&resp);
+        assert_eq!(out["choices"][0]["message"]["refusal"], "I can't");
+        assert_eq!(out["choices"][0]["finish_reason"], "stop");
+        assert!(openai_sse_from_message(&out, false).contains(r#"{"refusal":"I can't"}"#));
+        assert_eq!(anthropic_response_json(&resp)["stop_reason"], "refusal");
+        let responses = crate::responses::response_from_chat(&out, &[]);
+        assert_eq!(responses["incomplete_details"]["reason"], "content_filter");
+    }
+
+    const REFUSAL_BODY: &str = r#"{"error":{"message":"leaky detail from host.internal"}}"#;
+    const OVERFLOW_BODY: &str =
+        r#"{"error":{"message":"prompt is too long: 9 > 8 maximum, leaky detail"}}"#;
+
+    /// The `error` object of a non-streamed, then of a streamed, answer to the same request.
+    async fn both_errors(state: &AppState, uri: &str, body: &str, status: u16) -> [Value; 2] {
+        let keys = [
+            ("x-api-key", "k"),
+            ("x-goog-api-key", "k"),
+            ("authorization", "Bearer k"),
+        ];
+        let resp = post(state, uri, &keys, body).await;
+        assert_eq!(resp.status().as_u16(), status, "{uri}");
+        let plain = body_json(resp).await;
+        assert_eq!(
+            plain["type"] == "error",
+            uri == "/v1/messages",
+            "{uri}: {plain}"
+        );
+        let resp = if uri == GEMINI_URI {
+            let uri = "/v1beta/models/gemini-2.0-flash:streamGenerateContent?alt=sse";
+            post(state, uri, &keys, body).await
+        } else {
+            let body = body.replacen('{', r#"{"stream":true,"#, 1);
+            post(state, uri, &keys, &body).await
+        };
+        assert_eq!(resp.status(), 200, "{uri}: SSE commits its status early");
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        let data = text.lines().rfind(|l| l.starts_with("data: ")).unwrap();
+        let last: Value = serde_json::from_str(&data[6..]).unwrap();
+        for out in [plain.to_string(), text] {
+            assert!(!out.contains("leaky"), "{uri}: upstream body leaked: {out}");
+            assert!(!out.contains("127.0.0.1"), "{uri}: host leaked: {out}");
+        }
+        let error = |v: &Value| match v.get("response") {
+            Some(r) => r["error"].clone(),
+            None => v["error"].clone(),
+        };
+        [error(&plain), error(&last)]
+    }
+
+    #[tokio::test]
+    async fn an_upstream_4xx_reaches_every_dialect_as_the_same_class() {
+        for (status, anthropic, openai, google) in [
+            (
+                400,
+                "invalid_request_error",
+                "invalid_request",
+                "INVALID_ARGUMENT",
+            ),
+            (
+                401,
+                "authentication_error",
+                "invalid_api_key",
+                "UNAUTHENTICATED",
+            ),
+            (
+                402,
+                "billing_error",
+                "insufficient_quota",
+                "RESOURCE_EXHAUSTED",
+            ),
+            (
+                403,
+                "permission_error",
+                "permission_denied",
+                "PERMISSION_DENIED",
+            ),
+            (404, "not_found_error", "model_not_found", "NOT_FOUND"),
+            (
+                413,
+                "request_too_large",
+                "request_too_large",
+                "INVALID_ARGUMENT",
+            ),
+            (
+                422,
+                "invalid_request_error",
+                "invalid_request",
+                "INVALID_ARGUMENT",
+            ),
+        ] {
+            for (uri, body) in INBOUND {
+                let (state, hits) = refusing_state(status, REFUSAL_BODY).await;
+                let errors = both_errors(&state, uri, body, status).await;
+                // One call each: a refusal does not climb to a costlier rung.
+                assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2, "{uri}");
+                for (streamed, e) in errors.iter().enumerate() {
+                    match uri {
+                        "/v1/messages" => assert_eq!(e["type"], anthropic),
+                        "/v1/responses" if streamed == 1 => assert_eq!(e["code"], "invalid_prompt"),
+                        GEMINI_URI => {
+                            assert_eq!(e["code"], status);
+                            assert_eq!(e["status"], google);
+                        }
+                        _ => {
+                            assert_eq!(e["type"], "invalid_request_error");
+                            assert_eq!(e["code"], openai);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_prompt_no_rung_can_hold_is_a_400_that_says_so() {
+        for (uri, body) in INBOUND {
+            let (state, hits) = refusing_state(413, "too many tokens, leaky").await;
+            both_errors(&state, uri, body, 400).await;
+            assert_eq!(
+                hits.load(std::sync::atomic::Ordering::SeqCst),
+                4,
+                "{uri}: an overflow still climbs"
+            );
+            let (state, _) = refusing_state(400, OVERFLOW_BODY).await;
+            for e in both_errors(&state, uri, body, 400).await {
+                let message = e["message"].as_str().unwrap();
+                assert!(message.starts_with("prompt is too long"), "{uri}: {e}");
+                if uri.starts_with("/v1/chat") || uri == "/v1/responses" {
+                    assert_eq!(e["code"], "context_length_exceeded", "{uri}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn upstream_5xx_and_429_keep_their_statuses() {
+        for (upstream, want) in [(500, 502), (529, 502), (408, 502), (429, 429)] {
+            for (uri, body) in INBOUND {
+                let (mut state, _) = refusing_state(upstream, REFUSAL_BODY).await;
+                let mut cfg = (*state.config).clone();
+                cfg.routing.as_mut().unwrap().escalation.rate_limit_retries = 0;
+                state.config = Arc::new(cfg);
+                both_errors(&state, uri, body, want).await;
+            }
+        }
+    }
+
+    /// Errors raised outside the handlers get the client's envelope; Firstpass's own endpoints
+    /// keep the plain one.
+    #[tokio::test]
+    async fn auth_failures_use_the_inbound_envelope() {
+        let (mut state, _) = refusing_state(400, REFUSAL_BODY).await;
+        let mut cfg = (*state.config).clone();
+        cfg.require_auth = true;
+        state.config = Arc::new(cfg);
+        for (uri, body) in INBOUND {
+            let resp = post(&state, uri, &[], body).await;
+            assert_eq!(resp.status(), 401, "{uri}");
+            let v = body_json(resp).await;
+            assert_eq!(v["error"]["type"], "unauthorized", "{uri}");
+            assert_eq!(v["type"] == "error", uri == "/v1/messages", "{uri}");
+            assert_eq!(v["error"]["code"] == 401, uri == GEMINI_URI, "{uri}");
+        }
+        let v = body_json(post(&state, "/v1/feedback", &[], "{}").await).await;
+        assert_eq!(
+            v,
+            serde_json::json!({ "error": { "type": "unauthorized", "message": "unauthorized" } })
+        );
     }
 
     /// One route per signal under test, each with its own one-rung ladder, then a catch-all.

@@ -124,6 +124,22 @@ pub struct ModelResponse {
 const REPORTED_MODEL_MAX: usize = 200;
 
 impl ModelResponse {
+    /// The billed token split. The one-hour share of the cache writes is read off the raw answer.
+    #[must_use]
+    pub fn usage(&self) -> firstpass_core::TokenUse {
+        firstpass_core::TokenUse {
+            input: self.in_tokens,
+            cache_write: self.cache_write_tokens,
+            cache_write_1h: self
+                .raw
+                .get("usage")
+                .map_or(0, |u| anthropic_cache_writes(u).1)
+                .min(self.cache_write_tokens),
+            cache_read: self.cache_read_tokens,
+            output: self.out_tokens,
+        }
+    }
+
     /// The model id the provider's response body says it served: `model` (Anthropic, OpenAI Chat
     /// and Responses), else `modelVersion` (Gemini). Trimmed, `None` when absent or empty, and
     /// capped at 200 bytes (cut on a char boundary) because it is
@@ -141,10 +157,17 @@ impl ModelResponse {
         Some(id.to_owned())
     }
 
-    /// Whether the model stopped at the request's output-token limit. See [`hit_output_limit`].
+    /// Whether the answer is cut off: the request's output-token limit or the model's context
+    /// window. See [`hit_output_limit`].
     #[must_use]
     pub fn truncated(&self) -> bool {
         hit_output_limit(&self.raw)
+    }
+
+    /// Why the model stopped, when that needs handling of its own. See [`StopReason`].
+    #[must_use]
+    pub fn stop_reason(&self) -> Option<StopReason> {
+        StopReason::of(&self.raw)
     }
 
     /// Whether the response contains at least one tool call.
@@ -171,9 +194,69 @@ impl ModelResponse {
     }
 }
 
-/// Whether a raw provider response says generation stopped at the output-token limit:
+/// A stop that is neither a finished answer nor the caller's own output cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    /// The model or the provider's safety filter declined.
+    Refusal,
+    /// The provider paused a long turn; the client sends the turn back to continue it.
+    PauseTurn,
+    /// The model's context window filled up mid-answer.
+    ContextWindow,
+}
+
+impl StopReason {
+    /// The value receipts record: Anthropic's name, whichever provider answered.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Refusal => "refusal",
+            Self::PauseTurn => "pause_turn",
+            Self::ContextWindow => "model_context_window_exceeded",
+        }
+    }
+
+    /// Classify one provider stop value. Anything not listed is an ordinary stop.
+    #[must_use]
+    pub fn parse(reason: &str) -> Option<Self> {
+        match reason {
+            // Anthropic; OpenAI Chat and Responses; Gemini.
+            "refusal" | "content_filter" | "SAFETY" | "PROHIBITED_CONTENT" | "BLOCKLIST"
+            | "SPII" | "RECITATION" | "IMAGE_SAFETY" => Some(Self::Refusal),
+            "pause_turn" => Some(Self::PauseTurn),
+            // `model_length` is Mistral's.
+            "model_context_window_exceeded" | "model_length" => Some(Self::ContextWindow),
+            _ => None,
+        }
+    }
+
+    /// Read it off a raw response of any dialect. OpenAI also refuses with an ordinary stop value
+    /// and a `refusal` text; Gemini blocks a prompt with no candidate at all.
+    #[must_use]
+    pub fn of(raw: &Value) -> Option<Self> {
+        let str_at = |ptr: &str| raw.pointer(ptr).and_then(Value::as_str);
+        let named = [
+            "/stop_reason",
+            "/choices/0/finish_reason",
+            "/incomplete_details/reason",
+            "/candidates/0/finishReason",
+        ]
+        .into_iter()
+        .filter_map(str_at)
+        .find_map(Self::parse);
+        named.or_else(|| {
+            let refused = str_at("/promptFeedback/blockReason").is_some()
+                || str_at("/choices/0/message/refusal").is_some_and(|r| !r.is_empty())
+                || crate::responses::has_refusal(raw);
+            refused.then_some(Self::Refusal)
+        })
+    }
+}
+
+/// Whether a raw provider response says the answer was cut off. At the output-token limit:
 /// Anthropic `stop_reason: "max_tokens"`, OpenAI Chat `finish_reason: "length"`, OpenAI Responses
-/// `incomplete_details.reason: "max_output_tokens"`, Gemini `finishReason: "MAX_TOKENS"`.
+/// `incomplete_details.reason: "max_output_tokens"`, Gemini `finishReason: "MAX_TOKENS"`. Or at
+/// the model's context window ([`StopReason::ContextWindow`]).
 #[must_use]
 pub fn hit_output_limit(raw: &Value) -> bool {
     let is = |ptr: &str, want: &str| raw.pointer(ptr).and_then(Value::as_str) == Some(want);
@@ -181,6 +264,7 @@ pub fn hit_output_limit(raw: &Value) -> bool {
         || is("/choices/0/finish_reason", "length")
         || is("/incomplete_details/reason", "max_output_tokens")
         || is("/candidates/0/finishReason", "MAX_TOKENS")
+        || StopReason::of(raw) == Some(StopReason::ContextWindow)
 }
 
 /// Failure modes of a provider call.
@@ -972,10 +1056,7 @@ fn anthropic_parse_response(json: &Value) -> Result<AnthropicUsage, ProviderErro
     // this did until now — reports about 20 tokens for a 190k-token cached prefix, so the receipt
     // records a fraction of a cent for a call that cost most of a dollar, and `[budget]` caps fed
     // by that total never trip.
-    let cache_write_tokens = json
-        .pointer("/usage/cache_creation_input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let cache_write_tokens = json.get("usage").map_or(0, |u| anthropic_cache_writes(u).0);
     let cache_read_tokens = json
         .pointer("/usage/cache_read_input_tokens")
         .and_then(Value::as_u64)
@@ -988,6 +1069,15 @@ fn anthropic_parse_response(json: &Value) -> Result<AnthropicUsage, ProviderErro
         cache_read_tokens,
         out_tokens,
     })
+}
+
+/// `(all cache writes, the one-hour part)` from an Anthropic `usage` object.
+/// `cache_creation_input_tokens` is the total; `cache_creation` splits it by lifetime.
+pub(crate) fn anthropic_cache_writes(usage: &Value) -> (u64, u64) {
+    let n = |ptr: &str| usage.pointer(ptr).and_then(Value::as_u64).unwrap_or(0);
+    let hourly = n("/cache_creation/ephemeral_1h_input_tokens");
+    let split = n("/cache_creation/ephemeral_5m_input_tokens").saturating_add(hourly);
+    (n("/cache_creation_input_tokens").max(split), hourly)
 }
 
 /// Text plus the full token split from an Anthropic response.
@@ -1798,6 +1888,10 @@ fn gemini_parse_response(json: &Value) -> Result<GeminiParsed, ProviderError> {
     let parts = json
         .pointer("/candidates/0/content/parts")
         .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        // A blocked or cut-off answer may carry no parts: an empty answer with a reason, not a
+        // malformed one.
+        .or_else(|| (StopReason::of(json).is_some() || hit_output_limit(json)).then_some(&[][..]))
         .ok_or_else(|| ProviderError::Decode("missing candidates[0].content.parts".to_owned()))?;
     let text = parts
         .iter()
@@ -2518,6 +2612,69 @@ mod tests {
         ] {
             assert!(!hit_output_limit(&raw), "{raw}");
         }
+    }
+
+    #[test]
+    fn stop_reasons_are_classified_across_providers() {
+        use serde_json::json;
+        let gemini = |r: &str| json!({"candidates": [{"finishReason": r}]});
+        for (want, raws) in [
+            (
+                Some(StopReason::Refusal),
+                vec![
+                    json!({"stop_reason": "refusal"}),
+                    json!({"choices": [{"finish_reason": "content_filter"}]}),
+                    json!({"choices": [{"finish_reason": "stop", "message": {"refusal": "no"}}]}),
+                    json!({"incomplete_details": {"reason": "content_filter"}}),
+                    json!({"object": "response", "output": [{"type": "message",
+                        "content": [{"type": "refusal", "refusal": "no"}]}]}),
+                    gemini("SAFETY"),
+                    gemini("PROHIBITED_CONTENT"),
+                    json!({"promptFeedback": {"blockReason": "OTHER"}}),
+                ],
+            ),
+            (
+                Some(StopReason::PauseTurn),
+                vec![json!({"stop_reason": "pause_turn"})],
+            ),
+            (
+                Some(StopReason::ContextWindow),
+                vec![
+                    json!({"stop_reason": "model_context_window_exceeded"}),
+                    json!({"choices": [{"finish_reason": "model_length"}]}),
+                ],
+            ),
+            (
+                None,
+                vec![
+                    json!({"stop_reason": "end_turn"}),
+                    json!({"choices": [{"finish_reason": "stop", "message": {"refusal": null}}]}),
+                    json!({"choices": [{"finish_reason": "length"}]}),
+                    gemini("STOP"),
+                    Value::Null,
+                ],
+            ),
+        ] {
+            for raw in raws {
+                assert_eq!(StopReason::of(&raw), want, "{raw}");
+                let cut = want == Some(StopReason::ContextWindow);
+                assert_eq!(cut, cut && hit_output_limit(&raw), "{raw}");
+            }
+        }
+    }
+
+    /// Gemini sends no `parts` for a blocked prompt or a cap spent on thinking; both are answers.
+    #[test]
+    fn a_gemini_answer_without_parts_is_empty_not_malformed() {
+        use serde_json::json;
+        for raw in [
+            json!({"promptFeedback": {"blockReason": "SAFETY"}}),
+            json!({"candidates": [{"finishReason": "SAFETY"}]}),
+            json!({"candidates": [{"content": {"role": "model"}, "finishReason": "MAX_TOKENS"}]}),
+        ] {
+            assert_eq!(gemini_parse_response(&raw).unwrap().text, "", "{raw}");
+        }
+        assert!(gemini_parse_response(&json!({"candidates": []})).is_err());
     }
 
     use super::*;

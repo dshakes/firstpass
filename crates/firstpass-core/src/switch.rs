@@ -154,6 +154,7 @@ mod tests {
             output_per_mtok: output,
             cache_read_multiplier: 0.1,
             cache_write_multiplier: 1.25,
+            cache_write_1h_multiplier: 2.0,
         }
     }
 
@@ -248,9 +249,23 @@ mod tests {
                         for o in [0u64, 200, 8_000] {
                             let c =
                                 switch_cost(a, b, &traffic(l as f64, d as f64, o as f64)).unwrap();
-                            let stay = a.cost_with_cache(0, d, l, o);
-                            let first = b.cost_with_cache(0, l + d, 0, o);
-                            let steady = b.cost_with_cache(0, d, l, o);
+                            let stay = a.cost_with_cache(crate::cost::TokenUse {
+                                cache_write: d,
+                                cache_read: l,
+                                output: o,
+                                ..Default::default()
+                            });
+                            let first = b.cost_with_cache(crate::cost::TokenUse {
+                                cache_write: l + d,
+                                output: o,
+                                ..Default::default()
+                            });
+                            let steady = b.cost_with_cache(crate::cost::TokenUse {
+                                cache_write: d,
+                                cache_read: l,
+                                output: o,
+                                ..Default::default()
+                            });
                             // Cumulative on B minus cumulative on A after n calls.
                             let diff = |n: f64| first + (n - 1.0) * steady - n * stay;
                             match c.break_even_calls {

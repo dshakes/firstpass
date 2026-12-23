@@ -149,6 +149,27 @@ pub fn open_with_receipts(
     Ok((tx, spill, handle))
 }
 
+/// Wait up to `limit` for the writer to store what is queued and exit. It exits once every
+/// [`TraceSender`] is dropped. Returns whether it finished cleanly; if not, a warning says so and
+/// the writer is left running.
+pub async fn drain_writer(writer: JoinHandle<()>, limit: std::time::Duration) -> bool {
+    match tokio::time::timeout(limit, writer).await {
+        Ok(Ok(())) => true,
+        Ok(Err(err)) => {
+            tracing::error!(%err, "trace writer failed; queued receipts may be lost");
+            false
+        }
+        Err(_) => {
+            tracing::warn!(
+                limit_secs = limit.as_secs_f64(),
+                "trace writer still busy at shutdown; receipts not yet stored may be lost if the \
+                 process is killed"
+            );
+            false
+        }
+    }
+}
+
 fn migrate(conn: &Connection) -> Result<(), StoreError> {
     // WAL: lets the background writer and short-lived feedback/read connections share the file
     // concurrently. `journal_mode` is persisted in the file header once set by any connection.
@@ -451,7 +472,8 @@ fn writer_loop(conn: Connection, mut rx: mpsc::Receiver<Trace>, spill: Option<Sp
                     }
                     break;
                 }
-                Err(mpsc::error::TryRecvError::Disconnected) => return,
+                // Out through the outer loop, which does the final spill drain.
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
             }
         }
     }
@@ -1344,6 +1366,8 @@ mod tests {
             provider: "anthropic".to_owned(),
             in_tokens: 10,
             cache_write_tokens: 0,
+            cache_write_1h_tokens: 0,
+            stop_reason: None,
             cache_read_tokens: 0,
             out_tokens: 5,
             cost_usd: 0.001,
@@ -1563,6 +1587,36 @@ mod tests {
         assert_eq!(traces[1].prev_hash, traces[0].hash().unwrap());
         verify_chain(&traces, GENESIS_HASH).unwrap();
 
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    /// Shutdown waits for queued receipts, then for the spill file, but not forever.
+    #[tokio::test]
+    async fn drain_writer_stores_the_queue_and_gives_up_at_its_limit() {
+        let limit = std::time::Duration::from_secs(20);
+        let db_path =
+            std::env::temp_dir().join(format!("firstpass-drain-{}.db", uuid::Uuid::now_v7()));
+        let (tx, spill, writer) = open_with_receipts(&db_path, ReceiptsMode::Durable).unwrap();
+        for _ in 0..200 {
+            tx.try_send(sample_trace("tenant-a", "s")).unwrap();
+        }
+        append_to_spill(
+            spill.as_ref().unwrap(),
+            &sample_trace("tenant-a", "spilled"),
+        )
+        .unwrap();
+        drop(tx);
+        assert!(drain_writer(writer, limit).await);
+        let traces = load_all_traces(&db_path).unwrap();
+        assert_eq!(traces.len(), 201);
+        verify_chain(&traces, GENESIS_HASH).unwrap();
+
+        // A sender that is never dropped keeps the writer waiting; shutdown must not.
+        let (tx, writer) = open(&db_path).unwrap();
+        let short = drain_writer(writer, std::time::Duration::from_millis(50));
+        assert!(!tokio::time::timeout(limit, short).await.expect("bounded"));
+        drop(tx);
+        let _ = std::fs::remove_file(spill_path(&db_path));
         let _ = std::fs::remove_file(&db_path);
     }
 
