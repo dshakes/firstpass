@@ -76,6 +76,19 @@ firstpass onboard --preset coding-agent          # dry run: one config for Claud
 
 </details>
 
+### Verify a release
+
+This applies to releases cut **after** this change. No release has been cut with it yet, so these commands find no attestation for v0.11.0 or earlier. With a [GitHub CLI](https://cli.github.com) that is logged in:
+
+```bash
+# a file downloaded from the release page (archive, installer script, SBOM)
+gh attestation verify firstpass-proxy-x86_64-unknown-linux-gnu.tar.xz --repo dshakes/firstpass
+# the container image: put the release tag in place of vX.Y.Z
+gh attestation verify oci://ghcr.io/dshakes/firstpass:vX.Y.Z --repo dshakes/firstpass
+```
+
+A pass shows that a GitHub Actions workflow in this repository produced those bytes; it says nothing about whether the code is free of defects. The installer one-liner above does not run this check. PyPI wheels and crates.io packages are not covered by these attestations. Each release also carries a CycloneDX SBOM (`firstpass-proxy.cdx.xml`), and the image carries BuildKit SBOM and provenance records: `docker buildx imagetools inspect ghcr.io/dshakes/firstpass:vX.Y.Z --format '{{ json .SBOM }}'`.
+
 ## The problem
 
 - **Agent bills are dominated by the big model**, although many requests do not need it. You cannot tell which ones in advance.

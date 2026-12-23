@@ -11,6 +11,9 @@ on:
 permissions:
   contents: read
   packages: write
+  # Sign the image's build provenance (actions/attest-build-provenance)
+  id-token: write
+  attestations: write
 
 concurrency:
   group: docker-${{ github.ref }}
@@ -63,7 +66,8 @@ jobs:
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
             type=ref,event=tag
             type=sha,format=short
-      - uses: docker/build-push-action@v6
+      - id: build
+        uses: docker/build-push-action@v6
         with:
           context: .
           push: true
@@ -74,3 +78,12 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          # BuildKit attestations attached to the image (unsigned; `docker buildx imagetools inspect`).
+          # mode=max records build args, so never pass a secret as one.
+          provenance: mode=max
+          sbom: true
+      # Signed GitHub attestation for the pushed digest; this is what `gh attestation verify` checks.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ steps.build.outputs.digest }}

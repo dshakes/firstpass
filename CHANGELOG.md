@@ -20,6 +20,10 @@
   so traffic and spend can move to it.
 
 ### Security
+- **Release provenance and SBOM.** Releases cut from here on get GitHub artifact attestations for every
+  file on the release page and a CycloneDX SBOM asset (`firstpass-proxy.cdx.xml`); the container image
+  gets a signed attestation plus BuildKit provenance and SBOM records. README, "Verify a release", has
+  the commands. No release has been cut with this yet.
 - **A caller's key no longer reaches a custom provider.** A `[[provider]]` without `api_key_env` was
   sent the caller's credential for its dialect (or the server's ambient one), so a keyless local or
   third-party host received an OpenAI or Anthropic key. Now the caller's key goes to the built-in
