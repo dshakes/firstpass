@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Security
+- **A caller's key no longer reaches a custom provider.** A `[[provider]]` without `api_key_env` was
+  sent the caller's credential for its dialect (or the server's ambient one), so a keyless local or
+  third-party host received an OpenAI or Anthropic key. Now the caller's key goes to the built-in
+  provider of its own vendor only, and a keyless `[[provider]]` gets no credential header at all.
+  **Behaviour change:** if you relied on this (an `openai` override pointing at your own gateway, or
+  a Gemini rung using the client's `x-goog-api-key`), set `api_key_env`, or the new
+  `forward_caller_key = true`, on that block.
+
 ### Fixed
 - **Conformal calibration could certify part of a tied group.** When many answers share a gate score,
   `firstpass calibrate --method conformal` could stop partway through them and report a lower risk than
@@ -23,8 +32,9 @@
     restores the relay.
   - A rung that cannot carry a request (server tools, documents, some images) or whose provider has
     no key is skipped and listed in the receipt's `skipped_rungs`.
-  - A 400/422 on a translated body climbs the ladder; if every rung of an Anthropic client's
-    all-translated ladder rejects it, the request is relayed (`translation_rejected`).
+  - A 400/422 on a translated body climbs the ladder, while one on your own body still stops it; if
+    every rung of an Anthropic client's all-translated ladder rejects it, the request is relayed
+    (`translation_rejected`).
   - Tool-call ids another vendor would reject are mapped one-to-one per request, so a session can
     change vendor mid-conversation.
   - `xhigh`, `max` and `output_config.effort` cross dialects; a lowered level is recorded as

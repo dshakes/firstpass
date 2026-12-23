@@ -1970,7 +1970,9 @@ mod tests {
             &ladder, &gates, &req, &providers, &auth, &prices, None, &health,
         );
         c.condense = Some(&cfg);
-        let (_, trace) = route_enforce(c).await;
+        let (out, trace) = route_enforce(c).await;
+        // Nothing overflowed, so the client is not told to shorten its prompt.
+        assert!(matches!(out, EngineOutcome::Failed(_)), "{out:?}");
         assert_eq!(trace.skipped_rungs[0].reason, "untranslatable_document");
         assert!(trace.attempts.is_empty());
 

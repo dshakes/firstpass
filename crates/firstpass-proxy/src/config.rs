@@ -191,7 +191,7 @@ impl ProxyConfig {
         Self::from_lookup(|key| match key {
             "FIRSTPASS_CONFIG_TOML" => routing_toml.clone(),
             "FIRSTPASS_TENANT_KEYS_JSON" => env::var(key).ok().or_else(|| tenant_keys_json.clone()),
-            other => env::var(other).ok(),
+            other => env::var(other).ok().or_else(|| vendor_host(other)),
         })
     }
 
@@ -199,17 +199,21 @@ impl ProxyConfig {
     /// so tests can exercise defaulting/validation without touching real process env vars.
     /// The routing config is supplied inline via the `FIRSTPASS_CONFIG_TOML` key.
     ///
+    /// An upstream the lookup leaves out is unroutable ([`UNROUTABLE`]), not a vendor's real host:
+    /// only [`Self::from_env`] supplies those. A test that forgets a mock fails instead of calling
+    /// a provider.
+    ///
     /// # Errors
     /// [`ConfigError::UnsupportedMode`] for an unknown `FIRSTPASS_MODE`; [`ConfigError::Config`]
     /// if the inline routing TOML fails to parse.
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         let bind = lookup("FIRSTPASS_BIND").unwrap_or_else(|| "127.0.0.1:8080".to_owned());
-        let upstream_anthropic = lookup("FIRSTPASS_UPSTREAM_ANTHROPIC")
-            .unwrap_or_else(|| "https://api.anthropic.com".to_owned());
-        let upstream_openai = lookup("FIRSTPASS_UPSTREAM_OPENAI")
-            .unwrap_or_else(|| "https://api.openai.com".to_owned());
-        let upstream_gemini = lookup("FIRSTPASS_UPSTREAM_GEMINI")
-            .unwrap_or_else(|| "https://generativelanguage.googleapis.com".to_owned());
+        let upstream_anthropic =
+            lookup("FIRSTPASS_UPSTREAM_ANTHROPIC").unwrap_or_else(|| UNROUTABLE.to_owned());
+        let upstream_openai =
+            lookup("FIRSTPASS_UPSTREAM_OPENAI").unwrap_or_else(|| UNROUTABLE.to_owned());
+        let upstream_gemini =
+            lookup("FIRSTPASS_UPSTREAM_GEMINI").unwrap_or_else(|| UNROUTABLE.to_owned());
         let db_path = lookup("FIRSTPASS_DB").unwrap_or_else(|| "firstpass.db".to_owned());
         let tenant_id = lookup("FIRSTPASS_TENANT").unwrap_or_else(|| "default".to_owned());
         let prompt_salt = lookup("FIRSTPASS_PROMPT_SALT").unwrap_or_else(|| {
@@ -354,19 +358,51 @@ fn price_table(routing: Option<&RoutingConfig>) -> PriceTable {
     routing.map_or_else(PriceTable::defaults, RoutingConfig::price_table)
 }
 
+/// A local address nothing listens on.
+pub const UNROUTABLE: &str = "http://127.0.0.1:1";
+
+/// The vendor's own host, the production default for an upstream variable.
+pub(crate) fn vendor_host(key: &str) -> Option<String> {
+    let host = match key {
+        "FIRSTPASS_UPSTREAM_ANTHROPIC" => "https://api.anthropic.com",
+        "FIRSTPASS_UPSTREAM_OPENAI" => "https://api.openai.com",
+        "FIRSTPASS_UPSTREAM_GEMINI" => "https://generativelanguage.googleapis.com",
+        _ => return None,
+    };
+    Some(host.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every test harness builds its config through `from_lookup`, so none of them can reach a
+    /// vendor by leaving an upstream out. Production gets the hosts from `from_env`.
+    #[test]
+    fn a_config_without_upstreams_reaches_no_vendor() {
+        let cfg = ProxyConfig::from_lookup(|_| None).unwrap();
+        for upstream in [
+            &cfg.upstream_anthropic,
+            &cfg.upstream_openai,
+            &cfg.upstream_gemini,
+        ] {
+            assert_eq!(upstream, UNROUTABLE);
+        }
+        for (key, host) in [
+            ("ANTHROPIC", "https://api.anthropic.com"),
+            ("OPENAI", "https://api.openai.com"),
+            ("GEMINI", "https://generativelanguage.googleapis.com"),
+        ] {
+            let key = format!("FIRSTPASS_UPSTREAM_{key}");
+            assert_eq!(vendor_host(&key).as_deref(), Some(host));
+        }
+        assert_eq!(vendor_host("FIRSTPASS_DB"), None);
+    }
 
     #[test]
     fn defaults_are_sane_when_unset() {
         let cfg = ProxyConfig::from_lookup(|_| None).unwrap();
         assert_eq!(cfg.bind, "127.0.0.1:8080");
-        assert_eq!(cfg.upstream_anthropic, "https://api.anthropic.com");
-        assert_eq!(
-            cfg.upstream_gemini,
-            "https://generativelanguage.googleapis.com"
-        );
         assert_eq!(cfg.db_path, "firstpass.db");
         assert_eq!(cfg.tenant_id, "default");
         assert_eq!(cfg.prompt_salt, DEFAULT_PROMPT_SALT);

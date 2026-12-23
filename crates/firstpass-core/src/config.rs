@@ -314,10 +314,15 @@ pub struct ProviderDef {
     #[serde(default)]
     pub base_url: String,
     /// Env var the API key is read from at call time, e.g. `"GROQ_API_KEY"`. Omit for a keyless
-    /// endpoint (local Ollama / vLLM). Per-request BYOK headers still apply to the built-in
-    /// `anthropic` / `openai` providers.
+    /// endpoint (local Ollama / vLLM): it is then sent no credential at all. The caller's own key
+    /// goes to the built-in `anthropic` / `openai` providers only (see `forward_caller_key`).
     #[serde(default)]
     pub api_key_env: Option<String>,
+    /// Send this host the caller's own credential for its dialect (else the server's ambient
+    /// `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`). Default `false`: a key never leaves its vendor
+    /// unless the operator says this host is that vendor, or is trusted with its keys.
+    #[serde(default)]
+    pub forward_caller_key: bool,
     /// How this provider's requests are credentialed. `api_key` (default) is byte-identical to
     /// today; `aws_sigv4` / `gcp_oauth` are the Bedrock/Vertex auth schemes (ADR 0006).
     #[serde(default)]
@@ -2322,6 +2327,7 @@ impl Config {
             )));
         }
         config.validate_ladders_are_priced()?;
+        config.validate_forward_caller_key()?;
         config.validate_challenger_ladders()?;
         if let Some(b) = &config.escalation.bandit {
             if !b.exploration.is_finite() || b.exploration < 0.0 {
@@ -2667,6 +2673,20 @@ impl Config {
         Ok(())
     }
 
+    /// `forward_caller_key` names a credential source, so it cannot sit beside another one.
+    fn validate_forward_caller_key(&self) -> Result<()> {
+        let clash = |p: &&ProviderDef| {
+            p.forward_caller_key && (p.api_key_env.is_some() || p.auth != AuthScheme::ApiKey)
+        };
+        self.providers.iter().find(clash).map_or(Ok(()), |p| {
+            Err(Error::InvalidConfig(format!(
+                "[[provider]] {:?}: forward_caller_key cannot be combined with api_key_env or a \
+                 cloud auth scheme",
+                p.id
+            )))
+        })
+    }
+
     /// Every ladder rung must resolve to a price.
     ///
     /// An unpriced rung is not a missing number, it is a **fabricated one**: the router falls
@@ -2988,6 +3008,25 @@ consistency = { model = "anthropic/claude-haiku-4-5", k = 5, threshold = 0.6 }
         assert!((a.gamma - 0.02).abs() < 1e-9, "gamma defaults to 0.02");
         // Absent => None (fixed-threshold serving, default byte-identical behavior).
         assert!(Config::parse("").unwrap().escalation.adaptive.is_none());
+    }
+
+    #[test]
+    fn forward_caller_key_is_off_by_default_and_excludes_other_credentials() {
+        let parse = |extra: &str| {
+            Config::parse(&format!(
+                "[[provider]]\nid = \"p\"\ndialect = \"openai\"\n{extra}"
+            ))
+        };
+        assert!(!parse("").unwrap().providers[0].forward_caller_key);
+        let on = parse("forward_caller_key = true\n").unwrap();
+        assert!(on.providers[0].forward_caller_key);
+        for other in [
+            "api_key_env = \"K\"\n",
+            "auth = \"aws_sigv4\"\nregion = \"r\"\n",
+        ] {
+            let e = parse(&format!("forward_caller_key = true\n{other}")).unwrap_err();
+            assert!(e.to_string().contains("forward_caller_key"), "{e}");
+        }
     }
 
     #[test]

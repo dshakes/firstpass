@@ -1284,8 +1284,8 @@ pub fn validate_config(
         .find(|p| p.auth == AuthScheme::ApiKey && p.api_key_env.is_none())
     {
         return fail(format!(
-            "[[provider]] {:?} has no api_key_env: with virtual keys it would be sent the \
-             operator's injected key. Set api_key_env",
+            "[[provider]] {:?} has no api_key_env: with virtual keys every rung needs a key \
+             of its own. Set api_key_env",
             p.id
         ));
     }

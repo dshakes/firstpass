@@ -417,7 +417,8 @@ auth        = &quot;api_key&quot;            # api_key (default) | aws_sigv4 | g
     <tr><td><code>id</code></td><td>—, required</td><td>Ladder prefix: <code>id/model-id</code>. Overrides a built-in of the same id.</td></tr>
     <tr><td><code>dialect</code></td><td>—, required</td><td>Wire format: <code>openai</code> | <code>anthropic</code> | <code>gemini</code>. Orthogonal to <code>auth</code>.</td></tr>
     <tr><td><code>base_url</code></td><td><code>""</code></td><td>Base URL. Unused for <code>aws_sigv4</code>/<code>gcp_oauth</code>, which build the URL from <code>region</code>/<code>project</code>.</td></tr>
-    <tr><td><code>api_key_env</code></td><td><code>None</code></td><td>Env var the key is read from. Omit for a keyless local endpoint (Ollama, vLLM).</td></tr>
+    <tr><td><code>api_key_env</code></td><td><code>None</code></td><td>Env var the key is read from. Omit for a keyless local endpoint (Ollama, vLLM), which is then sent no credential.</td></tr>
+    <tr><td><code>forward_caller_key</code></td><td><code>false</code></td><td>Send this host the caller's own key for its dialect (falling back to the server's <code>ANTHROPIC_API_KEY</code> or <code>OPENAI_API_KEY</code>). For a host that is that vendor, or that you trust with its keys. Not allowed beside <code>api_key_env</code> or a cloud <code>auth</code>.</td></tr>
     <tr><td><code>auth</code></td><td><code>"api_key"</code></td><td>Credentialing scheme: <code>api_key</code> (header) | <code>aws_sigv4</code> (Bedrock) | <code>gcp_oauth</code> (Vertex).</td></tr>
   </tbody>
 </table></div>

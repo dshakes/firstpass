@@ -10136,6 +10136,7 @@ mod tests {
         // functionResponse with thought signatures), so an OpenAI-shaped (incl. translated
         // Gemini-inbound) tool request may enforce on a Gemini or Gemini+Anthropic ladder.
         let defs = vec![firstpass_core::ProviderDef {
+            forward_caller_key: false,
             id: "google".to_owned(),
             dialect: Dialect::Gemini,
             base_url: "http://localhost".to_owned(),

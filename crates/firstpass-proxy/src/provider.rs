@@ -579,6 +579,71 @@ pub trait Provider: Send + Sync + std::fmt::Debug {
     }
 }
 
+/// THE rule for who gets a caller's credential: the built-in provider of the same vendor, and a
+/// `[[provider]]` that sets `forward_caller_key`. Every other `[[provider]]` is registered inside
+/// this wrapper, which takes the caller's keys (and the ambient vendor keys that stand in for
+/// them) out of the request before the provider sees it. It then has its `api_key_env`, its cloud
+/// identity, or nothing.
+///
+/// A wrapper rather than a flag each wire client checks, so a client added later is covered.
+/// Which header is whose is settled earlier, in [`Auth::from_headers`].
+#[derive(Debug)]
+struct OwnKeyOnly(Arc<dyn Provider>);
+
+impl Auth {
+    fn without_caller_keys(&self) -> Self {
+        Self {
+            anthropic_key: None,
+            openai_key: None,
+            anthropic_bearer: None,
+            gemini_key: None,
+            no_ambient: true,
+            ..self.clone()
+        }
+    }
+}
+
+#[async_trait]
+impl Provider for OwnKeyOnly {
+    async fn complete(
+        &self,
+        req: &ModelRequest,
+        auth: &Auth,
+    ) -> Result<ModelResponse, ProviderError> {
+        self.0.complete(req, &auth.without_caller_keys()).await
+    }
+
+    async fn complete_batch(
+        &self,
+        req: &ModelRequest,
+        auth: &Auth,
+    ) -> Result<ModelResponse, ProviderError> {
+        self.0
+            .complete_batch(req, &auth.without_caller_keys())
+            .await
+    }
+
+    fn id(&self) -> &str {
+        self.0.id()
+    }
+
+    fn carries_structured_verbatim(&self, inbound: firstpass_core::Dialect) -> bool {
+        self.0.carries_structured_verbatim(inbound)
+    }
+
+    fn translates_structured(&self) -> bool {
+        self.0.translates_structured()
+    }
+
+    fn serves_responses(&self) -> bool {
+        self.0.serves_responses()
+    }
+
+    fn lacks_credential(&self, auth: &Auth) -> bool {
+        self.0.lacks_credential(&auth.without_caller_keys())
+    }
+}
+
 /// Remove Google's OpenAI-compat `extra_content` (Gemini thought signatures, see
 /// [`crate::gemini`]) from every message, tool call, and content block of a wire body's
 /// `messages`. Only a Gemini rung can use a signature; OpenAI rejects unknown message fields and
@@ -1679,11 +1744,11 @@ impl Provider for OpenAiProvider {
         };
 
         let url = format!("{}{path}", self.base_url.trim_end_matches('/'));
-        let resp = self
-            .http
-            .post(url)
-            .header(axum::http::header::AUTHORIZATION, format!("Bearer {key}"))
-            .json(&body)
+        let mut call = self.http.post(url).json(&body);
+        if !key.is_empty() {
+            call = call.bearer_auth(key);
+        }
+        let resp = call
             .send()
             .await
             .map_err(|e| ProviderError::Transport(e.to_string()))?;
@@ -2167,11 +2232,11 @@ impl Provider for GeminiProvider {
             self.base_url.trim_end_matches('/'),
             wire_model(&req.model),
         );
-        let resp = self
-            .http
-            .post(url)
-            .header("x-goog-api-key", key)
-            .json(&body)
+        let mut call = self.http.post(url).json(&body);
+        if !key.is_empty() {
+            call = call.header("x-goog-api-key", key);
+        }
+        let resp = call
             .send()
             .await
             .map_err(|e| ProviderError::Transport(e.to_string()))?;
@@ -2623,6 +2688,11 @@ impl ProviderRegistry {
                         http: http.clone(),
                     }),
                 },
+            };
+            let provider = if def.forward_caller_key {
+                provider
+            } else {
+                Arc::new(OwnKeyOnly(provider))
             };
             providers.insert(def.id.clone(), provider);
         }
@@ -3135,8 +3205,8 @@ mod tests {
         // "bring your own provider" meant boilerplate before the first request.
         let reg = ProviderRegistry::from_config(
             &[],
-            "https://api.anthropic.com",
-            "https://api.openai.com",
+            crate::config::UNROUTABLE,
+            crate::config::UNROUTABLE,
         );
         for id in [
             "groq",
@@ -3161,6 +3231,7 @@ mod tests {
         // An operator pointing `groq` at a gateway of their own must win over our default —
         // otherwise the built-in silently routes their traffic to the public endpoint instead.
         let defs = vec![firstpass_core::ProviderDef {
+            forward_caller_key: false,
             id: "groq".to_owned(),
             base_url: "https://internal.example.com/groq".to_owned(),
             api_key_env: Some("MY_KEY".to_owned()),
@@ -3172,8 +3243,8 @@ mod tests {
 
         let reg = ProviderRegistry::from_config(
             &defs,
-            "https://api.anthropic.com",
-            "https://api.openai.com",
+            crate::config::UNROUTABLE,
+            crate::config::UNROUTABLE,
         );
 
         let p = reg.get("groq").expect("groq present");
@@ -3451,6 +3522,7 @@ mod tests {
     #[test]
     fn from_config_wires_the_gemini_dialect() {
         let defs = vec![firstpass_core::ProviderDef {
+            forward_caller_key: false,
             id: "gemini".to_owned(),
             dialect: firstpass_core::Dialect::Gemini,
             base_url: "https://generativelanguage.googleapis.com".to_owned(),
@@ -3461,8 +3533,8 @@ mod tests {
         }];
         let reg = ProviderRegistry::from_config(
             &defs,
-            "https://api.anthropic.com",
-            "https://api.openai.com",
+            crate::config::UNROUTABLE,
+            crate::config::UNROUTABLE,
         );
         assert_eq!(reg.get("gemini").unwrap().id(), "gemini");
     }
@@ -3471,6 +3543,7 @@ mod tests {
     fn from_config_registers_custom_providers_alongside_builtins() {
         let defs = vec![
             firstpass_core::ProviderDef {
+                forward_caller_key: false,
                 id: "groq".to_owned(),
                 dialect: firstpass_core::Dialect::Openai,
                 base_url: "https://api.groq.com/openai".to_owned(),
@@ -3481,6 +3554,7 @@ mod tests {
             },
             // A custom provider may override a built-in id (e.g. point `openai` at Azure).
             firstpass_core::ProviderDef {
+                forward_caller_key: false,
                 id: "openai".to_owned(),
                 dialect: firstpass_core::Dialect::Openai,
                 base_url: "https://my-azure.openai.azure.com".to_owned(),
@@ -3492,8 +3566,8 @@ mod tests {
         ];
         let reg = ProviderRegistry::from_config(
             &defs,
-            "https://api.anthropic.com",
-            "https://api.openai.com",
+            crate::config::UNROUTABLE,
+            crate::config::UNROUTABLE,
         );
         // Built-in anthropic is still present; the custom groq resolves and labels itself "groq".
         assert_eq!(reg.get("anthropic").unwrap().id(), "anthropic");
@@ -3636,6 +3710,7 @@ mod tests {
     fn from_config_wires_bedrock_and_vertex_auth_schemes() {
         let defs = vec![
             firstpass_core::ProviderDef {
+                forward_caller_key: false,
                 id: "bedrock".to_owned(),
                 dialect: firstpass_core::Dialect::Anthropic,
                 base_url: String::new(),
@@ -3645,6 +3720,7 @@ mod tests {
                 project: None,
             },
             firstpass_core::ProviderDef {
+                forward_caller_key: false,
                 id: "vertex".to_owned(),
                 dialect: firstpass_core::Dialect::Anthropic,
                 base_url: String::new(),
@@ -3656,8 +3732,8 @@ mod tests {
         ];
         let reg = ProviderRegistry::from_config(
             &defs,
-            "https://api.anthropic.com",
-            "https://api.openai.com",
+            crate::config::UNROUTABLE,
+            crate::config::UNROUTABLE,
         );
         assert_eq!(reg.get("bedrock").unwrap().id(), "bedrock");
         assert_eq!(reg.get("vertex").unwrap().id(), "vertex");

@@ -245,9 +245,33 @@ pub async fn forward_gemini_streaming_path(
 /// would carry `x-api-key` / `x-goog-api-key` (which the client does not strip, unlike
 /// `Authorization`) to whatever host the redirect names.
 pub fn client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none());
+    #[cfg(test)]
+    let builder = builder
+        .dns_resolver(std::sync::Arc::new(NoNetwork))
+        .no_proxy();
+    builder
+}
+
+/// Resolves nothing but `localhost`, so a unit test that ladders a built-in host (`groq/…`) fails
+/// instead of calling it.
+#[cfg(test)]
+struct NoNetwork;
+
+#[cfg(test)]
+impl reqwest::dns::Resolve for NoNetwork {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            if name.as_str() == "localhost" {
+                let local: reqwest::dns::Addrs =
+                    Box::new(std::iter::once(([127, 0, 0, 1], 0).into()));
+                return Ok(local);
+            }
+            Err(format!("no network in tests: {}", name.as_str()).into())
+        })
+    }
 }
 
 /// The OpenAI-compatible inbound paths this proxy relays for.
@@ -303,6 +327,16 @@ pub async fn forward_openai_streaming_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_test_client_resolves_no_real_host() {
+        let client = client_builder().build().unwrap();
+        for host in ["api.anthropic.com", "api.groq.com"] {
+            let e = client.get(format!("https://{host}/")).send().await;
+            let e = format!("{:?}", e.unwrap_err());
+            assert!(e.contains("no network in tests"), "{host}: {e}");
+        }
+    }
 
     #[test]
     fn passthrough_relays_backoff_and_correlation_headers_only() {

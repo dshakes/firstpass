@@ -341,7 +341,7 @@ async fn spawn(toml: &str, db: &Path) -> Result<(String, tokio::task::JoinHandle
         "FIRSTPASS_CONFIG_TOML" => Some(toml.clone()),
         "FIRSTPASS_MODE" => Some("enforce".to_owned()),
         "FIRSTPASS_DB" => Some(db_str.clone()),
-        _ => None,
+        k => crate::config::vendor_host(k),
     })?;
     let provider_defs = config
         .routing

@@ -187,6 +187,7 @@ curl http://localhost:8080/healthz           # 200 when ready</code></pre></div>
   <thead><tr><th>Provider answered</th><th>You get</th></tr></thead>
   <tbody>
     <tr><td>400, 401, 402, 403, 404, 413, 422</td><td>The same status, at once, with no further rung tried. SDKs do not retry these.</td></tr>
+    <tr><td>400 or 422 to a body Firstpass <a href="providers.html#matrix">translated</a> for that rung</td><td>The next rung. If none serves: a relay (Anthropic clients on an all-translated ladder), else <code>400</code>.</td></tr>
     <tr><td>400 or 413 naming the context window</td><td>The next rung. If none fits: <code>400</code>, message <code>prompt is too long…</code>, OpenAI code <code>context_length_exceeded</code>.</td></tr>
     <tr><td>429</td><td>A retry, then the next rung. If every rung is rate limited: <code>429</code> with <code>retry-after</code>.</td></tr>
     <tr><td>5xx, or no answer</td><td>The next rung. If none answers: <code>502</code> <code>engine_error</code>.</td></tr>

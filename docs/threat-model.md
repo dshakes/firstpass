@@ -40,7 +40,8 @@ built).
 The proxy reads `x-api-key` (Anthropic) / `Authorization: Bearer` (OpenAI)
 straight off the inbound request (`provider.rs:117,218`) or an env var
 fallback for local single-operator use (`config.rs:61-70`) and forwards it
-to the upstream provider. It is never written to the trace store, and a gate
+to the built-in provider of that vendor, never to a `[[provider]]` unless it sets
+`forward_caller_key`. It is never written to the trace store, and a gate
 subprocess never receives it (`subprocess.rs:11`: "A gate never gets the API
 keys or anything beyond the candidate + request metadata it needs.").
 

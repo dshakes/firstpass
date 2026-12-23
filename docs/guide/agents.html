@@ -76,7 +76,7 @@
 </table></div>
 <p>Leaving is unsetting the variable. <code>firstpass launch</code> refuses to start the agent if no proxy is listening.</p>
 <p><b>Observe</b> forwards byte-identical and writes receipts. It also relays the upstream's <code>retry-after</code>, <code>request-id</code>, <code>x-request-id</code>, <code>anthropic-ratelimit-*</code> and <code>x-ratelimit-*</code> response headers, so an agent backs off correctly on a 429. <code>POST /v1/messages/count_tokens</code> and <code>POST /v1beta/models/{m}:countTokens</code> are passed through and write no receipt: they carry no routing decision, so no ladder runs.</p>
-<p><b>Gemini credentials</b> — the <code>x-goog-api-key</code> header is relayed to the Gemini upstream only. It is never sent to Anthropic or OpenAI rungs. An escalation ladder mixing Gemini and OpenAI rungs uses the two keys independently.</p>
+<p><b>Gemini credentials</b> — the <code>x-goog-api-key</code> header is relayed to the Gemini upstream only. It is never sent to Anthropic or OpenAI rungs. A Gemini rung is a <code>[[provider]]</code>, so it uses its own <code>api_key_env</code>; to use the caller's key instead, set <a href="providers.html#keys"><code>forward_caller_key</code></a>. An escalation ladder mixing Gemini and OpenAI rungs uses the two keys independently.</p>
 
 <h2 id="signals">What the agent already tells the proxy<a class="anchor" href="#signals" aria-label="Link to this section">#</a></h2>
 <div class="tldr">Claude Code and Codex label calls in headers. Firstpass turns those into <code>request_class</code> and <code>agent_type</code> for <a href="routing.html#classes">class routes</a>, spend grouping and receipts.</div>

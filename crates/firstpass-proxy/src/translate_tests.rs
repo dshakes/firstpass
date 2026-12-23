@@ -642,6 +642,8 @@ async fn strict_upstream(chat: Value, messages: Value) -> (String, Calls) {
             let body: Value = serde_json::from_str(&body).unwrap();
             let (error, reply) = if uri.path().ends_with("/chat/completions") {
                 (chat_error(&body), chat.clone())
+            } else if uri.path().ends_with(":generateContent") {
+                (None, gemini_ok())
             } else {
                 (anthropic_error(&body), messages.clone())
             };
@@ -976,6 +978,207 @@ async fn a_translation_every_rung_rejects_falls_back_to_passthrough() {
     let mut turn = claude_code_turn();
     turn["stream"] = json!(false);
     assert_eq!(send(&state, MESSAGES, &turn).await.status, 401);
+}
+
+/// The one 4xx rule, on both engines: a 400 or 422 climbs when Firstpass wrote the body and stops
+/// when the client did; anything about the key or the model stops either way.
+#[tokio::test]
+async fn a_4xx_climbs_only_when_firstpass_wrote_the_body() {
+    let status = |s: u16| json!({"__status": s, "error": {"message": "no"}});
+    let ok = || (openai_ok(), anthropic_ok());
+    let mut turn = claude_code_turn();
+    turn["stream"] = json!(false);
+    let own_words = "rejected the request as invalid";
+    for (ladder, chat, messages, want, calls, says) in [
+        // Translated, then verbatim: climb, and the verbatim rung has the last word.
+        ([LOCAL, SONNET], status(400), ok().1, 200, 2, ""),
+        ([LOCAL, SONNET], status(422), ok().1, 200, 2, ""),
+        ([LOCAL, SONNET], status(400), status(400), 400, 2, own_words),
+        // A passing failure after it: worth a retry, so not the 400.
+        ([LOCAL, SONNET], status(400), status(503), 502, 2, ""),
+        // Verbatim: stop, though the next rung would have answered.
+        ([SONNET, LOCAL], ok().0, status(400), 400, 1, own_words),
+        ([SONNET, LOCAL], ok().0, status(422), 422, 1, own_words),
+        // Not the body's fault: stop, translated or not.
+        ([LOCAL, SONNET], status(401), ok().1, 401, 1, "credential"),
+        (
+            [LOCAL, SONNET],
+            status(404),
+            ok().1,
+            404,
+            1,
+            "does not know",
+        ),
+        ([LOCAL, SONNET], status(413), ok().1, 413, 1, "larger"),
+    ] {
+        for speculation in [0, 1] {
+            let (url, seen) = strict_upstream(chat.clone(), messages.clone()).await;
+            let (state, mut rx) = gated_state(&url, &ladder);
+            let mut config = (*state.config).clone();
+            config.routing.as_mut().unwrap().escalation.speculation = speculation;
+            let state = crate::proxy::AppState {
+                config: Arc::new(config),
+                ..state
+            };
+            let reply = send(&state, MESSAGES, &turn).await;
+            let case = format!("{ladder:?} {chat} {messages} {speculation}: {}", reply.text);
+            assert_eq!(reply.status, want, "{case}");
+            assert!(reply.text.contains(says), "{case}");
+            assert_eq!(rx.recv().await.unwrap().attempts.len(), calls, "{case}");
+            if speculation == 0 {
+                assert_eq!(seen.lock().unwrap().len(), calls, "{case}");
+            }
+        }
+    }
+}
+
+/// A refusal keeps its meaning through translation, in both directions and on tool turns, and is
+/// served without climbing unless the route says otherwise.
+#[tokio::test]
+async fn a_refusal_crosses_dialects() {
+    let by_text = json!({"model": "m", "choices": [{"finish_reason": "stop",
+        "message": {"content": null, "refusal": "I can't"}}]});
+    let by_filter = json!({"model": "m", "choices": [{"finish_reason": "content_filter",
+        "message": {"content": "part"}}]});
+    for refused in [by_text, by_filter] {
+        let (url, _) = strict_upstream(refused, anthropic_call("toolu_1")).await;
+        let (mut state, mut rx) = gated_state(&url, &[LOCAL, SONNET]);
+        for stream in [false, true] {
+            let mut turn = claude_code_turn();
+            turn["stream"] = json!(stream);
+            let reply = send(&state, MESSAGES, &turn).await;
+            let shape = r#""stop_reason":"refusal""#;
+            assert!(reply.text.contains(shape), "{}", reply.text);
+            let trace = rx.recv().await.unwrap();
+            assert_eq!(trace.attempts.len(), 1);
+            assert_eq!(trace.attempts[0].stop_reason.as_deref(), Some("refusal"));
+            assert_eq!(trace.attempts[0].verdict, Verdict::Abstain);
+        }
+        let mut config = (*state.config).clone();
+        config.routing.as_mut().unwrap().routes[0].on_refusal =
+            firstpass_core::config::OnRefusal::Escalate;
+        state.config = Arc::new(config);
+        let reply = send(&state, MESSAGES, &claude_code_turn()).await;
+        assert!(reply.text.contains("toolu_1"), "{}", reply.text);
+        assert_eq!(rx.recv().await.unwrap().final_.served_rung, Some(1));
+    }
+
+    let refused = json!({"model": "m", "content": [], "stop_reason": "refusal"});
+    let (url, _) = strict_upstream(openai_ok(), refused).await;
+    let (state, mut rx) = gated_state(&url, &[SONNET, LEGACY_GPT]);
+    let codex = crate::responses::tests::codex_turn();
+    let mut chat = crate::responses::request_to_chat(&codex);
+    for (uri, body, want) in [
+        (CHAT, &mut chat, r#""finish_reason":"content_filter""#),
+        (
+            RESPONSES,
+            &mut codex.clone(),
+            r#""incomplete_details":{"reason":"content_filter"}"#,
+        ),
+    ] {
+        for stream in [false, true] {
+            body["stream"] = json!(stream);
+            let reply = send(&state, uri, body).await;
+            assert!(reply.text.contains(want), "{uri}: {}", reply.text);
+            let trace = rx.recv().await.unwrap();
+            assert_eq!(trace.attempts.len(), 1, "{uri}");
+            assert_eq!(trace.attempts[0].stop_reason.as_deref(), Some("refusal"));
+        }
+    }
+}
+
+/// Who is sent the caller's key: the built-in provider of the vendor it belongs to, and a
+/// `[[provider]]` that opts in. A keyed provider gets its own; a keyless one gets no credential
+/// header at all. Every inbound API, against every kind of rung.
+#[tokio::test]
+async fn a_callers_key_stays_with_its_vendor() {
+    let (url, calls) = strict_upstream(openai_ok(), anthropic_ok()).await;
+    let mut extra = String::new();
+    let mut rungs = vec![SONNET.to_owned(), LEGACY_GPT.to_owned()];
+    let mut provider = |id: &str, dialect: &str, line: &str| {
+        extra.push_str(&format!(
+            "\n[[provider]]\nid = \"{id}\"\ndialect = \"{dialect}\"\nbase_url = \"{url}\"\n{line}\n\
+             [[price]]\nmodel = \"{id}/m\"\ninput_per_mtok = 0.0\noutput_per_mtok = 0.0\n"
+        ));
+        rungs.push(format!("{id}/m"));
+    };
+    for dialect in ["anthropic", "openai", "gemini"] {
+        // Cargo sets this variable for every test process.
+        let keyed = "api_key_env = \"CARGO_PKG_NAME\"";
+        provider(&format!("keyed-{dialect}"), dialect, keyed);
+        provider(&format!("keyless-{dialect}"), dialect, "");
+        let opted = "forward_caller_key = true";
+        provider(&format!("opted-{dialect}"), dialect, opted);
+    }
+    // The block `firstpass onboard` writes for a local model, aimed at the mock.
+    let local = crate::onboard::Provider::Local.provider_block().unwrap();
+    assert!(local.contains("http://localhost:11434"));
+    extra.push_str(&local.replace("http://localhost:11434", &url));
+    rungs.push("ollama/qwen2.5-coder:7b".to_owned());
+
+    let gemini = "/v1beta/models/gemini-2.0-flash:generateContent";
+    let hi =
+        json!({"model": "x", "max_tokens": 9, "messages": [{"role": "user", "content": "hi"}]});
+    for (uri, body) in [
+        (MESSAGES, hi.clone()),
+        (CHAT, hi),
+        (RESPONSES, json!({"model": "x", "input": "hi"})),
+        (
+            gemini,
+            json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}),
+        ),
+    ] {
+        for rung in &rungs {
+            let (mut state, _rx) = state(&url, &[rung], &extra);
+            let defs = &state.config.routing.as_ref().unwrap().providers;
+            state.providers = ProviderRegistry::from_config(defs, &url, &url);
+            // Every credential header at once: each belongs to one vendor, whatever the path.
+            let request = axum::http::Request::post(uri)
+                .header("x-api-key", "caller-anthropic")
+                .header("authorization", "Bearer caller-bearer")
+                .header("x-goog-api-key", "caller-google")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let app = crate::proxy::app(state).unwrap();
+            let status = app.oneshot(request).await.unwrap().status();
+            assert_eq!(status, 200, "{uri} {rung}");
+
+            let sent = std::mem::take(&mut *calls.lock().unwrap());
+            assert_eq!(sent.len(), 1, "{uri} {rung}");
+            let got: Vec<(&str, &str)> =
+                ["x-api-key", "authorization", "x-goog-api-key", "api-key"]
+                    .into_iter()
+                    .filter_map(|h| Some((h, sent[0].1.get(h)?.to_str().unwrap())))
+                    .collect();
+            let case = format!("{uri} -> {rung}: {got:?}");
+            let caller: Vec<_> = got.iter().filter(|(_, v)| v.contains("caller")).collect();
+            let kind = rung.split('/').next().unwrap();
+            match kind {
+                // On a Gemini path neither of the other vendors' headers is the caller's own.
+                "anthropic" | "opted-anthropic" if uri != gemini => {
+                    assert_eq!(caller, [&("x-api-key", "caller-anthropic")], "{case}");
+                }
+                "openai" | "opted-openai" if uri == CHAT || uri == RESPONSES => {
+                    let bearer = ("authorization", "Bearer caller-bearer");
+                    assert_eq!(caller, [&bearer], "{case}");
+                }
+                "opted-gemini" if uri == gemini => {
+                    assert_eq!(caller, [&("x-goog-api-key", "caller-google")], "{case}");
+                }
+                "keyed-anthropic" => assert_eq!(got, [("x-api-key", "firstpass-proxy")], "{case}"),
+                "keyed-openai" => {
+                    assert_eq!(got, [("authorization", "Bearer firstpass-proxy")], "{case}");
+                }
+                "keyed-gemini" => {
+                    assert_eq!(got, [("x-goog-api-key", "firstpass-proxy")], "{case}");
+                }
+                k if k.starts_with("keyless-") || k == "ollama" => {
+                    assert!(got.is_empty(), "{case}")
+                }
+                _ => assert!(caller.is_empty(), "{case}"),
+            }
+        }
+    }
 }
 
 /// A rung with no key of its own is skipped, never sent the caller's; one with a key sends that.

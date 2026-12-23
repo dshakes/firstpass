@@ -516,6 +516,7 @@ A common and fair worry. The precise answer:
 - **Which provider errors fail over, and which are returned.** Transport errors, 429 (after its
   retries) and 5xx fail over. A 400 or 413 that names the context window climbs, since a taller rung
   may fit it. A 400, 404 or 422 on a native Responses request climbs, then falls back to passthrough.
+  A 400 or 422 on a body Firstpass translated for the rung climbs too (§9.4).
   Any other 400, 401, 402, 403, 404, 413 or 422 stops the ladder and is returned to the caller with
   that status: a taller rung would hide a broken key, model id or request behind a bigger bill. If no
   rung fits the prompt the caller gets a 400 starting `prompt is too long` (OpenAI code
@@ -1037,10 +1038,13 @@ and shown by `firstpass explain`. Kind tokens are a contract: add, never rename.
 swapped. Any other rung gets a translation built for it from that same body, never from another
 translation. Content whose loss would change the question (documents, server tools, unsupported
 images, `inference_geo`) skips the rung; when no rung can carry the request it is relayed un-gated
-with the reason. A 400 or 422 on a translated body climbs the ladder; when every rung of an
+with the reason. A 400 or 422 on a translated body climbs the ladder, because the fault may be the
+translation's (one on the client's own body stops it, §7.2); when every rung of an
 Anthropic-inbound ladder is translated and none accepts it, the request is relayed
-(`translation_rejected`). Tool-call ids a vendor would reject are replaced by a one-to-one,
-deterministic mapping. A caller's credential reaches only its own vendor. The matrix and the full
+(`translation_rejected`), and any other client gets a 400. Tool-call ids a vendor would reject are replaced by a one-to-one,
+deterministic mapping. A caller's credential reaches only the built-in
+provider of its own vendor, or a `[[provider]]` with `forward_caller_key = true`; a `[[provider]]` with
+no key of its own is sent no credential. The matrix and the full
 loss table are in `docs/guide/providers.html`.
 
 **Response headers.** `x-firstpass-served-model`, `-rung`, `-route`, `-reason`, `-gated`,
