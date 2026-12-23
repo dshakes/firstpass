@@ -274,9 +274,12 @@ pub fn hit_output_limit(raw: &Value) -> bool {
 /// Failure modes of a provider call.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ProviderError {
-    /// The request never got a response (connection failure, timeout).
+    /// The request was sent and never got a usable response (connection lost, timeout).
     #[error("transport error: {0}")]
     Transport(String),
+    /// The request never reached the provider (no connection, no credential): nothing to bill.
+    #[error("transport error: {0}")]
+    NotSent(String),
     /// The provider responded with a non-2xx status.
     #[error("http {status}: {body}")]
     Http {
@@ -305,9 +308,36 @@ impl ProviderError {
     #[must_use]
     pub fn is_failover_eligible(&self) -> bool {
         match self {
-            ProviderError::Transport(_) => true,
+            ProviderError::Transport(_) | ProviderError::NotSent(_) => true,
             ProviderError::Http { status, .. } => *status == 429 || *status >= 500,
             ProviderError::Decode(_) => false,
+        }
+    }
+
+    /// The failure of sending a request, before any response.
+    fn sending(e: &reqwest::Error) -> Self {
+        let unsent = e.is_connect() || e.is_builder();
+        let why = e.to_string();
+        if unsent {
+            Self::NotSent(why)
+        } else {
+            Self::Transport(why)
+        }
+    }
+
+    /// Whether the provider may have done the work, and bill it: the request was sent, and what
+    /// came back is not an error status.
+    pub(crate) fn may_be_billed(&self) -> bool {
+        matches!(self, Self::Transport(_) | Self::Decode(_))
+    }
+
+    /// This failure, of a call about a batch the provider already accepted: whatever went wrong
+    /// here, the batch may run and be billed. Hard failures stay hard.
+    fn after_accept(self) -> Self {
+        if self.is_failover_eligible() {
+            Self::Transport(self.to_string())
+        } else {
+            Self::Decode(self.to_string())
         }
     }
 
@@ -395,7 +425,10 @@ impl std::fmt::Debug for Auth {
             )
             .field("anthropic_beta", &self.anthropic_beta)
             .field("anthropic_version", &self.anthropic_version)
-            .field("openai_scope", &self.openai_scope)
+            .field(
+                "openai_scope",
+                &self.openai_scope.keys().collect::<Vec<_>>(),
+            )
             .field("gemini_key", &self.gemini_key.as_ref().map(|_| "***"))
             .field("latency", &self.latency)
             .field("no_ambient", &self.no_ambient)
@@ -542,7 +575,7 @@ pub trait Provider: Send + Sync + std::fmt::Debug {
         _req: &ModelRequest,
         _auth: &Auth,
     ) -> Result<ModelResponse, ProviderError> {
-        Err(ProviderError::Transport(format!(
+        Err(ProviderError::NotSent(format!(
             "provider {} has no batch tier",
             self.id()
         )))
@@ -1045,7 +1078,7 @@ impl Provider for AnthropicProvider {
         const POLL: std::time::Duration = std::time::Duration::from_secs(30);
         let window = auth.latency.unwrap_or_default().min(MAX_BATCH_WINDOW);
         let now = tokio::time::Instant::now();
-        let overflow = || ProviderError::Transport("batch: deadline overflow".to_owned());
+        let overflow = || ProviderError::NotSent("batch: deadline overflow".to_owned());
         let deadline = now.checked_add(window).ok_or_else(overflow)?;
         let grace_end = deadline
             .checked_add(BATCH_CANCEL_GRACE)
@@ -1079,7 +1112,8 @@ impl Provider for AnthropicProvider {
         loop {
             let status = self
                 .send(self.http.get(self.url(&format!("/batches/{id}"))), auth)
-                .await?;
+                .await
+                .map_err(ProviderError::after_accept)?;
             if status.get("processing_status").and_then(Value::as_str) == Some("ended") {
                 break;
             }
@@ -1107,7 +1141,8 @@ impl Provider for AnthropicProvider {
                 self.http.get(self.url(&format!("/batches/{id}/results"))),
                 auth,
             )
-            .await?;
+            .await
+            .map_err(ProviderError::after_accept)?;
         let line = String::from_utf8_lossy(&lines)
             .lines()
             .find_map(|l| serde_json::from_str::<Value>(l).ok())
@@ -1121,7 +1156,7 @@ impl Provider for AnthropicProvider {
                 retry_after: None,
             }),
             // expired / canceled: nothing was billed; let the next rung try.
-            _ => Err(ProviderError::Transport(format!(
+            _ => Err(ProviderError::NotSent(format!(
                 "batch {id} result: {}",
                 line["result"]
             ))),
@@ -1183,7 +1218,7 @@ impl AnthropicProvider {
         let resp = builder
             .send()
             .await
-            .map_err(|e| ProviderError::Transport(e.to_string()))?;
+            .map_err(|e| ProviderError::sending(&e))?;
 
         let status = resp.status();
         let retry_after = parse_retry_after(resp.headers());
@@ -1796,7 +1831,7 @@ impl Provider for OpenAiProvider {
             ),
             None => format!("{base}{path}"),
         };
-        let mut answer = Err(ProviderError::Transport("no key to call with".to_owned()));
+        let mut answer = Err(ProviderError::NotSent("no key to call with".to_owned()));
         for (i, key) in self.keys(auth).iter().enumerate() {
             answer = self.send(&url, &body, key, auth).await;
             // Only a rate limit is about the key; any other failure would repeat with the next.
@@ -1888,10 +1923,7 @@ impl OpenAiProvider {
                 None => call.bearer_auth(key),
             };
         }
-        let resp = call
-            .send()
-            .await
-            .map_err(|e| ProviderError::Transport(e.to_string()))?;
+        let resp = call.send().await.map_err(|e| ProviderError::sending(&e))?;
         let status = resp.status();
         let retry_after = parse_retry_after(resp.headers());
         let bytes = resp
@@ -2336,10 +2368,7 @@ impl Provider for GeminiProvider {
         if !key.is_empty() {
             call = call.header("x-goog-api-key", key);
         }
-        let resp = call
-            .send()
-            .await
-            .map_err(|e| ProviderError::Transport(e.to_string()))?;
+        let resp = call.send().await.map_err(|e| ProviderError::sending(&e))?;
 
         let status = resp.status();
         let retry_after = parse_retry_after(resp.headers());
@@ -2383,9 +2412,9 @@ struct AwsEnvCredentials {
 impl AwsEnvCredentials {
     fn from_env() -> Result<Self, ProviderError> {
         let access_key_id = std::env::var("AWS_ACCESS_KEY_ID")
-            .map_err(|_| ProviderError::Transport("AWS_ACCESS_KEY_ID is not set".to_owned()))?;
+            .map_err(|_| ProviderError::NotSent("AWS_ACCESS_KEY_ID is not set".to_owned()))?;
         let secret_access_key = std::env::var("AWS_SECRET_ACCESS_KEY")
-            .map_err(|_| ProviderError::Transport("AWS_SECRET_ACCESS_KEY is not set".to_owned()))?;
+            .map_err(|_| ProviderError::NotSent("AWS_SECRET_ACCESS_KEY is not set".to_owned()))?;
         let session_token = std::env::var("AWS_SESSION_TOKEN").ok();
         Ok(Self {
             access_key_id,
@@ -2422,7 +2451,7 @@ fn sign_bedrock(
         .parse::<http::Uri>()
         .ok()
         .and_then(|u| u.host().map(str::to_owned))
-        .ok_or_else(|| ProviderError::Transport(format!("invalid bedrock URL: {url}")))?;
+        .ok_or_else(|| ProviderError::NotSent(format!("invalid bedrock URL: {url}")))?;
 
     let identity: aws_smithy_runtime_api::client::identity::Identity =
         aws_credential_types::Credentials::new(
@@ -2442,7 +2471,7 @@ fn sign_bedrock(
             .time(SystemTime::now())
             .settings(aws_sigv4::http_request::SigningSettings::default())
             .build()
-            .map_err(|e| ProviderError::Transport(format!("sigv4 signing params: {e}")))?
+            .map_err(|e| ProviderError::NotSent(format!("sigv4 signing params: {e}")))?
             .into();
 
     let headers = [
@@ -2455,10 +2484,10 @@ fn sign_bedrock(
         headers.into_iter(),
         aws_sigv4::http_request::SignableBody::Bytes(body),
     )
-    .map_err(|e| ProviderError::Transport(format!("sigv4 signable request: {e}")))?;
+    .map_err(|e| ProviderError::NotSent(format!("sigv4 signable request: {e}")))?;
 
     let (instructions, _signature) = aws_sigv4::http_request::sign(signable, &signing_params)
-        .map_err(|e| ProviderError::Transport(format!("sigv4 sign: {e}")))?
+        .map_err(|e| ProviderError::NotSent(format!("sigv4 sign: {e}")))?
         .into_parts();
 
     let mut req = http::Request::builder()
@@ -2467,7 +2496,7 @@ fn sign_bedrock(
         .header("host", host)
         .header("content-type", "application/json")
         .body(body.to_vec())
-        .map_err(|e| ProviderError::Transport(format!("build bedrock request: {e}")))?;
+        .map_err(|e| ProviderError::NotSent(format!("build bedrock request: {e}")))?;
     instructions.apply_to_request_http1x(&mut req);
     Ok(req)
 }
@@ -2507,24 +2536,24 @@ impl Provider for BedrockProvider {
         _auth: &Auth,
     ) -> Result<ModelResponse, ProviderError> {
         let region = self.region.as_deref().ok_or_else(|| {
-            ProviderError::Transport("bedrock provider requires a region".to_owned())
+            ProviderError::NotSent("bedrock provider requires a region".to_owned())
         })?;
         let model = wire_model(&req.model);
         let url = bedrock_url(region, model);
         let body = anthropic_messages_body(req, "bedrock-2023-05-31");
         let body_bytes =
-            serde_json::to_vec(&body).map_err(|e| ProviderError::Decode(e.to_string()))?;
+            serde_json::to_vec(&body).map_err(|e| ProviderError::NotSent(e.to_string()))?;
 
         let creds = AwsEnvCredentials::from_env()?;
         let signed = sign_bedrock(&url, region, &body_bytes, &creds)?;
         let http_req = reqwest::Request::try_from(signed)
-            .map_err(|e| ProviderError::Transport(format!("build reqwest request: {e}")))?;
+            .map_err(|e| ProviderError::NotSent(format!("build reqwest request: {e}")))?;
 
         let resp = self
             .http
             .execute(http_req)
             .await
-            .map_err(|e| ProviderError::Transport(e.to_string()))?;
+            .map_err(|e| ProviderError::sending(&e))?;
 
         let status = resp.status();
         let retry_after = parse_retry_after(resp.headers());
@@ -2620,10 +2649,10 @@ impl Provider for VertexProvider {
         auth: &Auth,
     ) -> Result<ModelResponse, ProviderError> {
         let region = self.region.as_deref().ok_or_else(|| {
-            ProviderError::Transport("vertex provider requires a region".to_owned())
+            ProviderError::NotSent("vertex provider requires a region".to_owned())
         })?;
         let project = self.project.as_deref().ok_or_else(|| {
-            ProviderError::Transport("vertex provider requires a project".to_owned())
+            ProviderError::NotSent("vertex provider requires a project".to_owned())
         })?;
         let model = wire_model(&req.model);
         let url = vertex_url(region, project, model);
@@ -2633,17 +2662,17 @@ impl Provider for VertexProvider {
         // the provider). Cache the provider in a OnceCell if Vertex ever becomes a hot path.
         let provider = gcp_auth::provider()
             .await
-            .map_err(|e| ProviderError::Transport(format!("gcp_auth provider: {e}")))?;
+            .map_err(|e| ProviderError::NotSent(format!("gcp_auth provider: {e}")))?;
         let token = provider
             .token(&["https://www.googleapis.com/auth/cloud-platform"])
             .await
-            .map_err(|e| ProviderError::Transport(format!("gcp_auth token: {e}")))?;
+            .map_err(|e| ProviderError::NotSent(format!("gcp_auth token: {e}")))?;
 
         let resp = self
             .request(&url, token.as_str(), auth, &body)
             .send()
             .await
-            .map_err(|e| ProviderError::Transport(e.to_string()))?;
+            .map_err(|e| ProviderError::sending(&e))?;
 
         let status = resp.status();
         let retry_after = parse_retry_after(resp.headers());
@@ -3850,7 +3879,7 @@ mod tests {
             reasoning_effort: None,
         };
         let err = provider.complete(&req, &Auth::default()).await.unwrap_err();
-        assert!(matches!(err, ProviderError::Transport(_)));
+        assert!(matches!(err, ProviderError::NotSent(_)));
     }
 
     #[test]
@@ -3909,7 +3938,7 @@ mod tests {
             reasoning_effort: None,
         };
         let err = provider.complete(&req, &Auth::default()).await.unwrap_err();
-        assert!(matches!(err, ProviderError::Transport(_)));
+        assert!(matches!(err, ProviderError::NotSent(_)));
     }
 
     #[test]
@@ -4082,7 +4111,10 @@ mod tests {
     #[test]
     fn auth_debug_never_prints_key_material() {
         let auth = Auth {
-            openai_scope: HeaderMap::new(),
+            openai_scope: HeaderMap::from_iter([(
+                axum::http::HeaderName::from_static("openai-organization"),
+                "org-super-secret".parse().unwrap(),
+            )]),
             anthropic_key: Some("sk-ant-super-secret".to_owned()),
             openai_key: Some("sk-oai-super-secret".to_owned()),
             anthropic_bearer: Some("oauth-super-secret".to_owned()),
@@ -4683,6 +4715,31 @@ mod tests {
         *result.lock().unwrap() = serde_json::json!({"type": "errored", "error": {}});
         let err = provider.complete_batch(&req, &auth).await.unwrap_err();
         assert!(!err.is_failover_eligible(), "{err}");
+    }
+
+    /// Once the batch is accepted it may run and bill, whatever a later poll says.
+    #[tokio::test]
+    async fn a_batch_that_was_accepted_may_be_billed_when_a_poll_fails() {
+        for (status, hard) in [(503, false), (404, true)] {
+            let app = axum::Router::new()
+                .route(
+                    "/v1/messages/batches",
+                    axum::routing::post(|| async { axum::Json(serde_json::json!({"id": "b1"})) }),
+                )
+                .fallback(move || async move { axum::http::StatusCode::from_u16(status).unwrap() });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let provider = AnthropicProvider {
+                id: "anthropic".to_owned(),
+                base_url: format!("http://{}", listener.local_addr().unwrap()),
+                api_key_env: None,
+                http: reqwest::Client::new(),
+            };
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            let (req, auth) = batch_req(std::time::Duration::from_secs(3600));
+            let err = provider.complete_batch(&req, &auth).await.unwrap_err();
+            assert!(err.may_be_billed(), "{status}: {err}");
+            assert_eq!(!err.is_failover_eligible(), hard, "{status}: {err}");
+        }
     }
 
     /// A Message Batches server that reports `in_progress` for the first `ended_after` status polls

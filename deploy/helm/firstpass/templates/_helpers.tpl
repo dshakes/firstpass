@@ -48,7 +48,7 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{- end -}}
 {{- $tag := .Values.image.tag | default .Chart.AppVersion -}}
 {{- if and (regexMatch "^v?[0-9]+[.][0-9]+[.][0-9]+" $tag) (semverCompare "<0.11.1-0" $tag) -}}
-{{- fail (printf "replicaCount above 1 needs an image newer than v0.11.0, got %s: an older one ignores the replica settings, so every pod would enforce the whole of each spend cap" $tag) -}}
+{{- fail (printf "replicaCount above 1 needs image.tag v0.11.1 or later, and %s is %s. Releases up to v0.11.0 ignore the replica settings, so every pod would enforce the whole of each spend cap. Until a later release is out, build the image from this source and set image.repository and image.tag to it (a tag that is not a version number is accepted)" (not (empty .Values.image.tag) | ternary "the one set" "this chart's default") $tag) -}}
 {{- end -}}
 {{- if gt (len (include "firstpass.fullname" .)) 52 -}}
 {{- fail "replicaCount above 1 needs a release name of at most 52 characters: Kubernetes adds a suffix of its own to StatefulSet names. Set fullnameOverride" -}}

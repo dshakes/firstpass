@@ -667,6 +667,16 @@ fn attach_losses(
     }
 }
 
+/// Charge the caps the worst case of a call to `model` that was sent and whose answer was never
+/// read. Its attempt on the receipt records no cost.
+fn hold_lost(ctx: &EnforceCtx<'_>, model: &str, called: &Result<ModelResponse, ProviderError>) {
+    if let (Some(hold), Err(e)) = (ctx.hold, called)
+        && e.may_be_billed()
+    {
+        hold.cancelled(model);
+    }
+}
+
 async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
     let mut lost: HashMap<u32, Vec<LossEntry>> = HashMap::new();
     let mut attempts: Vec<Attempt> = Vec::new();
@@ -725,6 +735,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
         )
         .await;
         lost.insert(idx, losses);
+        hold_lost(ctx, model_str, &called);
         match called {
             Err(err) if err.is_failover_eligible() => {
                 // Transport / 429 / 5xx: abstain and fail over to the next rung.
@@ -1002,6 +1013,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
         let (joined, retries) = match joined {
             Ok((called, retries, losses)) => {
                 lost.insert(idx as u32, losses);
+                hold_lost(ctx, model_str, &called);
                 (Ok(called), retries)
             }
             Err(e) => (Err(e), 0),
@@ -1138,7 +1150,11 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
     // the receipt does not invent it; session and day caps are debited the call's worst case.
     for (j, handle) in inflight.drain() {
         if handle.is_finished() {
-            if let Ok((Ok(resp), ..)) = handle.await {
+            let done = handle.await;
+            if let Ok((called, ..)) = &done {
+                hold_lost(ctx, &ctx.ladder[j], called);
+            }
+            if let Ok((Ok(resp), ..)) = done {
                 // Cache-aware for the same reason the gated path is: this is real, already-billed
                 // spend feeding `spent`, which the budget cap reads. A speculative call against a
                 // cached prompt bills mostly through the cache counters, so pricing it on
@@ -1413,7 +1429,7 @@ async fn call_once(
     if let Some(grant) = &auth.grant
         && !grant.dispatch(Some(&req.model))
     {
-        return Err(ProviderError::Transport(
+        return Err(ProviderError::NotSent(
             "virtual-key state unavailable; not sent".to_owned(),
         ));
     }
@@ -1564,7 +1580,9 @@ fn hard_error_outcome(
             )
         }
         ProviderError::Decode(_) => EngineOutcome::Failed("upstream decode error".to_owned()),
-        ProviderError::Transport(_) => EngineOutcome::Failed("upstream transport error".to_owned()),
+        ProviderError::Transport(_) | ProviderError::NotSent(_) => {
+            EngineOutcome::Failed("upstream transport error".to_owned())
+        }
     };
     (outcome, false)
 }

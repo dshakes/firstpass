@@ -937,6 +937,8 @@ pub struct ReceiptsSummary {
     pub gates: [u64; 3],
     /// Attempts whose answer stopped at the output-token limit.
     pub truncated: u64,
+    /// Batch and background submissions, whose cost `spent_usd` does not have.
+    pub cost_not_recorded: u64,
 }
 
 impl ReceiptsSummary {
@@ -953,6 +955,7 @@ impl ReceiptsSummary {
                 self.gates[2] + d.gates[2],
             ],
             truncated: self.truncated + d.truncated,
+            cost_not_recorded: self.cost_not_recorded + d.cost_not_recorded,
         }
     }
 }
@@ -1016,9 +1019,16 @@ fn summary_between(
                 total(json_extract(body, '$.final.total_cost_usd')),
                 total(json_extract(body, '$.final.counterfactual_baseline_usd')),
                 coalesce(sum(json_extract(body, '$.final.served_rung') = 0), 0),
-                coalesce(sum(json_extract(body, '$.final.escalations') > 0), 0)
+                coalesce(sum(json_extract(body, '$.final.escalations') > 0), 0),
+                coalesce(sum(json_extract(body, '$.ungated_reason') IN (?4, ?5)), 0)
          FROM traces WHERE tenant = ?1 AND seq > ?2 AND seq <= ?3",
-        rusqlite::params![tenant, after, hi],
+        rusqlite::params![
+            tenant,
+            after,
+            hi,
+            crate::relay::BATCH_COST_UNKNOWN,
+            crate::relay::BACKGROUND_COST_UNKNOWN
+        ],
         |r| {
             Ok(ReceiptsSummary {
                 requests: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
@@ -1028,6 +1038,7 @@ fn summary_between(
                 escalated: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
                 gates: [0; 3],
                 truncated: 0,
+                cost_not_recorded: u64::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
             })
         },
     )?;
@@ -1805,6 +1816,13 @@ mod tests {
                 })
                 .collect();
             t.attempts[0].truncated = i % 3 == 0;
+            t.ungated_reason = [
+                Some("batch_cost_unknown"),
+                Some("background_cost_unknown"),
+                Some("cost_estimated"),
+                None,
+            ][i as usize % 4]
+                .map(str::to_owned);
             if i % 2 == 0 {
                 let mut second = t.attempts[0].clone();
                 second.rung = 1;
@@ -1837,6 +1855,7 @@ mod tests {
             want.baseline_usd += t.final_.counterfactual_baseline_usd;
             want.first_pass += u64::from(t.final_.served_rung == Some(0));
             want.escalated += u64::from(t.final_.escalations > 0);
+            want.cost_not_recorded += u64::from(crate::relay::is_cost_unknown(t));
             want.truncated += t.attempts.iter().filter(|a| a.truncated).count() as u64;
             for g in t.attempts.iter().flat_map(|a| &a.gates) {
                 want.gates[match g.verdict {
@@ -1851,6 +1870,8 @@ mod tests {
         assert_eq!(got.first_pass, want.first_pass);
         assert_eq!(got.escalated, want.escalated);
         assert_eq!(got.gates, want.gates);
+        assert_eq!(got.cost_not_recorded, want.cost_not_recorded);
+        assert_eq!(want.cost_not_recorded, 12);
         assert_eq!(
             got.truncated, want.truncated,
             "only this tenant's cut-off attempts"
@@ -1878,6 +1899,7 @@ mod tests {
             let mut t = sample_trace("tenant-a", "late");
             t.final_.served_rung = Some(0);
             t.attempts[0].gates = vec![gate(Verdict::Abstain)];
+            t.ungated_reason = None;
             tx.send(t).await.unwrap();
         }
         drop(tx);
@@ -1885,6 +1907,7 @@ mod tests {
         let again = tenant_receipts_summary(&db_path, "tenant-a").unwrap();
         assert_eq!(again.requests, want.requests + 4);
         assert_eq!(again.first_pass, want.first_pass + 4);
+        assert_eq!(again.cost_not_recorded, want.cost_not_recorded);
         assert_eq!(
             again.gates,
             [want.gates[0], want.gates[1], want.gates[2] + 4]

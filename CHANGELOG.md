@@ -24,6 +24,10 @@
   that day, so change `replicaCount` at 00:00 UTC if the caps matter.
 - **Auditors upgrade before replicas are turned on.** An older `firstpass verify` drops the new
   `replica` field before hashing, so it reports a chain that has it as tampered.
+- **More 402s under bursts with `[budget] per_day_usd`.** On observe passthrough and embeddings the cap
+  now reserves each call's worst case, where it used to reserve the key's last cost. Send a realistic
+  `max_tokens` or raise a tight cap. Requests with no credential now share one capped budget per tenant
+  (they were not capped), and a refusal writes a receipt.
 - A rung whose model holds a `/` used to fail and pass the request to the next rung. It is now served,
   so traffic and spend can move to it.
 
@@ -71,8 +75,30 @@
 ### Fixed
 - **`per_day_usd` survives a restart.** The day's spend was in memory, so every restart lifted the cap
   back to its full amount. It is now stored, for each caller key (by its SHA-256) and tenant, and read
-  back at boot; if it cannot be read, the proxy does not start. A call in flight when the process is
-  killed is not counted. Session caps were already re-seeded.
+  back at boot; if it cannot be read, the proxy does not start. A call in flight when
+  the process is killed is not counted, though the vendor may bill it, and a killed process can lose
+  the last few milliseconds of settled spend. Session caps were already re-seeded.
+- **A burst can no longer pass `per_day_usd`.** On observe passthrough and embeddings, concurrent calls
+  were let through on the strength of the last call's cost. Every path that calls a model now reserves
+  the call's worst case first, refuses with a 402 when it does not fit, and settles to the actual cost.
+  Shadow, probe and paired-challenger calls are held to the day cap too, and skipped when they do not
+  fit. What the cap does not cover is listed under `[budget]` in the configuration guide.
+- **A client that hangs up leaves a receipt.** The call was billed, but the request was dropped with
+  its connection. A request on a model or relay endpoint now runs to its end once begun. The receipt
+  of an un-gated one says `client_disconnected`, or `client_disconnected_cost_estimated` when no usage
+  had been read. **Behaviour change:** an enforced request whose client has left still finishes its
+  ladder.
+- **A call lost after it was sent is no longer receipted at $0.** The receipt has the worst case and
+  `cost_estimated` (`embeddings_cost_estimated` for embeddings), and the caps are charged it. On an
+  enforced request only the caps are.
+- **`n` and `candidateCount` count in the estimate.** A request for eight answers was held at the cost
+  of one, also on virtual keys.
+- **The panel and `GET /v1/receipts` count batch and background submissions apart**, as
+  `cost_not_recorded`, like the reports.
+- **An embeddings model ending in `@batch`, `@low`, `@medium` or `@high` is a 400.** It was priced as a
+  ladder rung.
+- **A path with no route is a 404 for a virtual key**, not a 400.
+- **`Auth`'s debug output leaves out the caller's OpenAI organization and project ids.**
 - **Model names may contain `/`.** `openrouter/anthropic/claude-sonnet-5`, or a Together or Fireworks
   id, used to load as a rung and then fail on every request. The provider is now the text before the
   first `/` and the model is the rest. Names a request could not use are refused when the config is
@@ -167,11 +193,10 @@
     tools and Gemini inline images are still relayed; a same-dialect rung gets
     your own body with `model` set, `stream` removed and tool-call ids repaired, so an effort field
     an older Claude model rejects is still a 400.
-- **Row 4 — Session and day-cap spend re-seeded at boot:** A restarted proxy now reads today's
-  receipts from the SQLite store and re-seeds in-memory session spend (`SessionMeter`) and tenant
-  day-cap spend (`ByokMeter`) before the first request arrives. Per-caller-key day caps and agent/
-  request counters reset on restart (documented in module-level table in `budget.rs`). Seed queries:
-  `store::session_spend_since`, `store::tenant_day_spend_since`.
+- **Row 4 — Session spend re-seeded at boot:** A restarted proxy now reads today's
+  receipts from the SQLite store and re-seeds in-memory session spend (`SessionMeter`) before the first
+  request arrives. Day spend is stored (see `per_day_usd` under Fixed). Agent and request
+  counters reset on restart (table in `budget.rs`).
 
 - **Row 7 — Long-context price tiers:** `[[price]]` and `ModelPrice` gain three optional fields:
   `long_context_threshold` (total input tokens), `long_context_input_per_mtok`, and

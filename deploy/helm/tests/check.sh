@@ -44,8 +44,16 @@ refused 'cannot use persistence.existingClaim' --set replicaCount=2,image.tag=ne
 refused 'at most 52 characters' --set replicaCount=2,image.tag=next,fullnameOverride="$(printf 'a%.0s' {1..53})"
 # A published image from before replicas would give every pod the whole cap.
 for tag in v0.11.0 0.10.0 v0.11.0-rc1; do
-  refused 'needs an image newer than v0.11.0' --set replicaCount=2,image.tag="$tag"
+  refused "needs image.tag v0.11.1 or later, and the one set is $tag." \
+    --set replicaCount=2,image.tag="$tag"
 done
+# With no tag set the chart's own version decides, so this holds from the next release on too.
+default=$(sed -n 's/^appVersion: "\(.*\)"$/\1/p' "$chart/Chart.yaml")
+if [ "$default" = 0.11.0 ]; then
+  refused "needs image.tag v0.11.1 or later, and this chart's default is" --set replicaCount=2
+else
+  helm template fp "$chart" --set replicaCount=2 >/dev/null || fail "refused its own $default"
+fi
 helm template fp "$chart" --set replicaCount=2,image.tag=v0.12.0 >/dev/null || fail "refused v0.12.0"
 for n in 0 -1 1.5 1001 two; do refused 'whole number from 1 to 1000' --set replicaCount="$n"; done
 helm lint --quiet "$chart"

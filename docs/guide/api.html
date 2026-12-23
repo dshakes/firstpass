@@ -89,7 +89,7 @@
     <tr><td><code>GET /v1/models</code></td><td>OpenAI-shaped model discovery: the distinct ladder rungs across configured routes, each with its per-1M-token price. Behind auth.</td></tr>
     <tr><td><code>POST /v1/feedback</code></td><td>Report a deferred outcome for a past request — drives adaptive calibration.</td></tr>
     <tr><td><code>GET /v1/capabilities</code></td><td>What this instance supports — providers, gates, modes.</td></tr>
-    <tr><td><code>GET /v1/receipts?limit=N</code></td><td>The tenant's newest receipts (1 to 200) plus all-time <code>summary</code> totals, including <code>truncated</code>: attempts whose answer stopped at the output-token limit (unknown, so not counted, for observe-mode streamed responses, which are relayed unbuffered). Feeds the panel; behind auth.</td></tr>
+    <tr><td><code>GET /v1/receipts?limit=N</code></td><td>The tenant's newest receipts (1 to 200) plus all-time <code>summary</code> totals, including <code>truncated</code>: attempts whose answer stopped at the output-token limit (unknown, so not counted, for observe-mode streamed responses, which are relayed unbuffered), and <code>cost_not_recorded</code>: batch and background submissions, whose cost the totals leave out. Feeds the panel; behind auth.</td></tr>
     <tr><td><code>GET /v1/experiments</code></td><td>The tenant's certified-selection experiments (<a href="#experiments">below</a>). Behind auth.</td></tr>
     <tr><td><code>GET /v1/spend</code></td><td>The tenant's spend over its newest 2,000 receipts: <code>receipts</code>, <code>top_sessions</code>, <code>by_class</code>. No parameters; for other groupings use <a href="cli.html#spend">firstpass spend</a>. Behind auth.</td></tr>
     <tr><td><code>GET /panel</code></td><td>The operator dashboard: one self-contained page that fetches the two endpoints above. Serves no data itself, and is sent with a Content-Security-Policy that lets only its own script run and only talk to this origin.</td></tr>
@@ -152,7 +152,7 @@ curl http://localhost:8080/healthz           # 200 when ready</code></pre></div>
 </div>
 <p>One counter covers per-key budgets (<a href="configuration.html#byok">details</a>):</p>
 <div class="defs">
-  <div class="row"><div class="k">firstpass_byok_over_budget_total</div><div class="v">Passthrough requests refused with HTTP 402 because the caller's key was over its daily budget, or because too many distinct keys were already metered that day.</div></div>
+  <div class="row"><div class="k">firstpass_byok_over_budget_total</div><div class="v">Passthrough requests refused with HTTP 402 because their worst case did not fit the caller's daily budget, or because too many distinct keys were already metered that day.</div></div>
 </div>
 <div class="note warn"><span class="nt">Common mistake</span> Watching only <code>firstpass_serve_threshold</code> and assuming it means the guarantee is holding. The threshold is the <em>target</em>; <code>firstpass_realized_served_failure</code> is the <em>measured outcome</em>. They diverge when the gate is mis-calibrated or feedback volume is low. Alert on the realized rate, not the threshold.</div>
 <div class="recap"><code>GET /metrics</code> is Prometheus; alert on <b>firstpass_realized_served_failure</b> — that is the actual served-failure rate from outcomes you reported, not just the target threshold.</div>
@@ -254,20 +254,20 @@ curl http://localhost:8080/healthz           # 200 when ready</code></pre></div>
   <tbody>
     <tr><td>Embeddings, model priced</td><td>yes, with its cost</td><td><code>per_day_usd</code> and <code>per_session_usd</code>, and <code>[breaker]</code></td></tr>
     <tr><td>Embeddings, no price for the model</td><td>no: refused (400), nothing is sent</td><td>not applicable</td></tr>
-    <tr><td>Embeddings, no usable <code>usage</code> in the answer</td><td>yes, with an estimated cost and <code>ungated_reason = "embeddings_cost_estimated"</code></td><td>the estimate counts against both caps</td></tr>
+    <tr><td>Embeddings, no usable <code>usage</code> in the answer, or the connection lost after the request was sent</td><td>yes, with an estimated cost and <code>ungated_reason = "embeddings_cost_estimated"</code></td><td>the estimate counts against both caps</td></tr>
     <tr><td>Create a batch</td><td>yes, with <code>ungated_reason = "batch_cost_unknown"</code></td><td>refused (400) while any <code>[budget]</code> cap is set. Otherwise nothing holds it, <code>[breaker]</code> included</td></tr>
     <tr><td><code>POST /v1/responses</code> with <code>background: true</code></td><td>yes, with <code>ungated_reason = "background_cost_unknown"</code></td><td>refused (400) while any <code>[budget]</code> cap is set. Otherwise only <code>[breaker]</code> applies</td></tr>
     <tr><td>Read, cancel or delete by id</td><td>no</td><td>not applicable</td></tr>
   </tbody>
 </table></div>
-<div class="note warn"><span class="nt">A batch or background receipt shows 0</span> Its <code>total_cost_usd</code> is <code>0</code> because that field is always a number, not because the call was free. <code>firstpass spend</code>, <code>savings</code> and <code>scorecard</code> count these apart (&ldquo;2 batch or background submissions, cost not recorded&rdquo;; <code>cost_not_recorded</code> in <code>--json</code>). The panel and <code>GET /v1/receipts</code> do not: there they add 0. A background response streamed to its end reports its usage, and is receipted at its cost like any other.</div>
+<div class="note warn"><span class="nt">A batch or background receipt shows 0</span> Its <code>total_cost_usd</code> is <code>0</code> because that field is always a number, not because the call was free. <code>firstpass spend</code>, <code>savings</code>, <code>scorecard</code> and the panel count these apart (&ldquo;2 batch or background submissions, cost not recorded&rdquo;; <code>cost_not_recorded</code> in <code>--json</code> and in the <code>summary</code> of <code>GET /v1/receipts</code>). A background response streamed to its end reports its usage, and is receipted at its cost like any other.</div>
 <p>Every embeddings model needs a price, since none is built in. The 400 prints the block to add. Declare <code>0.0</code> only for a model you host yourself:</p>
 <div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[[price]]
 model = &quot;openai/text-embedding-3-small&quot;
 input_per_mtok = 0.02     # an example: use your provider&#x27;s rate
 output_per_mtok = 0.0</code></pre></div>
 <ul>
-  <li>Embeddings are billed at the price of the model asked for.</li>
+  <li>Embeddings are billed at the price of the model asked for. A name ending in a ladder suffix (<code>@low</code>, <code>@medium</code>, <code>@high</code>, <code>@batch</code>) is a 400.</li>
   <li>An embeddings answer over 64 MB is a 502, though the vendor has billed it. Ask for <code>encoding_format: "base64"</code> or fewer inputs per call. If the answer is too large, breaks off or reports no input tokens, the receipt and the caps are charged the estimate the session cap is checked with: every byte of the request as one input token. That is usually well above the real cost.</li>
   <li>Batch results and stored responses are streamed, whatever their size.</li>
   <li>A batch's <code>results_url</code> is Anthropic's own address; it is passed back unchanged. Listing and deleting batches are not relayed.</li>

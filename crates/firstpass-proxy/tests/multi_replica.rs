@@ -36,6 +36,9 @@ impl Billed {
 async fn answer(State(billed): State<Billed>, body: Bytes) -> Json<Value> {
     let req: Value = serde_json::from_slice(&body).unwrap();
     let tokens = req["max_tokens"].as_u64().unwrap();
+    if req.to_string().contains("never answered") {
+        std::future::pending::<()>().await;
+    }
     billed.0.fetch_add(tokens, Ordering::SeqCst);
     // Long enough that concurrent requests overlap.
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -162,17 +165,36 @@ impl Replica {
         );
     }
 
+    /// One request costing `tokens`/1000 dollars, on one session. With no `key` the day cap counts
+    /// it against the tenant.
+    fn request(
+        &self,
+        key: Option<&str>,
+        mode: &str,
+        tokens: u32,
+        say: &str,
+    ) -> reqwest::RequestBuilder {
+        let req = reqwest::Client::new()
+            .post(format!("{}/v1/messages", self.url))
+            .header("x-firstpass-session", "one-session")
+            .header("x-firstpass-mode", mode)
+            .json(&json!({ "model": "mock", "max_tokens": tokens,
+                "messages": [{ "role": "user", "content": say }] }));
+        match key {
+            Some(key) => req.header("x-api-key", key),
+            None => req,
+        }
+    }
+
     /// `n` concurrent $0.10 requests on one session and one caller key: how many were served, and
     /// the body of one that was refused.
     async fn send(&self, n: usize) -> (usize, Option<Value>) {
-        let client = reqwest::Client::new();
+        self.send_as(n, Some("one-caller"), "enforce").await
+    }
+
+    async fn send_as(&self, n: usize, key: Option<&str>, mode: &str) -> (usize, Option<Value>) {
         let calls = (0..n).map(|_| {
-            let req = client
-                .post(format!("{}/v1/messages", self.url))
-                .header("x-api-key", "one-caller")
-                .header("x-firstpass-session", "one-session")
-                .json(&json!({ "model": "mock", "max_tokens": 100,
-                    "messages": [{ "role": "user", "content": "hi" }] }));
+            let req = self.request(key, mode, 100, "hi");
             tokio::spawn(async move {
                 let res = req.send().await.ok()?;
                 let status = res.status().as_u16();
@@ -306,6 +328,67 @@ async fn todays_spend_still_counts_after_a_restart() {
         assert!((billed.usd() - 0.5).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// The day cap has one bucket per caller key and one for a tenant's requests without a key. After a
+/// restart each has what was charged to it, not what was charged to another. A 402 from either
+/// names the replica's share, on enforce and on passthrough.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_does_not_move_spend_between_buckets() {
+    for mode in ["enforce", "observe"] {
+        for (payer, others) in [
+            (Some("a"), [Some("b"), None]),
+            (None, [Some("a"), Some("b")]),
+        ] {
+            let case = format!("{mode} {payer:?}");
+            let dir = scratch();
+            write_config(&dir, "[budget]\nper_day_usd = 0.7\n");
+            let (upstream, _) = provider().await;
+            let mut a = Replica::start(&dir, 0, &upstream).await;
+            assert_eq!(a.send_as(3, payer, mode).await.0, 3, "{case}");
+            a.stop("-TERM");
+
+            let a = Replica::start(&dir, 0, &upstream).await;
+            let (served, refused) = a.send_as(1, payer, mode).await;
+            assert_eq!(served, 0, "{case}");
+            let said = refused.unwrap().to_string();
+            assert!(said.contains("this replica's share: 1/2"), "{case}: {said}");
+            for other in others {
+                assert_eq!(
+                    a.send_as(3, other, mode).await.0,
+                    3,
+                    "{case}: {other:?} paid"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// Killed with a call in flight that holds all that was left of the cap: the hold does not outlive
+/// the process, and what was settled before it does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_drops_open_reservations_and_keeps_settled_spend() {
+    let dir = scratch();
+    write_config(&dir, "[budget]\nper_day_usd = 0.55\n");
+    let (upstream, _) = provider().await;
+    let mut a = Replica::start_with(&dir, "one", &upstream, &[]).await;
+    assert_eq!(a.send(1).await.0, 1);
+    let open = a.request(Some("one-caller"), "enforce", 440, "never answered");
+    let open = tokio::spawn(open.send());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        a.send(1).await.0,
+        0,
+        "the open call holds the rest of the cap"
+    );
+    a.stop("-KILL");
+    assert!(open.await.unwrap().is_err());
+
+    let a = Replica::start_with(&dir, "one", &upstream, &[]).await;
+    assert_eq!(a.send(4).await.0, 4, "the hold outlived the process");
+    assert_eq!(a.send(1).await.0, 0, "the settled spend did not");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 3. An auditor given both exports and a published manifest accepts them, and only them.

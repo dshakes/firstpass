@@ -55,6 +55,8 @@ pub(crate) struct Note {
     otel: Option<(crate::otel::Exporter, Option<crate::otel::TraceParent>)>,
     /// When the request reached the proxy.
     started: Option<Instant>,
+    /// Whether its client is still connected.
+    client: Option<Arc<crate::detach::Client>>,
 }
 
 tokio::task_local! {
@@ -78,6 +80,7 @@ pub(crate) async fn disclose(
         wire: crate::wire::WireSignals::from_headers(request.headers()),
         otel,
         started: Some(Instant::now()),
+        client: request.extensions().get().cloned(),
         config: Some(config),
         ..Note::default()
     });
@@ -152,6 +155,12 @@ pub(crate) fn breaker() -> Option<firstpass_core::BreakerTrip> {
 pub(crate) fn elapsed_ms() -> Option<u64> {
     let started = NOTE.try_with(|n| n.started).ok().flatten()?;
     Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Whether the client hung up before its response was ready.
+pub(crate) fn client_gone() -> bool {
+    NOTE.try_with(|n| n.client.as_ref().is_some_and(|c| c.is_gone()))
+        .unwrap_or(false)
 }
 
 pub(crate) fn wire() -> crate::wire::WireSignals {
