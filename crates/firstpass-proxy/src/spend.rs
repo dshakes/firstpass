@@ -441,8 +441,19 @@ fn total(traces: &[Trace]) -> SpendRow {
     row
 }
 
+/// A `--since` value: `30d`/`12h` back from `now`, or an RFC 3339 timestamp.
+pub(crate) fn parse_since(v: &str, now: Timestamp) -> Result<Timestamp, String> {
+    v.parse::<Timestamp>()
+        .ok()
+        .or_else(|| {
+            let back = crate::cli::parse_expiry(v).ok()?;
+            now.checked_sub(back).ok()
+        })
+        .ok_or_else(|| format!("--since: {v:?} is not like 30d, 12h or 2026-01-31T00:00:00Z"))
+}
+
 /// A parsed `firstpass spend` invocation.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Options {
     /// Grouping; `None` means the default (class, or the tree when a session is named).
     pub by: Option<GroupBy>,
@@ -510,17 +521,7 @@ impl Options {
             .transpose()?;
         let since = flags
             .get("--since")
-            .map(|v| {
-                v.parse::<Timestamp>()
-                    .ok()
-                    .or_else(|| {
-                        let back = crate::cli::parse_expiry(v).ok()?;
-                        now.checked_sub(back).ok()
-                    })
-                    .ok_or_else(|| {
-                        format!("--since: {v:?} is not like 30d, 12h or 2026-01-31T00:00:00Z")
-                    })
-            })
+            .map(|v| parse_since(v, now))
             .transpose()?;
         let default = DrainRule::default();
         let rule = DrainRule {

@@ -1118,6 +1118,7 @@ mod tests {
                     output_per_mtok: 0.0,
                     cache_read_multiplier: 0.1,
                     cache_write_multiplier: 1.25,
+                    cache_write_1h_multiplier: 2.0,
                 },
             )
             .with_override(
@@ -1127,6 +1128,7 @@ mod tests {
                     output_per_mtok: 0.0,
                     cache_read_multiplier: 0.1,
                     cache_write_multiplier: 1.25,
+                    cache_write_1h_multiplier: 2.0,
                 },
             );
         let solver = FixedSolver;
@@ -1215,6 +1217,7 @@ mod tests {
                 output_per_mtok: 0.0,
                 cache_read_multiplier: 0.1,
                 cache_write_multiplier: 1.25,
+                cache_write_1h_multiplier: 2.0,
             },
         );
         let solver = DollarSolver(std::cell::Cell::new(0));
@@ -1310,6 +1313,7 @@ mod tests {
                 output_per_mtok: 0.0,
                 cache_read_multiplier: 0.1,
                 cache_write_multiplier: 1.25,
+                cache_write_1h_multiplier: 2.0,
             },
         );
         let solver = S;

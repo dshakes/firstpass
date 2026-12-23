@@ -1203,12 +1203,11 @@ mod tests {
         );
     }
 
-    /// Honest caveat, verified: when many items TIE at one score (a binary or coarse gate), the
-    /// threshold cannot split a safe prefix from the rest, so the true served-failure at that
-    /// threshold can exceed the calibrated risk. `served_failure_at_threshold` re-checks over all
-    /// pairs and exposes it — which is why a well-spread continuous score matters.
+    /// When many items tie at one score (a coarse gate), calibration takes them all or none, so the
+    /// risk it reports is the served-failure at its threshold. It used to stop partway through the
+    /// tie and report a lower risk than the threshold has.
     #[test]
-    fn tied_scores_can_break_the_calibrated_risk() {
+    fn tied_scores_do_not_understate_the_calibrated_risk() {
         let mut outs = Vec::new();
         for i in 0..30 {
             outs.push(outcome(&format!("bad{i}"), 0.5, false)); // ALL tied at 0.5
@@ -1217,10 +1216,9 @@ mod tests {
             outs.push(outcome(&format!("ok{i}"), 1.0, true));
         }
         let r = summarize("fake".to_owned(), outs, 0.1, 0.05, 50);
-        assert!(
-            r.served_failure_at_threshold > r.conformal.calib_risk,
-            "the 0.5 tie should make the honest re-check exceed the optimistic calib risk"
-        );
+        assert!(r.conformal.feasible);
+        assert!((r.conformal.threshold - 1.0).abs() < 1e-9);
+        assert!((r.served_failure_at_threshold - r.conformal.calib_risk).abs() < 1e-9);
     }
 
     /// Honest limitation: a full-pass false-accept scores 1.0, so conformal CANNOT exclude it —

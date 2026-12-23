@@ -626,12 +626,10 @@ fn an_openai_answer_to_a_chat_client() {
         &out,
         LossDirection::Response,
         &[
-            K::RefusalDropped,
             K::ThinkingDropped,
             K::CitationsDropped,
             K::ContentPartDropped,
             K::FieldDropped,
-            K::StopReasonMapped,
             K::UsageDetailDropped,
         ],
     );

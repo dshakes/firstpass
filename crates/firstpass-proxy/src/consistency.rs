@@ -116,13 +116,7 @@ impl Gate for ConsistencyGate {
                 // spend lands in the cache counters and `in_tokens` alone reports close to zero.
                 sample_cost += self
                     .prices
-                    .cost_usd_with_cache(
-                        &self.sample_model,
-                        sample.in_tokens,
-                        sample.cache_write_tokens,
-                        sample.cache_read_tokens,
-                        sample.out_tokens,
-                    )
+                    .cost_usd_with_cache(&self.sample_model, sample.usage())
                     .unwrap_or(0.0);
                 samples.push(sample.text);
             }
@@ -431,6 +425,7 @@ mod tests {
                 output_per_mtok: 5.0,
                 cache_read_multiplier: 0.1,
                 cache_write_multiplier: 1.25,
+                cache_write_1h_multiplier: 2.0,
             },
         );
         let gate = ConsistencyGate::new(

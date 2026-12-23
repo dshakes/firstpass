@@ -7,14 +7,17 @@
 //! version of the `Firstpass` policy proven in `firstpass-bench`; the semantics are identical.
 
 use crate::calibrate::gate_score;
+use crate::error::UpstreamRejection;
 use crate::gate::{Gate, GateHealthRegistry, aggregate_with_policy, evaluate_all};
-use crate::provider::{Auth, ModelRequest, ModelResponse, ProviderError, ProviderRegistry};
-use firstpass_core::config::OnExhausted;
+use crate::provider::{
+    Auth, ModelRequest, ModelResponse, ProviderError, ProviderRegistry, StopReason,
+};
+use firstpass_core::config::{OnExhausted, OnRefusal};
 use firstpass_core::verdict::reason;
 use firstpass_core::{
     Attempt, BudgetCap, ElasticAction, ElasticDecision, Features, FinalOutcome, GENESIS_HASH,
     GateResult, LossEntry, Mode, ModelRef, PolicyRef, PriceTable, RequestInfo, ServedFrom,
-    SkippedRung, Trace, Verdict,
+    SkippedRung, TokenUse, Trace, Verdict,
 };
 use jiff::Timestamp;
 use std::collections::HashMap;
@@ -33,6 +36,9 @@ pub enum EngineOutcome {
     RateLimited(Option<Duration>),
     /// Nothing could be served — every rung errored, or a hard (non-failover) error occurred.
     Failed(String),
+    /// Nothing could be served because a provider refused the request itself. The ladder stops at
+    /// such a refusal: see [`hard_error_outcome`] for which statuses these are.
+    Rejected(UpstreamRejection),
     /// A `[budget]` cap refused the request.
     OverBudget(BudgetCap),
 }
@@ -62,6 +68,8 @@ pub struct EnforceCtx<'a> {
     pub budget_per_request_usd: Option<f64>,
     /// What a cap that stops escalation does (`[budget] on_exhausted`).
     pub on_exhausted: OnExhausted,
+    /// What a refusal does to the ladder (`[[route]] on_refusal`).
+    pub on_refusal: OnRefusal,
     /// Session and day caps, checked before every upstream call. `None` = neither applies.
     pub hold: Option<&'a crate::budget::Hold>,
     /// Hard ceiling on rungs attempted this request.
@@ -128,14 +136,9 @@ async fn run_ladder(ctx: &EnforceCtx<'_>) -> LadderRun {
     // Re-running with `condense: None` is what makes this provably terminate: the retry cannot
     // condense again, no matter what the provider says.
     let Some(cfg) = ctx.condense else { return run };
-    let too_small = |s: &SkippedRung| s.reason == reason::CONTEXT_OVERFLOW;
     if run.served_rung.is_some()
         || (run.attempts.is_empty() && !run.skipped.iter().any(too_small))
-        || !run.attempts.iter().all(|a| {
-            a.gates
-                .iter()
-                .any(|g| g.reason.as_deref() == Some(reason::CONTEXT_OVERFLOW))
-        })
+        || !run.attempts.iter().all(overflowed)
     {
         return run;
     }
@@ -163,6 +166,7 @@ async fn run_ladder(ctx: &EnforceCtx<'_>) -> LadderRun {
         prices: ctx.prices,
         budget_per_request_usd: ctx.budget_per_request_usd,
         on_exhausted: ctx.on_exhausted,
+        on_refusal: ctx.on_refusal,
         hold: ctx.hold,
         max_rungs: ctx.max_rungs,
         rate_limit_retries: ctx.rate_limit_retries,
@@ -246,7 +250,7 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
         (Some(_), Some((_, resp))) => (
             EngineOutcome::Served(resp.clone()),
             ServedFrom::Attempt,
-            (resp.in_tokens, resp.out_tokens),
+            resp.usage(),
         ),
         (None, Some((idx, resp))) => {
             // No pass, but we produced output: serve the best (highest) attempt seen.
@@ -254,7 +258,7 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
             (
                 EngineOutcome::Served(resp.clone()),
                 ServedFrom::BestAttempt,
-                (resp.in_tokens, resp.out_tokens),
+                resp.usage(),
             )
         }
         (_, None) => {
@@ -265,26 +269,36 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
                 EngineOutcome::Failed(WITHHELD_BY_GUARD.to_owned())
             } else if !attempts.is_empty() && rate_limits.count == attempts.len() {
                 EngineOutcome::RateLimited(rate_limits.retry_after)
+            } else if (!attempts.is_empty() || skipped.iter().any(too_small))
+                && attempts.iter().all(overflowed)
+            {
+                // Every rung was tried or sized, and none fits.
+                EngineOutcome::Rejected(UpstreamRejection::ContextOverflow)
             } else {
-                EngineOutcome::Failed(hard_error.unwrap_or_else(|| "all rungs failed".to_owned()))
+                hard_error.unwrap_or_else(|| EngineOutcome::Failed("all rungs failed".to_owned()))
             };
-            (outcome, ServedFrom::Error, (0, 0))
+            (outcome, ServedFrom::Error, TokenUse::default())
         }
     };
 
     let (outcome, served_from, served_tokens) = match refused {
         Some(cap) => {
             served_rung = None;
-            (EngineOutcome::OverBudget(cap), ServedFrom::Error, (0, 0))
+            (
+                EngineOutcome::OverBudget(cap),
+                ServedFrom::Error,
+                TokenUse::default(),
+            )
         }
         None => (outcome, served_from, served_tokens),
     };
 
-    // Counterfactual: what the top rung would have cost for the served token counts.
+    // Counterfactual: what the top rung would have cost for the served token counts, assuming its
+    // prompt cache would have been as warm (see `PriceTable::baseline_usd`).
     let top_model = ctx.ladder.last().map(String::as_str).unwrap_or_default();
     let baseline = ctx
         .prices
-        .cost_usd(top_model, served_tokens.0, served_tokens.1)
+        .baseline_usd(top_model, served_tokens)
         .unwrap_or(spent);
 
     let total_latency_ms = attempts.iter().map(|a| a.latency_ms).sum();
@@ -346,6 +360,29 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
     (outcome, trace)
 }
 
+/// The rung's provider said the prompt does not fit its context window.
+fn overflowed(a: &Attempt) -> bool {
+    a.gates
+        .iter()
+        .any(|g| g.reason.as_deref() == Some(reason::CONTEXT_OVERFLOW))
+}
+
+/// A rung that failed for a passing reason might have served the request, so an earlier rejected
+/// translation is no longer the whole story: the client may retry, and is not relayed.
+fn forget_translation(hard_error: &mut Option<EngineOutcome>) {
+    if matches!(
+        hard_error,
+        Some(EngineOutcome::Rejected(UpstreamRejection::Translation))
+    ) {
+        *hard_error = None;
+    }
+}
+
+/// Passed over because the prompt does not fit its window, not for another reason.
+fn too_small(s: &SkippedRung) -> bool {
+    s.reason == reason::CONTEXT_OVERFLOW
+}
+
 /// The ladder state both engine variants produce; the shared tail turns it into a served outcome
 /// and audit trace. `spent`/`gate_cost_total` are running USD totals; `best` is the highest attempt
 /// that produced gradable output; `served_rung` is `Some` only when a gate actually passed.
@@ -355,7 +392,7 @@ struct LadderRun {
     gate_cost_total: f64,
     best: Option<(u32, ModelResponse)>,
     served_rung: Option<u32>,
-    hard_error: Option<String>,
+    hard_error: Option<EngineOutcome>,
     rate_limits: RateLimits,
     /// Elastic verification decision on the served (or last-attempted) rung, `None` when elastic is
     /// off. Recorded on the trace so an auditor sees *why* the expensive gates were skipped or run.
@@ -421,6 +458,33 @@ fn is_blocked(ctx: &EnforceCtx<'_>, gate_results: &[GateResult]) -> bool {
                 .iter()
                 .any(|g| g.blocks_on_fail() && g.id() == r.gate_id)
     })
+}
+
+/// Apply the stop-reason rules on top of the serve decision: `(serve, verdict, halt)`, where
+/// `halt` ends the ladder and hands the client this answer as the best attempt.
+///
+/// - **Refusal**, `on_refusal = "serve"` (default): halt, verdict `Abstain`. A pricier model is not
+///   asked to overrule a refusal unless the operator says so, and it is neither a pass (so it is
+///   not cached) nor a quality failure. `"escalate"`: a `Fail`, so the ladder climbs.
+/// - **Paused turn**: serve it if the gates pass; if not, halt with `Abstain`, because only the
+///   client can continue the turn and another model would start it over.
+/// - Anything else, and any answer a blocking guard gate withheld: unchanged.
+fn settle_stop(
+    ctx: &EnforceCtx<'_>,
+    resp: &ModelResponse,
+    blocked: bool,
+    serve: bool,
+    verdict: Verdict,
+) -> (bool, Verdict, bool) {
+    match resp.stop_reason() {
+        _ if blocked => (serve, verdict, false),
+        Some(StopReason::Refusal) => match ctx.on_refusal {
+            OnRefusal::Serve => (false, Verdict::Abstain, true),
+            OnRefusal::Escalate => (false, Verdict::Fail, false),
+        },
+        Some(StopReason::PauseTurn) if !serve => (false, Verdict::Abstain, true),
+        _ => (serve, verdict, false),
+    }
 }
 
 /// Why nothing was served when a blocking gate withheld output. Generic on purpose: it reaches
@@ -517,6 +581,8 @@ pub async fn regate_cached(ctx: &EnforceCtx<'_>, resp: &ModelResponse) -> Regate
             provider,
             in_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_1h_tokens: 0,
+            stop_reason: None,
             cache_read_tokens: 0,
             out_tokens: 0,
             cost_usd: 0.0,
@@ -564,7 +630,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
     let mut gate_cost_total = 0.0_f64;
     let mut best: Option<(u32, ModelResponse)> = None;
     let mut served_rung: Option<u32> = None;
-    let mut hard_error: Option<String> = None;
+    let mut hard_error: Option<EngineOutcome> = None;
     let mut rate_limits = RateLimits::default();
     // Elastic decision on the most recent rung; on serve this is the served rung's decision, which
     // is what the trace records. Stays `None` while elastic is off.
@@ -619,6 +685,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                 // Transport / 429 / 5xx: abstain and fail over to the next rung.
                 let ms = elapsed_ms(start);
                 rate_limits.record(&err);
+                forget_translation(&mut hard_error);
                 attempts.push(Attempt {
                     rate_limit_retries: retries,
                     ..abstain_attempt(idx, model_str, provider.id(), reason::PROVIDER_ERROR, ms)
@@ -640,29 +707,19 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                     ));
                     continue;
                 }
-                // A native Responses request this rung cannot serve (unsupported parameter or
-                // hosted tool): climb; if no rung can, the caller falls back to passthrough.
-                if is_unsupported_shape(&err, ctx.base_request) {
-                    attempts.push(abstain_attempt(
-                        idx,
-                        model_str,
-                        provider.id(),
-                        reason::PROVIDER_ERROR,
-                        ms,
-                    ));
-                    hard_error = Some(RESPONSES_SHAPE_UNSUPPORTED.to_owned());
+                let (outcome, climb) =
+                    hard_error_outcome(&err, provider.as_ref(), ctx.base_request);
+                attempts.push(abstain_attempt(
+                    idx,
+                    model_str,
+                    provider.id(),
+                    reason::PROVIDER_ERROR,
+                    ms,
+                ));
+                hard_error = Some(outcome);
+                if climb {
                     continue;
                 }
-                if is_rejected_translation(&err, provider.as_ref(), ctx.base_request) {
-                    let (r, _) = hard_reason(&err);
-                    attempts.push(abstain_attempt(idx, model_str, provider.id(), r, ms));
-                    hard_error = Some(crate::translate::REJECTED.to_owned());
-                    continue;
-                }
-                // Hard error (4xx / decode): do not escalate — the request itself is the problem.
-                let (r, msg) = hard_reason(&err);
-                attempts.push(abstain_attempt(idx, model_str, provider.id(), r, ms));
-                hard_error = Some(msg);
                 break;
             }
             Ok(resp) => {
@@ -672,13 +729,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                 // prefix reports ~20 input tokens). `[budget]` is fed by this same total.
                 let model_cost = ctx
                     .prices
-                    .cost_usd_with_cache(
-                        model_str,
-                        resp.in_tokens,
-                        resp.cache_write_tokens,
-                        resp.cache_read_tokens,
-                        resp.out_tokens,
-                    )
+                    .cost_usd_with_cache(model_str, resp.usage())
                     .unwrap_or(0.0);
                 spent += model_cost;
 
@@ -749,6 +800,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                     } else {
                         should_serve(ctx.serve_threshold, &gate_results, verdict)
                     };
+                let (serve, verdict, halt) = settle_stop(ctx, &resp, blocked, serve, verdict);
                 last_elastic = elastic_decision;
                 attempts.push(Attempt {
                     losses: Vec::new(),
@@ -758,6 +810,8 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                     provider: provider.id().to_owned(),
                     in_tokens: resp.in_tokens,
                     cache_write_tokens: resp.cache_write_tokens,
+                    cache_write_1h_tokens: resp.usage().cache_write_1h,
+                    stop_reason: resp.stop_reason().map(|r| r.as_str().to_owned()),
                     cache_read_tokens: resp.cache_read_tokens,
                     out_tokens: resp.out_tokens,
                     cost_usd: model_cost,
@@ -775,6 +829,9 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
 
                 if serve {
                     served_rung = Some(idx);
+                    break;
+                }
+                if halt {
                     break;
                 }
                 // Gate failed → escalate, unless the budget is already spent and a next rung exists.
@@ -815,7 +872,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
     let mut gate_cost_total = 0.0_f64;
     let mut best: Option<(u32, ModelResponse)> = None;
     let mut served_rung: Option<u32> = None;
-    let mut hard_error: Option<String> = None;
+    let mut hard_error: Option<EngineOutcome> = None;
     let mut rate_limits = RateLimits::default();
     let mut budget_stop: Option<BudgetCap> = None;
 
@@ -917,6 +974,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
             }
             Ok(Err(err)) if err.is_failover_eligible() => {
                 rate_limits.record(&err);
+                forget_translation(&mut hard_error);
                 attempts.push(Attempt {
                     rate_limit_retries: retries,
                     ..abstain_attempt(
@@ -941,8 +999,9 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                         ms,
                     ));
                     pos += 1;
-                } else if is_unsupported_shape(&err, ctx.base_request) {
-                    // As the serial path: this rung cannot serve a native Responses shape.
+                } else {
+                    let (outcome, climb) =
+                        hard_error_outcome(&err, provider.as_ref(), ctx.base_request);
                     attempts.push(abstain_attempt(
                         idx as u32,
                         model_str,
@@ -950,19 +1009,9 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                         reason::PROVIDER_ERROR,
                         ms,
                     ));
-                    hard_error = Some(RESPONSES_SHAPE_UNSUPPORTED.to_owned());
+                    hard_error = Some(outcome);
                     pos += 1;
-                } else if is_rejected_translation(&err, provider.as_ref(), ctx.base_request) {
-                    let (r, _) = hard_reason(&err);
-                    attempts.push(abstain_attempt(idx as u32, model_str, provider.id(), r, ms));
-                    hard_error = Some(crate::translate::REJECTED.to_owned());
-                    pos += 1;
-                } else {
-                    // Hard error (4xx / decode): do not escalate — the request is the problem.
-                    let (r, msg) = hard_reason(&err);
-                    attempts.push(abstain_attempt(idx as u32, model_str, provider.id(), r, ms));
-                    hard_error = Some(msg);
-                    done = true;
+                    done = !climb;
                 }
             }
             Ok(Ok(resp)) => {
@@ -971,13 +1020,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                 // prefix reports ~20 input tokens). `[budget]` is fed by this same total.
                 let model_cost = ctx
                     .prices
-                    .cost_usd_with_cache(
-                        model_str,
-                        resp.in_tokens,
-                        resp.cache_write_tokens,
-                        resp.cache_read_tokens,
-                        resp.out_tokens,
-                    )
+                    .cost_usd_with_cache(model_str, resp.usage())
                     .unwrap_or(0.0);
                 spent += model_cost;
 
@@ -999,6 +1042,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                 let verdict = aggregate_with_policy(&gate_results, &fail_closed);
                 let blocked = is_blocked(ctx, &gate_results);
                 let serve = !blocked && should_serve(ctx.serve_threshold, &gate_results, verdict);
+                let (serve, verdict, halt) = settle_stop(ctx, &resp, blocked, serve, verdict);
                 attempts.push(Attempt {
                     losses: Vec::new(),
                     reported_model: resp.reported_model(),
@@ -1007,6 +1051,8 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                     provider: provider.id().to_owned(),
                     in_tokens: resp.in_tokens,
                     cache_write_tokens: resp.cache_write_tokens,
+                    cache_write_1h_tokens: resp.usage().cache_write_1h,
+                    stop_reason: resp.stop_reason().map(|r| r.as_str().to_owned()),
                     cache_read_tokens: resp.cache_read_tokens,
                     out_tokens: resp.out_tokens,
                     cost_usd: model_cost,
@@ -1024,6 +1070,8 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
 
                 if serve {
                     served_rung = Some(idx as u32);
+                    done = true;
+                } else if halt {
                     done = true;
                 } else if let Some(cap) = ctx.budget_per_request_usd
                     && spent >= cap
@@ -1051,13 +1099,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                 // honestly.
                 spent += ctx
                     .prices
-                    .cost_usd_with_cache(
-                        &ctx.ladder[j],
-                        resp.in_tokens,
-                        resp.cache_write_tokens,
-                        resp.cache_read_tokens,
-                        resp.out_tokens,
-                    )
+                    .cost_usd_with_cache(&ctx.ladder[j], resp.usage())
                     .unwrap_or(0.0);
             }
         } else {
@@ -1334,6 +1376,8 @@ fn abstain_attempt(rung: u32, model: &str, provider: &str, reason: &str, ms: u64
         in_tokens: 0,
         // Nothing was served, so there is no cache traffic to account for.
         cache_write_tokens: 0,
+        cache_write_1h_tokens: 0,
+        stop_reason: None,
         cache_read_tokens: 0,
         out_tokens: 0,
         cost_usd: 0.0,
@@ -1346,12 +1390,6 @@ fn abstain_attempt(rung: u32, model: &str, provider: &str, reason: &str, ms: u64
     }
 }
 
-/// Map a hard (non-failover) provider error to an abstain reason + a caller-facing message.
-///
-/// The caller-facing string stays deliberately generic (an upstream body can echo request
-/// content), but the body is logged server-side first: it is the only thing that says *why*.
-/// A bare "upstream http 404" hid a broken provider for weeks — the body it dropped named the
-/// exact model id that did not exist.
 /// Whether a provider rejection means "this prompt does not fit **this rung**" rather than "this
 /// request is broken".
 ///
@@ -1368,7 +1406,12 @@ fn is_context_overflow(err: &ProviderError) -> bool {
     let ProviderError::Http { status, body, .. } = err else {
         return false;
     };
-    if *status != 400 && *status != 413 {
+    says_overflow(*status, body)
+}
+
+/// [`is_context_overflow`] over a raw status and body.
+fn says_overflow(status: u16, body: &str) -> bool {
+    if status != 400 && status != 413 {
         return false;
     }
     let b = body.to_ascii_lowercase();
@@ -1381,6 +1424,14 @@ fn is_context_overflow(err: &ProviderError) -> bool {
         || b.contains("context window")
         || (b.contains("token count") && b.contains("exceed"))
         || (b.contains("too many tokens"))
+}
+
+/// The class of a refused call, for an upstream answer relayed outside the ladder.
+pub(crate) fn rejection(status: u16, body: &str) -> Option<UpstreamRejection> {
+    if says_overflow(status, body) {
+        return Some(UpstreamRejection::ContextOverflow);
+    }
+    UpstreamRejection::from_status(status)
 }
 
 /// The `EngineOutcome::Failed` message when every rung rejected a native Responses request's shape
@@ -1402,39 +1453,55 @@ fn is_unsupported_shape(err: &ProviderError, base: &ModelRequest) -> bool {
     ) && crate::responses::is_responses_body(&base.raw)
 }
 
-/// Whether a rung refused the shape of a request Firstpass translated for it (an unknown parameter,
-/// a model without tools). The client never wrote that body, so it is a fact about the rung, and
-/// the ladder climbs instead of failing the client's request.
-fn is_rejected_translation(
+/// What a hard (non-failover) provider error does to the ladder: the outcome if nothing is served
+/// after it, and whether to climb. The one place this is decided.
+///
+/// Which upstream errors do what:
+/// - transport errors, 429 and 5xx: fail over to the next rung (429 is retried first)
+/// - 400/413 that names the context window: climb, since a taller rung may fit it
+/// - 400/404/422 on a native Responses request: climb, then fall back to passthrough
+/// - 400/422 on a body Firstpass translated for this rung: climb. The client did not write that
+///   body, so the fault may be the translation's or the model's (one without tools, say), and the
+///   next rung gets its own. If none serves: [`UpstreamRejection::Translation`]
+/// - 400/422 on the client's own body, and 401, 402, 403, 404, 413 on any: stop and return that
+///   class to the caller. A taller rung would hide a broken key, model id or request behind a
+///   bigger bill, and no translation causes the last five
+/// - every other 4xx (408, 409, ...) and an unreadable 2xx body: stop with a retryable 502
+///
+/// The caller learns only the class (an upstream body can echo request content), so the body is
+/// logged here first: it is the only thing that says *why*. A bare "upstream http 404" hid a
+/// broken provider for weeks — the body it dropped named the exact model id that did not exist.
+fn hard_error_outcome(
     err: &ProviderError,
     provider: &dyn crate::provider::Provider,
     base: &ModelRequest,
-) -> bool {
-    matches!(
-        err,
-        ProviderError::Http {
-            status: 400 | 422,
-            ..
-        }
-    ) && crate::translate::is_translated(provider, base)
-}
-
-fn hard_reason(err: &ProviderError) -> (&'static str, String) {
-    match err {
+) -> (EngineOutcome, bool) {
+    if is_unsupported_shape(err, base) {
+        let shape = RESPONSES_SHAPE_UNSUPPORTED.to_owned();
+        return (EngineOutcome::Failed(shape), true);
+    }
+    let outcome = match err {
         ProviderError::Http { status, body, .. } => {
             tracing::warn!(
                 status = *status,
                 body = %body.chars().take(512).collect::<String>(),
                 "provider rejected the call"
             );
-            (reason::PROVIDER_ERROR, format!("upstream http {status}"))
+            if matches!(status, 400 | 422) && crate::translate::is_translated(provider, base) {
+                return (
+                    EngineOutcome::Rejected(UpstreamRejection::Translation),
+                    true,
+                );
+            }
+            UpstreamRejection::from_status(*status).map_or_else(
+                || EngineOutcome::Failed(format!("upstream http {status}")),
+                EngineOutcome::Rejected,
+            )
         }
-        ProviderError::Decode(_) => (reason::PROVIDER_ERROR, "upstream decode error".to_owned()),
-        ProviderError::Transport(_) => (
-            reason::PROVIDER_ERROR,
-            "upstream transport error".to_owned(),
-        ),
-    }
+        ProviderError::Decode(_) => EngineOutcome::Failed("upstream decode error".to_owned()),
+        ProviderError::Transport(_) => EngineOutcome::Failed("upstream transport error".to_owned()),
+    };
+    (outcome, false)
 }
 
 #[cfg(test)]
@@ -1565,6 +1632,7 @@ mod tests {
             prices,
             budget_per_request_usd: budget,
             on_exhausted: OnExhausted::default(),
+            on_refusal: OnRefusal::default(),
             hold: None,
             max_rungs: 3,
             rate_limit_retries: 2,
@@ -1580,6 +1648,116 @@ mod tests {
             api: "anthropic.messages".into(),
             policy_id: "static-ladder@v0".into(),
         }
+    }
+
+    /// Haiku stops with `reason`, sonnet answers normally; both engines must agree. Returns the
+    /// serving rung, where it came from, and haiku's attempt.
+    async fn stop_run(
+        reason: &str,
+        text: &str,
+        on_refusal: OnRefusal,
+        gates: &[Box<dyn Gate>],
+    ) -> (Option<u32>, ServedFrom, usize, Attempt) {
+        let ladder = vec![HAIKU.to_owned(), SONNET.to_owned()];
+        let req = base_request();
+        let mut runs = Vec::new();
+        for speculation in [0, 1] {
+            let stopped = ModelResponse {
+                raw: serde_json::json!({ "stop_reason": reason }),
+                ..resp(HAIKU, text)
+            };
+            let providers = registry(vec![
+                ("anthropic", HAIKU, Ok(stopped)),
+                ("anthropic", SONNET, Ok(resp(SONNET, "whole answer"))),
+            ]);
+            let (auth, prices) = (Auth::default(), PriceTable::defaults());
+            let health = GateHealthRegistry::new();
+            let mut c = ctx(
+                &ladder, gates, &req, &providers, &auth, &prices, None, &health,
+            );
+            c.speculation = speculation;
+            c.on_refusal = on_refusal;
+            let (out, mut t) = route_enforce(c).await;
+            assert!(matches!(out, EngineOutcome::Served(_)), "{reason}: {out:?}");
+            let n = t.attempts.len();
+            runs.push((
+                t.final_.served_rung,
+                t.final_.served_from,
+                n,
+                t.attempts.remove(0),
+            ));
+        }
+        let speculative = runs.remove(1);
+        let serial = runs.remove(0);
+        assert_eq!(serial.0, speculative.0, "{reason}");
+        assert_eq!(serial.1, speculative.1, "{reason}");
+        assert_eq!(serial.2, speculative.2, "{reason}");
+        assert_eq!(serial.3.verdict, speculative.3.verdict, "{reason}");
+        assert_eq!(serial.3.stop_reason, speculative.3.stop_reason, "{reason}");
+        serial
+    }
+
+    #[tokio::test]
+    async fn stop_reasons_decide_whether_the_ladder_climbs() {
+        use Verdict::{Abstain, Fail, Pass};
+        let gates: Vec<Box<dyn Gate>> = vec![Box::new(NonEmptyGate)];
+        let serve = OnRefusal::Serve;
+        let (first, best) = (ServedFrom::Attempt, ServedFrom::BestAttempt);
+        for (reason, text, on_refusal, rung, from, tried, verdict) in [
+            // A refusal is served as is: with text the gates would pass, or with none.
+            ("refusal", "I can't help", serve, 0, best, 1, Abstain),
+            ("refusal", "", serve, 0, best, 1, Abstain),
+            ("refusal", "no", OnRefusal::Escalate, 1, first, 2, Fail),
+            // A paused turn passes on its merits and never moves to another model.
+            ("pause_turn", "so far", serve, 0, first, 1, Pass),
+            ("pause_turn", "", serve, 0, best, 1, Abstain),
+            // Cut off by the window: `non-empty` fails it although there is text.
+            (
+                "model_context_window_exceeded",
+                "half an ans",
+                serve,
+                1,
+                first,
+                2,
+                Fail,
+            ),
+        ] {
+            let (r, f, n, a) = stop_run(reason, text, on_refusal, &gates).await;
+            assert_eq!((r, f, n), (Some(rung), from, tried), "{reason} {text:?}");
+            assert_eq!(a.verdict, verdict, "{reason} {text:?}");
+            assert_eq!(a.stop_reason.as_deref(), Some(reason));
+            assert_eq!(a.truncated, reason.starts_with("model_context"), "{reason}");
+        }
+        // The caller's own cap is not a gate failure.
+        let (r, f, _, a) = stop_run("max_tokens", "half", serve, &gates).await;
+        assert_eq!((r, f), (Some(0), first));
+        assert_eq!((a.truncated, a.stop_reason), (true, None));
+    }
+
+    /// A refusal a blocking guard gate withheld is a failed attempt: the ladder climbs past it.
+    #[tokio::test]
+    async fn a_blocked_refusal_is_not_served() {
+        let gates = crate::gate::mark_blocking(
+            vec![Box::new(crate::gate::JsonValidGate)],
+            &["json-valid".to_owned()],
+        );
+        let ladder = vec![HAIKU.to_owned(), SONNET.to_owned()];
+        let refused = ModelResponse {
+            raw: serde_json::json!({"stop_reason": "refusal"}),
+            ..resp(HAIKU, "no")
+        };
+        let providers = registry(vec![
+            ("anthropic", HAIKU, Ok(refused)),
+            ("anthropic", SONNET, Ok(resp(SONNET, "{}"))),
+        ]);
+        let (req, auth, prices) = (base_request(), Auth::default(), PriceTable::defaults());
+        let health = GateHealthRegistry::new();
+        let (_, trace) = route_enforce(ctx(
+            &ladder, &gates, &req, &providers, &auth, &prices, None, &health,
+        ))
+        .await;
+        assert_eq!(trace.attempts[0].verdict, Verdict::Fail);
+        assert_eq!(trace.final_.served_rung, Some(1));
     }
 
     #[tokio::test]
@@ -2082,7 +2260,10 @@ mod tests {
         .await;
 
         assert!(
-            matches!(out, EngineOutcome::Failed(_)),
+            matches!(
+                out,
+                EngineOutcome::Rejected(UpstreamRejection::InvalidRequest)
+            ),
             "4xx is a hard error, not failover"
         );
         assert_eq!(
@@ -2497,7 +2678,7 @@ mod tests {
                 c.speculation = spec;
                 let (out, _) = route_enforce(c).await;
                 assert!(
-                    matches!(&out, EngineOutcome::Failed(m) if m != RESPONSES_SHAPE_UNSUPPORTED),
+                    matches!(&out, EngineOutcome::Rejected(_)),
                     "{s}/spec={spec}: {out:?}"
                 );
                 if spec == 0 {

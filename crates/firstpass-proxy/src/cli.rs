@@ -1357,7 +1357,7 @@ pub fn export_receipts_jsonl(traces: &[Trace]) -> String {
 
 /// Aggregated spend/savings over a set of traces — the number the operator screenshots.
 /// Pure so it's unit-testable; `firstpass savings` feeds it the trace store.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct SavingsSummary {
     /// Traces aggregated.
     pub traces: usize,
@@ -2225,6 +2225,8 @@ mod tests {
                 provider: "anthropic".to_owned(),
                 in_tokens: 10,
                 cache_write_tokens: 0,
+                cache_write_1h_tokens: 0,
+                stop_reason: None,
                 cache_read_tokens: 0,
                 out_tokens: 5,
                 cost_usd: 0.001,
@@ -2450,6 +2452,8 @@ mod tests {
                     provider: "anthropic".to_owned(),
                     in_tokens: 1,
                     cache_write_tokens: 0,
+                    cache_write_1h_tokens: 0,
+                    stop_reason: None,
                     cache_read_tokens: 0,
                     out_tokens: 1,
                     cost_usd: 0.0,
@@ -2625,6 +2629,8 @@ mod tests {
                 provider: "anthropic".to_owned(),
                 in_tokens: 10,
                 cache_write_tokens: 0,
+                cache_write_1h_tokens: 0,
+                stop_reason: None,
                 cache_read_tokens: 0,
                 out_tokens: 5,
                 cost_usd: 0.004,
@@ -2722,6 +2728,8 @@ mod tests {
                     provider: "anthropic".to_owned(),
                     in_tokens: 1,
                     cache_write_tokens: 0,
+                    cache_write_1h_tokens: 0,
+                    stop_reason: None,
                     cache_read_tokens: 0,
                     out_tokens: 1,
                     cost_usd: 0.001,
@@ -2740,6 +2748,8 @@ mod tests {
                     provider: "anthropic".to_owned(),
                     in_tokens: 1,
                     cache_write_tokens: 0,
+                    cache_write_1h_tokens: 0,
+                    stop_reason: None,
                     cache_read_tokens: 0,
                     out_tokens: 1,
                     cost_usd: 0.01,

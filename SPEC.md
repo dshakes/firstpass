@@ -513,6 +513,16 @@ A common and fair worry. The precise answer:
 - **Provider outage on rung r** → treat as `abstain` with reason `provider_error`,
   escalate (an outage must never take the customer down — the ladder doubles as
   failover, which is a sellable feature by itself).
+- **Which provider errors fail over, and which are returned.** Transport errors, 429 (after its
+  retries) and 5xx fail over. A 400 or 413 that names the context window climbs, since a taller rung
+  may fit it. A 400, 404 or 422 on a native Responses request climbs, then falls back to passthrough.
+  Any other 400, 401, 402, 403, 404, 413 or 422 stops the ladder and is returned to the caller with
+  that status: a taller rung would hide a broken key, model id or request behind a bigger bill. If no
+  rung fits the prompt the caller gets a 400 starting `prompt is too long` (OpenAI code
+  `context_length_exceeded`). Other 4xx (408, 409) and unreadable answers stay a retryable 502. An
+  earlier attempt that produced output is still served as the best attempt. The error names the class
+  only, never the provider's body or host, and uses the inbound API's envelope; on a stream, whose
+  200 is already sent, it is the final event.
 - **Gate crash/timeout** → `abstain` + configured fail-open/closed. Gate errors are
   metered; a gate exceeding an error budget is auto-disabled with an alert (a broken
   gate silently failing closed would burn money; silently failing open would burn trust
@@ -709,7 +719,7 @@ cmd = ["scripts/gates/lint-diff"]
 ```
 
 `match` keys are ANDed and the first matching route wins: `agent`, `subagent`, `task_kind`,
-`language`, `request_class`, `agent_type`, `client_model`.
+`request_class`, `agent_type`, `client_model`.
 
 - `request_class`: `main` | `subagent` | `workflow` | `compaction` | `auxiliary` | `unknown`.
 - `agent_type`: `explore` | `plan` | `general-purpose` | `custom` | `teammate` | `fork` | `review`.
@@ -720,7 +730,17 @@ These come from request headers, with no model call and no prompt inspection, in
 `x-claude-code-agent-type` (sent when the client runs with `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1`,
 which `firstpass launch claude` sets); Codex's `x-openai-subagent`; else `x-claude-code-agent-id`
 implies `subagent`; else `unknown`. `task_kind` is set only for agent type `explore` and `review`;
-nothing infers `code_edit`, `test_gen`, `extract` or `chat`, and `language` is not yet set.
+nothing infers `code_edit`, `test_gen`, `extract` or `chat`. `match.language` is rejected at parse:
+nothing detects a request's language, so the route could never fire.
+
+**Stop reasons.** `[[route]] on_refusal = "serve"` (default) ends the ladder on a refusal and serves
+it as the best attempt with verdict `abstain`: it is not cached and is not a gate pass or failure (a
+paired experiment, which counts only gate passes as success, scores it 0 on either arm).
+`"escalate"` makes it a failed attempt. A `pause_turn` answer is served if its gates pass; otherwise
+it is served without climbing, because only the client can continue that turn. An answer cut off by
+the model's context window is `truncated` and fails `non-empty`; one cut off by the caller's own
+`max_tokens` is `truncated` and does not. Each dialect receives its own refusal value (`refusal`,
+`content_filter`, `SAFETY`).
 
 The headers are client claims. They choose among the routes the operator configured and nothing
 else: virtual-key allow-lists and budgets are checked against the route they select. A client can
@@ -736,7 +756,7 @@ switches that would rewrite more cache than the remaining session would ever sav
 policy                   = "pin"
 safety_margin            = 0.5     # authorise switch only when break_even × 1.5 ≤ remaining
 expected_remaining_calls = 30.0    # optional override; default: 3 × mean calls per turn (min 10), else 20
-upgrade_on               = ["gate_fail"]          # default
+upgrade_on               = ["gate_fail"]          # default, and the only signal implemented
 downgrade                = "at_turn_boundary"     # default; or "never"
 ```
 
@@ -928,9 +948,14 @@ provider drift from workload change, **never changes routing**, and is per proce
       // `in_tokens` is the UNCACHED remainder. With prompt caching the bulk of the prompt is in
       // the two fields below, billed at 1.25x (write) and 0.1x (read) — both omitted when zero,
       // so pre-cache receipts hash identically. True prompt size = the sum of all three.
+      // `cache_write_1h_tokens` (omitted when zero) is the part of `cache_write_tokens` written
+      // with a one-hour lifetime, billed at 2x (`[[price]] cache_write_1h_multiplier`).
       "in_tokens": 8123, "cache_write_tokens": 0, "cache_read_tokens": 0, "out_tokens": 512,
       "cost_usd": 0.0031, "latency_ms": 1740,
-      // `truncated`: present (true) only when the model stopped at the output-token limit.
+      // `truncated`: present (true) only when the answer was cut off, at the output-token limit or
+      // the model's context window.
+      // `stop_reason`: present only for `refusal`, `pause_turn` or `model_context_window_exceeded`
+      // (Anthropic's names, used for every provider's equivalent). See "Stop reasons" in §8.4.
       // `reported_model`: the model id the provider's response said it served (Anthropic/OpenAI
       // `model`, Gemini `modelVersion`); omitted when absent. Provider self-report: it pins the
       // snapshot and flags declared substitution, it does not detect a provider that misreports.
@@ -951,7 +976,8 @@ provider drift from workload change, **never changes routing**, and is per proce
     "served_rung": 1, "served_from": "attempt",
     "total_cost_usd": 0.0192, "gate_cost_usd": 0.008,
     "total_latency_ms": 6400, "escalations": 1,
-    "counterfactual_baseline_usd": 0.0410,  // what always-top-rung would have cost → savings math
+    "counterfactual_baseline_usd": 0.0410,  // what always-top-rung would have cost for the served
+                                            // call's tokens, assuming equal output and an equally warm cache
     // `cache_similarity`: present only on a verified-cache hit served through the `similar` lookup
     // (Jaccard score, 0-1); omitted for exact and canonical hits and non-cache decisions.
     "cache_similarity": 0.93
@@ -961,6 +987,11 @@ provider drift from workload change, **never changes routing**, and is per proce
   // when empty, so older receipts hash identically.
 }
 ```
+
+`risk` (omitted when no serve threshold is in force) records the threshold and the claim behind it. An
+`eprocess` certificate carries `calibration_n` and `calibration_digest`, a commitment to the outcomes
+and parameters its e-value was computed from, so the bound can be recomputed by replaying them
+(construction and limits: ADR 0011, addendum 2026-12-22).
 
 ### 9.2 Feature vector (the bandit's context; privacy-safe by construction)
 

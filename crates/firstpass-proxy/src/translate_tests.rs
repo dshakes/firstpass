@@ -956,7 +956,7 @@ async fn a_translation_every_rung_rejects_falls_back_to_passthrough() {
     let mut turn = claude_code_turn();
     turn["stream"] = json!(false);
     let reply = send_pinned(&state, MESSAGES, &turn, Some(LOCAL)).await;
-    assert_eq!(reply.status, 502, "{}", reply.text);
+    assert_eq!(reply.status, 400, "{}", reply.text);
     assert_eq!(calls.lock().unwrap().len(), 1, "no relay");
     // With an Anthropic rung the client's own body was tried, so its answer stands.
     let (state, mut rx) = gated_state(&url, &[LOCAL, SONNET]);
@@ -975,7 +975,7 @@ async fn a_translation_every_rung_rejects_falls_back_to_passthrough() {
     let (state, _rx) = gated_state(&url, &[LOCAL]);
     let mut turn = claude_code_turn();
     turn["stream"] = json!(false);
-    assert_eq!(send(&state, MESSAGES, &turn).await.status, 502);
+    assert_eq!(send(&state, MESSAGES, &turn).await.status, 401);
 }
 
 /// A rung with no key of its own is skipped, never sent the caller's; one with a key sends that.

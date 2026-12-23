@@ -419,6 +419,14 @@ pub struct RiskCertificate {
     /// Round at which the threshold was first certified (e-process only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certified_at_round: Option<u64>,
+    /// Outcomes the e-value was computed from (e-process only). Absent on receipts written before
+    /// the field existed, which re-derive the same hash; so is `calibration_digest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_n: Option<u64>,
+    /// Commitment to those outcomes, in order, and the controller's parameters (e-process only).
+    /// See [`crate::eprocess::EProcessRiskControl::digest`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_digest: Option<String>,
 }
 
 /// Reference to the policy that produced a decision.
@@ -484,6 +492,11 @@ pub struct Attempt {
     /// re-derives the same hash — the field is skipped when zero.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cache_write_tokens: u64,
+    /// The part of `cache_write_tokens` written with a one-hour lifetime, billed at a higher
+    /// premium (Anthropic: 2x base input). Skipped when zero, so a receipt written before this
+    /// field existed still re-derives the same hash and the same cost.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_write_1h_tokens: u64,
     /// Prompt tokens served from the provider's cache, billed at a **discount** (Anthropic: 0.1×
     /// base input). Same zero-default reasoning as `cache_write_tokens`.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -508,6 +521,12 @@ pub struct Attempt {
     /// written before this field existed still re-derives the same hash.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// Why the model stopped, when it neither finished nor hit the caller's own output cap:
+    /// `refusal`, `pause_turn` or `model_context_window_exceeded` (Anthropic's names, used for
+    /// every provider's equivalent). Skipped otherwise, so a receipt written before this field
+    /// existed still re-derives the same hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
     /// The model id the provider's response body *said* it served (Anthropic/OpenAI `model`,
     /// Gemini `modelVersion`), as opposed to [`Attempt::model`], the id Firstpass asked for.
     ///
@@ -976,6 +995,8 @@ mod tests {
                     provider: "anthropic".into(),
                     in_tokens: 2000,
                     cache_write_tokens: 0,
+                    cache_write_1h_tokens: 0,
+                    stop_reason: None,
                     cache_read_tokens: 0,
                     out_tokens: 700,
                     cost_usd: 0.0007,
@@ -994,6 +1015,8 @@ mod tests {
                     provider: "anthropic".into(),
                     in_tokens: 2000,
                     cache_write_tokens: 0,
+                    cache_write_1h_tokens: 0,
+                    stop_reason: None,
                     cache_read_tokens: 0,
                     out_tokens: 800,
                     cost_usd: 0.0121,
@@ -1135,6 +1158,24 @@ mod tests {
         );
         let rt: Trace = serde_json::from_str(&jl).unwrap();
         assert_eq!(rt.hash().unwrap(), lossy.hash().unwrap());
+    }
+
+    /// The one-hour share and the stop reason are absent when unset and hash-neutral, so receipts
+    /// written before them still verify.
+    #[test]
+    fn one_hour_writes_and_stop_reason_are_absent_and_hash_neutral() {
+        let t = sample_trace(GENESIS_HASH, 1);
+        let j = serde_json::to_string(&t).unwrap();
+        assert!(!j.contains("cache_write_1h"), "{j}");
+        assert!(!j.contains("stop_reason"), "{j}");
+        let back: Trace = serde_json::from_str(&j).unwrap();
+        assert_eq!(back.hash().unwrap(), t.hash().unwrap());
+        let mut set = t.clone();
+        set.attempts[0].cache_write_1h_tokens = 1;
+        assert_ne!(set.hash().unwrap(), t.hash().unwrap());
+        let mut set = t.clone();
+        set.attempts[0].stop_reason = Some("refusal".to_owned());
+        assert_ne!(set.hash().unwrap(), t.hash().unwrap());
     }
 
     /// An attempt that was not cut off serializes without `truncated` and hashes exactly as a
@@ -1665,8 +1706,11 @@ mod tests {
             delta: Some(0.05),
             e_value: Some(25.0),
             certified_at_round: Some(312),
+            calibration_n: None,
+            calibration_digest: None,
         });
         let j = serde_json::to_string(&t0).unwrap();
+        assert!(!j.contains("calibration_"), "absent when None: {j}");
         assert!(j.contains("\"source\":\"eprocess\""), "{j}");
         let back: Trace = serde_json::from_str(&j).unwrap();
         assert_eq!(back.risk, t0.risk);

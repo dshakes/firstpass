@@ -1,0 +1,805 @@
+{
+  "schema_version": 1,
+  "seed": 20261222,
+  "scenarios": [
+    {
+      "id": "sim-default",
+      "provenance": {
+        "kind": "simulation"
+      },
+      "unit": "simulated task",
+      "ladder": [
+        "anthropic/claude-haiku-4-5",
+        "anthropic/claude-sonnet-5",
+        "anthropic/claude-opus-4-8"
+      ],
+      "n": 500,
+      "success": {
+        "point": 0.842,
+        "lo": 0.807022,
+        "hi": 0.8728693,
+        "n": 500,
+        "method": "exact"
+      },
+      "cost_per_success_usd": {
+        "point": 0.046874,
+        "lo": 0.0413396,
+        "hi": 0.0526866,
+        "n": 500,
+        "method": "bootstrap"
+      },
+      "served_failure": {
+        "point": 0.158,
+        "lo": 0.1271307,
+        "hi": 0.192978,
+        "n": 500,
+        "method": "exact"
+      },
+      "gate_precision": {
+        "point": 0.9222222,
+        "lo": 0.8934882,
+        "hi": 0.9452293,
+        "n": 450,
+        "method": "exact"
+      },
+      "gate_recall": {
+        "point": 0.8963283,
+        "lo": 0.8649016,
+        "hi": 0.9225668,
+        "n": 463,
+        "method": "exact"
+      },
+      "escalation_rate": {
+        "point": 0.57,
+        "lo": 0.5252988,
+        "hi": 0.6138687,
+        "n": 500,
+        "method": "exact"
+      },
+      "cheapest_rung_share": {
+        "point": 0.43,
+        "lo": 0.3861313,
+        "hi": 0.4747012,
+        "n": 500,
+        "method": "exact"
+      },
+      "vs_always_top": {
+        "success_delta": {
+          "point": 0.15,
+          "lo": 0.112,
+          "hi": 0.19,
+          "n": 500,
+          "method": "bootstrap"
+        },
+        "cost_per_success_change": {
+          "point": -0.6537789,
+          "lo": -0.6957429,
+          "hi": -0.6098637,
+          "n": 500,
+          "method": "bootstrap"
+        },
+        "wins": 93,
+        "losses": 18
+      },
+      "vs_always_cheap": {
+        "success_delta": {
+          "point": 0.404,
+          "lo": 0.362,
+          "hi": 0.448,
+          "n": 500,
+          "method": "bootstrap"
+        },
+        "cost_per_success_change": {
+          "point": 2.752748,
+          "lo": 2.3568297,
+          "hi": 3.1402279,
+          "n": 500,
+          "method": "bootstrap"
+        },
+        "wins": 205,
+        "losses": 3
+      },
+      "added_latency": {
+        "p50_ms": 6184.0,
+        "p95_ms": 10572.0
+      },
+      "caveats": [
+        "Rung strengths, gate error rates and latencies are assumptions. Later rungs succeed independently of earlier ones, which is why success beats always-top here and does not in the replays."
+      ]
+    },
+    {
+      "id": "mbpp-974-haiku-opus",
+      "provenance": {
+        "kind": "replay",
+        "file": "mbpp-974-opus.checkpoint.jsonl",
+        "sha256": "51ce1947bd6b9a022852687f7e0460fa938ad6ca9a336ea8588b230ce580311e"
+      },
+      "unit": "task",
+      "ladder": [
+        "anthropic/claude-haiku-4-5",
+        "anthropic/claude-opus-4-8"
+      ],
+      "n": 974,
+      "success": {
+        "point": 0.9332649,
+        "lo": 0.915728,
+        "hi": 0.9481212,
+        "n": 974,
+        "method": "exact"
+      },
+      "cost_per_success_usd": {
+        "point": 0.0032961,
+        "lo": 0.0029681,
+        "hi": 0.0036763,
+        "n": 974,
+        "method": "bootstrap"
+      },
+      "served_failure": {
+        "point": 0.0667351,
+        "lo": 0.0518788,
+        "hi": 0.084272,
+        "n": 974,
+        "method": "exact"
+      },
+      "gate_precision": {
+        "point": 0.9670213,
+        "lo": 0.9535141,
+        "hi": 0.9774848,
+        "n": 940,
+        "method": "exact"
+      },
+      "gate_recall": {
+        "point": 1.0,
+        "lo": 0.9959501,
+        "hi": 1.0,
+        "n": 909,
+        "method": "exact"
+      },
+      "escalation_rate": {
+        "point": 0.1909651,
+        "lo": 0.166731,
+        "hi": 0.2170831,
+        "n": 974,
+        "method": "exact"
+      },
+      "cheapest_rung_share": {
+        "point": 0.8090349,
+        "lo": 0.7829169,
+        "hi": 0.833269,
+        "n": 974,
+        "method": "exact"
+      },
+      "vs_always_top": {
+        "success_delta": {
+          "point": -0.0102669,
+          "lo": -0.0195072,
+          "hi": -0.0010267,
+          "n": 974,
+          "method": "bootstrap"
+        },
+        "cost_per_success_change": {
+          "point": -0.5841967,
+          "lo": -0.6193262,
+          "hi": -0.5471675,
+          "n": 974,
+          "method": "bootstrap"
+        },
+        "wins": 6,
+        "losses": 16
+      },
+      "vs_always_cheap": {
+        "success_delta": {
+          "point": 0.1498973,
+          "lo": 0.1262834,
+          "hi": 0.1724846,
+          "n": 974,
+          "method": "bootstrap"
+        },
+        "cost_per_success_change": {
+          "point": 0.8773252,
+          "lo": 0.7636681,
+          "hi": 1.0036254,
+          "n": 974,
+          "method": "bootstrap"
+        },
+        "wins": 146,
+        "losses": 0
+      },
+      "added_latency": null,
+      "caveats": [
+        "The gate runs 2 of the 3 asserts the grader runs, and shows them in the prompt. It can never reject a correct answer, so recall is 1 by construction and precision is partly self-grading."
+      ]
+    },
+    {
+      "id": "mbpp-974-haiku-sonnet-judged",
+      "provenance": {
+        "kind": "replay",
+        "file": "mbpp-974-sonnet-k5.checkpoint.jsonl",
+        "sha256": "c800e5193d21da5390003a5a77fbf1ee9e09ff6b2b02f144e22c1339856ee8c0"
+      },
+      "unit": "task",
+      "ladder": [
+        "anthropic/claude-haiku-4-5",
+        "anthropic/claude-sonnet-5"
+      ],
+      "n": 974,
+      "success": {
+        "point": 0.9229979,
+        "lo": 0.9044312,
+        "hi": 0.9389542,
+        "n": 974,
+        "method": "exact"
+      },
+      "cost_per_success_usd": {
+        "point": 0.0169658,
+        "lo": 0.0155106,
+        "hi": 0.0185249,
+        "n": 974,
+        "method": "bootstrap"
+      },
+      "served_failure": {
+        "point": 0.0770021,
+        "lo": 0.0610458,
+        "hi": 0.0955688,
+        "n": 974,
+        "method": "exact"
+      },
+      "gate_precision": {
+        "point": 0.9513228,
+        "lo": 0.9356023,
+        "hi": 0.964145,
+        "n": 945,
+        "method": "exact"
+      },
+      "gate_recall": {
+        "point": 1.0,
+        "lo": 0.9959051,
+        "hi": 1.0,
+        "n": 899,
+        "method": "exact"
+      },
+      "escalation_rate": {
+        "point": 0.1755647,
+        "lo": 0.152168,
+        "hi": 0.2009409,
+        "n": 974,
+        "method": "exact"
+      },
+      "cheapest_rung_share": {
+        "point": 0.8244353,
+        "lo": 0.7990591,
+        "hi": 0.847832,
+        "n": 974,
+        "method": "exact"
+      },
+      "vs_always_top": {
+        "success_delta": {
+          "point": -0.0102669,
+          "lo": -0.0215606,
+          "hi": 0.0010267,
+          "n": 974,
+          "method": "bootstrap"
+        },
+        "cost_per_success_change": {
+          "point": 0.1307001,
+          "lo": 0.0740054,
+          "hi": 0.1870753,
+          "n": 974,
+          "method": "bootstrap"
+        },
+        "wins": 12,
+        "losses": 22
+      },
+      "vs_always_cheap": {
+        "success_delta": {
+          "point": 0.1324435,
+          "lo": 0.110883,
+          "hi": 0.1540041,
+          "n": 974,
+          "method": "bootstrap"
+        },
+        "cost_per_success_change": {
+          "point": 0.2290944,
+          "lo": 0.1855515,
+          "hi": 0.2786844,
+          "n": 974,
+          "method": "bootstrap"
+        },
+        "wins": 129,
+        "losses": 0
+      },
+      "added_latency": null,
+      "caveats": [
+        "Five judge calls are billed into every rung, for every policy, which flattens the price gap between rungs. Do not use this row to compare costs with always-top.",
+        "The gate runs 2 of the 3 asserts the grader runs, and shows them in the prompt. It can never reject a correct answer, so recall is 1 by construction and precision is partly self-grading."
+      ]
+    },
+    {
+      "id": "mbpp-974-haiku-sonnet-turn1",
+      "provenance": {
+        "kind": "replay",
+        "file": "mbpp-974-agentic-multiturn.checkpoint.jsonl",
+        "sha256": "2f5e3cd07e0cdddbf7b0ab7d3a25ca5227f8b4ac35b0cae97c9fa7e00b5ed51e"
+      },
+      "unit": "task, first turn",
+      "ladder": [
+        "anthropic/claude-haiku-4-5",
+        "anthropic/claude-sonnet-5"
+      ],
+      "n": 974,
+      "success": {
+        "point": 0.9199179,
+        "lo": 0.9010597,
+        "hi": 0.9361863,
+        "n": 974,
+        "method": "exact"
+      },
+      "cost_per_success_usd": {
+        "point": 0.0020833,
+        "lo": 0.0017657,
+        "hi": 0.0024917,
+        "n": 974,
+        "method": "bootstrap"
+      },
+      "served_failure": {
+        "point": 0.0800821,
+        "lo": 0.0638137,
+        "hi": 0.0989403,
+        "n": 974,
+        "method": "exact"
+      },
+      "gate_precision": {
+        "point": 0.9501591,
+        "lo": 0.9342704,
+        "hi": 0.9631522,
+        "n": 943,
+        "method": "exact"
+      },
+      "gate_recall": {
+        "point": 1.0,
+        "lo": 0.9958914,
+        "hi": 1.0,
+        "n": 896,
+        "method": "exact"
+      },
+      "escalation_rate": {
+        "point": 0.150924,
+        "lo": 0.1290114,
+        "hi": 0.1749701,
+        "n": 974,
+        "method": "exact"
+      },
+      "cheapest_rung_share": {
+        "point": 0.849076,
+        "lo": 0.8250299,
+        "hi": 0.8709886,
+        "n": 974,
+        "method": "exact"
+      },
+      "vs_always_top": {
+        "success_delta": {
+          "point": -0.0082136,
+          "lo": -0.0205339,
+          "hi": 0.0041068,
+          "n": 974,
+          "method": "bootstrap"
+        },
+        "cost_per_success_change": {
+          "point": -0.229838,
+          "lo": -0.2846971,
+          "hi": -0.1774915,
+          "n": 974,
+          "method": "bootstrap"
+        },
+        "wins": 14,
+        "losses": 22
+      },
+      "vs_always_cheap": {
+        "success_delta": {
+          "point": 0.1119097,
+          "lo": 0.0924025,
+          "hi": 0.1324435,
+          "n": 974,
+          "method": "bootstrap"
+        },
+        "cost_per_success_change": {
+          "point": 0.646584,
+          "lo": 0.4342305,
+          "hi": 0.9137337,
+          "n": 974,
+          "method": "bootstrap"
+        },
+        "wins": 109,
+        "losses": 0
+      },
+      "added_latency": null,
+      "caveats": [
+        "First turn only. Later turns exist only for tasks that failed, so they are not a sample of anything.",
+        "The gate runs 2 of the 3 asserts the grader runs, and shows them in the prompt. It can never reject a correct answer, so recall is 1 by construction and precision is partly self-grading."
+      ]
+    },
+    {
+      "id": "swebench-60-stratified-turn1",
+      "provenance": {
+        "kind": "replay",
+        "file": "swebench-60-stratified.checkpoint.jsonl",
+        "sha256": "e0a16b9f5ead144212627b56cffdff9409b674bd7bc77abc950e4a4496412b41"
+      },
+      "unit": "instance, first submission",
+      "ladder": [
+        "anthropic/claude-haiku-4-5",
+        "anthropic/claude-sonnet-5"
+      ],
+      "n": 60,
+      "success": {
+        "point": 0.1333333,
+        "lo": 0.0593644,
+        "hi": 0.2459222,
+        "n": 60,
+        "method": "exact"
+      },
+      "cost_per_success_usd": {
+        "point": 0.7536972,
+        "lo": 0.3897128,
+        "hi": 1.89701,
+        "n": 60,
+        "method": "bootstrap"
+      },
+      "served_failure": {
+        "point": 0.8666667,
+        "lo": 0.7540778,
+        "hi": 0.9406356,
+        "n": 60,
+        "method": "exact"
+      },
+      "gate_precision": {
+        "point": 0.6153846,
+        "lo": 0.3157776,
+        "hi": 0.8614207,
+        "n": 13,
+        "method": "exact"
+      },
+      "gate_recall": {
+        "point": 1.0,
+        "lo": 0.6305834,
+        "hi": 1.0,
+        "n": 8,
+        "method": "exact"
+      },
+      "escalation_rate": {
+        "point": 0.9166667,
+        "lo": 0.8161422,
+        "hi": 0.9723867,
+        "n": 60,
+        "method": "exact"
+      },
+      "cheapest_rung_share": {
+        "point": 0.0833333,
+        "lo": 0.0276133,
+        "hi": 0.1838578,
+        "n": 60,
+        "method": "exact"
+      },
+      "vs_always_top": {
+        "success_delta": {
+          "point": 0.0333333,
+          "lo": 0.0,
+          "hi": 0.0833333,
+          "n": 60,
+          "method": "bootstrap"
+        },
+        "cost_per_success_change": {
+          "point": -0.2025351,
+          "lo": -0.6266716,
+          "hi": 0.1454521,
+          "n": 60,
+          "method": "bootstrap"
+        },
+        "wins": 2,
+        "losses": 0
+      },
+      "vs_always_cheap": {
+        "success_delta": {
+          "point": 0.0833333,
+          "lo": 0.0166667,
+          "hi": 0.15,
+          "n": 60,
+          "method": "bootstrap"
+        },
+        "cost_per_success_change": {
+          "point": 2.0047372,
+          "lo": -1.0,
+          "hi": 5.4082217,
+          "n": 60,
+          "method": "bootstrap"
+        },
+        "wins": 5,
+        "losses": 0
+      },
+      "added_latency": null,
+      "caveats": [
+        "60 instances spread round-robin over 12 repositories. The interval on success is wide, and the solver is weak: read the cost figures with the success rate.",
+        "The gate runs the benchmark's own target tests, which a real caller would not have.",
+        "Cost counts only the rungs Firstpass would have paid for. The write-up's $0.80 per resolved task charges both rungs on every instance."
+      ]
+    }
+  ],
+  "bounds": [
+    {
+      "id": "sim-default/serve/conformal",
+      "provenance": {
+        "kind": "simulation"
+      },
+      "what": "wrong answers among cheapest-rung answers served at or above the threshold",
+      "limit": 0.1,
+      "threshold": 0.4837612,
+      "sample": "held_out",
+      "observed": {
+        "point": 0.0600858,
+        "lo": 0.0332354,
+        "hi": 0.0987596,
+        "n": 233,
+        "method": "exact"
+      },
+      "status": "under"
+    },
+    {
+      "id": "sim-default/serve/ltt",
+      "provenance": {
+        "kind": "simulation"
+      },
+      "what": "wrong answers among cheapest-rung answers served at or above the threshold",
+      "limit": 0.1,
+      "threshold": 0.4766104,
+      "sample": "held_out",
+      "observed": {
+        "point": 0.0720339,
+        "lo": 0.0425199,
+        "hi": 0.1128296,
+        "n": 236,
+        "method": "exact"
+      },
+      "status": "not_separated"
+    },
+    {
+      "id": "mbpp-974-haiku-opus/serve/conformal",
+      "provenance": {
+        "kind": "replay",
+        "file": "mbpp-974-opus.checkpoint.jsonl",
+        "sha256": "51ce1947bd6b9a022852687f7e0460fa938ad6ca9a336ea8588b230ce580311e"
+      },
+      "what": "wrong answers among cheapest-rung answers served at or above the threshold",
+      "limit": 0.1,
+      "threshold": null,
+      "sample": "held_out",
+      "observed": null,
+      "status": "infeasible"
+    },
+    {
+      "id": "mbpp-974-haiku-opus/serve/ltt",
+      "provenance": {
+        "kind": "replay",
+        "file": "mbpp-974-opus.checkpoint.jsonl",
+        "sha256": "51ce1947bd6b9a022852687f7e0460fa938ad6ca9a336ea8588b230ce580311e"
+      },
+      "what": "wrong answers among cheapest-rung answers served at or above the threshold",
+      "limit": 0.1,
+      "threshold": 0.5,
+      "sample": "held_out",
+      "observed": {
+        "point": 0.0504808,
+        "lo": 0.0315164,
+        "hi": 0.0761324,
+        "n": 416,
+        "method": "exact"
+      },
+      "status": "under"
+    },
+    {
+      "id": "mbpp-974-haiku-sonnet-judged/serve/conformal",
+      "provenance": {
+        "kind": "replay",
+        "file": "mbpp-974-sonnet-k5.checkpoint.jsonl",
+        "sha256": "c800e5193d21da5390003a5a77fbf1ee9e09ff6b2b02f144e22c1339856ee8c0"
+      },
+      "what": "wrong answers among cheapest-rung answers served at or above the threshold",
+      "limit": 0.1,
+      "threshold": null,
+      "sample": "held_out",
+      "observed": null,
+      "status": "infeasible"
+    },
+    {
+      "id": "mbpp-974-haiku-sonnet-judged/serve/ltt",
+      "provenance": {
+        "kind": "replay",
+        "file": "mbpp-974-sonnet-k5.checkpoint.jsonl",
+        "sha256": "c800e5193d21da5390003a5a77fbf1ee9e09ff6b2b02f144e22c1339856ee8c0"
+      },
+      "what": "wrong answers among cheapest-rung answers served at or above the threshold",
+      "limit": 0.1,
+      "threshold": 0.25,
+      "sample": "held_out",
+      "observed": {
+        "point": 0.0661939,
+        "lo": 0.0444325,
+        "hi": 0.09425,
+        "n": 423,
+        "method": "exact"
+      },
+      "status": "under"
+    },
+    {
+      "id": "mbpp-974-haiku-sonnet-turn1/serve/conformal",
+      "provenance": {
+        "kind": "replay",
+        "file": "mbpp-974-agentic-multiturn.checkpoint.jsonl",
+        "sha256": "2f5e3cd07e0cdddbf7b0ab7d3a25ca5227f8b4ac35b0cae97c9fa7e00b5ed51e"
+      },
+      "what": "wrong answers among cheapest-rung answers served at or above the threshold",
+      "limit": 0.1,
+      "threshold": null,
+      "sample": "held_out",
+      "observed": null,
+      "status": "infeasible"
+    },
+    {
+      "id": "mbpp-974-haiku-sonnet-turn1/serve/ltt",
+      "provenance": {
+        "kind": "replay",
+        "file": "mbpp-974-agentic-multiturn.checkpoint.jsonl",
+        "sha256": "2f5e3cd07e0cdddbf7b0ab7d3a25ca5227f8b4ac35b0cae97c9fa7e00b5ed51e"
+      },
+      "what": "wrong answers among cheapest-rung answers served at or above the threshold",
+      "limit": 0.1,
+      "threshold": 1.0,
+      "sample": "held_out",
+      "observed": {
+        "point": 0.0469484,
+        "lo": 0.0289097,
+        "hi": 0.0715789,
+        "n": 426,
+        "method": "exact"
+      },
+      "status": "under"
+    },
+    {
+      "id": "swebench-60-stratified-turn1/serve/conformal",
+      "provenance": {
+        "kind": "replay",
+        "file": "swebench-60-stratified.checkpoint.jsonl",
+        "sha256": "e0a16b9f5ead144212627b56cffdff9409b674bd7bc77abc950e4a4496412b41"
+      },
+      "what": "wrong answers among cheapest-rung answers served at or above the threshold",
+      "limit": 0.1,
+      "threshold": null,
+      "sample": "held_out",
+      "observed": null,
+      "status": "infeasible"
+    },
+    {
+      "id": "swebench-60-stratified-turn1/serve/ltt",
+      "provenance": {
+        "kind": "replay",
+        "file": "swebench-60-stratified.checkpoint.jsonl",
+        "sha256": "e0a16b9f5ead144212627b56cffdff9409b674bd7bc77abc950e4a4496412b41"
+      },
+      "what": "wrong answers among cheapest-rung answers served at or above the threshold",
+      "limit": 0.1,
+      "threshold": null,
+      "sample": "held_out",
+      "observed": null,
+      "status": "infeasible"
+    },
+    {
+      "id": "sim-elastic/skip",
+      "provenance": {
+        "kind": "simulation"
+      },
+      "what": "wrong answers among those served without the expensive gate",
+      "limit": 0.1,
+      "threshold": 0.4261128,
+      "sample": "held_out",
+      "observed": {
+        "point": 0.0748161,
+        "lo": 0.0667948,
+        "hi": 0.0834741,
+        "n": 3943,
+        "method": "exact"
+      },
+      "status": "under"
+    },
+    {
+      "id": "sim-certificate/split-fold",
+      "provenance": {
+        "kind": "simulation"
+      },
+      "what": "false certifications: 20 challengers all exactly the margin worse, best one retested on fresh pairs",
+      "limit": 0.05,
+      "threshold": null,
+      "sample": "fresh",
+      "observed": {
+        "point": 0.0445,
+        "lo": 0.0358869,
+        "hi": 0.054478,
+        "n": 2000,
+        "method": "exact"
+      },
+      "status": "not_separated"
+    },
+    {
+      "id": "sim-certificate/family-of-10",
+      "provenance": {
+        "kind": "simulation"
+      },
+      "what": "false certifications: 10 challengers at once, 5 of them exactly the margin worse",
+      "limit": 0.05,
+      "threshold": null,
+      "sample": "fresh",
+      "observed": {
+        "point": 0.034,
+        "lo": 0.0264971,
+        "hi": 0.0429059,
+        "n": 2000,
+        "method": "exact"
+      },
+      "status": "under"
+    }
+  ],
+  "recorded_not_rescored": [
+    {
+      "artifact": "agent-paired-replay.txt",
+      "result": "Certified selection on 500 recorded agent runs per model. Both pre-registered bars missed (STOP).",
+      "not_rescored_because": "The runs come from a public repository that states no licence, so they are fetched, not committed. Rerun: `firstpass-bench --paired-replay`."
+    },
+    {
+      "artifact": "agentic-real-runs.md, agent-granularity.md, certified-selection.md",
+      "result": "Routing granularity on the same 500 runs. Per-run cascades lose to always-top.",
+      "not_rescored_because": "Same uncommitted data. Rerun with the script named in each file."
+    },
+    {
+      "artifact": "live-certified-selection.md",
+      "result": "Live paired run: haiku halted against sonnet on MBPP (974 pairs), undecided on APPS (290 pairs).",
+      "not_rescored_because": "Live provider calls. The receipts were not committed."
+    },
+    {
+      "artifact": "mbpp-live-base.txt",
+      "result": "Served-failure at a calibrated threshold on MBPP, n = 974.",
+      "not_rescored_because": "Only the printed report survives. Its bound is in-sample, and its calibration risk came from a tie-handling defect fixed since. Use the held-out rows above."
+    },
+    {
+      "artifact": "mbpp-policy-974.txt, mbpp-policy-974-opus.txt",
+      "result": "Two live routing comparisons on MBPP, n = 974 each: 12% and 57% cheaper per success than always-top.",
+      "not_rescored_because": "Only the printed reports survive. `mbpp-974-haiku-opus` and `mbpp-974-haiku-sonnet-turn1` are independent runs of the same ladders."
+    },
+    {
+      "artifact": "openjev-prior-replay.md, prior-blend-replay.md",
+      "result": "A learned start-rung prior: 4.6% cheaper per success, n = 2418. Blending it with traffic statistics: neutral.",
+      "not_rescored_because": "Two of the three outcome files were never committed. The third (n = 974) replays with `firstpass-bench --replay-prior`."
+    },
+    {
+      "artifact": "decision-gate-study.md, verifier-bakeoff.md",
+      "result": "Model-based verifiers on MBPP, checked against hidden tests. All NOT-RECOMMENDED.",
+      "not_rescored_because": "Needs local model servers and a sandbox."
+    },
+    {
+      "artifact": "proxy-overhead.md",
+      "result": "Time the proxy adds against an instant mock upstream: p50 85 us, p95 117 us, n = 2000.",
+      "not_rescored_because": "Wall-clock timing on one machine is not deterministic. Rerun the ignored test named in the file."
+    },
+    {
+      "artifact": "swebench-22, -30, -50, -150 and swebench-gate-precision",
+      "result": "Early SWE-bench runs.",
+      "not_rescored_because": "Excluded on purpose: each is an alphabetical prefix of the dataset (2 of 12 repositories), so no rate in them generalises. Only the stratified 60 is scored."
+    }
+  ],
+  "not_measured": [
+    "Your traffic. Run `firstpass scorecard` on your own receipts.",
+    "Live provider quality or price today: no row in this suite makes a network call.",
+    "Answer quality where no executable check exists (prose, chat, open-ended agent work).",
+    "Provider latency on real traffic: the recordings hold no timings, so added latency is simulated only.",
+    "A gate independent of the grader on MBPP. The two overlap, so real gate precision is likely lower.",
+    "Whole agent sessions as the unit of success. On 500 recorded runs, per-run cascades did not beat always-top (agentic-real-runs.md).",
+    "Ladders outside Anthropic: the committed recordings are haiku, sonnet and opus only."
+  ]
+}

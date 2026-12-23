@@ -16,10 +16,6 @@ use sha2::{Digest, Sha256};
 use crate::loss::{self, Kind};
 use crate::provider::{ModelRequest, Provider, Wire};
 
-/// `EngineOutcome::Failed` text when every rung rejected a request translated for it. The proxy
-/// matches it to fall back to passthrough.
-pub(crate) const REJECTED: &str = "every rung rejected the translated request";
-
 const NO_BLOCK: &str = "untranslatable_block";
 const NO_DOCUMENT: &str = "untranslatable_document";
 const NO_FIELD: &str = "untranslatable_field";

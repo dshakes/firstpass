@@ -13,11 +13,12 @@ use firstpass_proxy::{ProxyConfig, cli, run, store};
 const START_HERE: &str = "\
 firstpass — route every LLM call to the cheapest model that provably passes, with a receipt.
 
-  firstpass onboard          detect your setup, write a config, start the proxy (dry run)
-  firstpass onboard --apply  execute the plan — writes firstpass.toml and starts the proxy
-  firstpass doctor           check config, keys, and gates; each failure prints the fix command
-  firstpass up               start the proxy (after onboard, with FIRSTPASS_CONFIG set)
-  firstpass offboard         undo everything: strip the rc line and stop the proxy
+  firstpass demo             try it with no key: one gated request and its receipt
+  firstpass onboard          show the setup plan for this machine (changes nothing)
+  firstpass onboard --apply  write firstpass.toml, start the proxy, run a self-test
+  firstpass launch claude    start your agent through the proxy (also: codex, gemini)
+  firstpass spend            what each session, agent and model cost
+  firstpass offboard         undo it: remove the shell line and stop the proxy
 
 Run `firstpass --help` for all commands.";
 
@@ -45,6 +46,9 @@ RUN:
 
 SEE:
     firstpass trace [--limit N]   recent audit traces as JSON lines (default 20)
+    firstpass scorecard [--since 7d|<RFC3339>] [--route N] [--json] [--tenant ID]
+                                  is this working for me? savings, escalations, gates,
+                                  measured wrong answers, overhead, and a verdict
     firstpass savings [--json]    spend vs always-top-model, from your receipts
     firstpass spend [--by session|agent|subagent|class|agent-type|model|key]
                     [--since 7d|<RFC3339>] [--session ID] [--top N] [--json]
@@ -265,6 +269,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "spend" => cmd_spend(&args[2..]),
         "latency" => cmd_latency(&args),
         "evals" => cmd_evals(&args),
+        "scorecard" => cmd_scorecard(&args[2..]),
         "predictor-eval" => cmd_predictor_eval(&args),
         "explain" => cmd_explain(&args),
         "export" => cmd_export(&args),
@@ -625,7 +630,7 @@ fn wants_coding_agent(
         )
 }
 
-/// The coding-agent preset. It enforces unless `--mode observe` says otherwise.
+/// The coding-agent preset: enforcing when asked for by name, observing when auto-detected.
 fn coding_agent_plan(
     args: &[String],
     path: std::path::PathBuf,
@@ -639,10 +644,14 @@ fn coding_agent_plan(
                 std::process::exit(2);
             }
         };
-    let mode = if flag_value(args, "--mode") == Some("observe") {
-        firstpass_core::Mode::Observe
-    } else {
-        firstpass_core::Mode::Enforce
+    // A preset the user asked for by name enforces, as documented. One picked because a CLI was
+    // found on PATH only observes: nothing routes differently until the user opts in.
+    let asked = args.iter().any(|a| a == "--preset");
+    let mode = match flag_value(args, "--mode") {
+        Some("enforce") => firstpass_core::Mode::Enforce,
+        Some("observe") => firstpass_core::Mode::Observe,
+        _ if asked => firstpass_core::Mode::Enforce,
+        _ => firstpass_core::Mode::Observe,
     };
     // Detection/selection message is printed by the caller.
     ConfigPlan {
@@ -1001,6 +1010,34 @@ fn cmd_evals(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", serde_json::to_string_pretty(&summary)?);
     } else {
         println!("{}", cli::format_evals(&summary));
+    }
+    Ok(())
+}
+
+/// `firstpass scorecard …`: one screen over the receipts and outcomes. Usage errors exit 2.
+fn cmd_scorecard(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use firstpass_proxy::scorecard::{Options, Scorecard};
+    let config = ProxyConfig::from_env()?;
+    let opts = match Options::parse(args, jiff::Timestamp::now()) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("firstpass scorecard: {e}");
+            std::process::exit(2);
+        }
+    };
+    let tenant = opts.tenant.as_deref().unwrap_or(&config.tenant_id);
+    let db = std::path::Path::new(&config.db_path);
+    // No store yet is the zero state; an unreadable one is an error, not "nothing to report".
+    let traces = if db.exists() {
+        store::load_tenant_trace_views(db, tenant)?
+    } else {
+        Vec::new()
+    };
+    let card = Scorecard::from_traces(traces, &opts);
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&card)?);
+    } else {
+        println!("{}", card.render());
     }
     Ok(())
 }
@@ -1637,6 +1674,30 @@ mod tests {
     }
 
     // --- wants_coding_agent ---
+
+    /// Finding a CLI on PATH must not change how requests are routed.
+    #[test]
+    fn an_auto_detected_preset_only_observes() {
+        use firstpass_core::Mode;
+        let plan = |line: &str| {
+            let args: Vec<String> = line.split_whitespace().map(String::from).collect();
+            coding_agent_plan(&args, "firstpass.toml".into())
+                .choice
+                .mode
+        };
+        assert_eq!(
+            plan("firstpass onboard --provider anthropic"),
+            Mode::Observe
+        );
+        assert_eq!(
+            plan("firstpass onboard --provider anthropic --preset coding-agent"),
+            Mode::Enforce
+        );
+        assert_eq!(
+            plan("firstpass onboard --provider anthropic --mode enforce"),
+            Mode::Enforce
+        );
+    }
 
     /// --preset coding-agent flag overrides everything.
     #[test]

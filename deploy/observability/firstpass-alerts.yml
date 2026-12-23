@@ -1,0 +1,216 @@
+# Prometheus alerting rules for a Firstpass deployment.
+#
+#   Load with:  rule_files: [ "firstpass-alerts.yml" ]
+#   Check with: promtool check rules firstpass-alerts.yml
+#               promtool test rules firstpass-alerts.test.yml
+#
+# Every metric is described in docs/observability/metrics.md. A test
+# (crates/firstpass-proxy/tests/metrics_reference.rs) fails if a rule names one the proxy does not
+# emit: an alert on a missing series is always green and reads as safety.
+#
+# The proxy exports histograms as summaries, so latency rules read {quantile="0.95"}. There are no
+# _bucket series.
+#
+# Thresholds marked TUNE depend on your deployment. Set them before you rely on them.
+
+groups:
+  - name: firstpass-quality
+    rules:
+      # The product claim. Both gauges come from outcomes posted to /v1/feedback, so this is silent
+      # until you post some and turn on adaptive serving. Silent means unmeasured, not good.
+      - alert: FirstpassServedFailureAboveTarget
+        expr: firstpass_realized_served_failure > firstpass_served_failure_target
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Served answers are failing more often than the target allows"
+          description: >-
+            Realized served-failure is {{ $value | humanizePercentage }}. Either a gate got worse or
+            the traffic changed. Run `firstpass scorecard --since 7d`, then recalibrate with
+            `firstpass calibrate`.
+
+      # Adaptive serving has no room left: it rejects all it can and is still over target.
+      - alert: FirstpassServeThresholdSaturated
+        expr: firstpass_serve_threshold >= 0.99
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Serve threshold is at its maximum, with no room left to hold the target"
+
+      - alert: FirstpassRouteDemoted
+        expr: increase(firstpass_guardrail_demotions_total[15m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "The guardrail moved a route back to observe"
+          description: >-
+            Its served-failure bound went over the target, so requests are forwarded as if Firstpass
+            were not there. The log line starting GUARDRAIL names the tenant and the figures.
+
+      - alert: FirstpassGuardrailBreach
+        expr: increase(firstpass_guardrail_breaches_total[15m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "A served-failure bound went over its target; routing is unchanged"
+          description: >-
+            The guardrail is set to alarm only, so the route is still being enforced. The log line
+            starting GUARDRAIL names the tenant and the figures.
+
+      # A gate that abstains is not checking anything. The usual cause is a gate command that does
+      # not follow the stdin/stdout contract; see scripts/gates/README.md.
+      - alert: FirstpassGateAbstaining
+        expr: |
+          sum by (gate_id) (rate(firstpass_gate_verdict_total{verdict="abstain"}[15m]))
+            / sum by (gate_id) (rate(firstpass_gate_verdict_total[15m])) > 0.20
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Gate {{ $labels.gate_id }} abstains on {{ $value | humanizePercentage }} of answers"
+
+      # The counter only goes up, and a disabled gate stays disabled until a restart, so this keeps
+      # firing for as long as it is true.
+      - alert: FirstpassGateAutoDisabled
+        expr: firstpass_gate_auto_disabled_total > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Gate {{ $labels.gate_id }} was switched off for erroring too often"
+          description: >-
+            Its verdicts no longer count, so answers go out without that check. Fix the gate, then
+            restart the proxy.
+
+      # Advisory. A silent provider model change looks like this, and so does a change in workload.
+      - alert: FirstpassGatePassRateDrift
+        expr: firstpass_gate_drift_alarm == 1
+        labels:
+          severity: warning
+        annotations:
+          summary: "Gate pass rate drifted on route {{ $labels.route }}, model {{ $labels.model }}"
+          description: >-
+            Compare firstpass_gate_pass_rate window="reference" and "recent". Routing is unchanged.
+
+  - name: firstpass-integrity
+    rules:
+      # Receipts are the audit record. Any loss is a gap that cannot be repaired.
+      - alert: FirstpassReceiptsLost
+        expr: increase(firstpass_traces_dropped_total[10m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Receipts are being lost"
+          description: >-
+            Look for "trace writer" in the log. A failed insert usually means a full or read-only
+            disk. "trace writer is gone" means nothing is being recorded until a restart.
+
+      - alert: FirstpassReceiptsSpilling
+        expr: increase(firstpass_receipts_spilled_total[15m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Receipts are going to the overflow file: the store is not keeping up"
+
+      - alert: FirstpassToolReceiptsFailing
+        expr: firstpass_mcp_receipts_healthy == 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "The MCP gateway cannot write tool receipts and refuses tool calls until a restart"
+
+      - alert: FirstpassOtelExportDropping
+        expr: |
+          increase(firstpass_otel_spans_dropped_total[15m]) > 0
+            or increase(firstpass_otel_export_failures_total[15m]) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OpenTelemetry spans are not reaching the collector"
+          description: "Receipts are unaffected. Check the collector address and its health."
+
+  - name: firstpass-operational
+    rules:
+      # A forwarded request that fails can leave no attempt behind; "or" keeps that provider visible.
+      - alert: FirstpassUpstreamFailures
+        expr: |
+          sum by (provider) (rate(firstpass_upstream_failures_total[5m]))
+            / (sum by (provider) (rate(firstpass_attempt_total[5m]))
+                or sum by (provider) (rate(firstpass_upstream_failures_total[5m]))) > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.provider }} fails on {{ $value | humanizePercentage }} of calls"
+
+      - alert: FirstpassRateLimited
+        expr: |
+          sum by (provider) (rate(firstpass_rate_limit_retries_total[15m]))
+            / sum by (provider) (rate(firstpass_attempt_total[15m])) > 0.10   # TUNE
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.provider }} is rate limiting: retries on {{ $value | humanizePercentage }} of calls"
+
+      # Escalations per enforced request. Above this the cheapest rung has stopped paying for itself
+      # on most ladders. A three-rung ladder can exceed 1.
+      - alert: FirstpassEscalationRateHigh
+        expr: |
+          sum(rate(firstpass_escalations_total[15m]))
+            / sum(rate(firstpass_enforce_latency_ms_count[15m])) > 0.50   # TUNE
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Escalations per routed request: {{ $value | humanize }}"
+
+      # The one latency Firstpass is responsible for. Model and gate time are not in it.
+      - alert: FirstpassProxyOverheadHigh
+        expr: firstpass_proxy_overhead_ms{quantile="0.95"} > 50   # TUNE
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Firstpass adds {{ $value | humanize }} ms at p95"
+
+  - name: firstpass-money
+    rules:
+      # The proxy enforces [budget] per tenant and key; no metric exports the caps, because one
+      # process can hold many. Set this to the daily spend you expect across all of them.
+      - alert: FirstpassDailySpendHigh
+        expr: sum(increase(firstpass_cost_usd_total[24h])) > 100   # TUNE: about 80% of your daily cap
+        labels:
+          severity: warning
+        annotations:
+          summary: "${{ $value | humanize }} spent in the last 24 hours"
+
+      - alert: FirstpassBudgetStops
+        expr: sum by (budget) (rate(firstpass_budget_stops_total[15m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The {{ $labels.budget }} cap is refusing requests or stopping escalations"
+
+      - alert: FirstpassBreakerTrips
+        expr: sum by (breaker, action) (rate(firstpass_breaker_trips_total[15m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Breaker {{ $labels.breaker }} is tripping ({{ $labels.action }})"
+
+      # Usually rungs too close in price for escalation to pay for itself.
+      - alert: FirstpassCostAboveBaseline
+        expr: |
+          sum(increase(firstpass_cost_usd_total[6h]))
+            > sum(increase(firstpass_baseline_usd_total[6h]))
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Routing costs more than always calling the top model would have"
