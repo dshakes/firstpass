@@ -34,12 +34,15 @@ pub mod budget;
 pub mod byok;
 pub mod cache_ledger;
 pub mod calibrate;
+#[cfg(test)]
+mod cap_tests;
 pub mod cli;
 pub mod condense;
 pub mod config;
 pub mod consistency;
 pub mod decision;
 pub mod demo;
+mod detach;
 mod drift;
 pub mod error;
 pub mod experiment;

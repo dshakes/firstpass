@@ -1206,8 +1206,9 @@ pub enum OnExhausted {
 
 /// Spend caps. `None` means "no cap". A cap must be a finite number `>= 0`.
 ///
-/// Spend is what receipts record: model attempts plus gate costs. Shadow, paired-challenger and
-/// probe calls are measurement and are not counted. All caps are **per process** and in memory, as
+/// Spend is what receipts record (model attempts plus gate costs), plus the worst case of any call
+/// whose usage was never read. Shadow, paired-challenger and probe calls are measurement: they count
+/// against `per_day_usd` and no other cap. All caps are **per process** and in memory, as
 /// virtual-key caps are: N replicas allow up to N times each cap, and a restart forgets spend.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1221,8 +1222,8 @@ pub struct Budget {
     /// changes its session id gets a new budget; `per_day_usd` is the backstop.
     #[serde(default)]
     pub per_session_usd: Option<f64>,
-    /// Max USD per caller credential per UTC day, on enforce and observe passthrough (enforce
-    /// requests with no credential share one budget per tenant). Virtual-key requests are capped
+    /// Max USD per caller credential per UTC day, on enforce and observe passthrough
+    /// (requests with no credential share one budget per tenant). Virtual-key requests are capped
     /// by their own key and team budgets instead.
     #[serde(default)]
     pub per_day_usd: Option<f64>,

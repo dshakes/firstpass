@@ -1328,7 +1328,8 @@ pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 32_768;
 /// is billed inside `max_tokens` (the larger of the two is used, covering interleaved thinking
 /// where the budget may exceed it); Gemini's `thinkingConfig.thinkingBudget` is added on top
 /// (`-1`, dynamic, adds [`DEFAULT_MAX_OUTPUT_TOKENS`]), since the repo cannot show that Gemini
-/// counts thoughts inside `maxOutputTokens`.
+/// counts thoughts inside `maxOutputTokens`. All of it once per answer asked for (`n`,
+/// `candidateCount`).
 ///
 /// # Errors
 /// Fails closed (finding B), naming the reason: an output cap that is not a non-negative integer,
@@ -1345,6 +1346,7 @@ pub fn floors<'a>(
         max_tokens: Option<u64>,
         max_completion_tokens: Option<u64>,
         max_output_tokens: Option<u64>,
+        n: Option<u64>,
         thinking: Option<Thinking>,
         #[serde(rename = "generationConfig")]
         generation_config: Option<GenCfg>,
@@ -1357,6 +1359,8 @@ pub fn floors<'a>(
     struct GenCfg {
         #[serde(rename = "maxOutputTokens")]
         max_output_tokens: Option<u64>,
+        #[serde(rename = "candidateCount")]
+        candidate_count: Option<u64>,
         #[serde(rename = "thinkingConfig")]
         thinking_config: Option<ThinkingCfg>,
     }
@@ -1383,7 +1387,12 @@ pub fn floors<'a>(
         .and_then(|g| g.thinking_config.as_ref())
         .and_then(|t| t.thinking_budget)
         .map_or(0, |b| u64::try_from(b).unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS));
-    let out = out.saturating_add(gemini_thinking);
+    // Each of several answers may use the whole cap.
+    let answers =
+        c.n.max(gemini_cfg.and_then(|g| g.candidate_count))
+            .unwrap_or(1)
+            .max(1);
+    let out = out.saturating_add(gemini_thinking).saturating_mul(answers);
     // body.len() is bytes, but long_context_threshold is in tokens.  Bytes over-count tokens
     // (UTF-8 text tokenises at well under one token per byte), so the estimate is conservative:
     // the long-context tier activates earlier than it would on real token counts.  That is the
@@ -1770,12 +1779,12 @@ impl Drop for Grant {
 pub enum Meter {
     /// Not metered.
     None,
-    /// Observe-mode BYOK key (#284).
+    /// Observe-mode BYOK key (#284), with no cap on it.
     Byok(crate::byok::Admit),
     /// A virtual key.
     Vk(Arc<Grant>),
-    /// Any of the above, also capped by `[budget] per_session_usd`.
-    Session(Arc<crate::budget::Hold>, Box<Meter>),
+    /// Any of the above, also capped by `[budget] per_session_usd` or `per_day_usd`.
+    Capped(Arc<crate::budget::Hold>, Box<Meter>),
 }
 
 impl Meter {
@@ -1785,7 +1794,7 @@ impl Meter {
             Meter::None => {}
             Meter::Byok(admit) => crate::byok::meter(byok, admit, trace),
             Meter::Vk(grant) => grant.debit(trace),
-            Meter::Session(hold, inner) => {
+            Meter::Capped(hold, inner) => {
                 inner.record(byok, trace);
                 hold.settle(trace);
             }
@@ -1796,8 +1805,19 @@ impl Meter {
     pub(crate) fn vk(&self) -> Option<&Arc<Grant>> {
         match self {
             Meter::Vk(grant) => Some(grant),
-            Meter::Session(_, inner) => inner.vk(),
+            Meter::Capped(_, inner) => inner.vk(),
             Meter::None | Meter::Byok(_) => None,
+        }
+    }
+
+    /// The answer ended without usable final usage, so what it cost is not known: the caps are
+    /// charged the call's worst case.
+    pub(crate) fn mark_partial(&self) {
+        if let Meter::Capped(hold, _) = self {
+            hold.unproven();
+        }
+        if let Some(grant) = self.vk() {
+            grant.mark_partial();
         }
     }
 
@@ -3551,6 +3571,17 @@ mod serving_tests {
         no_usage: bool,
         drop_early: bool,
     ) -> (f64, Trace) {
+        stream_spend_with(PRICES, uri, body, no_usage, drop_early).await
+    }
+
+    /// [`stream_spend`] under the config `toml`.
+    async fn stream_spend_with(
+        toml: &str,
+        uri: &str,
+        body: &'static str,
+        no_usage: bool,
+        drop_early: bool,
+    ) -> (f64, Trace) {
         let hold = Arc::new(tokio::sync::Notify::new());
         let mock = Mock {
             hold: drop_early.then(|| Arc::clone(&hold)),
@@ -3562,7 +3593,7 @@ mod serving_tests {
         let mut h = harness(vk_config(
             &db,
             &upstream,
-            Some(PRICES.to_owned()),
+            Some(toml.to_owned()),
             &["openai", "gemini"],
             &[],
         ))
@@ -3593,9 +3624,14 @@ mod serving_tests {
     /// not the floor.
     #[tokio::test]
     async fn chat_stream_without_include_usage_is_debited_true_cost() {
-        let (spent, t) = stream_spend("/v1/chat/completions", CHAT_STREAM, false, false).await;
-        assert!((spent - 0.00045).abs() < 1e-12, "spent {spent}");
-        assert!((t.final_.total_cost_usd - 0.00045).abs() < 1e-12);
+        // A session cap wraps the key's own meter, and changes neither.
+        for cap in ["", "[budget]\nper_session_usd = 100.0\n"] {
+            let toml = format!("{PRICES}\n{cap}");
+            let (spent, t) =
+                stream_spend_with(&toml, "/v1/chat/completions", CHAT_STREAM, false, false).await;
+            assert!((spent - 0.00045).abs() < 1e-12, "spent {spent} {cap}");
+            assert!((t.final_.total_cost_usd - 0.00045).abs() < 1e-12);
+        }
     }
 
     /// Finding 2a: a Responses stream is priced from `response.completed`'s usage, receipt and
@@ -4185,6 +4221,16 @@ mod serving_tests {
             }
         }
         assert_eq!(ran.load(Ordering::SeqCst), 0);
+        // A path with no route is a 404, as without virtual keys, once the key is good.
+        for (key, want) in [
+            (k.plaintext(), StatusCode::NOT_FOUND),
+            ("vk_zz.nope", StatusCode::UNAUTHORIZED),
+        ] {
+            let nowhere = axum::http::Request::get("/v1/no-such").header("x-firstpass-key", key);
+            let nowhere = nowhere.body(Body::empty()).unwrap();
+            let got = router.clone().oneshot(nowhere).await.unwrap().status();
+            assert_eq!(got, want);
+        }
         assert!(mock.hits().is_empty());
         // The listed ones still answer.
         let listed = axum::http::Request::get("/v1/spend").header("x-firstpass-key", k.plaintext());

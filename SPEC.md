@@ -197,8 +197,9 @@ Feedback API is what no predictive router has.
   are held to the session and day caps; a model with no price is a 400 and nothing is sent. Creating a
   batch, or a Responses request with `background: true`, is refused while a `[budget]` cap is set;
   otherwise its receipt has `ungated_reason = "batch_cost_unknown"` or `"background_cost_unknown"`, and
-  spend reports count it apart instead of as $0. An embeddings answer whose usage cannot be read is
-  charged the pre-call estimate (`"embeddings_cost_estimated"`). A harness adopts Firstpass by changing one base URL
+  spend reports, the panel and `GET /v1/receipts` count it apart (`cost_not_recorded`) instead of as
+  $0. An embeddings call whose usage cannot be read is charged the pre-call estimate
+  (`"embeddings_cost_estimated"`), also when the connection was lost after the request was sent. A harness adopts Firstpass by changing one base URL
   (`ANTHROPIC_BASE_URL=https://localhost:4130` or the hosted equivalent) — the same
   insertion pattern proven by compression/caching proxies.
 - Transparent pass-through of everything the policy doesn't touch: tool definitions,
@@ -840,8 +841,12 @@ set. Counters: `firstpass_cache_hits_total{kind}` (`exact`, `canonical`, `simila
 **Budgets.** `per_request_usd` stops further escalation. `per_session_usd` (per tenant and session)
 and `per_day_usd` (per caller credential and UTC day; enforce requests without one share a budget per
 tenant) are checked before every upstream call, reserving that call's worst case (body bytes as input
-tokens plus the output cap). `per_session_usd` does the same on observe passthrough; observe
-`per_day_usd` keeps its last-cost estimate, described below. Spend is what receipts record. A
+tokens plus the output cap, once per answer asked for). Observe passthrough and `/v1/embeddings` do the
+same. The reservation is taken in one step with the check, and replaced by the actual cost when the
+call ends, so concurrent requests cannot together pass a cap. Spend is what receipts record, plus the
+worst case of a call that may have been billed and whose final usage was never read: a connection lost
+after the request was sent, a stream cut short, a cancelled speculative call. A 4xx or 5xx answer, or
+a call that never reached the vendor, releases its whole reservation. A
 session with no id is a session of its own, and one idle for 24 h starts over. At most 50,000
 sessions are tracked; when all are live, new ones are refused. Virtual-key requests use their own
 day caps instead of `per_day_usd`.
@@ -849,16 +854,31 @@ day caps instead of `per_day_usd`.
 `on_exhausted` applies when a cap stops escalation: `serve_best_attempt` serves the best attempt,
 `error` returns HTTP 402 `budget_exceeded`. A request with no attempt to serve gets the 402 either
 way. The receipt records `final.budget_stop` (the cap's key; `served_from` says whether an attempt
-was served), and `firstpass_budget_stops_total{budget}` counts stops. Exception: an observe
-`per_day_usd` refusal is counted and logged, not receipted. Model spend does not pass a cap unless a
-provider bills more than the worst case; gate spend is not estimated, so each in-flight request can
-pass it by its last attempt's gate cost. Shadow, probe and paired-challenger calls are not counted.
-The observe `per_day_usd` check can overshoot by more. All state is in memory, per process.
+was served), and `firstpass_budget_stops_total{budget}` counts stops. Shadow, probe and
+paired-challenger calls are held to `per_day_usd`, and are not made when they do not fit; they count
+against no other cap.
 
-On observe passthrough, `per_day_usd` is also applied per caller key (identified by a SHA-256 of
-the credential that path forwards): a key whose spend for the UTC day reaches the cap gets
-HTTP 402 with `{"error":{"type":"budget_exceeded", ...}}`. With a cap set, a new key beyond 10,000 for its tenant
-distinct keys in a day is refused the same way. The meter is in memory and resets on restart.
+Within one process, model spend does not pass a cap unless a provider bills more than the worst case.
+Not covered: gate and judge spend is not reserved, only charged afterwards, so each in-flight request
+can pass a cap by its last attempt's gate cost; a model with no price is held and recorded at 0; a
+request that names no output cap is held at 32,768 output tokens; content sent by reference (an image
+URL, a file id, `previous_response_id`) is not in the estimate; the calls of a decision prior have no
+price. All state is in memory, per process: N replicas allow up to N times each cap, and
+`per_day_usd` restarts at zero on boot (`per_session_usd` is re-seeded from today's receipts).
+
+On observe passthrough, `per_day_usd` applies per caller key (identified by a SHA-256 of the
+credential that path forwards; requests with none share a budget per tenant): a call whose worst case
+does not fit what the key has left gets HTTP 402 with `{"error":{"type":"budget_exceeded", ...}}` and a
+receipt. With a cap set, a new key beyond 10,000 distinct keys for its tenant in a day is refused the
+same way.
+
+**A client that hangs up.** Once a request on a model or relay route that calls a vendor has begun, it
+runs to its end whether or not its client is still connected, so its receipt is written and the caps
+are settled. One still waiting for a concurrency slot is dropped, with nothing sent. A stream stops
+when its client leaves. The receipt of an un-gated call then has `ungated_reason =
+"client_disconnected"`, or `"client_disconnected_cost_estimated"` when no usage had been read. A
+call whose usage was never read is receipted at its worst case (`"cost_estimated"` when the client was
+still there), except on a virtual key, whose ledger adds the floor beside the receipt (ADR 0017).
 
 **Circuit breakers (`[breaker]`).** Deterministic, non-monetary limits that stop a runaway agent
 before a money cap does. No model is called and nothing is predicted. Every key is optional; an
