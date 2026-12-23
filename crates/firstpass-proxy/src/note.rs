@@ -61,6 +61,15 @@ pub(crate) struct Note {
     client: Option<Arc<crate::detach::Client>>,
 }
 
+impl Note {
+    /// The client stopped reading a response that was still being made.
+    pub(crate) fn client_left(&self) {
+        if let Some(client) = &self.client {
+            client.leave();
+        }
+    }
+}
+
 tokio::task_local! {
     static NOTE: Arc<Note>;
 }
@@ -159,10 +168,14 @@ pub(crate) fn elapsed_ms() -> Option<u64> {
     Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
 }
 
-/// Whether the client hung up before its response was ready.
+/// Whether the client hung up before its response was complete.
 pub(crate) fn client_gone() -> bool {
-    NOTE.try_with(|n| n.client.as_ref().is_some_and(|c| c.is_gone()))
-        .unwrap_or(false)
+    client().is_some_and(|c| c.is_gone())
+}
+
+/// The client this request is for; `None` for work no client waits on.
+pub(crate) fn client() -> Option<Arc<crate::detach::Client>> {
+    NOTE.try_with(|n| n.client.clone()).ok().flatten()
 }
 
 pub(crate) fn wire() -> crate::wire::WireSignals {

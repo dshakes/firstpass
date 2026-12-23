@@ -152,8 +152,8 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
     // migrate() has set user_version) but BEFORE state is built, so the first live request sees
     // the correct per-session totals.
     //
-    // Day spend has its own table: a receipt does not say which bucket (the caller's key or
-    // `anon:{tenant}`) its cost was charged to.
+    // Day spend has its own table: a receipt does not say which bucket (the caller's key,
+    // `anon:{tenant}` or `nokey:{tenant}`) its cost was charged to.
     let now = jiff::Timestamp::now();
     let today = crate::vk::utc_day(now); // "YYYY-MM-DD" for SQLite ts >= prefix comparison
     let (byok, day_writer) =

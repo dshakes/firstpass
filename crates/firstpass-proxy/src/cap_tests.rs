@@ -405,12 +405,8 @@ async fn a_failed_call_is_charged_only_if_it_may_have_been_billed() {
                 "{api:?} {stream}: {cost} of {worst}"
             );
             assert_eq!(t.final_.served_from, ServedFrom::Error);
-            let why = if api == Embeddings {
-                "embeddings_cost_estimated"
-            } else {
-                "cost_estimated"
-            };
-            assert_eq!(t.ungated_reason.as_deref(), Some(why), "{api:?}");
+            assert!(t.cost_estimated && !t.client_gone, "{api:?}");
+            agrees(&state, &t, &format!("{api:?}"));
             restart(&mut state).await;
             assert_eq!(api.post(&state, stream, &big).await, 402, "{api:?} {cap}");
         }
@@ -493,11 +489,7 @@ async fn a_client_that_leaves_before_a_buffered_answer_leaves_a_receipt() {
             abandon(&state, api, false, true, &arrived, None).await;
             release.add_permits(1);
             let t = receipt(&mut rx).await;
-            assert_eq!(
-                t.ungated_reason.as_deref(),
-                Some("client_disconnected"),
-                "{api:?}"
-            );
+            assert!(t.client_gone && !t.cost_estimated, "{api:?}");
             assert!(
                 t.final_.total_cost_usd > 0.0 && t.attempts[0].in_tokens > 0,
                 "{api:?}"
@@ -541,19 +533,25 @@ async fn a_client_that_leaves_a_stream_leaves_a_receipt() {
             release.add_permits(1);
             let t = receipt(&mut rx).await;
             let case = format!("{api:?} early={early}");
-            // Anthropic reports its input first, so mid-stream the receipt has that much.
-            if api == Messages && !early {
-                assert_eq!(
-                    t.ungated_reason.as_deref(),
-                    Some("client_disconnected"),
-                    "{case}"
-                );
+            assert!(t.client_gone && t.cost_estimated, "{case}");
+            // Anthropic reports its input first, so mid-stream only the output is a guess.
+            let cost = if api == Messages && !early {
                 assert_eq!(t.attempts[0].in_tokens, 10, "{case}");
+                let used = firstpass_core::TokenUse {
+                    input: 10,
+                    output: OUT,
+                    ..Default::default()
+                };
+                state
+                    .config
+                    .prices
+                    .cost_usd_with_cache(HAIKU, used)
+                    .unwrap()
             } else {
-                let why = Some("client_disconnected_cost_estimated");
-                assert_eq!(t.ungated_reason.as_deref(), why, "{case}");
-                assert!((t.final_.total_cost_usd - worst).abs() < 1e-12, "{case}");
-            }
+                worst
+            };
+            assert!((t.final_.total_cost_usd - cost).abs() < 1e-12, "{case}");
+            agrees(&state, &t, &case);
             restart(&mut state).await;
             assert_eq!(api.post(&state, true, &big).await, 402, "{case}");
             assert_eq!(calls.load(Ordering::SeqCst), 1, "{case}");
@@ -594,7 +592,7 @@ async fn a_client_that_leaves_an_enforced_request_leaves_a_receipt() {
     release.add_permits(1);
     let t = receipt(&mut rx).await;
     assert_eq!(t.final_.served_rung, Some(0));
-    assert!(t.final_.total_cost_usd > 0.0);
+    assert!(t.final_.total_cost_usd > 0.0 && t.client_gone);
     restart(&mut state).await;
     assert_eq!(Messages.post(&state, false, &big).await, 402);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -609,11 +607,11 @@ async fn a_client_that_leaves_the_queue_costs_nothing() {
     let mut config = (*state.config).clone();
     config.max_concurrency = 1;
     state.config = Arc::new(config);
-    let limit = tower::limit::GlobalConcurrencyLimitLayer::new(1);
-    let router = crate::proxy::app_with_limit(state, limit.clone()).unwrap();
+    let slots = crate::slots::Slots::new(1);
+    let router = crate::proxy::app_with_slots(state, slots.clone()).unwrap();
     // Take the only slot.
     let mut slot = tower::Layer::layer(
-        &limit,
+        &slots.limit,
         tower::service_fn(|()| std::future::pending::<Result<(), ()>>()),
     );
     std::future::poll_fn(|cx| tower::Service::poll_ready(&mut slot, cx))
@@ -872,4 +870,740 @@ async fn the_judge_of_a_rejected_cached_answer_is_charged_to_the_caps() {
     assert!(receipted < 1.01, "{receipted}");
     restart(&mut state).await;
     assert_eq!(ask(&state, "tomorrow").await, 402);
+}
+// ── Clients that leave, and callers that cannot pay ──────────────────────────────────────────
+
+/// `state` with this grace period, and a day ledger in a store.
+fn with_grace(mut state: AppState, grace: Duration) -> AppState {
+    let mut config = (*state.config).clone();
+    config.disconnect_grace = grace;
+    state.config = Arc::new(config);
+    remember(&mut state);
+    state
+}
+
+/// A server for `state` with `slots` request slots.
+async fn serve(state: &AppState, slots: usize) -> std::net::SocketAddr {
+    let slots = crate::slots::Slots::new(slots);
+    let router = crate::proxy::app_with_slots(state.clone(), slots).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    addr
+}
+
+/// Send a request; the connection is the client.
+async fn send(
+    addr: std::net::SocketAddr,
+    uri: &str,
+    headers: &str,
+    body: &str,
+) -> tokio::net::TcpStream {
+    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST {uri} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\
+         content-type: application/json\r\n{headers}content-length: {}\r\n\r\n",
+        body.len()
+    );
+    client.write_all(head.as_bytes()).await.unwrap();
+    client.write_all(body.as_bytes()).await.unwrap();
+    client
+}
+
+/// The status it was answered with, or 0 after `wait`.
+async fn status(mut client: tokio::net::TcpStream, wait: Duration) -> u16 {
+    let mut got = Vec::new();
+    let _ = tokio::time::timeout(wait, client.read_to_end(&mut got)).await;
+    let line = String::from_utf8_lossy(&got).into_owned();
+    line.get(9..12).and_then(|s| s.parse().ok()).unwrap_or(0)
+}
+
+async fn permit(s: &Semaphore) {
+    let wait = tokio::time::timeout(Duration::from_secs(5), s.acquire());
+    wait.await.unwrap().unwrap().forget();
+}
+
+fn enforced(url: &str, ladder: &[&str], gates: &str, extra: &str) -> crate::ProxyConfig {
+    let toml = format!(
+        "[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = {ladder:?}\ngates = [{gates}]\n{extra}"
+    );
+    crate::ProxyConfig::from_lookup(|k| match k {
+        "FIRSTPASS_CONFIG_TOML" => Some(toml.clone()),
+        "FIRSTPASS_UPSTREAM_ANTHROPIC" | "FIRSTPASS_UPSTREAM_OPENAI" => Some(url.to_owned()),
+        _ => None,
+    })
+    .unwrap()
+}
+
+/// The ledger holds what the receipt says, to the cent.
+fn agrees(state: &AppState, t: &Trace, case: &str) {
+    let (spent, cost) = (state.byok.spent(), t.final_.total_cost_usd);
+    assert!(
+        (spent - cost).abs() < 1e-9,
+        "{case}: charged {spent}, receipt {cost}"
+    );
+}
+
+/// A vendor that never answers cannot hold a slot for longer than the grace period once the client
+/// has given up, on any path. The call leaves a receipt, and is charged its worst case.
+#[tokio::test]
+async fn a_hung_vendor_gives_the_slot_back_after_the_grace_period() {
+    let observe = "x-firstpass-mode: observe\r\n";
+    let calls = every_call()
+        .map(|(api, stream)| (api, stream, observe, ""))
+        .chain([
+            (Messages, false, "", ""),
+            (Messages, true, "", ""),
+            (Messages, false, "", "[escalation]\nspeculation = 1\n"),
+        ]);
+    for (api, stream, mode, extra) in calls {
+        let case = format!("{api:?} stream={stream} {mode:?} {extra:?}");
+        let arrived = Arc::new(Semaphore::new(0));
+        let seen = arrived.clone();
+        let (url, calls) = vendor(move |_| {
+            seen.add_permits(1);
+            std::future::pending()
+        })
+        .await;
+        let body = api.big(stream);
+        let worst = worst_of(api, &body);
+        let extra = format!(
+            "{EMBEDDER_PRICE}{extra}[budget]\nper_day_usd = {:.12}\n",
+            worst * 1.5
+        );
+        let (state, mut rx) = app_state(&url, &[HAIKU], &extra);
+        let mut state = with_grace(state, Duration::from_millis(300));
+        let addr = serve(&state, 1).await;
+        let (name, value) = api.key();
+        let headers = format!("{mode}{name}: {value}\r\n");
+        let client = send(addr, api.uri(stream), &headers, &body).await;
+        permit(&arrived).await;
+        drop(client);
+        let t = receipt(&mut rx).await;
+        assert!(t.client_gone && t.cost_estimated, "{case}");
+        assert!((t.final_.total_cost_usd - worst).abs() < 1e-12, "{case}");
+        assert_eq!(t.final_.served_from, ServedFrom::Error, "{case}");
+        assert!(t.client_disconnected(), "{case}");
+        agrees(&state, &t, &case);
+        // One slot, and it is free again.
+        let next = send(addr, "/v1/feedback", "", "{}").await;
+        assert_ne!(status(next, Duration::from_secs(2)).await, 0, "{case}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{case}");
+        restart(&mut state).await;
+    }
+}
+
+/// So does a gate: it is part of the request whose client has left.
+#[tokio::test]
+async fn a_hung_gate_gives_the_slot_back_after_the_grace_period() {
+    let arrived = Arc::new(Semaphore::new(0));
+    let seen = arrived.clone();
+    let (url, _calls) = vendor(move |body| {
+        seen.add_permits(1);
+        async move { axum::Json(Messages.answer(&body)).into_response() }
+    })
+    .await;
+    let (mut state, mut rx) = app_state(&url, &[HAIKU], "");
+    let slow = "[[gate]]\nid = \"slow\"\ncmd = [\"sleep\", \"20\"]\ntimeout_ms = 30000\n";
+    state.config = Arc::new(enforced(&url, &[HAIKU], "\"slow\"", slow));
+    let state = with_grace(state, Duration::from_millis(300));
+    let addr = serve(&state, 1).await;
+    let client = send(
+        addr,
+        MESSAGES,
+        "x-api-key: caller\r\n",
+        &Messages.big(false),
+    )
+    .await;
+    permit(&arrived).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(client);
+    let t = receipt(&mut rx).await;
+    assert!(t.client_gone && !t.cost_estimated && t.final_.total_cost_usd > 0.0);
+    let next = send(addr, "/v1/feedback", "", "{}").await;
+    assert_ne!(status(next, Duration::from_secs(2)).await, 0);
+}
+
+/// Nobody hangs up here, so the limit on the call itself is what ends it.
+#[tokio::test(start_paused = true)]
+async fn a_buffered_relay_has_a_total_timeout() {
+    for api in [Messages, Chat, Gemini, Embeddings] {
+        let (url, _calls) = vendor(|_| std::future::pending()).await;
+        let (state, mut rx) = app_state(&url, &[HAIKU], EMBEDDER_PRICE);
+        let (name, value) = api.key();
+        let request = axum::http::Request::post(api.uri(false))
+            .header("x-firstpass-mode", "observe")
+            .header(name, value)
+            .body(Body::from(api.big(false)))
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        let answer = app(state).unwrap().oneshot(request);
+        let answer = tokio::time::timeout(Duration::from_secs(3600), answer).await;
+        assert!(
+            answer.expect("no limit").unwrap().status().as_u16() >= 400,
+            "{api:?}"
+        );
+        assert!(
+            started.elapsed() <= Duration::from_secs(620),
+            "{api:?} {:?}",
+            started.elapsed()
+        );
+        assert!(rx.recv().await.unwrap().final_.total_cost_usd > 0.0);
+    }
+}
+
+/// With every slot taken, what an operator looks at still answers.
+#[tokio::test]
+async fn probes_and_metrics_answer_while_every_slot_is_taken() {
+    let (url, _calls) = vendor(|_| std::future::pending()).await;
+    let (mut state, _rx) = app_state(&url, &[HAIKU], "");
+    remember(&mut state);
+    let slots = crate::slots::Slots::new(1);
+    let router = crate::proxy::app_with_slots(state, slots).unwrap();
+    let hung = axum::http::Request::post(MESSAGES)
+        .header("x-api-key", "caller")
+        .body(Body::from(Messages.big(false)))
+        .unwrap();
+    let hung = tokio::spawn(router.clone().oneshot(hung));
+    let get = async |path: &str| {
+        let request = axum::http::Request::get(path).body(Body::empty()).unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(5), router.clone().oneshot(request));
+        let answer = answer.await.expect(path).unwrap();
+        let status = answer.status().as_u16();
+        let body = axum::body::to_bytes(answer.into_body(), 1 << 20).await;
+        (status, String::from_utf8_lossy(&body.unwrap()).into_owned())
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // By hand: the clock does not run on by itself while the store's thread is up.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert_eq!(get("/readyz").await.0, 200, "busy is not stuck");
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let (status, why) = get("/readyz").await;
+    assert_eq!(status, 503);
+    assert!(why.contains("slot"), "{why}");
+    assert_eq!(get("/healthz").await.0, 200);
+    let (status, metrics) = get("/metrics").await;
+    assert_eq!(status, 200);
+    for gauge in [
+        "firstpass_request_slots",
+        "firstpass_request_slots_in_use",
+        "firstpass_detached_calls",
+    ] {
+        assert!(metrics.contains(&format!("\n{gauge} ")), "{gauge}");
+    }
+    hung.abort();
+}
+
+/// The client of an `@batch` rung leaves: the batch is cancelled at the vendor and its slot given
+/// back. What it is charged depends on what the vendor then says.
+#[tokio::test]
+async fn an_abandoned_batch_rung_is_cancelled() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Ends {
+        Cancelled,
+        Answered,
+        Never,
+    }
+    let batch_rung = "anthropic/claude-haiku-4-5@batch";
+    for ends in [Ends::Cancelled, Ends::Answered, Ends::Never] {
+        let cancels = Arc::new(AtomicUsize::new(0));
+        let polled = Arc::new(Semaphore::new(0));
+        let (seen, polls) = (cancels.clone(), polled.clone());
+        let service = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let (seen, polls) = (seen.clone(), polls.clone());
+            async move {
+                let path = uri.path();
+                if path.ends_with("/cancel") {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+                let over = ends != Ends::Never && seen.load(Ordering::SeqCst) > 0;
+                if path.ends_with("/results") {
+                    let answer = Messages.answer(&Messages.big(false));
+                    return if ends == Ends::Answered {
+                        json!({"result": {"type": "succeeded", "message": answer}})
+                    } else {
+                        json!({"result": {"type": "canceled"}})
+                    }
+                    .to_string();
+                }
+                if !path.ends_with("/batches") {
+                    polls.add_permits(1);
+                }
+                let status = if over { "ended" } else { "in_progress" };
+                json!({"id": "b", "processing_status": status}).to_string()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, service).await });
+
+        let (state, mut rx) = app_state(&url, &[batch_rung], "[budget]\nper_day_usd = 100.0\n");
+        let state = with_grace(state, Duration::from_millis(1500));
+        let addr = serve(&state, 1).await;
+        let headers = "x-api-key: caller\r\nx-firstpass-latency: 24h\r\n";
+        let client = send(addr, MESSAGES, headers, &Messages.big(false)).await;
+        permit(&polled).await;
+        drop(client);
+        let t = receipt(&mut rx).await;
+        assert_eq!(cancels.load(Ordering::SeqCst), 1, "{ends:?}");
+        assert!(t.client_gone, "{ends:?}");
+        let cost = t.final_.total_cost_usd;
+        match ends {
+            Ends::Cancelled => assert_eq!(cost, 0.0),
+            Ends::Answered => assert!(cost > 0.0 && t.attempts[0].out_tokens == OUT),
+            Ends::Never => assert!(cost > 0.0 && t.attempts[0].out_tokens == 0),
+        }
+        agrees(&state, &t, &format!("{ends:?}"));
+        let next = send(addr, "/v1/feedback", "", "{}").await;
+        assert_ne!(status(next, Duration::from_secs(2)).await, 0, "{ends:?}");
+    }
+}
+
+/// Anyone can send calls that carry no credential. The vendor will refuse them, and until it does
+/// they hold nothing that operator-paid traffic needs, relayed or enforced.
+#[tokio::test]
+async fn calls_without_a_credential_cannot_refuse_paid_ones() {
+    let arrived = Arc::new(Semaphore::new(0));
+    let seen = arrived.clone();
+    let (url, _calls) = vendor(move |body| {
+        let seen = seen.clone();
+        async move {
+            if body.contains("free") {
+                seen.add_permits(1);
+                std::future::pending::<()>().await;
+            }
+            axum::Json(Chat.answer(&body)).into_response()
+        }
+    })
+    .await;
+    let free = Messages.body(false, OUT, "free");
+    let cap = format!(
+        "[budget]\nper_day_usd = {:.12}\n",
+        worst_of(Messages, &free) * 1.01
+    );
+    // The server's own key pays here. Any variable that is always set will do for one.
+    let provider = |id: &str, key: &str| {
+        format!(
+            "[[provider]]\nid = \"{id}\"\ndialect = \"openai\"\nbase_url = \"{url}\"\n\
+             api_key_env = \"{key}\"\n[[price]]\nmodel = \"{id}/m\"\n\
+             input_per_mtok = 1.0\noutput_per_mtok = 5.0\n{cap}"
+        )
+    };
+    let (state, _rx) = app_state(&url, &["paid/m"], &provider("paid", "PATH"));
+    let addr = serve(&state, 8).await;
+    let held = send(addr, MESSAGES, "x-firstpass-mode: observe\r\n", &free).await;
+    permit(&arrived).await;
+    let paid = send(
+        addr,
+        MESSAGES,
+        "x-api-key: someone\r\n",
+        &Messages.body(false, 9, "hi"),
+    )
+    .await;
+    assert_eq!(status(paid, Duration::from_secs(5)).await, 200);
+    drop(held);
+
+    // The same on a ladder that has no key at all: the calls are made, for the vendor's own 401.
+    let provider = provider("nokey", "FIRSTPASS_TEST_UNSET");
+    for speculation in ["", "[escalation]\nspeculation = 1\n"] {
+        let (state, _rx) = app_state(&url, &["nokey/m"], &format!("{provider}{speculation}"));
+        let addr = serve(&state, 8).await;
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            held.push(send(addr, MESSAGES, "x-api-key: someone\r\n", &free).await);
+            permit(&arrived).await;
+        }
+    }
+}
+
+/// A vendor that refuses a large body before it has all of it never ran the call, whether its 401
+/// arrives or the upload breaks first.
+#[tokio::test]
+async fn an_upload_that_broke_off_is_free() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 1 << 14]).await;
+            let refusal = "HTTP/1.1 401 Unauthorized\r\ncontent-length: 2\r\n\r\n{}";
+            let _ = socket.write_all(refusal.as_bytes()).await;
+            // Closed with the rest unread, which resets the connection.
+        }
+    });
+    let big = Messages.body(false, 9, &"a".repeat(12 << 20));
+    let (state, mut rx) = app_state(&url, &[HAIKU], "[budget]\nper_day_usd = 1000.0\n");
+    for mode in ["observe", "balanced"] {
+        // Which of the two happens is a race; the case under test is the broken one.
+        let mut broke = 0;
+        for _ in 0..100 {
+            let request = axum::http::Request::post(MESSAGES)
+                .header("x-api-key", "caller")
+                .header("x-firstpass-mode", mode)
+                .body(Body::from(big.clone()))
+                .unwrap();
+            let answer = app(state.clone()).unwrap().oneshot(request).await.unwrap();
+            let t = receipt(&mut rx).await;
+            assert_eq!(t.final_.total_cost_usd, 0.0);
+            broke += usize::from(answer.status() == 502);
+            if broke == 3 {
+                break;
+            }
+        }
+        assert_eq!(broke, 3, "{mode}: never broke off");
+        assert_eq!(state.byok.spent(), 0.0, "{mode}");
+    }
+}
+
+/// A probe of a rung that cannot carry the request is not made, so it costs nothing.
+#[tokio::test]
+async fn a_probe_that_is_not_sent_is_not_charged() {
+    let (url, calls) = prompt_vendor(Messages, false, Duration::ZERO).await;
+    let mut body: Value = serde_json::from_str(&Messages.big(false)).unwrap();
+    // Only an Anthropic rung can take this.
+    body["tools"] = json!([{"type": "web_search_20250305", "name": "web_search"}]);
+    let extra = "[escalation.probe]\nk = 5\nsample_rate = 1.0\n[budget]\nper_day_usd = 100.0\n";
+    let (state, mut rx) = app_state(&url, &[MINI, HAIKU], extra);
+    let request = axum::http::Request::post(MESSAGES)
+        .header("x-api-key", "caller")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = app(state.clone()).unwrap().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    agrees(&state, &receipt(&mut rx).await, "probe");
+}
+
+/// A client that has left is answered by nobody: the call in flight finishes, and no further rung,
+/// probe or paired challenger is called for it.
+#[tokio::test]
+async fn nothing_new_is_called_for_a_client_that_has_left() {
+    let probe = "[escalation.probe]\nk = 3\nsample_rate = 1.0\n";
+    let paired = format!(
+        "[route.challenger]\nladder = [\"{SONNET}\"]\nmode = \"paired\"\nsample_rate = 1.0\n\
+         max_usd_per_day = 100.0\n"
+    );
+    // A gate that fails, so the ladder would climb; or one that passes, so only extras are left.
+    for (gates, extra, served) in [
+        ("\"json-valid\"", "", false),
+        ("\"json-valid\"", "[escalation]\nspeculation = 1\n", false),
+        ("\"non-empty\"", probe, true),
+        ("\"non-empty\", \"tool-args-valid\"", paired.as_str(), true),
+    ] {
+        for stream in [false, true] {
+            let case = format!("{gates} {extra:?} stream={stream}");
+            let (arrived, release) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+            let gated = (arrived.clone(), release.clone());
+            let (url, calls) = vendor(move |body| {
+                let (arrived, release) = gated.clone();
+                async move {
+                    arrived.add_permits(1);
+                    if body.contains("claude-haiku") {
+                        release.acquire().await.unwrap().forget();
+                    }
+                    axum::Json(Messages.answer(&body)).into_response()
+                }
+            })
+            .await;
+            let (mut state, mut rx) = app_state(&url, &[HAIKU, SONNET], "");
+            let extra = format!("{extra}[budget]\nper_day_usd = 100.0\n");
+            state.config = Arc::new(enforced(&url, &[HAIKU, SONNET], gates, &extra));
+            let routing = state.config.routing.as_ref().unwrap();
+            state.experiments =
+                Arc::new(crate::experiment::ExperimentMonitor::from_config(routing));
+            let state = with_grace(state, Duration::from_secs(5));
+            let addr = serve(&state, 4).await;
+            let client = send(
+                addr,
+                MESSAGES,
+                "x-api-key: caller\r\n",
+                &Messages.big(stream),
+            )
+            .await;
+            permit(&arrived).await;
+            // A prefetch goes out with the first call.
+            let first = if extra.contains("speculation") { 2 } else { 1 };
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            drop(client);
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            release.add_permits(100);
+            let t = receipt(&mut rx).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(calls.load(Ordering::SeqCst), first, "{case}");
+            assert!(t.client_gone, "{case}");
+            assert!(t.probe.is_none());
+            assert_eq!(t.final_.served_rung, served.then_some(0), "{case}");
+            assert_eq!(t.client_disconnected(), !served, "{case}");
+            assert_eq!(t.attempts.len(), 1, "{case}");
+            assert_eq!(t.attempts[0].out_tokens, OUT, "its cost is known: {case}");
+        }
+    }
+}
+
+/// Why a call was not gated, that its client left, and that its cost is an estimate are three
+/// facts, and the receipt keeps all of them.
+#[tokio::test]
+async fn a_receipt_keeps_why_it_was_not_gated_when_the_client_leaves() {
+    let arrived = Arc::new(Semaphore::new(0));
+    let seen = arrived.clone();
+    let (url, _calls) = vendor(move |_| {
+        seen.add_permits(1);
+        std::future::pending()
+    })
+    .await;
+    let (state, mut rx) = app_state(&url, &[MINI], "");
+    let state = with_grace(state, Duration::ZERO);
+    let mut body: Value = serde_json::from_str(&Messages.big(false)).unwrap();
+    body["tools"] = json!([{"type": "web_search_20250305", "name": "web_search"}]);
+    let addr = serve(&state, 4).await;
+    let client = send(addr, MESSAGES, "x-api-key: k\r\n", &body.to_string()).await;
+    permit(&arrived).await;
+    drop(client);
+    let t = receipt(&mut rx).await;
+    let why = t.ungated_reason.as_deref();
+    assert_eq!(why, Some("untranslatable_server_tool"));
+    assert!(t.client_gone && t.cost_estimated);
+}
+
+/// Every way a window-streamed answer can end is charged what its receipt says, in the stored day
+/// ledger, against this replica's share of the cap.
+#[tokio::test]
+async fn every_window_outcome_is_charged_to_the_stored_ledger() {
+    use firstpass_core::WindowOutcome as W;
+    const PIECE: &str = "words of an answer that is not json ";
+    let event = |v: Value| axum::body::Bytes::from(format!("data: {v}\n\n"));
+    let text = move |t: &str| {
+        event(json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": t}}))
+    };
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum End {
+        Whole,
+        Cut,
+        Hang,
+        Endless,
+        TooLarge,
+    }
+    for (case, gate, hold, end, want) in [
+        ("pass", "non-empty", 20, End::Whole, W::Completed),
+        ("failed, held", "json-valid", 9000, End::Whole, W::Held),
+        (
+            "failed, shown",
+            "json-valid",
+            20,
+            End::Whole,
+            W::FailedAfterRelease,
+        ),
+        ("cut", "non-empty", 20, End::Cut, W::UpstreamCut),
+        (
+            "too large",
+            "non-empty",
+            9000,
+            End::TooLarge,
+            W::UpstreamCut,
+        ),
+        ("left", "non-empty", 20, End::Hang, W::ClientDisconnected),
+        (
+            "stalled",
+            "non-empty",
+            20,
+            End::Endless,
+            W::ClientDisconnected,
+        ),
+    ] {
+        let (url, calls) = vendor(move |_| async move {
+            let (tx, rx) = mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(4);
+            tokio::spawn(async move {
+                let start = json!({"type": "message_start", "message": {"id": "m",
+                    "type": "message", "role": "assistant", "model": "claude-haiku-4-5",
+                    "content": [], "usage": {"input_tokens": 10, "output_tokens": 1}}});
+                let block = json!({"type": "content_block_start", "index": 0,
+                    "content_block": {"type": "text", "text": ""}});
+                for e in [event(start), event(block), text(PIECE), text(PIECE)] {
+                    let _ = tx.send(Ok(e)).await;
+                }
+                match end {
+                    End::Whole => {
+                        let delta = json!({"type": "message_delta",
+                            "delta": {"stop_reason": "end_turn"},
+                            "usage": {"output_tokens": OUT}});
+                        for v in [
+                            json!({"type": "content_block_stop", "index": 0}),
+                            delta,
+                            json!({"type": "message_stop"}),
+                        ] {
+                            let _ = tx.send(Ok(event(v))).await;
+                        }
+                    }
+                    End::Cut => {
+                        let _ = tx.send(Err(std::io::Error::other("cut"))).await;
+                    }
+                    End::Hang => std::future::pending().await,
+                    End::Endless => while tx.send(Ok(text(PIECE))).await.is_ok() {},
+                    End::TooLarge => {
+                        let ping = event(json!({"type": "ping", "pad": "x".repeat(3 << 20)}));
+                        while tx.send(Ok(ping.clone())).await.is_ok() {}
+                    }
+                }
+            });
+            sse(Body::from_stream(Chunks(rx)))
+        })
+        .await;
+        let body = Messages.big(true);
+        let worst = worst_of(Messages, &body);
+        // One of two replicas: the cap below is for both.
+        let toml = format!(
+            "[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"{HAIKU}\"]\n\
+             gates = [\"{gate}\"]\nstream = \"window\"\nstream_window_chars = {hold}\n\
+             [escalation.eprocess]\nalpha = 0.1\ndelta = 0.05\n\
+             [budget]\nper_day_usd = {:.12}\n",
+            worst * 1.5 * 2.0
+        );
+        let config = crate::ProxyConfig::from_lookup(|k| match k {
+            "FIRSTPASS_CONFIG_TOML" => Some(toml.clone()),
+            "FIRSTPASS_UPSTREAM_ANTHROPIC" => Some(url.clone()),
+            "FIRSTPASS_REPLICA_ID" => Some("fp-0".to_owned()),
+            "FIRSTPASS_REPLICAS" => Some("2".to_owned()),
+            "FIRSTPASS_PROMPT_SALT" => Some("salt".to_owned()),
+            _ => None,
+        });
+        let (mut state, _rx) = app_state(&url, &[HAIKU], "");
+        state.config = Arc::new(config.unwrap());
+        state.eprocess = crate::run::build_eprocess(&state.config);
+        remember(&mut state);
+        let db = state.config.db_path.clone();
+        let mode = state.config.receipts_mode;
+        let (traces, _spill, _writer) =
+            crate::store::open_as(&db, mode, state.config.replica.clone()).unwrap();
+        state.traces = traces;
+
+        let ask = |state: &AppState| {
+            let request = axum::http::Request::post(MESSAGES)
+                .header("x-api-key", "caller")
+                .body(Body::from(body.clone()))
+                .unwrap();
+            app(state.clone()).unwrap().oneshot(request)
+        };
+        let receipts = async |n: usize| {
+            for _ in 0..400 {
+                let found = crate::store::load_all_traces(&db).unwrap();
+                if found.len() >= n {
+                    return found;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("{case}: no receipt");
+        };
+        let mut answer = ask(&state).await.unwrap().into_body();
+        match end {
+            // Read what there is, then hang up.
+            End::Hang => {
+                use futures_core::Stream as _;
+                let mut stream = std::pin::pin!(std::mem::take(&mut answer).into_data_stream());
+                let first = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await;
+                assert!(first.unwrap().is_ok());
+            }
+            // Take nothing until the proxy has given up on this client.
+            End::Endless => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(61)).await;
+                tokio::time::resume();
+            }
+            _ => drop(axum::body::to_bytes(std::mem::take(&mut answer), 1 << 24).await),
+        }
+        let t = receipts(1).await.pop().unwrap();
+        drop(answer);
+        let w = t.stream_window.clone().unwrap();
+        assert_eq!(w.outcome, want, "{case}");
+        assert_eq!(t.cost_estimated, w.cost_estimated, "{case}");
+        assert!(t.final_.total_cost_usd > worst * 0.5, "{case}");
+        agrees(&state, &t, case);
+
+        // Several replicas (ADR 0022): the receipt says which, and the controller this outcome is
+        // counted by runs at its share of delta.
+        assert_eq!(t.replica.as_ref().unwrap().of, 2, "{case}");
+        {
+            let e = state.eprocess.as_ref().unwrap().lock().unwrap();
+            assert!((e.delta() - 0.025).abs() < 1e-12);
+            assert_eq!(e.rounds(), u64::from(t.charged_as_shown()), "{case}");
+        }
+
+        restart(&mut state).await;
+        drop(axum::body::to_bytes(ask(&state).await.unwrap().into_body(), 1 << 24).await);
+        let t = receipts(2).await.pop().unwrap();
+        assert_eq!(t.final_.budget_stop, Some(BudgetCap::PerDayUsd), "{case}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{case}");
+    }
+}
+
+/// A task that dies mid-call may have been billed: a prefetch and a probe sample alike.
+#[tokio::test]
+async fn a_task_that_panics_is_charged_its_worst_case() {
+    #[derive(Debug)]
+    struct Dies(&'static str, AtomicUsize);
+    #[async_trait::async_trait]
+    impl crate::provider::Provider for Dies {
+        async fn complete(
+            &self,
+            req: &crate::provider::ModelRequest,
+            _auth: &crate::provider::Auth,
+        ) -> Result<crate::provider::ModelResponse, crate::provider::ProviderError> {
+            // The call that is served does not die.
+            let n = self.1.fetch_add(1, Ordering::SeqCst);
+            assert!(req.model != self.0 || (self.0 == HAIKU && n == 0));
+            Ok(crate::provider::ModelResponse {
+                model: req.model.clone(),
+                text: "fine".to_owned(),
+                in_tokens: 0,
+                cache_write_tokens: 0,
+                cache_read_tokens: 0,
+                out_tokens: 0,
+                raw: Value::Null,
+            })
+        }
+        fn id(&self) -> &str {
+            "anthropic"
+        }
+    }
+    let probe = "[escalation.probe]\nk = 2\nsample_rate = 1.0\n";
+    let prefetch = "[escalation]\nspeculation = 1\n";
+    let body = Messages.big(false);
+    for (extra, dies, ladder, calls) in [
+        (probe, HAIKU, vec![HAIKU], 2.0),
+        (prefetch, SONNET, vec![SONNET], 1.0),
+    ] {
+        let extra = format!("{extra}[budget]\nper_day_usd = 100.0\n");
+        let (mut state, _rx) = app_state("http://127.0.0.1:9", &ladder, &extra);
+        let provider: Arc<dyn crate::provider::Provider> =
+            Arc::new(Dies(dies, AtomicUsize::new(0)));
+        state.providers = crate::provider::ProviderRegistry::from_map(
+            [("anthropic".to_owned(), provider)].into(),
+        );
+        let request = axum::http::Request::post(MESSAGES)
+            .header("x-api-key", "caller")
+            .body(Body::from(body.clone()))
+            .unwrap();
+        let _ = app(state.clone()).unwrap().oneshot(request).await.unwrap();
+        let floors = crate::vk::floors(
+            &state.config.prices,
+            ladder.iter().copied(),
+            body.as_bytes(),
+            0,
+        );
+        let worst = floors.unwrap()[ladder[0]];
+        let want = worst * calls;
+        for _ in 0..100 {
+            if state.byok.spent() >= want * 0.999 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let spent = state.byok.spent();
+        assert!(
+            (spent - want).abs() < worst * 0.01,
+            "{dies}: {spent} {want}"
+        );
+    }
 }

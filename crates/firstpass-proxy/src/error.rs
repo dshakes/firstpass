@@ -146,6 +146,11 @@ pub enum ProxyError {
     #[error("upstream request failed: {0}")]
     Upstream(#[from] reqwest::Error),
 
+    /// The call was sent and given up on: its client left and the grace period ran out, or it
+    /// took longer than any call may.
+    #[error("gave up waiting for the upstream")]
+    Abandoned,
+
     /// The upstream's response is larger than this many bytes, the most this path will hold.
     #[error("upstream response is over {0} bytes")]
     UpstreamTooLarge(usize),
@@ -218,18 +223,20 @@ pub enum ProxyError {
 }
 
 impl ProxyError {
-    /// The call failed before any of it reached the vendor, so there is nothing to bill.
+    /// The vendor never had the whole request, so there is nothing to bill.
     pub(crate) fn never_sent(&self) -> bool {
         match self {
-            ProxyError::Upstream(e) => e.is_connect() || e.is_builder(),
-            ProxyError::UpstreamTooLarge(_) => false,
+            ProxyError::Upstream(e) => crate::upstream::never_sent(e),
+            ProxyError::UpstreamTooLarge(_) | ProxyError::Abandoned => false,
             _ => true,
         }
     }
 
     fn kind(&self) -> &'static str {
         match self {
-            ProxyError::Upstream(_) | ProxyError::UpstreamTooLarge(_) => "upstream_error",
+            ProxyError::Upstream(_) | ProxyError::UpstreamTooLarge(_) | ProxyError::Abandoned => {
+                "upstream_error"
+            }
             ProxyError::BadRequestBody | ProxyError::BadRequest(_) => "bad_request",
             ProxyError::Engine(_) => "engine_error",
             ProxyError::UpstreamRejected(r) => r.anthropic_type(),
@@ -251,6 +258,7 @@ impl ProxyError {
             | ProxyError::UpstreamTooLarge(_)
             | ProxyError::Engine(_)
             | ProxyError::StreamEnded(_) => StatusCode::BAD_GATEWAY,
+            ProxyError::Abandoned => StatusCode::REQUEST_TIMEOUT,
             ProxyError::BadRequestBody | ProxyError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ProxyError::UpstreamRejected(r) => r.status(),
             ProxyError::NotFound(_) => StatusCode::NOT_FOUND,
@@ -275,7 +283,7 @@ impl ProxyError {
         match self {
             ProxyError::BadRequest(m) | ProxyError::NotFound(m) => m.clone(),
             ProxyError::BadRequestBody => "failed to read request body".to_owned(),
-            ProxyError::Upstream(_) => "upstream request failed".to_owned(),
+            ProxyError::Upstream(_) | ProxyError::Abandoned => "upstream request failed".to_owned(),
             ProxyError::UpstreamTooLarge(max) => format!(
                 "the provider's response is over {max} bytes, the most this endpoint relays; ask \
                  for less in one request"

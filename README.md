@@ -164,7 +164,7 @@ Both are statistical statements about the data they were computed from, with [st
 | **Prove it** | [Receipts](https://dshakes.github.io/firstpass/guide/receipts.html), checkpoints, [served-failure bound](https://dshakes.github.io/firstpass/guide/guarantee.html), [challenger experiments](https://dshakes.github.io/firstpass/guide/experiments.html), measured gate false accepts |
 | **Agent access** | [`llms.txt`](llms.txt), [`AGENTS.md`](AGENTS.md), `GET /v1/capabilities`, `firstpass handshake`, `firstpass mcp` |
 
-Session budgets and breakers key on headers the client sends. They stop accidents and runaway cooperating agents, not a client that rotates session ids. Virtual keys and the MCP gateway are [experimental, off by default and awaiting security review](https://dshakes.github.io/firstpass/guide/configuration.html#virtual-keys).
+Session budgets and breakers key on headers the client sends. They stop accidents and runaway cooperating agents, not a client that rotates session ids. A model call is given 30 seconds to finish after its client hangs up; if its usage is still not known, it is recorded at an estimate and the receipt says so. Virtual keys and the MCP gateway are [experimental, off by default and awaiting security review](https://dshakes.github.io/firstpass/guide/configuration.html#virtual-keys).
 
 ## Clients and providers
 

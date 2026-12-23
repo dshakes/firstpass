@@ -1341,58 +1341,7 @@ pub fn floors<'a>(
     body: &[u8],
     images: u64,
 ) -> Result<HashMap<String, f64>, String> {
-    #[derive(serde::Deserialize)]
-    struct Caps {
-        max_tokens: Option<u64>,
-        max_completion_tokens: Option<u64>,
-        max_output_tokens: Option<u64>,
-        n: Option<u64>,
-        thinking: Option<Thinking>,
-        #[serde(rename = "generationConfig")]
-        generation_config: Option<GenCfg>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Thinking {
-        budget_tokens: Option<u64>,
-    }
-    #[derive(serde::Deserialize)]
-    struct GenCfg {
-        #[serde(rename = "maxOutputTokens")]
-        max_output_tokens: Option<u64>,
-        #[serde(rename = "candidateCount")]
-        candidate_count: Option<u64>,
-        #[serde(rename = "thinkingConfig")]
-        thinking_config: Option<ThinkingCfg>,
-    }
-    #[derive(serde::Deserialize)]
-    struct ThinkingCfg {
-        #[serde(rename = "thinkingBudget")]
-        thinking_budget: Option<i64>,
-    }
-    let c: Caps = serde_json::from_slice(body)
-        .map_err(|_| "an output or thinking token cap that is not an integer".to_owned())?;
-    let gemini_cfg = c.generation_config.as_ref();
-    let out = [
-        c.max_tokens,
-        c.max_completion_tokens,
-        c.max_output_tokens,
-        gemini_cfg.and_then(|g| g.max_output_tokens),
-    ]
-    .into_iter()
-    .flatten()
-    .max()
-    .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
-    let out = out.max(c.thinking.and_then(|t| t.budget_tokens).unwrap_or(0));
-    let gemini_thinking = gemini_cfg
-        .and_then(|g| g.thinking_config.as_ref())
-        .and_then(|t| t.thinking_budget)
-        .map_or(0, |b| u64::try_from(b).unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS));
-    // Each of several answers may use the whole cap.
-    let answers =
-        c.n.max(gemini_cfg.and_then(|g| g.candidate_count))
-            .unwrap_or(1)
-            .max(1);
-    let out = out.saturating_add(gemini_thinking).saturating_mul(answers);
+    let out = output_cap(body)?;
     // body.len() is bytes, but long_context_threshold is in tokens.  Bytes over-count tokens
     // (UTF-8 text tokenises at well under one token per byte), so the estimate is conservative:
     // the long-context tier activates earlier than it would on real token counts.  That is the
@@ -1422,6 +1371,66 @@ pub fn floors<'a>(
             })
         })
         .collect())
+}
+
+/// The most output tokens `body` lets a vendor bill, over every answer it asks for (see [`floors`]).
+/// Gemini's fields are read in both spellings its API takes; a body with both is unreadable.
+///
+/// # Errors
+/// As [`floors`].
+pub(crate) fn output_cap(body: &[u8]) -> Result<u64, String> {
+    #[derive(serde::Deserialize)]
+    struct Caps {
+        max_tokens: Option<u64>,
+        max_completion_tokens: Option<u64>,
+        max_output_tokens: Option<u64>,
+        n: Option<u64>,
+        thinking: Option<Thinking>,
+        #[serde(rename = "generationConfig", alias = "generation_config")]
+        generation_config: Option<GenCfg>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Thinking {
+        budget_tokens: Option<u64>,
+    }
+    #[derive(serde::Deserialize)]
+    struct GenCfg {
+        #[serde(rename = "maxOutputTokens", alias = "max_output_tokens")]
+        max_output_tokens: Option<u64>,
+        #[serde(rename = "candidateCount", alias = "candidate_count")]
+        candidate_count: Option<u64>,
+        #[serde(rename = "thinkingConfig", alias = "thinking_config")]
+        thinking_config: Option<ThinkingCfg>,
+    }
+    #[derive(serde::Deserialize)]
+    struct ThinkingCfg {
+        #[serde(rename = "thinkingBudget", alias = "thinking_budget")]
+        thinking_budget: Option<i64>,
+    }
+    let c: Caps = serde_json::from_slice(body)
+        .map_err(|_| "an output or thinking token cap that is not an integer".to_owned())?;
+    let gemini_cfg = c.generation_config.as_ref();
+    let out = [
+        c.max_tokens,
+        c.max_completion_tokens,
+        c.max_output_tokens,
+        gemini_cfg.and_then(|g| g.max_output_tokens),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
+    let out = out.max(c.thinking.and_then(|t| t.budget_tokens).unwrap_or(0));
+    let gemini_thinking = gemini_cfg
+        .and_then(|g| g.thinking_config.as_ref())
+        .and_then(|t| t.thinking_budget)
+        .map_or(0, |b| u64::try_from(b).unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS));
+    // Each of several answers may use the whole cap.
+    let answers =
+        c.n.max(gemini_cfg.and_then(|g| g.candidate_count))
+            .unwrap_or(1)
+            .max(1);
+    Ok(out.saturating_add(gemini_thinking).saturating_mul(answers))
 }
 
 /// Per-key and per-team spend for the current UTC day, plus per-key in-flight counts (D4).
@@ -1833,12 +1842,15 @@ impl Meter {
         }
     }
 
-    /// Record the observe upstream call just before it is sent (a VK only).
+    /// Record the observe upstream call just before it is sent.
     ///
     /// # Errors
     /// [`ProxyError::BadRequest`] for a VK whose inbound model has no price (finding F): the
     /// call must not be sent.
     pub(crate) fn dispatch(&self) -> Result<(), ProxyError> {
+        if let Meter::Capped(hold, _) = self {
+            hold.sent();
+        }
         match self.vk() {
             Some(grant) if !grant.dispatch(None) => Err(ProxyError::BadRequest(
                 "this model has no price: not available with virtual keys".to_owned(),
@@ -3754,6 +3766,14 @@ mod serving_tests {
         close(floor(b, 0), b.len() as f64, 9000.0);
         let b = br#"{"generationConfig":{"maxOutputTokens":100,"thinkingConfig":{"thinkingBudget":500}}}"#;
         close(floor(b, 0), b.len() as f64, 600.0);
+        // The spelling `camel_case_only` keeps from virtual keys, and that Gemini also takes.
+        let b = br#"{"generation_config":{"max_output_tokens":100,"candidate_count":2,"thinking_config":{"thinking_budget":500}}}"#;
+        close(floor(b, 0), b.len() as f64, 1200.0);
+        let both = br#"{"generationConfig":{"maxOutputTokens":1},"generation_config":{"max_output_tokens":9}}"#;
+        assert!(
+            output_cap(both).is_err(),
+            "which one counts is not ours to guess"
+        );
         let b = br#"{"generationConfig":{"maxOutputTokens":100,"thinkingConfig":{"thinkingBudget":-1}}}"#;
         close(
             floor(b, 0),

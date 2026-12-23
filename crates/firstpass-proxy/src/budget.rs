@@ -401,14 +401,16 @@ struct Held {
     reserved: f64,
     day: Option<Admit>,
     settled: bool,
+    /// A call was sent under this hold.
+    sent: bool,
     /// Spend that is not on the receipt (see [`Hold::charge`]).
     extra: f64,
     /// The call's usage was not read to its end: debit at least what was reserved.
     unproven: bool,
 }
 
-/// One request's claim on the session and day caps. Dropped unsettled (the caller went away
-/// mid-call), its reservation is kept as spend.
+/// One request's claim on the session and day caps. Dropped unsettled, its reservation is kept as
+/// spend if a call was [`sent`](Hold::sent) for it, and released if not.
 #[derive(Debug)]
 pub struct Hold {
     estimates: HashMap<String, f64>,
@@ -514,6 +516,13 @@ impl Hold {
         Ok(())
     }
 
+    /// A call is about to be sent under this hold: from here on, dropping it charges it.
+    pub(crate) fn sent(&self) {
+        if let Ok(mut h) = self.held.lock() {
+            h.sent = true;
+        }
+    }
+
     /// A call to `model` was sent and its usage never read (cancelled in flight, or the connection
     /// was lost). What the provider bills for it is unknown, so the caps are debited its worst
     /// case; the receipt records only known cost.
@@ -558,6 +567,14 @@ impl Hold {
         if h.unproven {
             debit = debit.max(h.reserved);
         }
+        if debit > recorded + 1e-9 {
+            tracing::info!(
+                recorded,
+                charged = debit,
+                "caps charged more than the receipt says: a call whose usage is not known, or \
+                 gates run on a cached answer"
+            );
+        }
         if let Some(SessionCap {
             meter,
             key: Some(key),
@@ -581,8 +598,11 @@ impl Hold {
 impl Drop for Hold {
     /// Never settled: whatever was sent for it may have been billed.
     fn drop(&mut self) {
-        // `reserved` already holds `extra`.
-        let usd = self.held.get_mut().map_or(0.0, |h| h.reserved - h.extra);
+        // `reserved` already holds `extra`, which is charged either way.
+        let usd = self
+            .held
+            .get_mut()
+            .map_or(0.0, |h| if h.sent { h.reserved - h.extra } else { 0.0 });
         self.settle_usd(usd);
     }
 }
@@ -648,6 +668,46 @@ mod tests {
         assert!(m.hold("b\u{1f}new", 0.0, 1.0, 9.0, t0), "tenant b is not");
     }
 
+    /// A day cap that refuses a call gives back what the session cap had just reserved for it, and
+    /// a hold no call was sent under gives everything back.
+    #[test]
+    fn a_refused_or_unsent_call_holds_nothing() {
+        let (sessions, days) = (Arc::<SessionMeter>::default(), Arc::<ByokMeter>::default());
+        let prices = PriceTable::new().with_rates("a/x", 0.0, 1000.0, None);
+        let models = ["a/x".to_owned()];
+        // Each call is $1.
+        let hold = |session: f64, day: f64, key: &str| {
+            let budget = Budget {
+                per_session_usd: Some(session),
+                per_day_usd: Some(day),
+                ..Budget::default()
+            };
+            let request = HoldRequest {
+                tenant: "t",
+                session: Some("s"),
+                day_key: Some(key.to_owned()),
+                models: &models,
+                body: br#"{"max_tokens":1000}"#,
+            };
+            Hold::new(&budget, &sessions, &days, &prices, request).unwrap()
+        };
+        let refused = hold(1.5, 0.5, "k");
+        assert_eq!(refused.reserve("a/x", 0.0), Err(BudgetCap::PerDayUsd));
+        let unsent = hold(1.5, 1.5, "k");
+        assert_eq!(unsent.reserve("a/x", 0.0), Ok(()), "the session is full");
+        drop(unsent);
+        let sent = hold(1.5, 1.5, "k");
+        assert_eq!(
+            sent.reserve("a/x", 0.0),
+            Ok(()),
+            "an unsent call was charged"
+        );
+        sent.sent();
+        drop(sent);
+        let next = hold(9.0, 1.5, "k");
+        assert_eq!(next.reserve("a/x", 0.0), Err(BudgetCap::PerDayUsd));
+    }
+
     #[test]
     fn reservations_bind_concurrent_requests_and_a_dropped_hold_stays_spent() {
         let sessions = Arc::new(SessionMeter::default());
@@ -676,6 +736,7 @@ mod tests {
             panic!("a session cap makes a hold");
         };
         assert_eq!(first.reserve("a/x", 0.0), Ok(()));
+        first.sent();
         assert_eq!(second.reserve("a/x", 0.0), Err(BudgetCap::PerSessionUsd));
         drop(first);
         assert_eq!(second.reserve("a/x", 0.0), Err(BudgetCap::PerSessionUsd));

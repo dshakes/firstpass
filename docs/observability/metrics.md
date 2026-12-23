@@ -98,6 +98,14 @@ No metric carries a tenant, session or prompt.
 | `firstpass_switch_penalty_estimated_usd_total` | gauge | | Estimated prompt-cache cost of switching models mid-session. |
 | `firstpass_switch_penalty_billed_usd_total` | gauge | | The same, from billed tokens where known. |
 
+## Capacity
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `firstpass_request_slots` | gauge | | `FIRSTPASS_MAX_CONCURRENCY`. Probes and `/metrics` take none. |
+| `firstpass_request_slots_in_use` | gauge | | Requests holding a slot. When it stays equal to the limit, others are queueing. |
+| `firstpass_detached_calls` | gauge | | Requests still running after their client left. Each ends within `FIRSTPASS_DISCONNECT_GRACE_SECS`. |
+
 ## Upstream
 
 | Metric | Type | Labels | Meaning |

@@ -45,14 +45,6 @@ pub(crate) fn is_cost_unknown(t: &firstpass_core::Trace) -> bool {
     )
 }
 
-/// Whether this `ungated_reason` says how a relay's cost was come by.
-pub(crate) fn is_about_cost(reason: &str) -> bool {
-    matches!(
-        reason,
-        BATCH_COST_UNKNOWN | BACKGROUND_COST_UNKNOWN | EMBEDDINGS_COST_ESTIMATED
-    )
-}
-
 /// How a report says so.
 pub(crate) fn cost_unknown_text(n: u64) -> String {
     let s = if n == 1 { "" } else { "s" };
@@ -279,6 +271,9 @@ async fn embeddings(
     };
     note::passthrough(PROVIDER, model.as_deref());
     let path = query.map_or_else(|| EMBEDDINGS.to_owned(), |q| format!("{EMBEDDINGS}?{q}"));
+    if let Err(e) = meter.dispatch() {
+        return e.into_response();
+    }
     let start = Instant::now();
     let answer = async {
         let sent = send(
@@ -290,10 +285,12 @@ async fn embeddings(
             body.clone(),
         );
         let (status, headers, response) = sent.await?;
-        let bytes = upstream::read_bounded(response, MAX_EMBEDDINGS_BYTES).await;
-        Ok::<_, ProxyError>((status, headers, bytes))
-    }
-    .await;
+        let read = upstream::read_bounded(response, MAX_EMBEDDINGS_BYTES);
+        let bytes = crate::detach::within_grace(read).await;
+        Ok((status, headers, bytes.unwrap_or(Err(ProxyError::Abandoned))))
+    };
+    let answer = tokio::time::timeout(upstream::CALL_TIMEOUT, answer).await;
+    let answer = answer.unwrap_or(Err(ProxyError::Abandoned));
     let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     let ok = matches!(&answer, Ok((status, _, _)) if status.is_success());
     let mut usage = None;

@@ -22,14 +22,45 @@
 - **From one replica to more:** publish a checkpoint first. The old volume claim is kept, with its chain,
   to archive and verify on its own. The new pods start new chains and do not know what was spent earlier
   that day, so change `replicaCount` at 00:00 UTC if the caps matter.
-- **Auditors upgrade before replicas are turned on.** An older `firstpass verify` drops the new
-  `replica` field before hashing, so it reports a chain that has it as tampered.
+- **Auditors upgrade before the proxy does.** An older `firstpass verify` drops fields it does not know
+  before hashing, so it reports a chain with `replica`, `stream_window`, `client_gone` or
+  `cost_estimated` in it as tampered. The last two need no new setting to appear.
 - **More 402s under bursts with `[budget] per_day_usd`.** On observe passthrough and embeddings the cap
   now reserves each call's worst case, where it used to reserve the key's last cost. Send a realistic
   `max_tokens` or raise a tight cap. Requests with no credential now share one capped budget per tenant
   (they were not capped), and a refusal writes a receipt.
+- **Agents that disconnect on a timeout and retry:** a buffered call whose client has left goes on for
+  up to 30 s and is billed if it finishes. `FIRSTPASS_DISCONNECT_GRACE_SECS = 0` drops it at once; it is
+  then recorded at its worst case.
+- **An enforced request whose client left while the vendor was silent ends as an error receipt**
+  (`served_from = "error"`, `client_gone`), with no further rung.
+- **`/readyz` can answer 503 on a full proxy.** A balancer that uses it stops sending requests there.
 - A rung whose model holds a `/` used to fail and pass the request to the next rung. It is now served,
   so traffic and spend can move to it.
+
+### Security
+- **Release provenance and SBOM.** Releases cut from here on get GitHub artifact attestations for every
+  file on the release page and a CycloneDX SBOM asset (`firstpass-proxy.cdx.xml`); the container image
+  gets a signed attestation plus BuildKit provenance and SBOM records. README, "Verify a release", has
+  the commands. No release has been cut with this yet.
+- **A caller's key no longer reaches a custom provider.** A `[[provider]]` without `api_key_env` was
+  sent the caller's credential for its dialect (or the server's ambient one), so a keyless local or
+  third-party host received an OpenAI or Anthropic key. Now the caller's key goes to the built-in
+  provider of its own vendor only, and a keyless `[[provider]]` gets no credential header at all.
+  **Behaviour change:** if you relied on this (an `openai` override pointing at your own gateway, or
+  a Gemini rung using the client's `x-goog-api-key`), set `api_key_env`, or the new
+  `forward_caller_key = true`, on that block.
+- **A relay carries only its own vendor's credential.** The un-gated relays shared one header list, so
+  a client that sent both an Anthropic and an OpenAI key had both forwarded to whichever vendor the
+  request was relayed to. Each relay now sends its own vendor's credential and version headers. On
+  `/v1/messages`, `Authorization` is dropped when `x-api-key` is present; sent alone (Claude OAuth)
+  it is relayed to Anthropic as before.
+- **Repairing tool-call ids takes bounded time.** A request could choose ids that made the repair
+  quadratic and hold a worker thread. It is now linear, and a request with a non-string id, more than
+  65,536 ids to replace, or more than 64 collisions is a 400 before any provider is called.
+- **A route nobody has listed is refused for virtual keys.** The default was to accept the key there
+  without metering it, so a route added later would have been open. `/v1/feedback`, `/v1/capabilities`, `/v1/models`, `/v1/receipts`,
+  `/v1/experiments` and `/v1/spend` work as before.
 
 ### Added
 - **Streaming while verifying: `stream = "window"`** on an enforce route (ADR 0021). A streaming
@@ -57,100 +88,6 @@
   their replica, and `calibrate` refuses a store that holds one replica's share of the traffic. No
   autoscaling. Tested as local processes; not run on a cluster
   ([guide](docs/guide/quickstart.html#replicas)).
-
-### Security
-- **Release provenance and SBOM.** Releases cut from here on get GitHub artifact attestations for every
-  file on the release page and a CycloneDX SBOM asset (`firstpass-proxy.cdx.xml`); the container image
-  gets a signed attestation plus BuildKit provenance and SBOM records. README, "Verify a release", has
-  the commands. No release has been cut with this yet.
-- **A caller's key no longer reaches a custom provider.** A `[[provider]]` without `api_key_env` was
-  sent the caller's credential for its dialect (or the server's ambient one), so a keyless local or
-  third-party host received an OpenAI or Anthropic key. Now the caller's key goes to the built-in
-  provider of its own vendor only, and a keyless `[[provider]]` gets no credential header at all.
-  **Behaviour change:** if you relied on this (an `openai` override pointing at your own gateway, or
-  a Gemini rung using the client's `x-goog-api-key`), set `api_key_env`, or the new
-  `forward_caller_key = true`, on that block.
-- **A relay carries only its own vendor's credential.** The un-gated relays shared one header list, so
-  a client that sent both an Anthropic and an OpenAI key had both forwarded to whichever vendor the
-  request was relayed to. Each relay now sends its own vendor's credential and version headers. On
-  `/v1/messages`, `Authorization` is dropped when `x-api-key` is present; sent alone (Claude OAuth)
-  it is relayed to Anthropic as before.
-- **Repairing tool-call ids takes bounded time.** A request could choose ids that made the repair
-  quadratic and hold a worker thread. It is now linear, and a request with a non-string id, more than
-  65,536 ids to replace, or more than 64 collisions is a 400 before any provider is called.
-- **A route nobody has listed is refused for virtual keys.** The default was to accept the key there
-  without metering it, so a route added later would have been open. `/v1/feedback`, `/v1/capabilities`, `/v1/models`, `/v1/receipts`,
-  `/v1/experiments` and `/v1/spend` work as before.
-
-### Fixed
-- **`per_day_usd` survives a restart.** The day's spend was in memory, so every restart lifted the cap
-  back to its full amount. It is now stored, for each caller key (by its SHA-256) and tenant, and read
-  back at boot; if it cannot be read, the proxy does not start. A call in flight when
-  the process is killed is not counted, though the vendor may bill it, and a killed process can lose
-  the last few milliseconds of settled spend. Session caps were already re-seeded.
-- **A burst can no longer pass `per_day_usd`.** On observe passthrough and embeddings, concurrent calls
-  were let through on the strength of the last call's cost. Every path that calls a model now reserves
-  the call's worst case first, refuses with a 402 when it does not fit, and settles to the actual cost.
-  Shadow, probe and paired-challenger calls are held to the day cap too, and skipped when they do not
-  fit. What the cap does not cover is listed under `[budget]` in the configuration guide.
-- **A client that hangs up leaves a receipt.** The call was billed, but the request was dropped with
-  its connection. A request on a model or relay endpoint now runs to its end once begun. The receipt
-  of an un-gated one says `client_disconnected`, or `client_disconnected_cost_estimated` when no usage
-  had been read. **Behaviour change:** an enforced request whose client has left still finishes its
-  ladder.
-- **A call lost after it was sent is no longer receipted at $0.** The receipt has the worst case and
-  `cost_estimated` (`embeddings_cost_estimated` for embeddings), and the caps are charged it. On an
-  enforced request only the caps are.
-- **`n` and `candidateCount` count in the estimate.** A request for eight answers was held at the cost
-  of one, also on virtual keys.
-- **The panel and `GET /v1/receipts` count batch and background submissions apart**, as
-  `cost_not_recorded`, like the reports.
-- **An embeddings model ending in `@batch`, `@low`, `@medium` or `@high` is a 400.** It was priced as a
-  ladder rung.
-- **A path with no route is a 404 for a virtual key**, not a 400.
-- **`Auth`'s debug output leaves out the caller's OpenAI organization and project ids.**
-- **Model names may contain `/`.** `openrouter/anthropic/claude-sonnet-5`, or a Together or Fireworks
-  id, used to load as a rung and then fail on every request. The provider is now the text before the
-  first `/` and the model is the rest. Names a request could not use are refused when the config is
-  read (see Upgrading).
-- **Bedrock ARNs work as rungs.** The `/` in one is encoded, so it stays one part of the URL. Not tried
-  against AWS.
-- **A `background: true` response can no longer pass a `[budget]` cap.** Its cost is not known when its
-  receipt is written. **Behaviour change:** it is a 400 while any cap is set, as is a `/v1/responses`
-  body Firstpass cannot parse. With no cap it works as before, and its receipt says
-  `background_cost_unknown`.
-- **With virtual keys, the credential check read the first of two `[[provider]]` blocks with one id.**
-  Requests use the last; now the check does too.
-- **The custom provider example in the docs had `/v1` in its base URL**, which sent calls to `/v1/v1/…`.
-- **A blocking guard also stops the native Responses relay.** When every rung refused a Responses
-  request's shape, or one did and another failed in passing, the request was relayed un-gated even
-  with a gate of the route in `[guard] block_on_fail`. It now follows the `translation_rejected` rule:
-  relayed only when every rung called refused it and nothing on the route blocks, with each refusal in
-  `skipped_rungs`. **Behaviour change:** otherwise the client gets the error: 400 when every rung
-  refused it (also when pinned, which was a 502) or the prompt fits none, 502 when a rung failed in
-  passing.
-- **`firstpass ope --start-rung` no longer prints $0 when no receipt has a propensity.** It says there
-  is nothing to estimate and why; the new `--json` gives `"estimate": null` and `no_estimate_reason`.
-- **A pinned request is never served by another model.** If the rung named by `x-firstpass-model`
-  cannot run (no key, content it cannot carry, too small a window), the request is a 400 that says
-  why and no other rung is called, also when `[escalation.condense]` is on.
-- **A streamed relay's receipt hashes what the client sent**, like a buffered one, not the copy with
-  `stream` removed.
-- **No wrong propensity.** With `[escalation.exploration]` or Thompson sampling, a request that some
-  rung could not run logs no `policy.propensity`, since the rung drawn may not be the one that ran.
-- **A 400 from the proxy has the inbound API's own `error.type`** (`invalid_request_error`) on the
-  Anthropic and OpenAI endpoints, and streamed Responses clients are told not to retry it.
-- **Conformal calibration could certify part of a tied group.** When many answers share a gate score,
-  `firstpass calibrate --method conformal` could stop partway through them and report a lower risk than
-  the threshold really has. It now takes a tied score whole or not at all. **Recalibrate** if your gate
-  gives few distinct scores, as test gates do. `ltt` was not affected. Published figures this changes
-  are listed in `docs/benchmarks/README.md`.
-- **Every lost receipt is counted.** `firstpass_traces_dropped_total` missed receipts lost to a dead
-  writer or a refused database write.
-- **Two latency queries never returned data.** The shipped alert and dashboard panel read histogram
-  buckets the proxy does not export.
-
-### Added
 - **`firstpass provider list`, `add` and `test`.** `add` prints the config blocks for Ollama, LM Studio,
   vLLM, llama.cpp or Azure OpenAI and writes nothing; `test` asks a host for its model list and exits 1
   if it does not answer. Only a provider of your config is sent a key, and only its own.
@@ -237,8 +174,6 @@
   - `FIRSTPASS_REQUIRE_METRICS_AUTH=true` — `/metrics` requires a valid tenant API key.
   - `FIRSTPASS_REQUIRE_PANEL_AUTH=true` — `/panel` requires a valid tenant API key.
   Both default to open (no auth). See the threat model for the tradeoff.
-
-### Added
 - **Onboarding UX improvements (round 2):**
   - `firstpass onboard --help` (and `-h`) now prints the subcommand's own usage and exits 0
     without running anything. All subcommands answer `--help` before dispatch.
@@ -392,6 +327,83 @@
 - With `FIRSTPASS_CONFIG` set, SIGHUP no longer terminates the proxy.
 
 ### Fixed
+- **`per_day_usd` survives a restart.** The day's spend was in memory, so every restart lifted the cap
+  back to its full amount. It is now stored, for each caller key (by its SHA-256) and tenant, and read
+  back at boot; if it cannot be read, the proxy does not start. A call in flight when
+  the process is killed is not counted, though the vendor may bill it, and a killed process can lose
+  the last few milliseconds of settled spend. Session caps were already re-seeded.
+- **A burst can no longer pass `per_day_usd`.** On observe passthrough and embeddings, concurrent calls
+  were let through on the strength of the last call's cost. Every path that calls a model now reserves
+  the call's worst case first, refuses with a 402 when it does not fit, and settles to the actual cost.
+  Shadow, probe and paired-challenger calls are held to the day cap too, and skipped when they do not
+  fit. What the cap does not cover is listed under `[budget]` in the configuration guide.
+- **A client that hangs up leaves a receipt.** The call was billed, but the request was dropped with
+  its connection. Now nothing new is started for that client: no further rung, retry, probe or paired
+  challenger. The call in flight gets `FIRSTPASS_DISCONNECT_GRACE_SECS` (default 30, 0 to 600) to finish
+  and is then dropped, so a hung vendor cannot keep a request slot. A stream the client was reading is
+  cancelled at once, an `@batch` rung is cancelled at the vendor, and a request still queued is dropped.
+  The receipt says `client_gone`. SPEC §8.4 has the table for every path.
+- **A call lost after it was sent is no longer receipted at $0.** The receipt has an estimate and
+  `cost_estimated` (`embeddings_cost_estimated` as the reason for embeddings), and the caps are charged
+  the same: the worst case, or the reported input plus the output cap for a relayed stream that broke
+  off. On an enforced request a call lost in transit is charged to the caps only. An upload that broke
+  off before the vendor had all of it costs nothing.
+- **A call reserved and then not sent gives its reservation back**, and one in flight at 00:00 UTC is
+  held and billed in the new day.
+- **Requests with no credential cannot refuse paid ones.** Relayed ones have a day bucket of their own,
+  and an enforced rung whose provider has no key reserves nothing.
+- **Buffered observe calls end after 600 s.** They had no limit.
+- **`/metrics` answers while every request slot is taken, and `/readyz` turns 503** when every slot has
+  been held for 60 s without one being given back. New gauges `firstpass_request_slots`,
+  `firstpass_request_slots_in_use` and `firstpass_detached_calls`, and an alert rule.
+- **`n` and `candidateCount` count in the estimate**, and so do Gemini's fields in snake_case. A request
+  for eight answers was held at the cost of one, also on virtual keys.
+- **The panel and `GET /v1/receipts` count batch and background submissions apart**, as
+  `cost_not_recorded`, like the reports.
+- **An embeddings model ending in `@batch`, `@low`, `@medium` or `@high` is a 400.** It was priced as a
+  ladder rung.
+- **A path with no route is a 404 for a virtual key**, not a 400.
+- **`Auth`'s debug output leaves out the caller's OpenAI organization and project ids.**
+- **Model names may contain `/`.** `openrouter/anthropic/claude-sonnet-5`, or a Together or Fireworks
+  id, used to load as a rung and then fail on every request. The provider is now the text before the
+  first `/` and the model is the rest. Names a request could not use are refused when the config is
+  read (see Upgrading).
+- **Bedrock ARNs work as rungs.** The `/` in one is encoded, so it stays one part of the URL. Not tried
+  against AWS.
+- **A `background: true` response can no longer pass a `[budget]` cap.** Its cost is not known when its
+  receipt is written. **Behaviour change:** it is a 400 while any cap is set, as is a `/v1/responses`
+  body Firstpass cannot parse. With no cap it works as before, and its receipt says
+  `background_cost_unknown`.
+- **With virtual keys, the credential check read the first of two `[[provider]]` blocks with one id.**
+  Requests use the last; now the check does too.
+- **The custom provider example in the docs had `/v1` in its base URL**, which sent calls to `/v1/v1/…`.
+- **A blocking guard also stops the native Responses relay.** When every rung refused a Responses
+  request's shape, or one did and another failed in passing, the request was relayed un-gated even
+  with a gate of the route in `[guard] block_on_fail`. It now follows the `translation_rejected` rule:
+  relayed only when every rung called refused it and nothing on the route blocks, with each refusal in
+  `skipped_rungs`. **Behaviour change:** otherwise the client gets the error: 400 when every rung
+  refused it (also when pinned, which was a 502) or the prompt fits none, 502 when a rung failed in
+  passing.
+- **`firstpass ope --start-rung` no longer prints $0 when no receipt has a propensity.** It says there
+  is nothing to estimate and why; the new `--json` gives `"estimate": null` and `no_estimate_reason`.
+- **A pinned request is never served by another model.** If the rung named by `x-firstpass-model`
+  cannot run (no key, content it cannot carry, too small a window), the request is a 400 that says
+  why and no other rung is called, also when `[escalation.condense]` is on.
+- **A streamed relay's receipt hashes what the client sent**, like a buffered one, not the copy with
+  `stream` removed.
+- **No wrong propensity.** With `[escalation.exploration]` or Thompson sampling, a request that some
+  rung could not run logs no `policy.propensity`, since the rung drawn may not be the one that ran.
+- **A 400 from the proxy has the inbound API's own `error.type`** (`invalid_request_error`) on the
+  Anthropic and OpenAI endpoints, and streamed Responses clients are told not to retry it.
+- **Conformal calibration could certify part of a tied group.** When many answers share a gate score,
+  `firstpass calibrate --method conformal` could stop partway through them and report a lower risk than
+  the threshold really has. It now takes a tied score whole or not at all. **Recalibrate** if your gate
+  gives few distinct scores, as test gates do. `ltt` was not affected. Published figures this changes
+  are listed in `docs/benchmarks/README.md`.
+- **Every lost receipt is counted.** `firstpass_traces_dropped_total` missed receipts lost to a dead
+  writer or a refused database write.
+- **Two latency queries never returned data.** The shipped alert and dashboard panel read histogram
+  buckets the proxy does not export.
 - An OpenAI-compatible host that ends a tool call with `finish_reason: "stop"` now reaches an
   Anthropic client as `stop_reason: "tool_use"`; it was `end_turn`, which stops an agent loop.
 - A thinking budget is no longer sent to Haiku 4.5 and older over a tool call served by another

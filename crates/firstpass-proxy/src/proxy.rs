@@ -231,6 +231,8 @@ fn cache_hit_trace(
         session_pin: None,
         replica: None,
         stream_window: None,
+        client_gone: false,
+        cost_estimated: false,
         audit: None,
     }
 }
@@ -666,12 +668,20 @@ pub(crate) fn observe_meter(
     creds: &[&str],
     call: ObserveCall<'_>,
 ) -> Result<crate::vk::Meter, Box<Response>> {
+    if note::client_gone() {
+        // A relay that would follow a failed ladder: nothing new for a client that has left.
+        return Err(Box::new(
+            axum::http::StatusCode::REQUEST_TIMEOUT.into_response(),
+        ));
+    }
     let budget = state.config.routing.as_ref().map(|r| &r.budget);
     let key = crate::byok::key_hash(headers, creds);
     let day_key = (vk.is_none() && budget.is_some_and(|b| b.per_day_usd.is_some())).then(|| {
-        // No key: whatever the upstream makes of it, one bucket per tenant, as on enforce.
+        // No key: the vendor will refuse it, unless the upstream is a gateway that adds its own.
+        // That spend is capped too, but in a bucket of its own: anyone can send such calls, so they
+        // must not use up what operator-paid traffic ([`day_payer`]) reserves from.
         key.clone()
-            .unwrap_or_else(|| format!("anon:{}", call.tenant))
+            .unwrap_or_else(|| format!("nokey:{}", call.tenant))
     });
     let meter = match vk {
         Some(grant) => crate::vk::Meter::Vk(grant),
@@ -1134,16 +1144,18 @@ pub(crate) fn epsilon_propensity(chosen: u32, greedy: u32, epsilon: f64, k: usiz
 /// [`ProxyError::Internal`] if the Prometheus recorder fails to install (see
 /// [`crate::metrics::install`]).
 pub fn app(state: AppState) -> Result<Router, ProxyError> {
-    let limit = tower::limit::GlobalConcurrencyLimitLayer::new(state.config.max_concurrency);
-    app_with_limit(state, limit)
+    let slots = crate::slots::Slots::new(state.config.max_concurrency);
+    app_with_slots(state, slots)
 }
 
-/// [`app`] with a caller-owned concurrency limit, so routers rebuilt by a config reload share one.
-pub(crate) fn app_with_limit(
+/// [`app`] with caller-owned request slots, so routers rebuilt by a config reload share them.
+pub(crate) fn app_with_slots(
     state: AppState,
-    limit: tower::limit::GlobalConcurrencyLimitLayer,
+    slots: Arc<crate::slots::Slots>,
 ) -> Result<Router, ProxyError> {
     crate::metrics::install()?;
+    slots.publish();
+    let grace = state.config.disconnect_grace;
 
     // Tenant-facing business routes: every one runs the auth middleware, which injects the resolved
     // `TenantId` into request extensions (the authenticated tenant when `require_auth` is on, the
@@ -1196,25 +1208,6 @@ pub(crate) fn app_with_limit(
 
     Ok(Router::new()
         .merge(business)
-        .route(
-            "/metrics",
-            get(
-                |State(state): State<AppState>, headers: HeaderMap| async move {
-                    // Optional auth guard: `FIRSTPASS_REQUIRE_METRICS_AUTH=true` restricts scraping to
-                    // callers that can supply a valid tenant key. Default: open (no auth required).
-                    if state.config.require_metrics_auth
-                        && let Err(r) = check_operator_auth(&state, &headers).await
-                    {
-                        return r.into_response();
-                    }
-                    // Recomputed per scrape: "days remaining" moves without a reload.
-                    if let Some(routing) = state.config.routing.as_ref() {
-                        crate::sunset::publish(routing, crate::sunset::today());
-                    }
-                    crate::metrics::handler().await.into_response()
-                },
-            ),
-        )
         // Static markup only — it carries no receipt data of its own, it fetches `/v1/receipts`,
         // which stays behind auth. So serving the page unauthenticated leaks nothing.
         // Optional auth guard: `FIRSTPASS_REQUIRE_PANEL_AUTH=true` restricts the panel HTML to
@@ -1236,14 +1229,43 @@ pub(crate) fn app_with_limit(
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         // Concurrency load-shed: cap in-flight requests under the cap rather than falling over.
         // Deliberately NOT a request timeout — that would sever in-flight SSE streams.
-        .layer(limit)
-        .layer(axum::middleware::from_fn(crate::detach::detach))
+        .layer(axum::middleware::from_fn_with_state(
+            slots.clone(),
+            crate::slots::occupy,
+        ))
+        .layer(slots.limit.clone())
+        .layer(axum::middleware::from_fn_with_state(
+            grace,
+            crate::detach::detach,
+        ))
         // After the limit, so outside it: a liveness probe that queues behind in-flight requests
         // gets a busy pod killed, and the restart drops them and zeroes every in-memory cap.
         .route("/healthz", get(healthz))
         // Readiness probe: separate from liveness. Only reports ready when the store is writable
         // and config is loaded. Kubernetes should wire readinessProbe here, livenessProbe to /healthz.
-        .route("/readyz", get(readyz))
+        .route("/readyz", get(readyz).layer(Extension(slots)))
+        // Outside it too: what fills the slots has to stay visible while they are full.
+        .route(
+            "/metrics",
+            get(
+                |State(state): State<AppState>, headers: HeaderMap| async move {
+                    // Optional auth guard: `FIRSTPASS_REQUIRE_METRICS_AUTH=true` restricts scraping to
+                    // callers that can supply a valid tenant key. Default: open (no auth required).
+                    if state.config.require_metrics_auth
+                        && let Err(r) = check_operator_auth(&state, &headers).await
+                    {
+                        return r.into_response();
+                    }
+                    // Recomputed per scrape: "days remaining" moves without a reload.
+                    if let Some(routing) = state.config.routing.as_ref() {
+                        crate::sunset::publish(routing, crate::sunset::today());
+                    }
+                    crate::metrics::handler().await.into_response()
+                },
+            )
+            // Its key check costs memory and CPU, so it still has a limit, of its own.
+            .layer(tower::limit::GlobalConcurrencyLimitLayer::new(4)),
+        )
         .with_state(state))
 }
 
@@ -1295,12 +1317,16 @@ async fn healthz() -> impl IntoResponse {
 /// Kubernetes (and any other orchestrator) should use this for `readinessProbe`, not `/healthz`.
 /// Returns `200 {"status":"ready"}` only when the config is loaded (implicit: the server started)
 /// and the trace store is reachable with a quick read. Returns `503 {"status":"not-ready"}` when
-/// the store query fails.
+/// the store query fails, or when every request slot has been held for a minute without one being
+/// given back ([`crate::slots`]): a request sent here now would only queue.
 ///
 /// The store check is a lightweight `SELECT 1` read-connection open, NOT a write — it must not
 /// race with the background writer. It runs in a `spawn_blocking` block so it never blocks the
 /// async executor.
-async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
+async fn readyz(
+    State(state): State<AppState>,
+    Extension(slots): Extension<Arc<crate::slots::Slots>>,
+) -> impl IntoResponse {
     let db_path = state.config.db_path.clone();
     let store_ok = tokio::task::spawn_blocking(move || {
         crate::store::open_migrated(&db_path)
@@ -1313,24 +1339,24 @@ async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
     .await
     .unwrap_or(false);
 
-    if store_ok {
-        (
+    let reason = if !store_ok {
+        "trace store unreachable"
+    } else if slots.stuck() {
+        "every request slot is held and none is being given back"
+    } else {
+        return (
             axum::http::StatusCode::OK,
             Json(serde_json::json!({
                 "status": "ready",
                 "service": "firstpass",
                 "version": env!("CARGO_PKG_VERSION"),
             })),
-        )
-    } else {
-        (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "status": "not-ready",
-                "reason": "trace store unreachable",
-            })),
-        )
-    }
+        );
+    };
+    (
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({ "status": "not-ready", "reason": reason })),
+    )
 }
 
 /// `GET /v1/capabilities` — agent-first discovery (SPEC §0.2, §7.4): what this proxy speaks,
@@ -4381,6 +4407,7 @@ async fn enforce_pipeline_inner(
     if let Some(cap) = budget_stop {
         crate::budget::count_stop(cap);
     }
+    trace.client_gone = note::client_gone();
 
     // One count per withheld attempt per gate: an attempt that failed a blocking gate was never
     // served. A later clean rung may still serve the request, so this is not a count of 502s.
@@ -4517,6 +4544,7 @@ async fn enforce_pipeline_inner(
         // Finding E: a VK request never triggers the probe's k extra, undebited model calls.
         && auth.grant.is_none()
         && budget_stop.is_none()
+        && !trace.client_gone
         && pin.is_none()
         && u01(Uuid::now_v7().as_u128()) < probe_cfg.sample_rate
     {
@@ -4529,11 +4557,14 @@ async fn enforce_pipeline_inner(
                 .filter(|p| crate::translate::refusal(&**p, &base_request).is_none());
 
             // Its k calls count against the day cap, and are not made if they do not fit.
-            let probe_hold = state.config.routing.as_ref().and_then(|cfg| {
-                let rung = std::slice::from_ref(&probe_model_str);
-                let payer = day_payer(cfg, rung, api, headers, creds, &trace.tenant_id);
-                measurement_hold(state, &trace.tenant_id, &payer, rung, body)
-            });
+            let routing = state.config.routing.as_ref();
+            let probe_hold = routing
+                .filter(|_| probe_provider.is_some())
+                .and_then(|cfg| {
+                    let rung = std::slice::from_ref(&probe_model_str);
+                    let payer = day_payer(cfg, rung, api, headers, creds, &trace.tenant_id);
+                    measurement_hold(state, &trace.tenant_id, &payer, rung, body)
+                });
             let worst = probe_hold
                 .as_ref()
                 .map_or(0.0, |h| h.estimate(&probe_model_str));
@@ -4542,6 +4573,9 @@ async fn enforce_pipeline_inner(
                 .is_none_or(|h| h.reserve("", worst * f64::from(probe_cfg.k)).is_ok());
 
             if let Some(probe_provider) = probe_provider.filter(|_| fits) {
+                if let Some(hold) = &probe_hold {
+                    hold.sent();
+                }
                 // Spawn k model calls concurrently.
                 // ponytail: gate evals run sequentially after all calls complete — simple and correct.
                 let mut join_set = tokio::task::JoinSet::new();
@@ -4564,14 +4598,24 @@ async fn enforce_pipeline_inner(
                 let mut gate_pass_count = 0u32;
                 let mut probe_cost_usd = 0.0f64;
 
-                while let Some(task_result) = join_set.join_next().await {
-                    let probe_resp = match task_result {
-                        Ok(Ok(resp)) => resp,
+                loop {
+                    let joined = crate::detach::within_grace(join_set.join_next()).await;
+                    let Some(joined) = joined else {
+                        // The client left; what is still running is cancelled with the set.
+                        if let Some(hold) = &probe_hold {
+                            hold.charge(worst * join_set.len() as f64);
+                        }
+                        break;
+                    };
+                    let probe_resp = match joined {
+                        None => break,
+                        Some(Ok(Ok(resp))) => resp,
                         // provider error on a sample = not-passed; count honestly
-                        failed => {
-                            if let (Some(hold), Ok(Err(e))) = (&probe_hold, failed)
-                                && e.may_be_billed()
-                            {
+                        Some(failed) => {
+                            // A task that panicked may have sent its call.
+                            let billed =
+                                failed.map_or(true, |r| r.is_err_and(|e| e.may_be_billed()));
+                            if let Some(hold) = probe_hold.as_ref().filter(|_| billed) {
                                 hold.charge(worst);
                             }
                             continue;
@@ -4692,6 +4736,7 @@ async fn enforce_pipeline_inner(
         // Finding E: no detached, undebited challenger calls for a VK request.
         && auth.grant.is_none()
         && budget_stop.is_none()
+        && !trace.client_gone
     {
         let trace_id_str = trace.trace_id.to_string();
         for (ch, fingerprint) in route.challenger.iter().zip(rec.fingerprints()) {
@@ -4736,6 +4781,8 @@ async fn enforce_pipeline_inner(
     // A pinned request never falls back, so its failure is recorded here like any other.
     // Likewise a request translated for every rung and rejected by all of them.
     let shape_fallback = match &outcome {
+        // No relay follows, so the receipt is this one.
+        _ if note::client_gone() => false,
         EngineOutcome::Rejected(UpstreamRejection::Shape) => may_serve_unchecked(state, route),
         EngineOutcome::Rejected(UpstreamRejection::Translation) => {
             api == "anthropic.messages" && may_relay(state, route, auth.latency.is_some())
@@ -5055,6 +5102,17 @@ struct KeepaliveStream {
     format_error: fn(&ProxyError) -> String,
     /// Emitted as a comment ahead of the final frame: the headers left before the outcome existed.
     note: Option<Arc<note::Note>>,
+}
+
+impl Drop for KeepaliveStream {
+    fn drop(&mut self) {
+        // The answer was never taken.
+        if self.rx.is_some()
+            && let Some(note) = &self.note
+        {
+            note.client_left();
+        }
+    }
 }
 
 impl futures_core::Stream for KeepaliveStream {
@@ -5693,20 +5751,21 @@ fn stream_trace_callback(
     let request_note = note::current();
     let sessions = state.sessions.clone();
     move |usage: SseUsage, reason: SseEndReason| {
-        // The caps are charged the worst case when a 2xx stream ends without final usage (finding
-        // 2c/3): dropped or cut before the terminal event, or terminal with no usage reported.
+        // What a 2xx stream cost is not known when it ends without final usage (finding 2c/3):
+        // dropped or cut before the terminal event, or terminal with no usage reported.
         let reported =
             usage.in_tokens + usage.out_tokens + usage.cache_read_tokens + usage.cache_write_tokens
                 > 0;
-        if upstream_success && !(usage.completed && reported) {
+        let unknown = upstream_success && !(usage.completed && reported);
+        // What a virtual key is charged for it is added to its receipt by its grant.
+        let on_receipt = !background && key.vk().is_none();
+        if unknown && !on_receipt {
             key.mark_partial();
         }
-        // What a virtual key is charged for it is added to its receipt by its grant.
-        let estimate =
-            (upstream_success && !reported && !background && key.vk().is_none()).then(|| {
-                let model = body_model(&req_body).or_else(|| model_hint.clone());
-                worst_case(&config, provider, model.as_deref(), &req_body)
-            });
+        let estimate = (unknown && on_receipt).then(|| {
+            let model = body_model(&req_body).or_else(|| model_hint.clone());
+            unfinished_cost(&config, provider, model.as_deref(), &req_body, &usage)
+        });
         let gone = reason == SseEndReason::Dropped && !usage.completed;
         let mut trace = if !upstream_success {
             // Non-2xx HTTP status: the upstream returned an error response (e.g. 429, 500).
@@ -5797,9 +5856,7 @@ fn stream_trace_callback(
             crate::relay::mark_background(&mut trace);
         }
         trace.ungated_reason = trace.ungated_reason.or(ungated_reason);
-        if gone {
-            mark_gone(&mut trace);
-        }
+        trace.client_gone = gone;
         trace.skipped_rungs = passed_over;
         trace.final_.breaker = breaker;
         wire.apply(&mut trace.request.features);
@@ -6106,14 +6163,6 @@ pub(crate) enum Answer {
     Lost,
 }
 
-/// The `ungated_reason` of a relayed call whose cost is its worst case, because its usage was
-/// never read.
-const COST_ESTIMATED: &str = "cost_estimated";
-/// The `ungated_reason` of a relayed call whose client hung up. Its cost is what was read.
-const CLIENT_DISCONNECTED: &str = "client_disconnected";
-/// Both of the above.
-const CLIENT_DISCONNECTED_ESTIMATED: &str = "client_disconnected_cost_estimated";
-
 impl Answer {
     /// Also tells a virtual key's grant how the call ended.
     fn of(
@@ -6246,7 +6295,32 @@ fn worst_case(config: &ProxyConfig, provider: &str, model: Option<&str>, body: &
         .unwrap_or(0.0)
 }
 
-/// Put the estimate `usd` on the receipt of a call whose usage was never read.
+/// The most a stream that broke off can have cost: the input the vendor reported (it does so at the
+/// start) plus every output token the request allows. The whole worst case if it reported nothing.
+fn unfinished_cost(
+    config: &ProxyConfig,
+    provider: &str,
+    model: Option<&str>,
+    body: &[u8],
+    usage: &SseUsage,
+) -> f64 {
+    let known = usage.in_tokens + usage.cache_read_tokens + usage.cache_write_tokens > 0;
+    let cap = crate::vk::output_cap(body).ok().filter(|_| known);
+    let served = usage.model.as_deref().or(model);
+    let (Some(cap), Some(served)) = (cap, served) else {
+        return worst_case(config, provider, model, body);
+    };
+    let billed = firstpass_core::TokenUse {
+        input: usage.in_tokens,
+        cache_write: usage.cache_write_tokens,
+        cache_write_1h: usage.cache_write_1h_tokens,
+        cache_read: usage.cache_read_tokens,
+        output: usage.out_tokens.max(cap),
+    };
+    billed_cost(config, provider, served, model, billed).unwrap_or(0.0)
+}
+
+/// Put the estimate `usd` on the receipt of a call whose usage was not read to its end.
 fn set_estimate(trace: &mut Trace, usd: f64) {
     if usd <= 0.0 {
         return;
@@ -6257,17 +6331,7 @@ fn set_estimate(trace: &mut Trace, usd: f64) {
     trace.final_.total_cost_usd = usd;
     trace.final_.counterfactual_baseline_usd = usd;
     trace.recompute_savings();
-    trace.ungated_reason = Some(COST_ESTIMATED.to_owned());
-}
-
-/// Say on a receipt that the client had gone, in place of why the call was not gated.
-fn mark_gone(trace: &mut Trace) {
-    let why = match trace.ungated_reason.as_deref() {
-        Some(COST_ESTIMATED) => CLIENT_DISCONNECTED_ESTIMATED,
-        Some(why) if crate::relay::is_about_cost(why) => return,
-        _ => CLIENT_DISCONNECTED,
-    };
-    trace.ungated_reason = Some(why.to_owned());
+    trace.cost_estimated = true;
 }
 
 /// Construct the trace and enqueue it for the background writer, entirely off the response
@@ -6318,9 +6382,7 @@ pub(crate) fn spawn_receipt(
         // Stamp the resolved tenant identity — never the config default nor anything request-borne.
         trace.tenant_id = tenant;
         trace.ungated_reason = trace.ungated_reason.or(ungated_reason);
-        if note::within(request_note.clone(), note::client_gone) {
-            mark_gone(&mut trace);
-        }
+        trace.client_gone = note::within(request_note.clone(), note::client_gone);
         trace.skipped_rungs = passed_over;
         trace.final_.breaker = breaker;
         wire.apply(&mut trace.request.features);
@@ -6909,6 +6971,8 @@ fn base_trace(
         session_pin: None,
         replica: None,
         stream_window: None,
+        client_gone: false,
+        cost_estimated: false,
         audit: None,
     }
 }

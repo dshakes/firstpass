@@ -44,6 +44,8 @@ fn publish_zeros() {
     metrics::counter!("firstpass_guardrail_demotions_total").increment(0);
     metrics::counter!("firstpass_otel_spans_dropped_total").increment(0);
     metrics::counter!("firstpass_otel_export_failures_total").increment(0);
+    metrics::gauge!("firstpass_detached_calls").set(0.0);
+    metrics::gauge!("firstpass_request_slots_in_use").set(0.0);
 }
 
 /// `GET /metrics` — render the current Prometheus scrape payload.

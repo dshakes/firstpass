@@ -319,6 +319,15 @@ pub struct Trace {
     /// and the upstream streamed, so earlier receipts re-derive the same hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_window: Option<WindowRecord>,
+    /// The client hung up before its response was complete. Absent otherwise, so earlier receipts
+    /// re-derive the same hash.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub client_gone: bool,
+    /// `total_cost_usd` holds an estimate, because the vendor never said what a call used: the
+    /// call's worst case, or the input it reported plus the request's output cap. Absent
+    /// otherwise, so earlier receipts re-derive the same hash.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_estimated: bool,
 }
 
 /// Most replicas one deployment may be configured with. Also bounds what an auditor's tool will
@@ -794,6 +803,9 @@ impl Trace {
     /// Whether nothing was served because the client went away, which is no provider's failure.
     #[must_use]
     pub fn client_disconnected(&self) -> bool {
+        if self.client_gone && self.final_.served_from == ServedFrom::Error {
+            return true;
+        }
         // Read off the attempt: there is no `stream_window` when the upstream had not answered yet.
         let gone = Some(crate::verdict::reason::CLIENT_DISCONNECTED);
         let mut gates = self.attempts.iter().flat_map(|a| &a.gates);
@@ -1232,6 +1244,8 @@ mod tests {
             session_pin: None,
             replica: None,
             stream_window: None,
+            client_gone: false,
+            cost_estimated: false,
             audit: None,
         };
         t.recompute_savings();

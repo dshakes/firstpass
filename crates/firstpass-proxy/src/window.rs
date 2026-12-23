@@ -412,6 +412,17 @@ pub(crate) struct ClientBody {
     dialect: Dialect,
     taken: Arc<AtomicU64>,
     done: bool,
+    note: Option<Arc<crate::note::Note>>,
+}
+
+impl Drop for ClientBody {
+    fn drop(&mut self) {
+        if !self.done
+            && let Some(note) = &self.note
+        {
+            note.client_left();
+        }
+    }
 }
 
 impl ClientBody {
@@ -425,6 +436,7 @@ impl ClientBody {
             dialect,
             taken,
             done: false,
+            note: crate::note::current(),
         }
     }
 }

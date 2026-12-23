@@ -13,12 +13,11 @@ use std::sync::{Arc, PoisonError, RwLock};
 use axum::Router;
 use axum::extract::Request;
 use firstpass_core::config::Config;
-use tower::limit::GlobalConcurrencyLimitLayer;
 
 use crate::config::ConfigError;
 use crate::error::ProxyError;
 use crate::provider::ProviderRegistry;
-use crate::proxy::app_with_limit;
+use crate::proxy::app_with_slots;
 use crate::{AppState, ProxyConfig, run};
 
 /// Why a reload was refused. The previous config keeps serving in every case.
@@ -52,7 +51,7 @@ struct Live {
 struct Shared {
     live: RwLock<Live>,
     path: PathBuf,
-    limit: GlobalConcurrencyLimitLayer,
+    slots: Arc<crate::slots::Slots>,
 }
 
 /// Owns the live config and swaps it on [`reload`](Reloader::reload). Cheap to clone.
@@ -73,8 +72,8 @@ impl Reloader {
     /// # Errors
     /// Whatever [`crate::app`] returns for `state`.
     pub fn new(state: AppState, path: PathBuf) -> Result<Self, ProxyError> {
-        let limit = GlobalConcurrencyLimitLayer::new(state.config.max_concurrency);
-        let router = app_with_limit(state.clone(), limit.clone())?.with_state(());
+        let slots = crate::slots::Slots::new(state.config.max_concurrency);
+        let router = app_with_slots(state.clone(), slots.clone())?.with_state(());
         for result in ["ok", "error"] {
             metrics::counter!("firstpass_config_reloads_total", "result" => result).increment(0);
         }
@@ -82,7 +81,7 @@ impl Reloader {
         Ok(Self(Arc::new(Shared {
             live: RwLock::new(Live { state, router }),
             path,
-            limit,
+            slots,
         })))
     }
 
@@ -185,7 +184,7 @@ impl Reloader {
         let previous = old.config.clone();
         let (state, reset) = rebuild(old, config).await?;
         let applied = state.config.clone();
-        let router = app_with_limit(state.clone(), self.0.limit.clone())
+        let router = app_with_slots(state.clone(), self.0.slots.clone())
             .map_err(|e| ReloadError::Build(e.to_string()))?
             .with_state(());
         *self.0.live.write().unwrap_or_else(PoisonError::into_inner) = Live { state, router };

@@ -75,6 +75,7 @@ pub mod run;
 pub mod scorecard;
 pub mod session_pinner;
 pub mod shadow;
+mod slots;
 pub mod spend;
 pub mod store;
 pub mod subprocess;

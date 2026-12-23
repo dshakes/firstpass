@@ -93,8 +93,9 @@ A call cancelled before the upstream answered never streamed, so it has no `stre
 has the reason `client_disconnected` and the same worst-case cost.
 
 Only a call that streams is cancelled when the client leaves. An `@batch` rung, or one whose provider has
-no windowed client, runs to its end and settles as in buffered mode: a submitted batch cannot be taken
-back, so treating it as cancelled would free a cap that the provider still bills against.
+no windowed client, is treated as in buffered mode. It gets `FIRSTPASS_DISCONNECT_GRACE_SECS`; the batch
+is cancelled at the vendor and polled for its outcome in that time, because one already processed is
+still billed. The rule for every path is the table in SPEC §8.4, "A client that hangs up".
 
 A stream over 64 MiB is given up on (`upstream_cut`, reason `too_large`) and charged like any cut. The
 buffered provider clients have no such limit.

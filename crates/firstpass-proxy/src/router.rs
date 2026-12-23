@@ -7,8 +7,10 @@
 //! version of the `Firstpass` policy proven in `firstpass-bench`; the semantics are identical.
 
 use crate::calibrate::gate_score;
+use crate::detach::within_grace;
 use crate::error::UpstreamRejection;
 use crate::gate::{Gate, GateHealthRegistry, aggregate_with_policy, evaluate_all};
+use crate::note;
 use crate::provider::{
     Auth, ModelRequest, ModelResponse, ProviderError, ProviderRegistry, StopReason,
 };
@@ -147,6 +149,7 @@ async fn run_ladder(ctx: &EnforceCtx<'_>) -> LadderRun {
     // condense again, no matter what the provider says.
     let Some(cfg) = ctx.condense else { return run };
     if run.served_rung.is_some()
+        || run.stream_ended.is_some()
         || (run.attempts.is_empty() && !run.skipped.iter().any(too_small))
         || !run.attempts.iter().all(overflowed)
     {
@@ -350,6 +353,10 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
 
     let total_latency_ms = attempts.iter().map(|a| a.latency_ms).sum();
     let escalations = attempts.len().saturating_sub(1) as u32;
+    // A cost with no usage is the worst case of a call that was cut or given up on.
+    let cost_estimated = attempts
+        .iter()
+        .any(|a| a.cost_usd > 0.0 && a.in_tokens + a.cache_read_tokens + a.out_tokens == 0);
 
     let mut trace = Trace {
         trace_id: Uuid::now_v7(),
@@ -403,6 +410,8 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
         session_pin: None,
         replica: None,
         stream_window: ctx.window.and_then(Window::take_record),
+        client_gone: false,
+        cost_estimated,
         audit: None,
     };
     trace.recompute_savings();
@@ -587,7 +596,11 @@ async fn eval_gates(
             enabled
         })
         .collect();
-    let out = evaluate_all(&active, req, resp).await;
+    let Some(out) = within_grace(evaluate_all(&active, req, resp)).await else {
+        // Nobody is waiting for the verdict, and no gate is at fault.
+        let abstain = |g: &&dyn Gate| GateResult::abstain(g.id(), reason::CLIENT_DISCONNECTED, 0);
+        return active.iter().map(abstain).collect();
+    };
     for (g, r) in active.iter().zip(&out) {
         ctx.health
             .record(&ctx.tenant_id, g.id(), r.verdict == Verdict::Abstain);
@@ -702,8 +715,32 @@ fn hold_lost(ctx: &EnforceCtx<'_>, model: &str, called: &Result<ModelResponse, P
     if let (Some(hold), Err(e)) = (ctx.hold, called)
         && e.may_be_billed()
     {
-        hold.cancelled(model);
+        hold.cancelled(billable(ctx, model));
     }
+}
+
+/// What to hold a call to `model` at: nothing (`""`) when its provider will be sent no credential,
+/// so that a call it can only refuse does not use up a cap others share.
+fn billable<'m>(ctx: &EnforceCtx<'_>, model: &'m str) -> &'m str {
+    let provider = ModelRef::parse(model).ok();
+    let provider = provider.and_then(|m| ctx.providers.get(&m.provider));
+    match provider {
+        Some(p) if p.lacks_credential(ctx.auth) => "",
+        _ => model,
+    }
+}
+
+/// What the receipt of a call to `model` says it cost when its client left and it was given up on.
+fn abandoned_cost(ctx: &EnforceCtx<'_>, model: &str) -> f64 {
+    let grant = ctx.auth.grant.as_ref();
+    let floor = grant.and_then(|g| g.floor_of(Some(model))).unwrap_or(0.0);
+    let model = billable(ctx, model);
+    let own = ctx.hold.map(|h| h.estimate(model)).or_else(|| {
+        let body = serde_json::to_vec(&ctx.base_request.raw).ok()?;
+        let floors = crate::vk::floors(ctx.prices, std::iter::once(model), &body, 0).ok()?;
+        floors.get(model).copied()
+    });
+    own.unwrap_or(0.0).max(floor)
 }
 
 async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
@@ -724,6 +761,12 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
 
     let (rungs, skipped) = eligible_rungs(ctx);
     for (pos, &j) in rungs.iter().enumerate() {
+        if note::client_gone() {
+            // Nothing new for a client that has left (see `crate::detach`).
+            best = None;
+            stream_ended = Some(WindowOutcome::ClientDisconnected);
+            break;
+        }
         let idx = j as u32;
         let model_str = &ctx.ladder[j];
         let start = Instant::now();
@@ -746,11 +789,12 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
             continue;
         };
 
-        if let Some(hold) = ctx.hold
-            && let Err(cap) = hold.reserve(model_str, spent)
-        {
-            budget_stop = Some(cap);
-            break;
+        if let Some(hold) = ctx.hold {
+            if let Err(cap) = hold.reserve(billable(ctx, model_str), spent) {
+                budget_stop = Some(cap);
+                break;
+            }
+            hold.sent();
         }
 
         let mut req = ctx.base_request.clone();
@@ -772,7 +816,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
             window,
         );
         let called = match window {
-            None => Some(call.await),
+            None => within_grace(call).await,
             // Dropping the call closes its connection, which cancels it upstream.
             Some(w) => tokio::select! {
                 biased;
@@ -784,7 +828,11 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
         let worst = |w: &Window| w.worst_case(model_str, ctx.auth.grant.as_deref());
         let Some((called, retries, losses)) = called else {
             let ms = elapsed_ms(start);
-            let cost_usd = window.filter(|w| w.may_be_billed()).map_or(0.0, worst);
+            let cost_usd = match window {
+                Some(w) if !w.may_be_billed() => 0.0,
+                Some(w) => worst(w),
+                None => abandoned_cost(ctx, model_str),
+            };
             spent += cost_usd;
             let outcome = WindowOutcome::ClientDisconnected;
             if let Some(w) = window.filter(|w| w.is_open()) {
@@ -1063,6 +1111,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
     let mut rejected = Vec::new();
     let mut rate_limits = RateLimits::default();
     let mut budget_stop: Option<BudgetCap> = None;
+    let mut stream_ended: Option<WindowOutcome> = None;
 
     let (rungs, skipped) = eligible_rungs(ctx);
     let speculation = ctx.speculation as usize;
@@ -1072,6 +1121,12 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
     // `done` = a rung passed or hard-errored: stop consuming, then cancel/harvest the rest.
     let mut done = false;
     while pos < rungs.len() && !done {
+        if note::client_gone() {
+            // As in the serial engine. What was prefetched is cancelled below.
+            best = None;
+            stream_ended = Some(WindowOutcome::ClientDisconnected);
+            break;
+        }
         let idx = rungs[pos];
         // Fire the window [idx ..= idx+speculation] concurrently. The rung we must gate now (idx)
         // always fires; rungs ahead only while under budget, so speculation can't blow the cap.
@@ -1090,9 +1145,9 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                 let committed = spent
                     + inflight
                         .keys()
-                        .map(|&k| hold.estimate(&ctx.ladder[k]))
+                        .map(|&k| hold.estimate(billable(ctx, &ctx.ladder[k])))
                         .sum::<f64>();
-                if let Err(cap) = hold.reserve(&ctx.ladder[j], committed) {
+                if let Err(cap) = hold.reserve(billable(ctx, &ctx.ladder[j]), committed) {
                     // Only the rung due now is a stop; one ahead is just not prefetched.
                     if j == idx {
                         budget_stop = Some(cap);
@@ -1101,6 +1156,9 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                 }
             }
             if let Some(handle) = spawn_rung(ctx, j) {
+                if let Some(hold) = ctx.hold {
+                    hold.sent();
+                }
                 inflight.insert(j, handle);
             }
         }
@@ -1126,7 +1184,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
             continue;
         };
         // Provider resolved ⇒ we spawned a task for `idx`; await it in strict ladder order.
-        let Some(handle) = inflight.remove(&idx) else {
+        let Some(mut handle) = inflight.remove(&idx) else {
             attempts.push(abstain_attempt(
                 idx as u32,
                 model_str,
@@ -1138,15 +1196,38 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
             continue;
         };
         let t0 = Instant::now();
-        let joined = handle.await;
+        let joined = within_grace(&mut handle).await;
         let ms = elapsed_ms(t0);
+        let Some(joined) = joined else {
+            handle.abort();
+            let cost_usd = abandoned_cost(ctx, model_str);
+            spent += cost_usd;
+            attempts.push(Attempt {
+                cost_usd,
+                ..abstain_attempt(
+                    idx as u32,
+                    model_str,
+                    provider.id(),
+                    reason::CLIENT_DISCONNECTED,
+                    ms,
+                )
+            });
+            pos += 1;
+            continue;
+        };
         let (joined, retries) = match joined {
             Ok((called, retries, losses)) => {
                 lost.insert(idx as u32, losses);
                 hold_lost(ctx, model_str, &called);
                 (Ok(called), retries)
             }
-            Err(e) => (Err(e), 0),
+            Err(e) => {
+                // The task panicked: its call may have been sent.
+                if let Some(hold) = ctx.hold {
+                    hold.cancelled(billable(ctx, model_str));
+                }
+                (Err(e), 0)
+            }
         };
 
         match joined {
@@ -1281,8 +1362,10 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
     for (j, handle) in inflight.drain() {
         if handle.is_finished() {
             let done = handle.await;
-            if let Ok((called, ..)) = &done {
-                hold_lost(ctx, &ctx.ladder[j], called);
+            match (&done, ctx.hold) {
+                (Ok((called, ..)), _) => hold_lost(ctx, &ctx.ladder[j], called),
+                (Err(_), Some(hold)) => hold.cancelled(billable(ctx, &ctx.ladder[j])),
+                (Err(_), None) => {}
             }
             if let Ok((Ok(resp), ..)) = done {
                 // Cache-aware for the same reason the gated path is: this is real, already-billed
@@ -1297,7 +1380,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
             }
         } else {
             if let Some(hold) = ctx.hold {
-                hold.cancelled(&ctx.ladder[j]);
+                hold.cancelled(billable(ctx, &ctx.ladder[j]));
             }
             handle.abort();
         }
@@ -1318,7 +1401,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
         elastic: None,
         budget_stop,
         skipped,
-        stream_ended: None,
+        stream_ended,
     }
 }
 
@@ -1334,9 +1417,9 @@ fn spawn_rung(ctx: &EnforceCtx<'_>, j: usize) -> Option<JoinHandle<RungCall>> {
     req.model = model_str.clone();
     let auth = ctx.auth.clone();
     let (retries, max_wait) = (ctx.rate_limit_retries, ctx.rate_limit_max_wait);
-    Some(tokio::spawn(async move {
+    Some(tokio::spawn(note::carry(async move {
         call_rung(provider.as_ref(), &req, &auth, retries, max_wait, None).await
-    }))
+    })))
 }
 
 /// Ladder indices this request may attempt, in order: from `start_rung`, dropping ineligible
@@ -1535,7 +1618,8 @@ async fn call_rung(
             return (out, retries, losses);
         };
         let delay = retry_after.unwrap_or_else(|| backoff(retries));
-        if once || retries >= max_retries || delay > max_wait.saturating_sub(waited) {
+        let spent = retries >= max_retries || delay > max_wait.saturating_sub(waited);
+        if once || spent || note::client_gone() {
             return (out, retries, losses);
         }
         tokio::time::sleep(delay).await;

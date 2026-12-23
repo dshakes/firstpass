@@ -536,7 +536,8 @@ pub fn session_spend_since(
 pub(crate) struct DaySpend {
     /// UTC day number (`unix_seconds / 86400`).
     pub(crate) day: i64,
-    /// The bucket charged: the SHA-256 of the caller's key, or `anon:{tenant}`.
+    /// The bucket charged: the SHA-256 of the caller's key, `anon:{tenant}` when the operator's keys
+    /// pay, or `nokey:{tenant}` for a relayed call with no credential.
     pub(crate) principal: String,
     /// Tenant the principal was last charged for.
     pub(crate) tenant: String,
@@ -1780,6 +1781,8 @@ mod tests {
             session_pin: None,
             replica: None,
             stream_window: None,
+            client_gone: false,
+            cost_estimated: false,
             audit: None,
         };
         trace.recompute_savings();

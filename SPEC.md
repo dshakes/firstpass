@@ -848,14 +848,16 @@ set. Counters: `firstpass_cache_hits_total{kind}` (`exact`, `canonical`, `simila
 `firstpass_cache_regate_rejections_total`.
 
 **Budgets.** `per_request_usd` stops further escalation. `per_session_usd` (per tenant and session)
-and `per_day_usd` (per caller credential and UTC day; enforce requests without one share a budget per
+and `per_day_usd` (per caller credential and UTC day; enforced requests without one share a budget per
 tenant) are checked before every upstream call, reserving that call's worst case (body bytes as input
 tokens plus the output cap, once per answer asked for). Observe passthrough and `/v1/embeddings` do the
 same. The reservation is taken in one step with the check, and replaced by the actual cost when the
 call ends, so concurrent requests cannot together pass a cap. Spend is what receipts record, plus the
 worst case of a call that may have been billed and whose final usage was never read: a connection lost
 after the request was sent, a stream cut short, a cancelled speculative call. A 4xx or 5xx answer, or
-a call that never reached the vendor, releases its whole reservation. A
+a call the vendor never had in full (no connection, an upload that broke off), releases its whole
+reservation, as does one that was reserved and then not sent. A call in flight at 00:00 UTC is held and
+billed in the new day. A
 session with no id is a session of its own, and one idle for 24 h starts over. At most 50,000
 sessions are tracked; when all are live, new ones are refused. Virtual-key requests use their own
 day caps instead of `per_day_usd`.
@@ -873,24 +875,45 @@ can pass a cap by its last attempt's gate cost; a model with no price is held an
 request that names no output cap is held at 32,768 output tokens; content sent by reference (an image
 URL, a file id, `previous_response_id`) is not in the estimate; the calls of a decision prior have no
 price. Caps are enforced per process: with `FIRSTPASS_REPLICAS` = N each
-replica enforces cap/N (§9.5). Settled day spend is stored per payer (the caller key's SHA-256, or
-`anon:{tenant}`) and read back at boot; `per_session_usd` is re-seeded from today's receipts.
+replica enforces cap/N (§9.5). Settled day spend is stored per payer (the caller key's SHA-256,
+`anon:{tenant}` or `nokey:{tenant}`) and read back at boot; `per_session_usd` is re-seeded from today's receipts.
 Reservations are not stored: a call in flight when the process is killed is not counted, and the last
 few milliseconds of settled spend can be lost with it.
 
 On observe passthrough, `per_day_usd` applies per caller key (identified by a SHA-256 of the
-credential that path forwards; requests with none share a budget per tenant): a call whose worst case
+credential that path forwards): a call whose worst case
 does not fit what the key has left gets HTTP 402 with `{"error":{"type":"budget_exceeded", ...}}` and a
 receipt. With a cap set, a new key beyond 10,000 distinct keys for its tenant in a day is refused the
-same way.
+same way. Requests with no credential share one bucket per tenant, `nokey:{tenant}`, apart from the
+`anon:{tenant}` that operator-paid traffic uses, so they cannot refuse it. An enforced rung whose
+provider has no credential reserves nothing.
 
-**A client that hangs up.** Once a request on a model or relay route that calls a vendor has begun, it
-runs to its end whether or not its client is still connected, so its receipt is written and the caps
-are settled. One still waiting for a concurrency slot is dropped, with nothing sent. A stream stops
-when its client leaves. The receipt of an un-gated call then has `ungated_reason =
-"client_disconnected"`, or `"client_disconnected_cost_estimated"` when no usage had been read. A
-call whose usage was never read is receipted at its worst case (`"cost_estimated"` when the client was
-still there), except on a virtual key, whose ledger adds the floor beside the receipt (ADR 0017).
+**A client that hangs up.** One rule: nothing new is started for a client that has left. A call whose
+answer the client reads as it arrives ends with it. Any other call in flight gets
+`FIRSTPASS_DISCONNECT_GRACE_SECS` (default 30, 0 to 600) to finish, so that its cost is known, and is
+then dropped. Every model call that was sent leaves a receipt, and the caps settle at it.
+
+| When the client leaves | The call in flight | Charged |
+|---|---|---|
+| queued for a request slot | none | nothing, no receipt |
+| un-gated, buffered | gets the grace | its usage; its worst case if dropped |
+| un-gated, a stream | cancelled; if its response headers have not come, when they do or the grace ends | the input the vendor reported plus the output cap; its worst case if it reported none |
+| enforced, buffered, also a streaming client waiting for a gated answer | gets the grace, its gates included; no further rung, retry, relay, probe or paired challenger | its usage; its worst case if dropped |
+| enforced, `stream = "window"`, first rung | cancelled | its worst case |
+| the same route on a later rung, or one that cannot stream | as enforced, buffered | the same |
+| enforced, an `@batch` rung | the batch is cancelled at the vendor, then polled for the grace | nothing if it did not run, its usage if it did, its worst case if that is not known in time |
+| `/v1/embeddings` | gets the grace | its usage; the estimate if dropped |
+| other relays (message batches, stored responses) | get the grace until response headers, then are cancelled | nothing: no cap holds them |
+| `/mcp` and other routes | cancelled | nothing: not a model call |
+
+The receipt has `client_gone: true`, and `cost_estimated: true` when a cost is not from reported
+usage; `ungated_reason` keeps saying why the call was not gated. A virtual key's ledger adds its floor
+beside the receipt (ADR 0017). On an enforced request a call lost in transit is charged to the caps
+only, with a log line. Shadow and paired-challenger runs belong to no client and run to their end.
+
+**Request slots.** `FIRSTPASS_MAX_CONCURRENCY` bounds requests in flight. `/healthz`, `/readyz` and
+`/metrics` take no slot. `/readyz` answers 503 when every slot has been held for 60 s without one being
+given back. A buffered call on observe passthrough ends after 600 s, as on enforce.
 
 **Circuit breakers (`[breaker]`).** Deterministic, non-monetary limits that stop a runaway agent
 before a money cap does. No model is called and nothing is predicted. Every key is optional; an
@@ -985,7 +1008,7 @@ provider drift from workload change, **never changes routing**, and is per proce
     "features": { /* §9.2 */ }
   },
   // Optional fields, omitted when absent (§9.4): "ungated_reason", "skipped_rungs", "session_pin",
-  // "stream_window".
+  // "stream_window", "client_gone", "cost_estimated".
   "attempts": [
     {
       "rung": 0, "model": "claude-haiku-4-5", "provider": "anthropic",
@@ -1067,6 +1090,8 @@ All are optional and omitted when absent, so older receipts re-derive the same h
 |---|---|
 | `ungated_reason` | why an answer on an enforce route was not gated, or `no_gate_ran` |
 | `skipped_rungs[]` | `{rung, model, reason}` for rungs not called: the request could not fit, could not be translated for the rung, or its provider had no credential; on a `translation_rejected` or `native_shape_unsupported` relay also rungs called and refused, `rejected_<status>` |
+| `client_gone` | `true` when the client hung up before its response was complete (§8.4) |
+| `cost_estimated` | `true` when `total_cost_usd` holds an estimate, because a call's usage was never read to its end |
 | `session_pin` | `{rule, pinned_before, pinned_after, switch}` (§8.4) |
 | `replica` | `{id, of}`: the replica that wrote the receipt, and how many were configured (§9.5) |
 | `stream_window` | `{hold_chars, released_chars, outcome, reason, first_release_ms, cost_estimated}` (§7.1a): the answer was streamed while being checked. `released_chars` left before the verdict |

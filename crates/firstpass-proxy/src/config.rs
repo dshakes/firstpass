@@ -3,6 +3,7 @@
 
 use std::env;
 use std::num::NonZeroU32;
+use std::time::Duration;
 
 use firstpass_core::{Config as RoutingConfig, Mode, PriceTable, ReplicaRef, RoutingMode};
 
@@ -77,6 +78,10 @@ pub struct ProxyConfig {
     /// (`FIRSTPASS_MAX_CONCURRENCY`, default 512). A load-shed valve, not a timeout — it never
     /// severs an in-flight SSE stream.
     pub max_concurrency: usize,
+    /// How long a vendor call goes on after its client has hung up, so that what it cost is known
+    /// (`FIRSTPASS_DISCONNECT_GRACE_SECS`, default 30, at most 600). It holds a concurrency slot
+    /// until then.
+    pub disconnect_grace: Duration,
     /// Per-tenant request rate limit, requests/sec (ADR 0004 §D6). `None` (the default) means
     /// unlimited — single-operator and existing deployments are unaffected. Set via
     /// `FIRSTPASS_TENANT_RATE_PER_SEC`; only enforced when configured.
@@ -139,6 +144,8 @@ impl std::fmt::Debug for OperatorKeys {
 
 /// Default for [`ProxyConfig::max_concurrency`] when `FIRSTPASS_MAX_CONCURRENCY` is unset.
 const DEFAULT_MAX_CONCURRENCY: usize = 512;
+/// Default for [`ProxyConfig::disconnect_grace`].
+const DEFAULT_DISCONNECT_GRACE: Duration = Duration::from_secs(30);
 
 /// Errors that prevent the proxy from starting.
 #[derive(Debug, thiserror::Error)]
@@ -263,6 +270,18 @@ impl ProxyConfig {
             })?,
             None => DEFAULT_MAX_CONCURRENCY,
         };
+        let disconnect_grace = match lookup("FIRSTPASS_DISCONNECT_GRACE_SECS") {
+            Some(s) => match s.trim().parse() {
+                Ok(secs @ 0..=600) => Duration::from_secs(secs),
+                _ => {
+                    return Err(ConfigError::Config(format!(
+                        "FIRSTPASS_DISCONNECT_GRACE_SECS={s:?}: a whole number of seconds from 0 \
+                         to 600"
+                    )));
+                }
+            },
+            None => DEFAULT_DISCONNECT_GRACE,
+        };
 
         // Multi-tenant auth (ADR 0004 §D1) — default OFF. Anything other than an explicit truthy
         // value leaves single-operator behavior byte-identical.
@@ -375,6 +394,7 @@ impl ProxyConfig {
             prices: price_table(routing.as_ref()),
             routing,
             max_concurrency,
+            disconnect_grace,
             tenant_rate_per_sec,
             receipts_mode,
             default_routing_mode,
@@ -540,6 +560,24 @@ mod tests {
         })
         .unwrap();
         assert_eq!(cfg.max_concurrency, 64);
+    }
+
+    #[test]
+    fn the_disconnect_grace_is_bounded() {
+        let grace = |v: Option<&str>| {
+            ProxyConfig::from_lookup(|k| {
+                v.filter(|_| k == "FIRSTPASS_DISCONNECT_GRACE_SECS")
+                    .map(str::to_owned)
+            })
+            .map(|c| c.disconnect_grace.as_secs())
+        };
+        assert_eq!(grace(None).unwrap(), 30);
+        for (v, secs) in [("0", 0), ("45", 45), ("600", 600)] {
+            assert_eq!(grace(Some(v)).unwrap(), secs);
+        }
+        for bad in ["601", "-1", "1.5", "", "30s"] {
+            assert!(grace(Some(bad)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

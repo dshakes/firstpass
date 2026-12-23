@@ -278,7 +278,8 @@ pub enum ProviderError {
     /// The request was sent and never got a usable response (connection lost, timeout).
     #[error("transport error: {0}")]
     Transport(String),
-    /// The request never reached the provider (no connection, no credential): nothing to bill.
+    /// The provider never had the whole request (no connection, no credential, the upload broke
+    /// off): nothing to bill.
     #[error("transport error: {0}")]
     NotSent(String),
     /// The provider responded with a non-2xx status.
@@ -317,9 +318,8 @@ impl ProviderError {
 
     /// The failure of sending a request, before any response.
     fn sending(e: &reqwest::Error) -> Self {
-        let unsent = e.is_connect() || e.is_builder();
         let why = e.to_string();
-        if unsent {
+        if crate::upstream::never_sent(e) {
             Self::NotSent(why)
         } else {
             Self::Transport(why)
@@ -1122,8 +1122,8 @@ impl Provider for AnthropicProvider {
         anthropic_response(req, json)
     }
 
-    /// Message Batches API: submit one request, poll until it ends (or `auth.latency` runs out,
-    /// which cancels it), then read its result.
+    /// Message Batches API: submit one request, poll until it ends (or `auth.latency` runs out or
+    /// its client leaves, either of which cancels it), then read its result.
     async fn complete_batch(
         &self,
         req: &ModelRequest,
@@ -1132,6 +1132,7 @@ impl Provider for AnthropicProvider {
         // ponytail: one request per batch and a fixed poll interval; group concurrent requests
         // into one batch if submission overhead ever shows up.
         const POLL: std::time::Duration = std::time::Duration::from_secs(30);
+        const POLL_ABANDONED: std::time::Duration = std::time::Duration::from_secs(1);
         let window = auth.latency.unwrap_or_default().min(MAX_BATCH_WINDOW);
         let now = tokio::time::Instant::now();
         let overflow = || ProviderError::NotSent("batch: deadline overflow".to_owned());
@@ -1174,8 +1175,9 @@ impl Provider for AnthropicProvider {
                 break;
             }
             let now = tokio::time::Instant::now();
-            if now >= deadline && !cancelled {
-                // Out of window: cancel, but keep polling — the request may already have
+            let gone = crate::note::client_gone();
+            if (now >= deadline || gone) && !cancelled {
+                // Out of window, or nobody is waiting: cancel, but keep polling — the request may already have
                 // completed (and billed) before the cancel lands, and its usage must be recorded.
                 let cancel = self.http.post(self.url(&format!("/batches/{id}/cancel")));
                 let _ = self.send(cancel, auth).await;
@@ -1188,7 +1190,12 @@ impl Provider for AnthropicProvider {
                 )));
             }
             let until = if cancelled { grace_end } else { deadline };
-            tokio::time::sleep(POLL.min(until.saturating_duration_since(now))).await;
+            // The caller gives up on this call soon after its client has left.
+            let poll = if gone { POLL_ABANDONED } else { POLL };
+            tokio::select! {
+                () = tokio::time::sleep(poll.min(until.saturating_duration_since(now))) => {}
+                () = crate::detach::client_left(), if !gone => {}
+            }
         }
         // The documented results path on our own base URL — never the `results_url` the status
         // body names, so credentials only ever go to the configured host.
@@ -2840,7 +2847,7 @@ impl ProviderRegistry {
     /// fatal anyway).
     fn build_http_client() -> reqwest::Client {
         crate::upstream::client_builder()
-            .timeout(std::time::Duration::from_secs(600))
+            .timeout(crate::upstream::CALL_TIMEOUT)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     }

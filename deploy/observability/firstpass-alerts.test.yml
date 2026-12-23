@@ -16,6 +16,8 @@ tests:
       - { series: 'firstpass_attempt_total{provider="openai",rung="0"}', values: "0+100x120" }
       - { series: 'firstpass_upstream_failures_total{provider="openai"}', values: "0+1x120" }
       - { series: 'firstpass_proxy_overhead_ms{quantile="0.95"}', values: "3x120" }
+      - { series: firstpass_request_slots, values: "512x120" }
+      - { series: firstpass_request_slots_in_use, values: "511x120" }
       - { series: firstpass_cost_usd_total, values: "0+0.01x120" }
       - { series: firstpass_baseline_usd_total, values: "0+0.02x120" }
     promql_expr_test:
@@ -73,6 +75,20 @@ tests:
           - labels: 'ALERTS{alertname="FirstpassUpstreamFailures",alertstate="firing",provider="groq",severity="warning"}'
             value: 1
           - labels: 'ALERTS{alertname="FirstpassRateLimited",alertstate="firing",provider="openai",severity="warning"}'
+            value: 1
+
+  - name: one proxy out of request slots, and one that is only busy for a moment
+    interval: 1m
+    input_series:
+      - { series: 'firstpass_request_slots{instance="a"}', values: "8x60" }
+      - { series: 'firstpass_request_slots_in_use{instance="a"}', values: "8x60" }
+      - { series: 'firstpass_request_slots{instance="b"}', values: "8x60" }
+      - { series: 'firstpass_request_slots_in_use{instance="b"}', values: "8 8 8 3x57" }
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="FirstpassRequestSlotsFull",alertstate="firing",instance="a",severity="critical"}'
             value: 1
 
   - name: escalation, overhead, stops and overspend

@@ -85,8 +85,6 @@ pub struct Admit {
     key: String,
     tenant: String,
     reserved_usd: f64,
-    /// The UTC day `reserved_usd` was taken on: a new day's ledger does not hold it.
-    day: i64,
 }
 
 impl Admit {
@@ -96,16 +94,6 @@ impl Admit {
             key,
             tenant: tenant.to_owned(),
             reserved_usd: 0.0,
-            day: 0,
-        }
-    }
-
-    /// What of this reservation the ledger of `day` still holds.
-    fn held_on(&self, day: i64) -> f64 {
-        if self.day == day {
-            self.reserved_usd
-        } else {
-            0.0
         }
     }
 }
@@ -187,13 +175,24 @@ fn store_days(mut conn: rusqlite::Connection, pending: &Pending, changed: &Recei
 }
 
 impl Ledger {
-    /// A new UTC day drops every key: spend resets and the map cannot grow across days. Monotonic:
-    /// a late trace from an earlier day (a stream that ran past 00:00 UTC) is debited to the
-    /// current day rather than rolling the ledger back and wiping it.
+    /// A new UTC day drops every key with nothing in flight: spend resets and the map cannot grow
+    /// across days. A call still in flight will be debited to the new day, so that day holds its
+    /// reservation. Monotonic: a late trace from an earlier day is debited to the current day
+    /// rather than rolling the ledger back and wiping it.
     fn roll(&mut self, today: i64) {
         if today > self.day {
             self.day = today;
-            self.keys.clear();
+            self.keys.retain(|_, e| {
+                let t = Tally {
+                    reserved: e.t.reserved,
+                    ..Tally::default()
+                };
+                *e = Entry {
+                    t,
+                    head: GENESIS_HASH.to_owned(),
+                };
+                t.reserved > 0.0
+            });
             self.per_tenant.clear();
         }
     }
@@ -299,22 +298,21 @@ impl ByokMeter {
             tracing::warn!(tenant = %admit.tenant, "too many distinct keys metered today: refused");
             return false;
         }
-        let (day, mine) = (g.day, admit.held_on(g.day));
+        let mine = admit.reserved_usd;
         let e = g.entry(&admit.key);
         let others = (e.t.spent + e.t.reserved - mine).max(0.0);
         if others >= cap || others + to > cap {
             return false;
         }
         e.t.reserved = (e.t.reserved - mine).max(0.0) + to;
-        (admit.reserved_usd, admit.day) = (to, day);
+        admit.reserved_usd = to;
         true
     }
 
     /// Release `admit`'s reservation and debit `usd`, with no receipt.
     pub(crate) fn settle(&self, admit: &Admit, usd: f64) {
         if let Ok(mut g) = self.inner.lock() {
-            let mine = admit.held_on(g.day);
-            g.entry(&admit.key).t.settle(mine, usd);
+            g.entry(&admit.key).t.settle(admit.reserved_usd, usd);
             g.log_spend(admit);
         }
     }
@@ -354,9 +352,8 @@ impl ByokMeter {
         g.roll(crate::shadow::day_of(trace.ts));
         let day = g.day;
         let cost = billable(trace.final_.total_cost_usd);
-        let mine = admit.held_on(day);
         let e = g.entry(&admit.key);
-        e.t.settle(mine, cost);
+        e.t.settle(admit.reserved_usd, cost);
         let a = trace.attempts.last();
         let receipt = Receipt {
             key_hash: admit.key.clone(),
@@ -513,7 +510,12 @@ mod tests {
         let meter = ByokMeter::default();
         let now = jiff::Timestamp::now();
         let hold = |tenant: &str, key: &str, now| {
-            meter.hold(&mut Admit::new(tenant, key.to_owned()), 0.1, 1.0, now)
+            let mut call = Admit::new(tenant, key.to_owned());
+            let fits = meter.hold(&mut call, 0.1, 1.0, now);
+            if fits {
+                meter.settle(&call, 0.1);
+            }
+            fits
         };
         for i in 0..MAX_KEYS_PER_DAY {
             assert!(hold("t", &format!("k{i}"), now));
@@ -537,16 +539,30 @@ mod tests {
         );
     }
 
-    /// A call still in flight at midnight must not release what today's calls have reserved.
+    /// A call still in flight at midnight is billed to the new day, so that day holds it too; ending,
+    /// it releases its own reservation and nobody else's.
     #[test]
-    fn yesterdays_reservation_does_not_release_todays() {
+    fn a_call_in_flight_at_midnight_is_held_in_the_new_day() {
         let meter = ByokMeter::default();
         let now = jiff::Timestamp::now();
         let tomorrow = now + jiff::SignedDuration::from_hours(24);
         let [mut old, mut new, mut third] = [(); 3].map(|()| Admit::new("t", "k".to_owned()));
+        let mut gone = Admit::new("t", "other".to_owned());
         assert!(meter.hold(&mut old, 0.8, 1.0, now));
-        assert!(meter.hold(&mut new, 0.8, 1.0, tomorrow));
+        assert!(meter.hold(&mut gone, 0.8, 1.0, now));
+        meter.settle(&gone, 0.8);
+        assert!(
+            !meter.hold(&mut new, 0.8, 1.0, tomorrow),
+            "0.8 is in flight"
+        );
+        assert_eq!(
+            meter.inner.lock().unwrap().keys.len(),
+            1,
+            "the rest is dropped"
+        );
+        assert!(meter.hold(&mut new, 0.2, 1.0, tomorrow));
         meter.settle(&old, 0.0);
+        assert!(meter.hold(&mut new, 0.8, 1.0, tomorrow));
         assert!(!meter.hold(&mut third, 0.8, 1.0, tomorrow));
         meter.settle(&new, 0.0);
         assert!(meter.hold(&mut third, 0.8, 1.0, tomorrow));

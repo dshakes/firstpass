@@ -854,6 +854,8 @@ mod tests {
             session_pin: None,
             replica: None,
             stream_window: None,
+            client_gone: false,
+            cost_estimated: false,
             audit: None,
         };
         trace.recompute_savings();
@@ -971,6 +973,8 @@ mod tests {
             session_pin: None,
             replica: None,
             stream_window: None,
+            client_gone: false,
+            cost_estimated: false,
             audit: None,
         };
         trace.recompute_savings();
@@ -1411,6 +1415,8 @@ serve_threshold = 0.75
             session_pin: None,
             replica: None,
             stream_window: None,
+            client_gone: false,
+            cost_estimated: false,
             audit: None,
         };
         trace.recompute_savings();
