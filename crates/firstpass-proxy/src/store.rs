@@ -1341,6 +1341,8 @@ mod tests {
             provider: "anthropic".to_owned(),
             in_tokens: 10,
             cache_write_tokens: 0,
+            cache_write_1h_tokens: 0,
+            stop_reason: None,
             cache_read_tokens: 0,
             out_tokens: 5,
             cost_usd: 0.001,

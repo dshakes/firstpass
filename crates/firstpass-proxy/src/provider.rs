@@ -124,6 +124,22 @@ pub struct ModelResponse {
 const REPORTED_MODEL_MAX: usize = 200;
 
 impl ModelResponse {
+    /// The billed token split. The one-hour share of the cache writes is read off the raw answer.
+    #[must_use]
+    pub fn usage(&self) -> firstpass_core::TokenUse {
+        firstpass_core::TokenUse {
+            input: self.in_tokens,
+            cache_write: self.cache_write_tokens,
+            cache_write_1h: self
+                .raw
+                .get("usage")
+                .map_or(0, |u| anthropic_cache_writes(u).1)
+                .min(self.cache_write_tokens),
+            cache_read: self.cache_read_tokens,
+            output: self.out_tokens,
+        }
+    }
+
     /// The model id the provider's response body says it served: `model` (Anthropic, OpenAI Chat
     /// and Responses), else `modelVersion` (Gemini). Trimmed, `None` when absent or empty, and
     /// capped at 200 bytes (cut on a char boundary) because it is
@@ -972,10 +988,7 @@ fn anthropic_parse_response(json: &Value) -> Result<AnthropicUsage, ProviderErro
     // this did until now — reports about 20 tokens for a 190k-token cached prefix, so the receipt
     // records a fraction of a cent for a call that cost most of a dollar, and `[budget]` caps fed
     // by that total never trip.
-    let cache_write_tokens = json
-        .pointer("/usage/cache_creation_input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let cache_write_tokens = json.get("usage").map_or(0, |u| anthropic_cache_writes(u).0);
     let cache_read_tokens = json
         .pointer("/usage/cache_read_input_tokens")
         .and_then(Value::as_u64)
@@ -988,6 +1001,15 @@ fn anthropic_parse_response(json: &Value) -> Result<AnthropicUsage, ProviderErro
         cache_read_tokens,
         out_tokens,
     })
+}
+
+/// `(all cache writes, the one-hour part)` from an Anthropic `usage` object.
+/// `cache_creation_input_tokens` is the total; `cache_creation` splits it by lifetime.
+pub(crate) fn anthropic_cache_writes(usage: &Value) -> (u64, u64) {
+    let n = |ptr: &str| usage.pointer(ptr).and_then(Value::as_u64).unwrap_or(0);
+    let hourly = n("/cache_creation/ephemeral_1h_input_tokens");
+    let split = n("/cache_creation/ephemeral_5m_input_tokens").saturating_add(hourly);
+    (n("/cache_creation_input_tokens").max(split), hourly)
 }
 
 /// Text plus the full token split from an Anthropic response.

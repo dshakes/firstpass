@@ -25,6 +25,29 @@ pub struct ModelPrice {
     /// [`CACHE_WRITE_MULTIPLIER`].
     #[serde(default = "default_cache_write_multiplier")]
     pub cache_write_multiplier: f64,
+    /// Fraction of the input rate billed for prompt-cache writes with a one-hour lifetime;
+    /// defaults to [`CACHE_WRITE_1H_MULTIPLIER`].
+    #[serde(default = "default_cache_write_1h_multiplier")]
+    pub cache_write_1h_multiplier: f64,
+}
+
+/// Token counts of one model call, split the way providers bill them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenUse {
+    /// Uncached input tokens.
+    pub input: u64,
+    /// Every prompt token written to the cache, whatever its lifetime.
+    pub cache_write: u64,
+    /// The part of `cache_write` written with a one-hour lifetime.
+    pub cache_write_1h: u64,
+    /// Prompt tokens read from the cache.
+    pub cache_read: u64,
+    /// Output tokens.
+    pub output: u64,
+}
+
+fn default_cache_write_1h_multiplier() -> f64 {
+    CACHE_WRITE_1H_MULTIPLIER
 }
 
 fn default_cache_read_multiplier() -> f64 {
@@ -45,8 +68,9 @@ impl ModelPrice {
     /// Cost in USD including prompt-cache traffic, which bills at different rates than plain input.
     ///
     /// Cached prompt tokens are **not** free and **not** priced like ordinary input:
-    /// - writing to the cache costs a premium ([`ModelPrice::cache_write_multiplier`]), because the
-    ///   provider stores the prefix;
+    /// - writing to the cache costs a premium ([`ModelPrice::cache_write_multiplier`], or
+    ///   [`ModelPrice::cache_write_1h_multiplier`] for the longer lifetime), because the provider
+    ///   stores the prefix;
     /// - reading from it is heavily discounted ([`ModelPrice::cache_read_multiplier`]).
     ///
     /// Ignoring both — which is what counting `input_tokens` alone does — understates a cached
@@ -54,22 +78,23 @@ impl ModelPrice {
     /// about 20, so the receipt reads a fraction of a cent for a call that cost most of a dollar,
     /// and `[budget]` caps fed by that total never trip.
     #[must_use]
-    pub fn cost_with_cache(
-        &self,
-        input: u64,
-        cache_write: u64,
-        cache_read: u64,
-        output: u64,
-    ) -> f64 {
-        self.cost(input, output)
-            + (cache_write as f64 / 1e6) * self.input_per_mtok * self.cache_write_multiplier
-            + (cache_read as f64 / 1e6) * self.input_per_mtok * self.cache_read_multiplier
+    pub fn cost_with_cache(&self, t: TokenUse) -> f64 {
+        let hourly = t.cache_write_1h.min(t.cache_write);
+        let mtok = |n: u64| n as f64 / 1e6;
+        self.cost(t.input, t.output)
+            + mtok(t.cache_write - hourly) * self.input_per_mtok * self.cache_write_multiplier
+            + mtok(hourly) * self.input_per_mtok * self.cache_write_1h_multiplier
+            + mtok(t.cache_read) * self.input_per_mtok * self.cache_read_multiplier
     }
 }
 
 /// Default premium on input rate for tokens written to the provider's prompt cache (Anthropic's
 /// published 5-minute-TTL rate). Override per model via [`ModelPrice::cache_write_multiplier`].
 pub const CACHE_WRITE_MULTIPLIER: f64 = 1.25;
+
+/// Default premium on input rate for cache writes with a one-hour lifetime (Anthropic's published
+/// 1-hour-TTL rate, 2x). Override per model via [`ModelPrice::cache_write_1h_multiplier`].
+pub const CACHE_WRITE_1H_MULTIPLIER: f64 = 2.0;
 
 /// Default discount on input rate for tokens served from the provider's prompt cache (Anthropic:
 /// 0.1×). Override per model via [`ModelPrice::cache_read_multiplier`].
@@ -130,6 +155,7 @@ impl PriceTable {
                     output_per_mtok: o,
                     cache_read_multiplier: CACHE_READ_MULTIPLIER,
                     cache_write_multiplier: CACHE_WRITE_MULTIPLIER,
+                    cache_write_1h_multiplier: CACHE_WRITE_1H_MULTIPLIER,
                 },
             );
         };
@@ -199,9 +225,11 @@ impl PriceTable {
         let cache_read_multiplier = cache_read_multiplier
             .or_else(|| self.get(model).map(|p| p.cache_read_multiplier))
             .unwrap_or(CACHE_READ_MULTIPLIER);
-        let cache_write_multiplier = self
+        let (cache_write_multiplier, cache_write_1h_multiplier) = self
             .get(model)
-            .map_or(CACHE_WRITE_MULTIPLIER, |p| p.cache_write_multiplier);
+            .map_or((CACHE_WRITE_MULTIPLIER, CACHE_WRITE_1H_MULTIPLIER), |p| {
+                (p.cache_write_multiplier, p.cache_write_1h_multiplier)
+            });
         self.with_override(
             model,
             ModelPrice {
@@ -209,15 +237,23 @@ impl PriceTable {
                 output_per_mtok,
                 cache_read_multiplier,
                 cache_write_multiplier,
+                cache_write_1h_multiplier,
             },
         )
     }
 
-    /// Pin a model's cache-write multiplier; `None`, or an unpriced model, changes nothing.
+    /// Pin a model's cache-write multipliers (5-minute, 1-hour); a `None`, or an unpriced model,
+    /// changes nothing.
     #[must_use]
-    pub fn with_cache_write_multiplier(mut self, model: &str, multiplier: Option<f64>) -> Self {
-        if let (Some(m), Some(mut p)) = (multiplier, self.get(model)) {
-            p.cache_write_multiplier = m;
+    pub fn with_cache_write_multipliers(
+        mut self,
+        model: &str,
+        write: Option<f64>,
+        write_1h: Option<f64>,
+    ) -> Self {
+        if let Some(mut p) = self.get(model).filter(|_| write.or(write_1h).is_some()) {
+            p.cache_write_multiplier = write.unwrap_or(p.cache_write_multiplier);
+            p.cache_write_1h_multiplier = write_1h.unwrap_or(p.cache_write_1h_multiplier);
             self.prices.insert(model.to_owned(), p);
         }
         self
@@ -243,6 +279,7 @@ impl PriceTable {
             output_per_mtok: p.output_per_mtok * m,
             cache_read_multiplier: p.cache_read_multiplier,
             cache_write_multiplier: p.cache_write_multiplier,
+            cache_write_1h_multiplier: p.cache_write_1h_multiplier,
         })
     }
 
@@ -258,36 +295,40 @@ impl PriceTable {
     /// # Errors
     /// Returns [`Error::UnknownModel`] if the model has no price entry.
     pub fn cost_usd(&self, model: &str, input: u64, output: u64) -> Result<f64> {
-        self.cost_usd_with_cache(model, input, 0, 0, output)
+        self.cost_usd_with_cache(
+            model,
+            TokenUse {
+                input,
+                output,
+                ..TokenUse::default()
+            },
+        )
     }
 
     /// As [`PriceTable::cost_usd`], including prompt-cache traffic at its own rates.
     ///
     /// # Errors
     /// Returns [`Error::UnknownModel`] if the model has no price entry.
-    pub fn cost_usd_with_cache(
-        &self,
-        model: &str,
-        input: u64,
-        cache_write: u64,
-        cache_read: u64,
-        output: u64,
-    ) -> Result<f64> {
+    pub fn cost_usd_with_cache(&self, model: &str, tokens: TokenUse) -> Result<f64> {
         self.get(model)
-            .map(|p| p.cost_with_cache(input, cache_write, cache_read, output))
+            .map(|p| p.cost_with_cache(tokens))
             .ok_or_else(|| Error::UnknownModel(model.to_owned()))
     }
 
     /// The counterfactual baseline: what the request would have cost had it gone straight to
     /// `top_model` (the ladder's top rung) with the served token counts.
     ///
-    /// This is an estimate — the top model might have emitted a different number of tokens —
-    /// but token counts of served output are the fair, auditable proxy the trace records.
+    /// Two assumptions, both about a call that never happened:
+    /// - the top model would have emitted the same number of tokens;
+    /// - its prompt cache would have been exactly as warm: tokens the served call read or wrote
+    ///   from cache are priced as reads or writes at the top model's own cache rates. When
+    ///   Firstpass itself moved the session to another model, always-top would have read some of
+    ///   what was written, so the baseline (and the saving) can read high on that request.
     ///
     /// # Errors
     /// Returns [`Error::UnknownModel`] if `top_model` has no price entry.
-    pub fn baseline_usd(&self, top_model: &str, input: u64, output: u64) -> Result<f64> {
-        self.cost_usd(top_model, input, output)
+    pub fn baseline_usd(&self, top_model: &str, served: TokenUse) -> Result<f64> {
+        self.cost_usd_with_cache(top_model, served)
     }
 }
 
@@ -308,11 +349,17 @@ mod tests {
             output_per_mtok: 15.0,
             cache_read_multiplier: 0.1,
             cache_write_multiplier: 1.25,
+            cache_write_1h_multiplier: 2.0,
         };
 
         // What a real cached Claude Code turn looks like: tiny uncached remainder, huge cache write.
         let naive = p.cost(20, 400);
-        let real = p.cost_with_cache(20, 190_000, 0, 400);
+        let real = p.cost_with_cache(super::TokenUse {
+            input: 20,
+            cache_write: 190_000,
+            output: 400,
+            ..Default::default()
+        });
 
         assert!(
             real > naive * 50.0,
@@ -344,7 +391,13 @@ mod tests {
         assert!((batch.output_per_mtok - 37.5).abs() < 1e-9);
         // Baseline math reads the same table, so a batch top rung's counterfactual is discounted.
         let b = t
-            .baseline_usd("anthropic/claude-opus-4-8@high@batch", 1_000_000, 0)
+            .baseline_usd(
+                "anthropic/claude-opus-4-8@high@batch",
+                super::TokenUse {
+                    input: 1_000_000,
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert!((b - 7.5).abs() < 1e-9, "got {b}");
         assert!(t.get("anthropic/no-such-model@low").is_none());
@@ -358,9 +411,13 @@ mod tests {
             output_per_mtok: 15.0,
             cache_read_multiplier: 0.1,
             cache_write_multiplier: 1.25,
+            cache_write_1h_multiplier: 2.0,
         };
         // 190k read from cache at 0.1x = $0.057, versus $0.57 had it been uncached input.
-        let read = p.cost_with_cache(0, 0, 190_000, 0);
+        let read = p.cost_with_cache(super::TokenUse {
+            cache_read: 190_000,
+            ..Default::default()
+        });
         assert!((read - 0.057).abs() < 1e-6, "got {read}");
         assert!(read > 0.0, "a cache read is discounted, not free");
         let uncached = p.cost(190_000, 0);
@@ -375,8 +432,17 @@ mod tests {
             output_per_mtok: 15.0,
             cache_read_multiplier: 0.1,
             cache_write_multiplier: 1.25,
+            cache_write_1h_multiplier: 2.0,
         };
-        assert!((p.cost_with_cache(1000, 0, 0, 500) - p.cost(1000, 500)).abs() < f64::EPSILON);
+        assert!(
+            (p.cost_with_cache(super::TokenUse {
+                input: 1000,
+                output: 500,
+                ..Default::default()
+            }) - p.cost(1000, 500))
+            .abs()
+                < f64::EPSILON
+        );
     }
 
     use super::*;
@@ -388,6 +454,7 @@ mod tests {
             output_per_mtok: 15.0,
             cache_read_multiplier: 0.1,
             cache_write_multiplier: 1.25,
+            cache_write_1h_multiplier: 2.0,
         };
         // 1000 in * $3/M + 500 out * $15/M = 0.003 + 0.0075 = 0.0105
         assert!((p.cost(1000, 500) - 0.0105).abs() < 1e-12);
@@ -410,7 +477,16 @@ mod tests {
         let t = PriceTable::defaults();
         let (i, o) = (2000, 800);
         let cheap = t.cost_usd("anthropic/claude-haiku-4-5", i, o).unwrap();
-        let baseline = t.baseline_usd("anthropic/claude-opus-4-8", i, o).unwrap();
+        let baseline = t
+            .baseline_usd(
+                "anthropic/claude-opus-4-8",
+                super::TokenUse {
+                    input: i,
+                    output: o,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         assert!(baseline > cheap);
         assert!(baseline - cheap > 0.0); // there are savings to prove
     }
@@ -424,18 +500,61 @@ mod tests {
                 output_per_mtok: 2.0,
                 cache_read_multiplier: 0.1,
                 cache_write_multiplier: 1.25,
+                cache_write_1h_multiplier: 2.0,
             },
         );
         assert_eq!(t.cost_usd("x/y", 1_000_000, 0).unwrap(), 2.0);
     }
 
     #[test]
+    fn one_hour_cache_writes_bill_at_their_own_rate() {
+        let use_ = super::TokenUse {
+            cache_write: 1_000_000,
+            cache_write_1h: 400_000,
+            ..Default::default()
+        };
+        let t = super::PriceTable::defaults();
+        // sonnet-5 at $3/M: 600k x 1.25 + 400k x 2.
+        let c = t
+            .cost_usd_with_cache("anthropic/claude-sonnet-5", use_)
+            .unwrap();
+        assert!(
+            (c - (0.6 * 3.0 * 1.25 + 0.4 * 3.0 * 2.0)).abs() < 1e-9,
+            "{c}"
+        );
+        let t = t.with_cache_write_multipliers("anthropic/claude-sonnet-5", None, Some(1.5));
+        let c = t
+            .cost_usd_with_cache("anthropic/claude-sonnet-5", use_)
+            .unwrap();
+        assert!(
+            (c - (0.6 * 3.0 * 1.25 + 0.4 * 3.0 * 1.5)).abs() < 1e-9,
+            "{c}"
+        );
+        // A price written before the field existed gets the documented default.
+        let old: ModelPrice =
+            serde_json::from_str(r#"{"input_per_mtok":3.0,"output_per_mtok":15.0}"#).unwrap();
+        assert!((old.cache_write_1h_multiplier - 2.0).abs() < 1e-12);
+    }
+
+    #[test]
     fn cache_read_multiplier_is_per_model() {
         let t = super::PriceTable::defaults();
         // 1M cached tokens: Gemini 2.5 Pro at 0.25 x $1.25, Sonnet at 0.1 x $3.
-        let g = t.cost_usd_with_cache("google/gemini-2.5-pro", 0, 0, 1_000_000, 0);
+        let g = t.cost_usd_with_cache(
+            "google/gemini-2.5-pro",
+            super::TokenUse {
+                cache_read: 1_000_000,
+                ..Default::default()
+            },
+        );
         assert!((g.unwrap() - 0.3125).abs() < 1e-9);
-        let a = t.cost_usd_with_cache("anthropic/claude-sonnet-5", 0, 0, 1_000_000, 0);
+        let a = t.cost_usd_with_cache(
+            "anthropic/claude-sonnet-5",
+            super::TokenUse {
+                cache_read: 1_000_000,
+                ..Default::default()
+            },
+        );
         assert!((a.unwrap() - 0.3).abs() < 1e-9);
     }
 
@@ -468,11 +587,17 @@ mod tests {
         assert!((old.cache_write_multiplier - 1.25).abs() < 1e-12);
         let t = PriceTable::new()
             .with_rates("x/y", 2.0, 8.0, None)
-            .with_cache_write_multiplier("x/y", Some(1.0))
+            .with_cache_write_multipliers("x/y", Some(1.0), None)
             // Re-pricing keeps it.
             .with_rates("x/y", 4.0, 8.0, None)
-            .with_cache_write_multiplier("x/none", Some(1.0));
-        let c = t.cost_usd_with_cache("x/y@batch", 0, 1_000_000, 0, 0);
+            .with_cache_write_multipliers("x/none", Some(1.0), None);
+        let c = t.cost_usd_with_cache(
+            "x/y@batch",
+            super::TokenUse {
+                cache_write: 1_000_000,
+                ..Default::default()
+            },
+        );
         assert!((c.unwrap() - 2.0).abs() < 1e-12);
         assert!(t.get("x/none").is_none());
     }

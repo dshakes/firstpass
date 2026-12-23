@@ -99,13 +99,7 @@ impl Gate for JudgeGate {
                 // caches well and would otherwise be priced at a fraction of what it cost.
                 r.cost_usd = self
                     .prices
-                    .cost_usd_with_cache(
-                        &self.judge_model,
-                        judgment.in_tokens,
-                        judgment.cache_write_tokens,
-                        judgment.cache_read_tokens,
-                        judgment.out_tokens,
-                    )
+                    .cost_usd_with_cache(&self.judge_model, judgment.usage())
                     .unwrap_or(0.0);
                 r
             }
@@ -342,6 +336,7 @@ mod tests {
                 output_per_mtok: 5.0,
                 cache_read_multiplier: 0.1,
                 cache_write_multiplier: 1.25,
+                cache_write_1h_multiplier: 2.0,
             },
         );
         let g = JudgeGate::new(

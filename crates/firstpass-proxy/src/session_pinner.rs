@@ -19,7 +19,7 @@ use std::time::Instant;
 
 use firstpass_core::Features;
 use firstpass_core::config::{DowngradePolicy, SessionConfig, UpgradeSignal};
-use firstpass_core::cost::PriceTable;
+use firstpass_core::cost::{PriceTable, TokenUse};
 use firstpass_core::switch::{SwitchTraffic, switch_cost};
 use firstpass_core::trace::{PinRule, SessionPinDecision, SwitchArithmetic};
 
@@ -241,8 +241,8 @@ fn evaluate_switch(
     prices: &PriceTable,
     now: Instant,
 ) -> Option<SwitchArithmetic> {
-    let from_price = prices.get(from)?;
-    let to_price = prices.get(to)?;
+    let mut from_price = prices.get(from)?;
+    let mut to_price = prices.get(to)?;
 
     let (from_provider, _) = from.split_once('/')?;
     let (to_provider, _) = to.split_once('/')?;
@@ -254,7 +254,16 @@ fn evaluate_switch(
         None => 0.0, // Cold from: no penalty, switch is free.
         Some(w) => match w.cached_tokens {
             None => return None, // Unknown size: cannot compute honestly.
-            Some(n) => n as f64,
+            Some(n) => {
+                // A client writing one-hour cache entries pays that rate for every new one.
+                if w.hourly {
+                    from_price.cache_write_multiplier = from_price.cache_write_1h_multiplier;
+                    if crate::spend::reports_zero_cache(to_provider) {
+                        to_price.cache_write_multiplier = to_price.cache_write_1h_multiplier;
+                    }
+                }
+                n as f64
+            }
         },
     };
     let target_cached = sessions
@@ -328,7 +337,8 @@ pub(crate) fn update_after_serve(
     // A rung below the served one failed its gate. A failover past a provider error, a rate
     // limit or a context skip is not a quality signal and must not move the pin's floor.
     gate_failed: bool,
-    cache_write_tokens: u64,
+    // The served attempt's cache writes only.
+    written: TokenUse,
     in_tokens: u64,
     out_tokens: u64,
     turn_boundary: Option<bool>,
@@ -392,13 +402,7 @@ pub(crate) fn update_after_serve(
     entry.ladder_fp = ladder_fp;
 
     // Reconcile the estimated switch penalty with what the provider actually billed.
-    let switch_arith = reconcile_switch(
-        switch_arith,
-        &pinned_before,
-        &new_pin,
-        cache_write_tokens,
-        prices,
-    );
+    let switch_arith = reconcile_switch(switch_arith, &pinned_before, &new_pin, written, prices);
 
     // Emit metrics for switch penalties.
     if let Some(ref sw) = switch_arith
@@ -429,7 +433,7 @@ fn reconcile_switch(
     arith: Option<SwitchArithmetic>,
     pinned_before: &Option<String>,
     pinned_after: &str,
-    cache_write_tokens: u64,
+    written: TokenUse,
     prices: &PriceTable,
 ) -> Option<SwitchArithmetic> {
     let mut arith = arith?;
@@ -437,13 +441,12 @@ fn reconcile_switch(
     let Some(before) = pinned_before else {
         return Some(arith);
     };
-    if before == pinned_after || cache_write_tokens == 0 {
+    if before == pinned_after || written.cache_write == 0 {
         return Some(arith);
     }
-    // Billed penalty ≈ cache_write_tokens × write_price_per_token on the new rung.
+    // Billed penalty ≈ what the new rung's cache writes cost, at the rate of their lifetime.
     if let Some(price) = prices.get(pinned_after) {
-        let write_per_tok = price.input_per_mtok * price.cache_write_multiplier / 1_000_000.0;
-        let billed = cache_write_tokens as f64 * write_per_tok;
+        let billed = price.cost_with_cache(written);
         arith.penalty_billed_usd = Some(billed);
         arith.penalty_delta_usd = Some(billed - arith.penalty_usd);
     }
@@ -457,7 +460,7 @@ mod tests {
     use crate::cache_ledger::{CacheIdentity, DEFAULT_CACHE_TTL, Touch};
     use firstpass_core::Features;
     use firstpass_core::config::{DowngradePolicy, SessionConfig, SessionPolicy, UpgradeSignal};
-    use firstpass_core::cost::PriceTable;
+    use firstpass_core::cost::{PriceTable, TokenUse};
     use firstpass_core::features::TaskKind;
     use firstpass_core::trace::PinRule;
 
@@ -509,7 +512,7 @@ mod tests {
             Some(rung_idx),
             Some(rung_name),
             false,
-            0,
+            TokenUse::default(),
             1000,
             500,
             None,
@@ -537,6 +540,7 @@ mod tests {
                 id,
                 cached: Some(cached_tokens),
                 ttl: DEFAULT_CACHE_TTL,
+                hourly: false,
             }],
             now,
         );
@@ -587,7 +591,7 @@ mod tests {
             Some(0),
             Some("anthropic/claude-haiku-4-5"),
             false,
-            0,
+            TokenUse::default(),
             500,
             200,
             None,
@@ -631,7 +635,7 @@ mod tests {
             Some(1),
             Some("anthropic/claude-sonnet-5"),
             true,
-            0,
+            TokenUse::default(),
             500,
             200,
             None,
@@ -678,7 +682,7 @@ mod tests {
             Some(0),
             Some("anthropic/claude-haiku-4-5"),
             false,
-            0,
+            TokenUse::default(),
             500,
             200,
             None,
@@ -698,7 +702,7 @@ mod tests {
             Some(1),
             Some("anthropic/claude-sonnet-5"),
             true, // served at rung 1
-            0,
+            TokenUse::default(),
             500,
             200,
             None,
@@ -745,7 +749,7 @@ mod tests {
             Some(0),
             Some("anthropic/claude-haiku-4-5"),
             false,
-            0,
+            TokenUse::default(),
             500,
             200,
             None,
@@ -805,7 +809,7 @@ mod tests {
             Some(1),
             Some("anthropic/claude-sonnet-5"),
             true,
-            0,
+            TokenUse::default(),
             500,
             200,
             None,
@@ -1020,6 +1024,7 @@ mod tests {
                 id,
                 cached: None,
                 ttl: DEFAULT_CACHE_TTL,
+                hourly: false,
             }],
             now,
         );
@@ -1036,6 +1041,42 @@ mod tests {
             "arithmetic must be absent when size is unknown"
         );
         assert_eq!(ctx.rule, PinRule::Stay);
+    }
+
+    /// A client that writes one-hour cache entries pays the one-hour rate to rebuild the prefix.
+    #[test]
+    fn hourly_cache_raises_the_switch_penalty() {
+        let prices = PriceTable::defaults();
+        let now = Instant::now();
+        let penalty = |hourly| {
+            let sessions = SessionMeter::default();
+            let touch = Touch {
+                id: CacheIdentity::new("anthropic", "anthropic/claude-sonnet-5", None),
+                cached: Some(100_000),
+                ttl: DEFAULT_CACHE_TTL,
+                hourly,
+            };
+            sessions.record_cache(&session_key("t", "s"), vec![touch], now);
+            let (from, to) = ("anthropic/claude-sonnet-5", "anthropic/claude-haiku-4-5");
+            let entry = PinEntry::default();
+            evaluate_switch(
+                &sessions,
+                "t",
+                "s",
+                None,
+                from,
+                to,
+                &entry,
+                &test_cfg(),
+                &prices,
+                now,
+            )
+            .unwrap()
+            .penalty_usd
+        };
+        // haiku at $1/M input: 100k x (write - 0.1 read).
+        assert!((penalty(false) - 0.115).abs() < 1e-9);
+        assert!((penalty(true) - 0.19).abs() < 1e-9);
     }
 
     /// A downgrade must NOT fire in a tool loop (turn_boundary = false), even with warm cache.
@@ -1126,7 +1167,7 @@ mod tests {
             Some(1),
             Some("anthropic/claude-sonnet-5"),
             true,
-            0,
+            TokenUse::default(),
             1000,
             500,
             None,
@@ -1199,7 +1240,7 @@ mod tests {
             Some(1),
             Some("anthropic/claude-sonnet-5"),
             true,
-            0,
+            TokenUse::default(),
             1000,
             500,
             None,
@@ -1213,7 +1254,7 @@ mod tests {
             Some(0),
             Some(haiku),
             false,
-            0,
+            TokenUse::default(),
             1000,
             500,
             None,
@@ -1258,7 +1299,7 @@ mod tests {
             Some(1),
             Some("anthropic/claude-sonnet-5"),
             false,
-            0,
+            TokenUse::default(),
             1000,
             500,
             None,
@@ -1306,7 +1347,7 @@ mod tests {
             Some(1),
             Some("anthropic/claude-sonnet-5"),
             true,
-            0,
+            TokenUse::default(),
             1000,
             500,
             None,
@@ -1352,7 +1393,17 @@ mod tests {
         );
         // served_rung = None (all rungs errored).
         let dec = update_after_serve(
-            &sessions, ctx, None, None, false, 0, 0, 0, None, &prices, now,
+            &sessions,
+            ctx,
+            None,
+            None,
+            false,
+            TokenUse::default(),
+            0,
+            0,
+            None,
+            &prices,
+            now,
         );
 
         // Pin must stay on haiku.

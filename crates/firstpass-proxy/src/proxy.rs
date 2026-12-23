@@ -4298,13 +4298,7 @@ async fn enforce_pipeline_inner(
                     probe_cost_usd += state
                         .config
                         .prices
-                        .cost_usd_with_cache(
-                            &probe_model_str,
-                            probe_resp.in_tokens,
-                            probe_resp.cache_write_tokens,
-                            probe_resp.cache_read_tokens,
-                            probe_resp.out_tokens,
-                        )
+                        .cost_usd_with_cache(&probe_model_str, probe_resp.usage())
                         .unwrap_or(0.0);
 
                     let mut probe_gate_req = base_request.clone();
@@ -4482,8 +4476,15 @@ async fn enforce_pipeline_inner(
                 .final_
                 .served_rung
                 .and_then(|r| trace.attempts.iter().find(|a| a.rung == r));
-            let (cw_tokens, in_tokens, out_tokens) = served_attempt
-                .map(|a| (a.cache_write_tokens, a.in_tokens, a.out_tokens))
+            let (written, in_tokens, out_tokens) = served_attempt
+                .map(|a| {
+                    let written = firstpass_core::TokenUse {
+                        cache_write: a.cache_write_tokens,
+                        cache_write_1h: a.cache_write_1h_tokens,
+                        ..Default::default()
+                    };
+                    (written, a.in_tokens, a.out_tokens)
+                })
                 .unwrap_or_default();
             let pin_decision = crate::session_pinner::update_after_serve(
                 &state.sessions,
@@ -4498,7 +4499,7 @@ async fn enforce_pipeline_inner(
                     a.verdict == firstpass_core::Verdict::Fail
                         && trace.final_.served_rung.is_some_and(|r| a.rung < r)
                 }),
-                cw_tokens,
+                written,
                 in_tokens,
                 out_tokens,
                 trace.request.features.turn_boundary,
@@ -5479,6 +5480,7 @@ struct SseUsage {
     model: Option<String>,
     in_tokens: u64,
     cache_write_tokens: u64,
+    cache_write_1h_tokens: u64,
     cache_read_tokens: u64,
     out_tokens: u64,
     /// `"max_tokens"` for Anthropic, `"length"` for OpenAI — either means the output was
@@ -5632,7 +5634,9 @@ fn process_sse_line(line: &[u8], usage: &mut SseUsage) {
             // Anthropic: input usage lives inside the nested `message` object.
             let u = |ptr: &str| json.pointer(ptr).and_then(Value::as_u64).unwrap_or(0);
             usage.in_tokens = u("/message/usage/input_tokens");
-            usage.cache_write_tokens = u("/message/usage/cache_creation_input_tokens");
+            (usage.cache_write_tokens, usage.cache_write_1h_tokens) = json
+                .pointer("/message/usage")
+                .map_or((0, 0), crate::provider::anthropic_cache_writes);
             usage.cache_read_tokens = u("/message/usage/cache_read_input_tokens");
         }
         Some("message_delta") => {
@@ -5881,6 +5885,7 @@ struct ResponseUsage {
     model: Option<String>,
     in_tokens: u64,
     cache_write_tokens: u64,
+    cache_write_1h_tokens: u64,
     cache_read_tokens: u64,
     out_tokens: u64,
 }
@@ -5907,6 +5912,7 @@ fn response_usage(body: &[u8]) -> ResponseUsage {
             model, // Gemini responses don't carry a top-level model field; caller supplies hint
             in_tokens: u("/usageMetadata/promptTokenCount").saturating_sub(cached),
             cache_write_tokens: 0,
+            cache_write_1h_tokens: 0,
             cache_read_tokens: cached,
             out_tokens: u("/usageMetadata/candidatesTokenCount")
                 + u("/usageMetadata/thoughtsTokenCount"),
@@ -5920,6 +5926,7 @@ fn response_usage(body: &[u8]) -> ResponseUsage {
             model,
             in_tokens: u("/usage/prompt_tokens").saturating_sub(cached),
             cache_write_tokens: 0,
+            cache_write_1h_tokens: 0,
             cache_read_tokens: cached,
             out_tokens: u("/usage/completion_tokens"),
         };
@@ -5927,10 +5934,14 @@ fn response_usage(body: &[u8]) -> ResponseUsage {
     // Responses also reports `input_tokens` INCLUDING cached tokens; Anthropic's excludes them and
     // has no `input_tokens_details`.
     let cached = u("/usage/input_tokens_details/cached_tokens");
+    let (cache_write_tokens, cache_write_1h_tokens) = json
+        .get("usage")
+        .map_or((0, 0), crate::provider::anthropic_cache_writes);
     ResponseUsage {
         model,
         in_tokens: u("/usage/input_tokens").saturating_sub(cached),
-        cache_write_tokens: u("/usage/cache_creation_input_tokens"),
+        cache_write_tokens,
+        cache_write_1h_tokens,
         cache_read_tokens: u("/usage/cache_read_input_tokens") + cached,
         out_tokens: u("/usage/output_tokens"),
     }
@@ -5957,6 +5968,13 @@ fn build_trace(
     let (cache_write_tokens, cache_read_tokens) =
         (usage.cache_write_tokens, usage.cache_read_tokens);
     let (in_tokens, out_tokens) = (usage.in_tokens, usage.out_tokens);
+    let billed = firstpass_core::TokenUse {
+        input: in_tokens,
+        cache_write: cache_write_tokens,
+        cache_write_1h: usage.cache_write_1h_tokens,
+        cache_read: cache_read_tokens,
+        output: out_tokens,
+    };
     // Prefer the response model (authoritative); fall back to the request model, then the
     // caller-supplied hint (e.g. model from URL path for Gemini), then "unknown".
     let model = usage
@@ -5977,10 +5995,7 @@ fn build_trace(
                     .strip_prefix(&format!("{provider}/"))
                     .unwrap_or(&model)
             ),
-            in_tokens,
-            cache_write_tokens,
-            cache_read_tokens,
-            out_tokens,
+            billed,
         )
         .or_else(|_| {
             // Dated model snapshot (e.g. `claude-haiku-4-5-20251001`) may have no price entry;
@@ -5997,13 +6012,9 @@ fn build_trace(
                 .strip_prefix(&format!("{provider}/"))
                 .unwrap_or(&model);
             if is_snapshot_of(bare_resp, bare_req) {
-                config.prices.cost_usd_with_cache(
-                    &format!("{provider}/{bare_req}"),
-                    in_tokens,
-                    cache_write_tokens,
-                    cache_read_tokens,
-                    out_tokens,
-                )
+                config
+                    .prices
+                    .cost_usd_with_cache(&format!("{provider}/{bare_req}"), billed)
             } else {
                 Err(firstpass_core::error::Error::UnknownModel(model.clone()))
             }
@@ -6019,6 +6030,8 @@ fn build_trace(
         provider: provider.to_owned(),
         in_tokens,
         cache_write_tokens,
+        cache_write_1h_tokens: billed.cache_write_1h,
+        stop_reason: None,
         cache_read_tokens,
         out_tokens,
         cost_usd,
@@ -6096,11 +6109,18 @@ fn build_stream_trace_from_usage(
     model_hint: Option<&str>,
 ) -> Trace {
     let (req_model, tool_count, has_images, turn_boundary) = request_features(req_body);
+    let billed = firstpass_core::TokenUse {
+        input: usage.in_tokens,
+        cache_write: usage.cache_write_tokens,
+        cache_write_1h: usage.cache_write_1h_tokens,
+        cache_read: usage.cache_read_tokens,
+        output: usage.out_tokens,
+    };
     let (in_tokens, cache_write_tokens, cache_read_tokens, out_tokens) = (
-        usage.in_tokens,
-        usage.cache_write_tokens,
-        usage.cache_read_tokens,
-        usage.out_tokens,
+        billed.input,
+        billed.cache_write,
+        billed.cache_read,
+        billed.output,
     );
     // Prefer the model name seen in the SSE events (authoritative); fall back to the
     // request-side model field, then the caller-supplied hint (e.g. from URL path for Gemini),
@@ -6123,10 +6143,7 @@ fn build_stream_trace_from_usage(
                     .strip_prefix(&format!("{provider}/"))
                     .unwrap_or(&model)
             ),
-            in_tokens,
-            cache_write_tokens,
-            cache_read_tokens,
-            out_tokens,
+            billed,
         )
         .or_else(|_| {
             // Dated model snapshot (e.g. `claude-haiku-4-5-20251001`) may have no price entry;
@@ -6146,13 +6163,9 @@ fn build_stream_trace_from_usage(
                 .strip_prefix(&format!("{provider}/"))
                 .unwrap_or(&model);
             if is_snapshot_of(bare_resp, bare_req) {
-                config.prices.cost_usd_with_cache(
-                    &format!("{provider}/{bare_req}"),
-                    in_tokens,
-                    cache_write_tokens,
-                    cache_read_tokens,
-                    out_tokens,
-                )
+                config
+                    .prices
+                    .cost_usd_with_cache(&format!("{provider}/{bare_req}"), billed)
             } else {
                 Err(firstpass_core::error::Error::UnknownModel(model.clone()))
             }
@@ -6181,6 +6194,8 @@ fn build_stream_trace_from_usage(
         provider: provider.to_owned(),
         in_tokens,
         cache_write_tokens,
+        cache_write_1h_tokens: billed.cache_write_1h,
+        stop_reason: None,
         cache_read_tokens,
         out_tokens,
         cost_usd,
@@ -9256,7 +9271,15 @@ mod tests {
         assert!(a.truncated, "finish_reason length");
         let want = config
             .prices
-            .cost_usd_with_cache("openai/gpt-4.1-mini", 600, 0, 400, 200)
+            .cost_usd_with_cache(
+                "openai/gpt-4.1-mini",
+                firstpass_core::TokenUse {
+                    input: 600,
+                    cache_read: 400,
+                    output: 200,
+                    ..Default::default()
+                },
+            )
             .expect("gpt-4.1-mini is priced");
         assert!(want > 0.0);
         assert!(
@@ -10507,6 +10530,8 @@ mod tests {
             provider: "anthropic".into(),
             in_tokens: 10,
             cache_write_tokens: 0,
+            cache_write_1h_tokens: 0,
+            stop_reason: None,
             cache_read_tokens: 0,
             out_tokens: 5,
             cost_usd: 0.001,
@@ -17597,12 +17622,26 @@ mod tests {
         }
     }
 
-    /// A two-rung enforce route over real provider clients whose upstream refuses every call with
-    /// `status` and `body`; the counter is how many calls it saw.
+    /// [`canned_state`] for tests that read no receipts.
     async fn refusing_state(
         status: u16,
         body: &'static str,
     ) -> (AppState, Arc<std::sync::atomic::AtomicUsize>) {
+        let (state, rx, hits) = canned_state(status, body).await;
+        std::mem::forget(rx);
+        (state, hits)
+    }
+
+    /// A two-rung enforce route over real provider clients whose upstream answers every call with
+    /// `status` and `body`; the counter is how many calls it saw.
+    async fn canned_state(
+        status: u16,
+        body: &'static str,
+    ) -> (
+        AppState,
+        mpsc::Receiver<Trace>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = Arc::clone(&hits);
         let app = axum::Router::new().fallback(move || {
@@ -17615,9 +17654,56 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         let (mut state, rx) = enforce_state(&[HAIKU, SONNET], &["non-empty"], vec![]);
-        std::mem::forget(rx);
+        let mut cfg = (*state.config).clone();
+        cfg.upstream_anthropic.clone_from(&upstream);
+        state.config = Arc::new(cfg);
         state.providers = ProviderRegistry::new(upstream.clone(), upstream);
-        (state, hits)
+        (state, rx, hits)
+    }
+
+    /// 1000 cache writes, 400 of them one-hour, on both receipt paths, streamed or not.
+    #[tokio::test]
+    async fn one_hour_cache_writes_are_priced_and_recorded_everywhere() {
+        const USAGE: &str = r#""usage":{"input_tokens":10,"output_tokens":20,"cache_creation_input_tokens":1000,"cache_read_input_tokens":500,"cache_creation":{"ephemeral_5m_input_tokens":600,"ephemeral_1h_input_tokens":400}}"#;
+        let plain: &'static str = format!(
+            r#"{{"model":"claude-haiku-4-5","content":[{{"type":"text","text":"hi"}}],"stop_reason":"end_turn",{USAGE}}}"#
+        )
+        .leak();
+        let sse: &'static str = format!(
+            "data: {{\"type\":\"message_start\",\"message\":{{\"model\":\"claude-haiku-4-5\",{USAGE}}}}}\n\n\
+             data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":20}}}}\n\n\
+             data: {{\"type\":\"message_stop\"}}\n\n"
+        )
+        .leak();
+        let streamed = ANTHROPIC_PLAIN.replacen('{', r#"{"stream":true,"#, 1);
+        for (mode, body, upstream) in [
+            ("balanced", ANTHROPIC_PLAIN, plain),
+            ("observe", ANTHROPIC_PLAIN, plain),
+            ("observe", streamed.as_str(), sse),
+        ] {
+            let (state, mut rx, _) = canned_state(200, upstream).await;
+            let headers = [("x-api-key", "k"), ("x-firstpass-mode", mode)];
+            let resp = post(&state, "/v1/messages", &headers, body).await;
+            axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let t = next_trace(&mut rx).await;
+            let a = &t.attempts[0];
+            assert_eq!(
+                (a.cache_write_tokens, a.cache_write_1h_tokens),
+                (1000, 400),
+                "{mode}"
+            );
+            // haiku $1/$5 per M: 10 in, 600 x 1.25, 400 x 2, 500 x 0.1, 20 out.
+            let want = (10.0 + 750.0 + 800.0 + 50.0 + 100.0) / 1e6;
+            assert!((a.cost_usd - want).abs() < 1e-12, "{mode}: {}", a.cost_usd);
+            if mode == "balanced" {
+                // Always-top (sonnet, $3/$15) with an equally warm cache.
+                let base = t.final_.counterfactual_baseline_usd;
+                assert!((base - 3.0 * want).abs() < 1e-12, "{base}");
+                assert!((t.final_.savings_usd - 2.0 * want).abs() < 1e-12);
+            }
+        }
     }
 
     const REFUSAL_BODY: &str = r#"{"error":{"message":"leaky detail from host.internal"}}"#;

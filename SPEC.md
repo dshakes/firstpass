@@ -937,6 +937,8 @@ provider drift from workload change, **never changes routing**, and is per proce
       // `in_tokens` is the UNCACHED remainder. With prompt caching the bulk of the prompt is in
       // the two fields below, billed at 1.25x (write) and 0.1x (read) — both omitted when zero,
       // so pre-cache receipts hash identically. True prompt size = the sum of all three.
+      // `cache_write_1h_tokens` (omitted when zero) is the part of `cache_write_tokens` written
+      // with a one-hour lifetime, billed at 2x (`[[price]] cache_write_1h_multiplier`).
       "in_tokens": 8123, "cache_write_tokens": 0, "cache_read_tokens": 0, "out_tokens": 512,
       "cost_usd": 0.0031, "latency_ms": 1740,
       // `truncated`: present (true) only when the model stopped at the output-token limit.
@@ -960,7 +962,8 @@ provider drift from workload change, **never changes routing**, and is per proce
     "served_rung": 1, "served_from": "attempt",
     "total_cost_usd": 0.0192, "gate_cost_usd": 0.008,
     "total_latency_ms": 6400, "escalations": 1,
-    "counterfactual_baseline_usd": 0.0410,  // what always-top-rung would have cost → savings math
+    "counterfactual_baseline_usd": 0.0410,  // what always-top-rung would have cost for the served
+                                            // call's tokens, assuming equal output and an equally warm cache
     // `cache_similarity`: present only on a verified-cache hit served through the `similar` lookup
     // (Jaccard score, 0-1); omitted for exact and canonical hits and non-cache decisions.
     "cache_similarity": 0.93

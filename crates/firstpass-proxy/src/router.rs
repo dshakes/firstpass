@@ -15,7 +15,7 @@ use firstpass_core::verdict::reason;
 use firstpass_core::{
     Attempt, BudgetCap, ElasticAction, ElasticDecision, Features, FinalOutcome, GENESIS_HASH,
     GateResult, LossEntry, Mode, ModelRef, PolicyRef, PriceTable, RequestInfo, ServedFrom,
-    SkippedRung, Trace, Verdict,
+    SkippedRung, TokenUse, Trace, Verdict,
 };
 use jiff::Timestamp;
 use std::collections::HashMap;
@@ -245,7 +245,7 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
         (Some(_), Some((_, resp))) => (
             EngineOutcome::Served(resp.clone()),
             ServedFrom::Attempt,
-            (resp.in_tokens, resp.out_tokens),
+            resp.usage(),
         ),
         (None, Some((idx, resp))) => {
             // No pass, but we produced output: serve the best (highest) attempt seen.
@@ -253,7 +253,7 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
             (
                 EngineOutcome::Served(resp.clone()),
                 ServedFrom::BestAttempt,
-                (resp.in_tokens, resp.out_tokens),
+                resp.usage(),
             )
         }
         (_, None) => {
@@ -272,23 +272,28 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
             } else {
                 hard_error.unwrap_or_else(|| EngineOutcome::Failed("all rungs failed".to_owned()))
             };
-            (outcome, ServedFrom::Error, (0, 0))
+            (outcome, ServedFrom::Error, TokenUse::default())
         }
     };
 
     let (outcome, served_from, served_tokens) = match refused {
         Some(cap) => {
             served_rung = None;
-            (EngineOutcome::OverBudget(cap), ServedFrom::Error, (0, 0))
+            (
+                EngineOutcome::OverBudget(cap),
+                ServedFrom::Error,
+                TokenUse::default(),
+            )
         }
         None => (outcome, served_from, served_tokens),
     };
 
-    // Counterfactual: what the top rung would have cost for the served token counts.
+    // Counterfactual: what the top rung would have cost for the served token counts, assuming its
+    // prompt cache would have been as warm (see `PriceTable::baseline_usd`).
     let top_model = ctx.ladder.last().map(String::as_str).unwrap_or_default();
     let baseline = ctx
         .prices
-        .cost_usd(top_model, served_tokens.0, served_tokens.1)
+        .baseline_usd(top_model, served_tokens)
         .unwrap_or(spent);
 
     let total_latency_ms = attempts.iter().map(|a| a.latency_ms).sum();
@@ -528,6 +533,8 @@ pub async fn regate_cached(ctx: &EnforceCtx<'_>, resp: &ModelResponse) -> Regate
             provider,
             in_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_1h_tokens: 0,
+            stop_reason: None,
             cache_read_tokens: 0,
             out_tokens: 0,
             cost_usd: 0.0,
@@ -685,13 +692,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                 // prefix reports ~20 input tokens). `[budget]` is fed by this same total.
                 let model_cost = ctx
                     .prices
-                    .cost_usd_with_cache(
-                        model_str,
-                        resp.in_tokens,
-                        resp.cache_write_tokens,
-                        resp.cache_read_tokens,
-                        resp.out_tokens,
-                    )
+                    .cost_usd_with_cache(model_str, resp.usage())
                     .unwrap_or(0.0);
                 spent += model_cost;
 
@@ -771,6 +772,8 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                     provider: provider.id().to_owned(),
                     in_tokens: resp.in_tokens,
                     cache_write_tokens: resp.cache_write_tokens,
+                    cache_write_1h_tokens: resp.usage().cache_write_1h,
+                    stop_reason: None,
                     cache_read_tokens: resp.cache_read_tokens,
                     out_tokens: resp.out_tokens,
                     cost_usd: model_cost,
@@ -987,13 +990,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                 // prefix reports ~20 input tokens). `[budget]` is fed by this same total.
                 let model_cost = ctx
                     .prices
-                    .cost_usd_with_cache(
-                        model_str,
-                        resp.in_tokens,
-                        resp.cache_write_tokens,
-                        resp.cache_read_tokens,
-                        resp.out_tokens,
-                    )
+                    .cost_usd_with_cache(model_str, resp.usage())
                     .unwrap_or(0.0);
                 spent += model_cost;
 
@@ -1023,6 +1020,8 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                     provider: provider.id().to_owned(),
                     in_tokens: resp.in_tokens,
                     cache_write_tokens: resp.cache_write_tokens,
+                    cache_write_1h_tokens: resp.usage().cache_write_1h,
+                    stop_reason: None,
                     cache_read_tokens: resp.cache_read_tokens,
                     out_tokens: resp.out_tokens,
                     cost_usd: model_cost,
@@ -1067,13 +1066,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                 // honestly.
                 spent += ctx
                     .prices
-                    .cost_usd_with_cache(
-                        &ctx.ladder[j],
-                        resp.in_tokens,
-                        resp.cache_write_tokens,
-                        resp.cache_read_tokens,
-                        resp.out_tokens,
-                    )
+                    .cost_usd_with_cache(&ctx.ladder[j], resp.usage())
                     .unwrap_or(0.0);
             }
         } else {
@@ -1310,6 +1303,8 @@ fn abstain_attempt(rung: u32, model: &str, provider: &str, reason: &str, ms: u64
         in_tokens: 0,
         // Nothing was served, so there is no cache traffic to account for.
         cache_write_tokens: 0,
+        cache_write_1h_tokens: 0,
+        stop_reason: None,
         cache_read_tokens: 0,
         out_tokens: 0,
         cost_usd: 0.0,

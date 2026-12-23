@@ -642,6 +642,9 @@ pub struct PriceDef {
     /// built-in value (1.25); set 1.0 for a provider that charges no write premium.
     #[serde(default)]
     pub cache_write_multiplier: Option<f64>,
+    /// The same for writes with a one-hour lifetime. Omit to keep the built-in value (2.0).
+    #[serde(default)]
+    pub cache_write_1h_multiplier: Option<f64>,
     /// Context window in tokens (input plus output). A rung whose window the request cannot fit
     /// is skipped before it is called. Omit when unsure: unknown is never skipped.
     #[serde(default)]
@@ -2267,6 +2270,7 @@ impl Config {
                 || !ok(price.output_per_mtok)
                 || !price.cache_read_multiplier.is_none_or(ok)
                 || !price.cache_write_multiplier.is_none_or(ok)
+                || !price.cache_write_1h_multiplier.is_none_or(ok)
             {
                 return Err(Error::InvalidConfig(format!(
                     "price for {:?} must be finite and >= 0",
@@ -2584,7 +2588,11 @@ impl Config {
                         p.output_per_mtok,
                         p.cache_read_multiplier,
                     )
-                    .with_cache_write_multiplier(&p.model, p.cache_write_multiplier)
+                    .with_cache_write_multipliers(
+                        &p.model,
+                        p.cache_write_multiplier,
+                        p.cache_write_1h_multiplier,
+                    )
                     .with_context_window(&p.model, p.context_window)
             })
     }
@@ -3566,12 +3574,15 @@ decision = { provider = "typesafe", timeout_ms = 0 }
     fn cache_ttl_and_write_multiplier_parse_and_are_validated() {
         let price = "[[price]]\nmodel = \"x/y\"\ninput_per_mtok = 1.0\noutput_per_mtok = 1.0\n";
         let c = Config::parse(&format!(
-            "{price}cache_write_multiplier = 1.0\n[cache_ttl_secs]\nopenai = 600\n"
+            "{price}cache_write_multiplier = 1.0\ncache_write_1h_multiplier = 1.5\n\
+             [cache_ttl_secs]\nopenai = 600\n"
         ))
         .expect("valid");
         assert_eq!(c.cache_ttl_secs.get("openai"), Some(&600));
         let p = c.price_table().get("x/y").expect("priced");
         assert!((p.cache_write_multiplier - 1.0).abs() < 1e-12);
+        assert!((p.cache_write_1h_multiplier - 1.5).abs() < 1e-12);
+        assert!(Config::parse(&format!("{price}cache_write_1h_multiplier = -1.0\n")).is_err());
         assert!(Config::parse(&format!("{price}cache_write_multiplier = -1.0\n")).is_err());
         assert!(Config::parse("[cache_ttl_secs]\nopenai = 0\n").is_err());
         assert!(Config::parse("[cache_ttl_secs]\nopenai = 86401\n").is_err());

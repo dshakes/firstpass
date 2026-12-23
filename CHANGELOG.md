@@ -111,6 +111,13 @@
   Chat Completions and Responses ignored all three, so a 5% rollout enforced all of that traffic;
   Gemini ignored shadow. Expect less enforced traffic on those APIs if you run a rollout. Shadow no
   longer spends on requests the ladder could not have carried.
+- **Savings on cached traffic.** The always-top baseline left out cached tokens while spend included
+  them, so savings read low or negative with prompt caching. The baseline now prices the same cache
+  reads and writes at the top rung's cache rates, assuming its cache would have been as warm. Stored
+  receipts are unchanged, so totals that span the upgrade mix both.
+- **One-hour cache writes are priced at their own rate.** Anthropic bills them at 2x input; they were
+  priced at the 5-minute 1.25x, understating receipts, caps and pin arithmetic. Receipts gain
+  `attempts[].cache_write_1h_tokens`, `[[price]]` gains `cache_write_1h_multiplier` (default 2.0).
 - **Cancelled speculative calls count against caps.** With `speculation > 0`, a prefetch cancelled
   in flight is debited to `per_session_usd` / `per_day_usd` at its worst case. The receipt still
   records only known cost, so capped spend can exceed the sum of receipts.

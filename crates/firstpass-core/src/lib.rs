@@ -55,7 +55,7 @@ pub use config::{
     SessionPromotion, UpgradeSignal,
 };
 pub use conformal::{ConformalResult, calibrate, served_failure_rate};
-pub use cost::{ModelPrice, PriceTable};
+pub use cost::{ModelPrice, PriceTable, TokenUse};
 pub use error::{Error, Result};
 pub use features::{AgentType, FEATURE_VERSION, Features, RequestClass, TaskKind};
 pub use guardrail::{Guardrail, GuardrailAction, GuardrailVerdict};
