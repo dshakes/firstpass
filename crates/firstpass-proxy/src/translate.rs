@@ -626,10 +626,12 @@ impl IdRule {
         }
     }
 
-    /// Replacement `n` for `id`: a pure function of the two, so a conversation re-sent with one
+    /// Replacement `n` for the id absorbed in `id` (see [`absorb`]): a pure function of the two, so a conversation re-sent with one
     /// more turn maps its earlier ids the same way and keeps the provider's prompt cache.
-    fn mint(self, id: &str, n: usize) -> String {
-        let hash = hex::encode(Sha256::digest(format!("{n}:{id}")));
+    fn mint(self, id: &Sha256, n: usize) -> String {
+        #[cfg(test)]
+        tests::count_blocks(1);
+        let hash = hex::encode(id.clone().chain_update(format!(":{n}")).finalize());
         match self {
             Self::Anthropic => format!("toolu_{}", &hash[..24]),
             Self::Chat => format!("call_{}", &hash[..24]),
@@ -638,89 +640,167 @@ impl IdRule {
     }
 }
 
+/// The hash state after `id`, so that trying another replacement does not read a long id again.
+fn absorb(id: &str) -> Sha256 {
+    #[cfg(test)]
+    tests::count_blocks(id.len() / 64);
+    Sha256::new_with_prefix(id)
+}
+
+/// Most ids one request may have rewritten: more calls than a million-token context holds at 20
+/// tokens each.
+const MAX_ID_REWRITES: usize = 65_536;
+/// Most taken replacements one request may run into. Replacements are 96-bit hashes (36-bit for
+/// Mistral), so a real conversation meets none; a client that computed them in advance meets many.
+const MAX_ID_COLLISIONS: usize = 64;
+
+fn items_mut(v: Option<&mut Value>) -> impl Iterator<Item = &mut Value> {
+    v.and_then(Value::as_array_mut).into_iter().flatten()
+}
+
+/// The tool-call ids in `messages`, in order: whether each names a call (else a result), and where.
+fn id_slots(messages: Option<&mut Value>) -> Vec<(bool, &mut Value)> {
+    let mut slots = Vec::new();
+    for m in items_mut(messages).filter_map(Value::as_object_mut) {
+        let (mut result, mut content) = (None, None);
+        let is_result = m.get("role").and_then(Value::as_str) == Some("tool");
+        for (key, v) in m.iter_mut() {
+            match key.as_str() {
+                "tool_calls" => {
+                    let ids = items_mut(Some(v)).filter_map(|c| c.get_mut("id"));
+                    slots.extend(ids.map(|id| (true, id)));
+                }
+                // Some SDKs write out every unset field.
+                "tool_call_id" if is_result || !v.is_null() => result = Some((false, v)),
+                "content" => content = Some(v),
+                _ => {}
+            }
+        }
+        slots.extend(result);
+        slots.extend(items_mut(content).filter_map(|b| match kind_of(b) {
+            Some("tool_use") => b.get_mut("id").map(|id| (true, id)),
+            Some("tool_result") => b.get_mut("tool_use_id").map(|id| (false, id)),
+            _ => None,
+        }));
+    }
+    slots
+}
+
+/// The calls that shared one original id.
+#[derive(Default)]
+struct SameId<'a> {
+    /// The id each call is sent with.
+    sent: Vec<Cow<'a, str>>,
+    /// How many of them have been answered. Results answer calls in order.
+    answered: usize,
+    /// The next `n` to [`IdRule::mint`] with, so a repeated id never retries what it already used.
+    next: usize,
+}
+
+/// What each slot becomes (`None` = unchanged), and the new → old map of the calls. One hash per
+/// rewritten id plus at most [`MAX_ID_COLLISIONS`]; the error is for the client.
+#[allow(clippy::type_complexity)]
+fn plan_ids<'a>(
+    slots: &'a [(bool, &mut Value)],
+    rule: IdRule,
+) -> Result<(Vec<Option<String>>, HashMap<String, String>), &'static str> {
+    let mut plan = Vec::with_capacity(slots.len());
+    let mut back: HashMap<String, String> = HashMap::new();
+    let mut used: HashSet<Cow<'a, str>> = HashSet::new();
+    let mut calls: HashMap<&'a str, SameId<'a>> = HashMap::new();
+    let mut orphans: HashMap<&'a str, Cow<'a, str>> = HashMap::new();
+    let (mut rewrites, mut collisions) = (0, 0);
+    let mut fresh = |used: &HashSet<Cow<str>>, old: &str, n: &mut usize| {
+        rewrites += 1;
+        let seed = absorb(old);
+        loop {
+            if rewrites > MAX_ID_REWRITES || collisions > MAX_ID_COLLISIONS {
+                return Err("the conversation has too many tool-call ids that must be rewritten");
+            }
+            let id = rule.mint(&seed, *n);
+            *n += 1;
+            if !used.contains(id.as_str()) {
+                return Ok(id);
+            }
+            collisions += 1;
+        }
+    };
+    for (is_call, id) in slots {
+        let old = id.as_str().ok_or("a tool-call id is not a string")?;
+        let taken = back.contains_key(old);
+        let new = if *is_call {
+            let same = calls.entry(old).or_default();
+            let new =
+                if !rule.accepts(old) || taken || (rule == IdRule::Anthropic && used.contains(old))
+                {
+                    Cow::Owned(fresh(&used, old, &mut same.next)?)
+                } else {
+                    same.next += 1;
+                    Cow::Borrowed(old)
+                };
+            if new != old {
+                back.insert(new.to_string(), old.to_owned());
+            }
+            same.sent.push(new.clone());
+            new
+        } else if let Some(same) = calls.get_mut(old) {
+            let i = same.answered.min(same.sent.len() - 1);
+            same.answered = i + 1;
+            same.sent[i].clone()
+        } else if let Some(new) = orphans.get(old) {
+            new.clone()
+        } else {
+            // A result whose call is gone (a condensed history). The target rejects it either way,
+            // so what matters is that it never answers a call that was given this id.
+            let new = if rule.accepts(old) && !taken {
+                Cow::Borrowed(old)
+            } else {
+                Cow::Owned(fresh(&used, old, &mut 0)?)
+            };
+            orphans.insert(old, new.clone());
+            new
+        };
+        plan.push((new != old).then(|| new.to_string()));
+        used.insert(new);
+    }
+    Ok((plan, back))
+}
+
+/// Why this request's tool-call ids cannot be sent to some rung of `ladder`, for a 400 before any
+/// upstream call.
+pub(crate) fn check_ids<'a>(
+    raw: &mut Value,
+    ladder: impl Iterator<Item = &'a String>,
+) -> Result<(), &'static str> {
+    let slots = id_slots(raw.get_mut("messages"));
+    if slots.is_empty() {
+        return Ok(());
+    }
+    // A rung's wire dialect is its provider's business, so each is checked under both rules.
+    let mut rules = vec![IdRule::Anthropic];
+    for rule in ladder.map(|rung| IdRule::chat(rung)) {
+        if !rules.contains(&rule) {
+            rules.push(rule);
+        }
+    }
+    rules
+        .into_iter()
+        .try_for_each(|rule| plan_ids(&slots, rule).map(|_| ()))
+}
+
 /// Rewrite the tool-call ids in a finished wire body's `messages` that `rule` rejects, keeping
 /// every result paired with its call. Ids it accepts are untouched. Returns the new → old map,
 /// which is one-to-one per call, so the rewrite can be undone.
+///
+/// Ids [`check_ids`] refuses are left as they are, for the target to reject.
 pub(crate) fn fit_ids(messages: Option<&mut Value>, rule: IdRule) -> HashMap<String, String> {
-    let mut back = HashMap::new();
-    let Some(messages) = messages.and_then(Value::as_array_mut) else {
-        return back;
+    let mut slots = id_slots(messages);
+    let Ok((plan, back)) = plan_ids(&slots, rule) else {
+        return HashMap::new();
     };
-    let mut used: HashSet<String> = HashSet::new();
-    // Old id → each call that used it, and whether its result was seen.
-    let mut calls: HashMap<String, Vec<(String, bool)>> = HashMap::new();
-    let mut on_call = |calls: &mut HashMap<String, Vec<(String, bool)>>, id: &mut Value| {
-        let old = id.as_str().unwrap_or_default().to_owned();
-        let repeated =
-            back.contains_key(&old) || (rule == IdRule::Anthropic && used.contains(&old));
-        let new = if rule.accepts(&old) && !repeated {
-            old.clone()
-        } else {
-            let mut n = calls.get(&old).map_or(0, Vec::len);
-            loop {
-                let candidate = rule.mint(&old, n);
-                if !used.contains(&candidate) {
-                    break candidate;
-                }
-                n += 1;
-            }
-        };
-        used.insert(new.clone());
-        if new != old {
-            back.insert(new.clone(), old.clone());
-            *id = Value::from(new.as_str());
-        }
-        calls.entry(old).or_default().push((new, false));
-    };
-    let on_result = |calls: &mut HashMap<String, Vec<(String, bool)>>, id: &mut Value| {
-        let old = id.as_str().unwrap_or_default();
-        let new = match calls.get_mut(old) {
-            Some(v) => {
-                let i = v.iter().position(|(_, seen)| !seen).unwrap_or(v.len() - 1);
-                v[i].1 = true;
-                v[i].0.clone()
-            }
-            // A result whose call is gone (a condensed history): the target rejects it either way.
-            None if rule.accepts(old) => return,
-            None => rule.mint(old, 0),
-        };
-        if new != old {
-            *id = Value::from(new);
-        }
-    };
-    for m in messages.iter_mut().filter_map(Value::as_object_mut) {
-        for c in m
-            .get_mut("tool_calls")
-            .and_then(Value::as_array_mut)
-            .into_iter()
-            .flatten()
-        {
-            if let Some(id) = c.get_mut("id") {
-                on_call(&mut calls, id);
-            }
-        }
-        if let Some(id) = m.get_mut("tool_call_id") {
-            on_result(&mut calls, id);
-        }
-        for b in m
-            .get_mut("content")
-            .and_then(Value::as_array_mut)
-            .into_iter()
-            .flatten()
-        {
-            match kind_of(b) {
-                Some("tool_use") => {
-                    if let Some(id) = b.get_mut("id") {
-                        on_call(&mut calls, id);
-                    }
-                }
-                Some("tool_result") => {
-                    if let Some(id) = b.get_mut("tool_use_id") {
-                        on_result(&mut calls, id);
-                    }
-                }
-                _ => {}
-            }
+    for ((_, id), new) in slots.iter_mut().zip(plan) {
+        if let Some(new) = new {
+            **id = Value::from(new);
         }
     }
     loss::record(Kind::ToolIdRewritten, back.len(), None);

@@ -17,6 +17,15 @@ use crate::provider::{
     AnthropicProvider, OpenAiProvider, ProviderRegistry, anthropic_wire_body, openai_wire_body,
 };
 
+std::thread_local! {
+    /// SHA-256 blocks hashed while fitting ids.
+    static ID_OPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn count_blocks(n: usize) {
+    ID_OPS.with(|ops| ops.set(ops.get() + n));
+}
+
 const LOCAL: &str = "openai/qwen3-coder";
 const LEGACY_GPT: &str = "openai/gpt-4.1-mini";
 
@@ -633,7 +642,7 @@ fn chat_error(body: &Value) -> Option<String> {
 type Calls = Arc<Mutex<Vec<(String, HeaderMap, Value)>>>;
 
 /// A mock of both vendors that answers 400 to what they would reject. `chat` and `messages` are
-/// the replies; `{"__status": n}` sets the status.
+/// the replies; `{"__status": n}` sets the status. `chat` may instead be a map from model to reply.
 async fn strict_upstream(chat: Value, messages: Value) -> (String, Calls) {
     let calls = Calls::default();
     let log = calls.clone();
@@ -641,7 +650,8 @@ async fn strict_upstream(chat: Value, messages: Value) -> (String, Calls) {
         move |uri: axum::http::Uri, headers: HeaderMap, body: String| {
             let body: Value = serde_json::from_str(&body).unwrap();
             let (error, reply) = if uri.path().ends_with("/chat/completions") {
-                (chat_error(&body), chat.clone())
+                let by_model = body["model"].as_str().and_then(|m| chat.get(m));
+                (chat_error(&body), by_model.unwrap_or(&chat).clone())
             } else if uri.path().ends_with(":generateContent") {
                 (None, gemini_ok())
             } else {
@@ -693,7 +703,20 @@ async fn send_pinned(
     body: &Value,
     pin: Option<&str>,
 ) -> Reply {
+    send_as(state, uri, body, pin, "").await
+}
+
+async fn send_as(
+    state: &crate::proxy::AppState,
+    uri: &str,
+    body: &Value,
+    pin: Option<&str>,
+    bearer: &str,
+) -> Reply {
     let mut request = axum::http::Request::post(uri).header("x-api-key", "caller-anthropic-key");
+    if !bearer.is_empty() {
+        request = request.header("authorization", bearer);
+    }
     if let Some(rung) = pin {
         request = request.header("x-firstpass-model", rung);
     }
@@ -1323,4 +1346,532 @@ fn provider_reported_input_edits_are_recorded() {
             .unwrap()
             .contains("SECRET")
     );
+}
+
+// ── bounded work, pins, relays ───────────────────────────────────────────────
+
+fn id_ops(f: impl FnOnce()) -> usize {
+    ID_OPS.with(|n| n.set(0));
+    f();
+    ID_OPS.with(std::cell::Cell::get)
+}
+
+fn calls_named(ids: impl IntoIterator<Item = String>) -> Vec<Value> {
+    ids.into_iter()
+        .map(|id| json!({"type": "tool_use", "id": id, "name": "t", "input": {}}))
+        .collect()
+}
+
+/// Ids made to collide: every replacement for `!` up to `k` is already taken by a valid id, then
+/// `!` is used `k` times.
+fn colliding_ids(rule: IdRule, k: usize) -> Value {
+    let taken = (0..k).map(|n| rule.mint(&absorb("!"), n));
+    let content = calls_named(taken.chain(std::iter::repeat_n("!".to_owned(), k)));
+    json!({"model": "x", "max_tokens": 9, "messages": [
+        {"role": "user", "content": "hi"}, {"role": "assistant", "content": content}]})
+}
+
+#[test]
+fn fitting_ids_is_linear_in_the_request() {
+    const K: usize = 4000; // ~390 KB
+    let mut body = colliding_ids(IdRule::Anthropic, K);
+    let ops = id_ops(|| {
+        fit_ids(body.get_mut("messages"), IdRule::Anthropic);
+    });
+    assert!(ops <= 3 * K, "{ops} operations for {K} colliding calls");
+
+    // One id used for every call and result, with nothing colliding, is rewritten.
+    let results: Vec<Value> = (0..K)
+        .map(|_| json!({"type": "tool_result", "tool_use_id": "!", "content": "r"}))
+        .collect();
+    let mut body = json!({"messages": [
+        {"role": "assistant", "content": calls_named(std::iter::repeat_n("!".to_owned(), K))},
+        {"role": "user", "content": results}]});
+    let ops = id_ops(|| {
+        assert_eq!(
+            fit_ids(body.get_mut("messages"), IdRule::Anthropic).len(),
+            K
+        );
+    });
+    assert!(ops <= 3 * K, "{ops} operations for {K} repeated calls");
+    for i in [0, 1, K - 1] {
+        assert_eq!(
+            body["messages"][0]["content"][i]["id"],
+            body["messages"][1]["content"][i]["tool_use_id"]
+        );
+    }
+}
+
+#[test]
+fn a_request_has_a_most_ids_it_may_have_rewritten() {
+    let body = |n| {
+        json!({"messages": [{"role": "assistant",
+        "content": calls_named(std::iter::repeat_n("!".to_owned(), n))}]})
+    };
+    let check = |n| check_ids(&mut body(n), [LOCAL.to_owned()].iter());
+    // The documented limit.
+    assert_eq!(check(65_536), Ok(()));
+    assert!(check(65_537).is_err());
+}
+
+/// A collision does not read a long id again.
+#[test]
+fn a_long_id_is_hashed_once_however_often_it_collides() {
+    let long = "!".repeat(1 << 20);
+    let taken = (0..60).map(|n| IdRule::Anthropic.mint(&absorb(&long), n));
+    let content = calls_named(taken.chain([long.clone()]));
+    let mut body = json!({"messages": [{"role": "assistant", "content": content}]});
+    let ops = id_ops(|| {
+        assert_eq!(
+            fit_ids(body.get_mut("messages"), IdRule::Anthropic).len(),
+            1
+        );
+    });
+    assert!(ops < 2 * long.len() / 64, "{ops} blocks");
+}
+
+fn is_dialect_400(uri: &str, reply: &Reply) -> bool {
+    let error = &reply.json()["error"];
+    reply.status == 400
+        && error["type"] == "invalid_request_error"
+        && (reply.json()["type"] == "error") == (uri == MESSAGES)
+}
+
+/// A request whose ids cannot be fitted cheaply or unambiguously is refused in the client's
+/// dialect, before any upstream call.
+#[tokio::test]
+async fn hostile_tool_ids_are_a_400_with_no_upstream_call() {
+    let (url, calls) = strict_upstream(openai_ok(), anthropic_ok()).await;
+    let chat = |id: Value, answers: Value| {
+        json!({"model": "x", "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": id, "type": "function", "function": {"name": "t", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": answers, "content": "r"}]})
+    };
+    let messages = |id: Value, answers: Value| {
+        json!({"model": "x", "max_tokens": 9, "messages": [
+            {"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "t", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": answers, "content": "r"}]}]})
+    };
+    for (uri, ladder, body, says) in [
+        (
+            MESSAGES,
+            [SONNET, HAIKU],
+            colliding_ids(IdRule::Anthropic, 200),
+            "too many",
+        ),
+        (
+            MESSAGES,
+            [LOCAL, SONNET],
+            colliding_ids(IdRule::Anthropic, 200),
+            "too many",
+        ),
+        (
+            MESSAGES,
+            [SONNET, HAIKU],
+            messages(json!(7), json!("a")),
+            "string",
+        ),
+        (
+            MESSAGES,
+            [LOCAL, SONNET],
+            messages(json!("a"), json!({"b": 1})),
+            "string",
+        ),
+        (
+            CHAT,
+            [LOCAL, LEGACY_GPT],
+            chat(json!(7), json!("a")),
+            "string",
+        ),
+        (CHAT, [LOCAL, SONNET], chat(json!("a"), json!(8)), "string"),
+    ] {
+        let (state, _rx) = gated_state(&url, &ladder);
+        let reply = send(&state, uri, &body).await;
+        assert!(
+            is_dialect_400(uri, &reply),
+            "{uri} {ladder:?} {}: {}",
+            reply.status,
+            reply.text
+        );
+        assert!(reply.text.contains(says), "{}", reply.text);
+        // An open stream carries the same error in-band.
+        let mut body = body.clone();
+        body["stream"] = json!(true);
+        let reply = send(&state, uri, &body).await;
+        assert!(
+            reply.text.contains("invalid_request_error"),
+            "{}",
+            reply.text
+        );
+        assert!(reply.text.contains(says), "{}", reply.text);
+        assert_eq!(calls.lock().unwrap().len(), 0, "{uri} {ladder:?}");
+    }
+}
+
+/// A result whose call is gone never answers a call that was given its id.
+#[test]
+fn an_orphan_result_is_never_paired_with_a_minted_id() {
+    let minted = IdRule::Anthropic.mint(&absorb("!"), 0);
+    let result = |id: &str| {
+        json!({"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": id, "content": "r"}]})
+    };
+    let call = json!({"role": "assistant", "content": calls_named(["!".to_owned()])});
+    // The orphan carries the minted id, before and after the call; or needs one of its own.
+    for (messages, call_at, orphan_at) in [
+        (json!([result(&minted), call, result("!")]), 1, 0),
+        (json!([call, result("!"), result(&minted)]), 0, 2),
+        (json!([result("?"), call, result("!")]), 1, 0),
+        (json!([result("!"), call, result("!")]), 1, 0),
+    ] {
+        let mut body = json!({ "messages": messages });
+        fit_ids(body.get_mut("messages"), IdRule::Anthropic);
+        let m = &body["messages"];
+        let (call, orphan) = (
+            &m[call_at]["content"][0]["id"],
+            &m[orphan_at]["content"][0]["tool_use_id"],
+        );
+        assert_ne!(call, orphan, "{body}");
+        assert_eq!(call, &m[call_at + 1]["content"][0]["tool_use_id"], "{body}");
+    }
+}
+
+/// The pinned rung answers or nothing does: whatever keeps it from running is a 400 that says so.
+#[tokio::test]
+async fn a_pinned_rung_that_cannot_run_is_an_error_and_no_other_rung_is_called() {
+    let (url, calls) = strict_upstream(openai_ok(), anthropic_ok()).await;
+    let user = |content: Value| json!({"model": "x", "max_tokens": 9, "messages": [{"role": "user", "content": content}]});
+    let hi = user(json!("hi"));
+    let document = user(json!([{"type": "document", "source": {"type": "text", "data": "d"}}]));
+    let image = user(json!([{"type": "image_url", "image_url": {"url": "https://x.test/a.png"}}]));
+    let block = user(json!([{"type": "text", "text": "hi"}, {"type": "novel", "x": 1}]));
+    let mut search = hi.clone();
+    search["tools"] = json!([{"type": "web_search_20250305", "name": "web_search"}]);
+    let long = user(json!("word ".repeat(2_000)));
+    let batch = "anthropic/claude-sonnet-5@batch";
+    for (uri, pinned, other, body, says) in [
+        (MESSAGES, "keyed/m", SONNET, &hi, "no_credential"),
+        (CHAT, "keyed/m", SONNET, &hi, "no_credential"),
+        (
+            MESSAGES,
+            LEGACY_GPT,
+            SONNET,
+            &document,
+            "untranslatable_document",
+        ),
+        (MESSAGES, LEGACY_GPT, SONNET, &search, NO_TOOL),
+        (MESSAGES, LEGACY_GPT, SONNET, &block, "untranslatable_block"),
+        (CHAT, SONNET, LEGACY_GPT, &image, NO_IMAGE_URL),
+        (MESSAGES, "tiny/m", SONNET, &long, "context"),
+        (MESSAGES, batch, SONNET, &hi, "@batch"),
+    ] {
+        // The rung that could serve it sits above, then below.
+        for ladder in [[pinned, other], [other, pinned]] {
+            for condense in ["", "[escalation.condense]\n"] {
+                let extra = format!(
+                    "{condense}[[provider]]\nid = \"keyed\"\ndialect = \"openai\"\n\
+                     base_url = \"{url}\"\napi_key_env = \"FIRSTPASS_TEST_UNSET_KEY\"\n\
+                     [[provider]]\nid = \"tiny\"\ndialect = \"anthropic\"\nbase_url = \"{url}\"\n\
+                     [[price]]\nmodel = \"keyed/m\"\ninput_per_mtok = 0.0\noutput_per_mtok = 0.0\n\
+                     [[price]]\nmodel = \"tiny/m\"\ncontext_window = 100\ninput_per_mtok = 0.0\noutput_per_mtok = 0.0\n"
+                );
+                let (mut state, _rx) = state(&url, &ladder, &extra);
+                let defs = &state.config.routing.as_ref().unwrap().providers;
+                state.providers = ProviderRegistry::from_config(defs, &url, &url);
+                let reply = send_as(&state, uri, body, Some(pinned), "Bearer caller-bearer").await;
+                let case = format!("{uri} {pinned} in {ladder:?} {condense}: {}", reply.text);
+                assert_eq!(calls.lock().unwrap().len(), 0, "{case}");
+                assert!(is_dialect_400(uri, &reply), "{} {case}", reply.status);
+                assert!(reply.text.contains(says), "{says}: {case}");
+            }
+        }
+    }
+}
+
+/// Condensing makes a pinned request fit its rung or fail; it never moves it to the largest one.
+#[tokio::test]
+async fn condensing_keeps_a_pin() {
+    let (url, calls) = strict_upstream(openai_ok(), anthropic_ok()).await;
+    let extra = "[escalation.condense]\n[[price]]\nmodel = \"openai/tiny\"\ncontext_window = 100\n\
+                 input_per_mtok = 0.0\noutput_per_mtok = 0.0\n";
+    let (state, _rx) = state(&url, &["openai/tiny", SONNET], extra);
+    for (turn, status, sent) in [(40, 200, 1), (100, 400, 0)] {
+        let messages: Vec<_> = (0..31)
+            .map(|i| json!({"role": (["user", "assistant"][i % 2]), "content": "x".repeat(turn)}))
+            .collect();
+        let body = json!({"model": "x", "max_tokens": 9, "messages": messages});
+        let reply = send_pinned(&state, MESSAGES, &body, Some("openai/tiny")).await;
+        assert_eq!(reply.status, status, "{}", reply.text);
+        let calls = std::mem::take(&mut *calls.lock().unwrap());
+        assert_eq!(calls.len(), sent);
+        assert!(calls.iter().all(|(path, ..)| path == CHAT));
+    }
+}
+
+/// A refusal inside an open Responses stream carries the code Codex gives up on, not one it retries.
+#[tokio::test]
+async fn a_streamed_responses_client_is_told_not_to_retry_a_400() {
+    let (url, calls) = strict_upstream(openai_ok(), anthropic_ok()).await;
+    let (state, _rx) = gated_state(&url, &[LOCAL, SONNET]);
+    let call = json!({"type": "function_call", "call_id": 7, "name": "t", "arguments": "{}"});
+    let body = json!({"model": "x", "stream": true, "input": [call]});
+    let reply = send(&state, RESPONSES, &body).await;
+    assert!(reply.text.contains("invalid_prompt"), "{}", reply.text);
+    assert_eq!(calls.lock().unwrap().len(), 0);
+}
+
+/// An un-gated relay carries the credential of the vendor it goes to and no other: every inbound
+/// API, buffered and streamed, whether the route observes or the ladder could not carry it.
+#[tokio::test]
+async fn a_relay_carries_only_its_own_vendors_credential() {
+    let (url, calls) = strict_upstream(openai_ok(), anthropic_ok()).await;
+    let user = |content: Value| json!({"model": "x", "max_tokens": 9, "messages": [{"role": "user", "content": content}]});
+    let (hi, document) = (
+        user(json!("hi")),
+        user(json!([{"type": "document", "source": {"type": "text", "data": "d"}}])),
+    );
+    let image = user(json!([{"type": "image_url", "image_url": {"url": "https://x.test/a.png"}}]));
+    let responses_image = json!({"model": "x", "input": [{"type": "message", "role": "user",
+        "content": [{"type": "input_image", "image_url": "https://x.test/a.png"}]}]});
+    let contents = |part: Value| json!({"contents": [{"role": "user", "parts": [part]}]});
+    let gem = contents(json!({"text": "hi"}));
+    let gem_image = contents(json!({"inlineData": {"mimeType": "image/png", "data": "AA=="}}));
+    let gem_path = "/v1beta/models/gemini-2.0-flash:generateContent";
+    let gem_stream = "/v1beta/models/gemini-2.0-flash:streamGenerateContent?alt=sse";
+    let (anthropic, openai, google) = (
+        ("x-api-key", "caller-anthropic"),
+        ("authorization", "Bearer caller-bearer"),
+        ("x-goog-api-key", "caller-google"),
+    );
+    for (uri, ladder, body, observe, own) in [
+        (MESSAGES, LEGACY_GPT, &hi, true, anthropic),
+        (MESSAGES, LEGACY_GPT, &document, false, anthropic),
+        (
+            "/v1/messages/count_tokens",
+            LEGACY_GPT,
+            &hi,
+            true,
+            anthropic,
+        ),
+        (CHAT, SONNET, &hi, true, openai),
+        (CHAT, SONNET, &image, false, openai),
+        (
+            RESPONSES,
+            SONNET,
+            &json!({"model": "x", "input": "hi"}),
+            true,
+            openai,
+        ),
+        (RESPONSES, SONNET, &responses_image, false, openai),
+        (gem_path, SONNET, &gem, true, google),
+        (gem_path, SONNET, &gem_image, false, google),
+        (gem_stream, SONNET, &gem, true, google),
+        (gem_stream, SONNET, &gem_image, false, google),
+    ] {
+        let (state, _rx) = state(&url, &[ladder], "");
+        for stream in [false, true] {
+            let mut body = body.clone();
+            if uri.starts_with("/v1/") && !uri.ends_with("count_tokens") {
+                body["stream"] = json!(stream);
+            }
+            let mut request = axum::http::Request::post(uri)
+                .header("x-api-key", "caller-anthropic")
+                .header("authorization", "Bearer caller-bearer")
+                .header("x-goog-api-key", "caller-google")
+                .header("anthropic-version", "2023-06-01")
+                .header("anthropic-beta", "b");
+            if observe {
+                request = request.header("x-firstpass-mode", "observe");
+            }
+            let app = crate::proxy::app(state.clone()).unwrap();
+            let request = request.body(Body::from(body.to_string())).unwrap();
+            let reply = app.oneshot(request).await.unwrap();
+            let case = format!("{uri} stream={stream} observe={observe}");
+            assert_eq!(reply.status(), 200, "{case}");
+            let sent = std::mem::take(&mut *calls.lock().unwrap());
+            assert_eq!(sent.len(), 1, "{case}");
+            let got: Vec<(&str, &str)> = sent[0]
+                .1
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.to_str().unwrap()))
+                .filter(|(_, v)| v.contains("caller"))
+                .collect();
+            assert_eq!(got, [own], "{case}");
+            assert_eq!(
+                sent[0]
+                    .1
+                    .keys()
+                    .any(|k| k.as_str().starts_with("anthropic-")),
+                own == anthropic,
+                "{case}"
+            );
+        }
+    }
+
+    // Claude Code signed in by OAuth sends a bearer and nothing else: that is its credential.
+    let (state, _rx) = state(&url, &[LEGACY_GPT], "");
+    for body in [&hi, &document] {
+        let request = axum::http::Request::post(MESSAGES)
+            .header("authorization", "Bearer caller-oauth")
+            .header("x-firstpass-mode", "observe")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let app = crate::proxy::app(state.clone()).unwrap();
+        assert_eq!(app.oneshot(request).await.unwrap().status(), 200);
+        let sent = std::mem::take(&mut *calls.lock().unwrap());
+        assert_eq!(sent[0].1["authorization"], "Bearer caller-oauth");
+    }
+}
+
+/// The relay after a rejected translation: only when every rung called rejected it, in any order,
+/// and only on a route with nothing to withhold.
+#[tokio::test]
+async fn a_rejected_translation_is_relayed_only_when_nothing_else_went_wrong() {
+    let status = |s: u16| json!({"__status": s, "error": {"message": "no"}});
+    let overflow = json!({"__status": 400, "error": {"message": "prompt is too long"}});
+    let (guard, other) = (
+        "[guard]\nblock_on_fail = [\"non-empty\"]\n",
+        "[guard]\nblock_on_fail = [\"json-valid\"]\n",
+    );
+    let relayed = (200, "");
+    let mut wrong = Vec::new();
+    for (first, second, extra, (want, says)) in [
+        (status(400), status(422), "", relayed),
+        (status(422), status(400), "", relayed),
+        // A guard this route does not run withholds nothing here.
+        (status(400), status(400), other, relayed),
+        (
+            status(400),
+            status(400),
+            guard,
+            (400, "invalid_request_error"),
+        ),
+        (status(400), status(503), "", (502, "")),
+        (status(503), status(400), "", (502, "")),
+        (status(400), status(429), "", (502, "")),
+        (status(429), status(400), "", (502, "")),
+        (status(400), overflow.clone(), "", (400, "too long")),
+        (overflow.clone(), status(400), "", (400, "too long")),
+        (status(400), status(401), "", (401, "credential")),
+    ] {
+        for (speculation, stream) in [(0, false), (1, false), (0, true)] {
+            let chat = json!({"qwen3-coder": first, "gpt-4.1-mini": second});
+            let (url, calls) = strict_upstream(chat, anthropic_ok()).await;
+            let extra = format!(
+                "{PRICE}{extra}[escalation]\nrate_limit_retries = 0\nspeculation = {speculation}\n"
+            );
+            let (state, mut rx) = state(&url, &[LOCAL, LEGACY_GPT], &extra);
+            let mut turn = claude_code_turn();
+            turn["stream"] = json!(stream);
+            let reply = send(&state, MESSAGES, &turn).await;
+            let case = format!(
+                "[{first}, {second}] {extra}: {} {}",
+                reply.status, reply.text
+            );
+            let relayed = calls.lock().unwrap().len() == 3;
+            if relayed != (want == 200) {
+                wrong.push(case);
+                continue;
+            }
+            assert!(stream || reply.status == want, "{case}");
+            assert!(
+                !stream || (want == 200) != reply.text.contains("event: error"),
+                "{case}"
+            );
+            assert!(reply.text.contains(says), "{case}");
+            let trace = rx.recv().await.unwrap();
+            assert!(rx.try_recv().is_err(), "one receipt: {case}");
+            if want != 200 {
+                assert_eq!(trace.ungated_reason, None, "{case}");
+                assert_eq!(trace.attempts.len(), 2, "{case}");
+                continue;
+            }
+            assert_eq!(
+                trace.ungated_reason.as_deref(),
+                Some("translation_rejected")
+            );
+            let told: Vec<_> = trace
+                .skipped_rungs
+                .iter()
+                .map(|s| (s.rung, s.model.clone(), s.reason.clone()))
+                .collect();
+            let reason = |r: &Value| format!("rejected_{}", r["__status"]);
+            let want = [
+                (0, LOCAL.to_owned(), reason(&first)),
+                (1, LEGACY_GPT.to_owned(), reason(&second)),
+            ];
+            if told != want {
+                wrong.push(format!("{told:?} {case}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// An `@batch` rung this request may not use carries nothing for it.
+#[tokio::test]
+async fn a_request_only_an_idle_batch_rung_could_carry_is_relayed() {
+    let (url, calls) = strict_upstream(json!({"__status": 400}), anthropic_ok()).await;
+    let (state, mut rx) = gated_state(&url, &[LEGACY_GPT, "anthropic/claude-sonnet-5@batch"]);
+    let user = |content: Value| json!({"model": "x", "max_tokens": 9, "messages": [{"role": "user", "content": content}]});
+    let document = user(json!([{"type": "document", "source": {"type": "text", "data": "d"}}]));
+    for (body, why, sent) in [
+        (document, "untranslatable_document", 1),
+        // And one the other rung rejects falls back as if the ladder were that rung alone.
+        (user(json!("hi")), "translation_rejected", 2),
+    ] {
+        let reply = send(&state, MESSAGES, &body).await;
+        assert_eq!(reply.status, 200, "{}", reply.text);
+        assert_eq!(reply.header("x-firstpass-ungated-reason"), why);
+        assert_eq!(
+            rx.recv().await.unwrap().ungated_reason.as_deref(),
+            Some(why)
+        );
+        let calls = std::mem::take(&mut *calls.lock().unwrap());
+        assert_eq!(calls.len(), sent);
+        assert_eq!(calls.last().unwrap().2, body, "relayed unchanged");
+    }
+}
+
+/// The receipt of a relay hashes what the client sent, streamed or not.
+#[tokio::test]
+async fn a_relayed_receipt_hashes_the_clients_own_body() {
+    let (url, _) = strict_upstream(json!({"__status": 400}), anthropic_ok()).await;
+    let (state, mut rx) = gated_state(&url, &[LOCAL]);
+    for stream in [false, true] {
+        let mut turn = claude_code_turn();
+        turn["stream"] = json!(stream);
+        let reply = send(&state, MESSAGES, &turn).await;
+        assert_eq!(reply.status, 200, "{}", reply.text);
+        let want =
+            crate::proxy::prompt_hash(&state.config.prompt_salt, turn.to_string().as_bytes());
+        let trace = rx.recv().await.unwrap();
+        assert_eq!(trace.request.prompt_hash, want, "stream={stream}");
+        // Read as the buffered answer it is, so its tokens are metered.
+        assert_eq!(trace.attempts[0].in_tokens, 1, "stream={stream}");
+    }
+}
+
+/// A start rung drawn at random but not runnable: the draw's probability is not that of the rung
+/// that ran, so none is logged.
+#[tokio::test]
+async fn no_propensity_is_logged_when_the_drawn_rung_is_not_what_ran() {
+    let (url, _) = strict_upstream(openai_ok(), anthropic_ok()).await;
+    let extra = "[escalation.exploration]\nepsilon = 0.5\n";
+    let (state, mut rx) = state(&url, &[LEGACY_GPT, SONNET], extra);
+    let user = |content: Value| json!({"model": "x", "max_tokens": 9, "messages": [{"role": "user", "content": content}]});
+    let document = user(json!([{"type": "document", "source": {"type": "text", "data": "d"}}]));
+    for _ in 0..12 {
+        assert_eq!(send(&state, MESSAGES, &document).await.status, 200);
+        let trace = rx.recv().await.unwrap();
+        assert_eq!(trace.attempts[0].rung, 1);
+        // Rung 1 ran whichever rung was drawn, so neither draw's own probability is right.
+        assert_eq!(trace.policy.propensity, None);
+    }
+    assert_eq!(send(&state, MESSAGES, &user(json!("hi"))).await.status, 200);
+    let trace = rx.recv().await.unwrap();
+    let want = [0.75, 0.25][trace.attempts[0].rung as usize];
+    assert_eq!(trace.policy.propensity, Some(want));
 }

@@ -57,7 +57,7 @@ No metric carries a tenant, session or prompt.
 | `firstpass_served_rung_total` | counter | `rung`, `model` | Answers by the rung and model that served them. |
 | `firstpass_escalations_total` | counter | | Rungs climbed. One request can add several. |
 | `firstpass_attempt_total` | counter | `provider`, `rung` | Model calls. |
-| `firstpass_preflight_skips_total` | counter | `reason` | Rungs skipped before a call: the request could not fit, could not be translated, or the provider has no key. |
+| `firstpass_preflight_skips_total` | counter | `reason` | Rungs skipped before a call: the request could not fit, could not be translated, or the provider has no key. Also rungs that rejected a translation before a relay (`rejected_400`, `rejected_422`). |
 | `firstpass_translation_losses_total` | counter | `kind`, `direction` | Fields dropped or rewritten between API dialects. |
 | `firstpass_reported_model_mismatch_total` | counter | `provider` | Provider reported a different model than the one requested. |
 | `firstpass_model_sunset_days` | gauge | `model` | Days until a configured model is retired. Negative once past. |

@@ -10,8 +10,25 @@
   **Behaviour change:** if you relied on this (an `openai` override pointing at your own gateway, or
   a Gemini rung using the client's `x-goog-api-key`), set `api_key_env`, or the new
   `forward_caller_key = true`, on that block.
+- **A relay carries only its own vendor's credential.** The un-gated relays shared one header list, so
+  a client that sent both an Anthropic and an OpenAI key had both forwarded to whichever vendor the
+  request was relayed to. Each relay now sends its own vendor's credential and version headers. On
+  `/v1/messages`, `Authorization` is dropped when `x-api-key` is present; sent alone (Claude OAuth)
+  it is relayed to Anthropic as before.
+- **Repairing tool-call ids takes bounded time.** A request could choose ids that made the repair
+  quadratic and hold a worker thread. It is now linear, and a request with a non-string id, more than
+  65,536 ids to replace, or more than 64 collisions is a 400 before any provider is called.
 
 ### Fixed
+- **A pinned request is never served by another model.** If the rung named by `x-firstpass-model`
+  cannot run (no key, content it cannot carry, too small a window), the request is a 400 that says
+  why and no other rung is called, also when `[escalation.condense]` is on.
+- **A streamed relay's receipt hashes what the client sent**, like a buffered one, not the copy with
+  `stream` removed.
+- **No wrong propensity.** With `[escalation.exploration]` or Thompson sampling, a request that some
+  rung could not run logs no `policy.propensity`, since the rung drawn may not be the one that ran.
+- **A 400 from the proxy has the inbound API's own `error.type`** (`invalid_request_error`) on the
+  Anthropic and OpenAI endpoints, and streamed Responses clients are told not to retry it.
 - **Conformal calibration could certify part of a tied group.** When many answers share a gate score,
   `firstpass calibrate --method conformal` could stop partway through them and report a lower risk than
   the threshold really has. It now takes a tied score whole or not at all. **Recalibrate** if your gate
@@ -33,8 +50,10 @@
   - A rung that cannot carry a request (server tools, documents, some images) or whose provider has
     no key is skipped and listed in the receipt's `skipped_rungs`.
   - A 400/422 on a translated body climbs the ladder, while one on your own body still stops it; if
-    every rung of an Anthropic client's all-translated ladder rejects it, the request is relayed
-    (`translation_rejected`).
+    every rung called on an Anthropic client's all-translated ladder rejects it, the request is
+    relayed (`translation_rejected`) to the client's own vendor with the client's own key, even when
+    every rung is local. Not when a rung failed another way, or a gate of the route is in
+    `[guard] block_on_fail`. The receipt lists each refusal (`skipped_rungs`, `rejected_<status>`).
   - Tool-call ids another vendor would reject are mapped one-to-one per request, so a session can
     change vendor mid-conversation.
   - `xhigh`, `max` and `output_config.effort` cross dialects; a lowered level is recorded as
@@ -42,9 +61,12 @@
   - Chat `tool_choice`, `parallel_tool_calls`, `stop`, `temperature` and `top_p` now reach Anthropic
     and Gemini rungs where the model takes them.
   - New loss kinds `image_relocated` and `upstream_transformed` (input edits the provider reports).
+    **A receipt with either cannot be read by an older Firstpass binary**, so read receipts written by
+    this version with this version or later. Older receipts read and verify as before.
   - Limits: translation is tested against local mock servers, not live providers; Responses hosted
-    tools and Gemini inline images are still relayed; a same-dialect rung still gets your exact
-    body, so an effort field an older Claude model rejects is still a 400.
+    tools and Gemini inline images are still relayed; a same-dialect rung gets
+    your own body with `model` set, `stream` removed and tool-call ids repaired, so an effort field
+    an older Claude model rejects is still a 400.
 - **Row 4 — Session and day-cap spend re-seeded at boot:** A restarted proxy now reads today's
   receipts from the SQLite store and re-seeds in-memory session spend (`SessionMeter`) and tenant
   day-cap spend (`ByokMeter`) before the first request arrives. Per-caller-key day caps and agent/

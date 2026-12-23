@@ -1603,7 +1603,8 @@ fn validate_challenger_family(
 ///
 /// Every request under this policy records `policy.propensity` in the trace: the probability the
 /// logging policy had of choosing the start rung it actually chose. Old traces (before this field
-/// was added) serialize byte-identically (propensity is omitted when `None`).
+/// was added) serialize byte-identically (propensity is omitted when `None`). It is also omitted
+/// when some rung could not run for the request, since the rung drawn may not be the one that ran.
 ///
 /// Absent (default) → deterministic policy — no exploration, no propensity recorded,
 /// byte-identical to today.

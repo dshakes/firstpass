@@ -9,29 +9,39 @@ use bytes::Bytes;
 
 use crate::error::ProxyError;
 
-/// Request headers forwarded verbatim to the upstream provider. Anything not in this list
-/// (in particular hop-by-hop headers) is dropped rather than relayed.
-const FORWARDED_REQUEST_HEADERS: &[&str] = &[
+/// Request headers relayed verbatim to each vendor: its own credential and version headers. A
+/// client may send several vendors' keys at once (a mixed ladder needs them), and each must reach
+/// only the vendor it belongs to. Anything else, hop-by-hop headers included, is dropped.
+const ANTHROPIC_REQUEST_HEADERS: &[&str] = &[
     "x-api-key",
     "authorization",
     "anthropic-version",
     "anthropic-beta",
     "content-type",
 ];
+const OPENAI_REQUEST_HEADERS: &[&str] = &["authorization", "content-type"];
 
-/// Build an upstream POST request to `{base}{path}`, forwarding the allow-listed headers and the
-/// caller's body byte-for-byte. Shared by the buffered and streaming paths, and by both the
-/// Anthropic (`/v1/messages`) and OpenAI (`/v1/chat/completions`) observe-passthrough paths.
+/// Build an upstream POST request to `{base}{path}`, forwarding the headers in `allowed` and the
+/// caller's body byte-for-byte. Shared by the buffered and streaming paths of both vendors.
 fn build_request(
     client: &reqwest::Client,
     base: &str,
     path: &str,
+    allowed: &[&str],
     headers: &HeaderMap,
     body: Bytes,
 ) -> reqwest::RequestBuilder {
     let url = format!("{}{path}", base.trim_end_matches('/'));
     let mut req = client.post(url);
-    for name in FORWARDED_REQUEST_HEADERS {
+    // An Anthropic client authenticates with `x-api-key` or, signed in by OAuth, with a bearer.
+    // Sent beside an `x-api-key` the bearer is another vendor's. Alone it cannot be told apart
+    // from one, so it is relayed as the Anthropic credential the path says it is.
+    let keyed =
+        allowed.contains(&"x-api-key") && headers.get("x-api-key").is_some_and(|v| !v.is_empty());
+    for name in allowed {
+        if keyed && *name == "authorization" {
+            continue;
+        }
         if let Some(value) = headers.get(*name) {
             req = req.header(*name, value.clone());
         }
@@ -98,9 +108,16 @@ pub async fn forward_anthropic_streaming(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, HeaderMap, reqwest::Response), ProxyError> {
-    let response = build_request(client, base, "/v1/messages", headers, body)
-        .send()
-        .await?;
+    let response = build_request(
+        client,
+        base,
+        "/v1/messages",
+        ANTHROPIC_REQUEST_HEADERS,
+        headers,
+        body,
+    )
+    .send()
+    .await?;
     let status = response.status();
     let out_headers = passthrough_headers(&response);
     Ok((status, out_headers, response))
@@ -120,7 +137,7 @@ pub async fn forward_anthropic_path(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, HeaderMap, Bytes), ProxyError> {
-    let response = build_request(client, base, path, headers, body)
+    let response = build_request(client, base, path, ANTHROPIC_REQUEST_HEADERS, headers, body)
         .send()
         .await?;
     let status = response.status();
@@ -295,7 +312,7 @@ pub async fn forward_openai_path(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, HeaderMap, Bytes), ProxyError> {
-    let response = build_request(client, base, path, headers, body)
+    let response = build_request(client, base, path, OPENAI_REQUEST_HEADERS, headers, body)
         .send()
         .await?;
     let status = response.status();
@@ -316,7 +333,7 @@ pub async fn forward_openai_streaming_path(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, HeaderMap, reqwest::Response), ProxyError> {
-    let response = build_request(client, base, path, headers, body)
+    let response = build_request(client, base, path, OPENAI_REQUEST_HEADERS, headers, body)
         .send()
         .await?;
     let status = response.status();

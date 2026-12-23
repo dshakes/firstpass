@@ -101,6 +101,8 @@ pub struct EnforceCtx<'a> {
     /// If the predicted start rung fails the gate the ladder continues upward as normal; there
     /// is no downward retry (would re-spend money without new information).
     pub start_rung: u32,
+    /// The caller named `start_rung` (`x-firstpass-model`): it runs or nothing does.
+    pub pinned: bool,
     /// Tenant id.
     pub tenant_id: String,
     /// Session id.
@@ -174,8 +176,13 @@ async fn run_ladder(ctx: &EnforceCtx<'_>) -> LadderRun {
         speculation: ctx.speculation,
         serve_threshold: ctx.serve_threshold,
         elastic: ctx.elastic,
-        // Retry on the rung with the largest window.
-        start_rung: (ctx.ladder.len().saturating_sub(1)) as u32,
+        // Retry on the rung with the largest window, unless the caller named another.
+        start_rung: if ctx.pinned {
+            ctx.start_rung
+        } else {
+            (ctx.ladder.len().saturating_sub(1)) as u32
+        },
+        pinned: ctx.pinned,
     };
     let mut retry = Box::pin(run_ladder(&retry_ctx)).await;
     // The retry is rebuilt from the normalized fields, without the middle of the history.
@@ -215,6 +222,7 @@ async fn run_ladder(ctx: &EnforceCtx<'_>) -> LadderRun {
         best: retry.best,
         served_rung: retry.served_rung,
         hard_error: retry.hard_error,
+        rejected: retry.rejected,
         rate_limits: RateLimits {
             count: run.rate_limits.count + retry.rate_limits.count,
             retry_after: retry.rate_limits.retry_after,
@@ -234,6 +242,7 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
         best,
         mut served_rung,
         hard_error,
+        rejected,
         rate_limits,
         elastic,
         budget_stop,
@@ -275,7 +284,33 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
                 // Every rung was tried or sized, and none fits.
                 EngineOutcome::Rejected(UpstreamRejection::ContextOverflow)
             } else {
-                hard_error.unwrap_or_else(|| EngineOutcome::Failed("all rungs failed".to_owned()))
+                // A rejected translation is the outcome only when it is the whole story, in
+                // whatever order the rungs answered.
+                let fits_none =
+                    |a: &Attempt| overflowed(a) || rejected.iter().any(|r| r.rung == a.rung);
+                match hard_error {
+                    Some(EngineOutcome::Rejected(UpstreamRejection::Translation))
+                        if rejected.len() != attempts.len() =>
+                    {
+                        if attempts.iter().all(fits_none) {
+                            // Shortening the conversation is what can still help.
+                            EngineOutcome::Rejected(UpstreamRejection::ContextOverflow)
+                        } else {
+                            // The rung that failed in passing might serve a retry.
+                            EngineOutcome::Failed("all rungs failed".to_owned())
+                        }
+                    }
+                    Some(outcome) => {
+                        if matches!(
+                            outcome,
+                            EngineOutcome::Rejected(UpstreamRejection::Translation)
+                        ) {
+                            crate::note::passed_over(skipped.iter().cloned().chain(rejected));
+                        }
+                        outcome
+                    }
+                    None => EngineOutcome::Failed("all rungs failed".to_owned()),
+                }
             };
             (outcome, ServedFrom::Error, TokenUse::default())
         }
@@ -367,14 +402,24 @@ fn overflowed(a: &Attempt) -> bool {
         .any(|g| g.reason.as_deref() == Some(reason::CONTEXT_OVERFLOW))
 }
 
-/// A rung that failed for a passing reason might have served the request, so an earlier rejected
-/// translation is no longer the whole story: the client may retry, and is not relayed.
-fn forget_translation(hard_error: &mut Option<EngineOutcome>) {
-    if matches!(
-        hard_error,
-        Some(EngineOutcome::Rejected(UpstreamRejection::Translation))
-    ) {
-        *hard_error = None;
+/// The rung and status behind an [`UpstreamRejection::Translation`], for the receipt of the relay
+/// that may follow.
+fn rejected_rung(
+    outcome: &EngineOutcome,
+    err: &ProviderError,
+    rung: u32,
+    model: &str,
+) -> Option<SkippedRung> {
+    match (outcome, err) {
+        (
+            EngineOutcome::Rejected(UpstreamRejection::Translation),
+            ProviderError::Http { status, .. },
+        ) => Some(SkippedRung {
+            rung,
+            model: model.to_owned(),
+            reason: format!("rejected_{status}"),
+        }),
+        _ => None,
     }
 }
 
@@ -393,6 +438,8 @@ struct LadderRun {
     best: Option<(u32, ModelResponse)>,
     served_rung: Option<u32>,
     hard_error: Option<EngineOutcome>,
+    /// Rungs whose provider rejected the body Firstpass translated for it.
+    rejected: Vec<SkippedRung>,
     rate_limits: RateLimits,
     /// Elastic verification decision on the served (or last-attempted) rung, `None` when elastic is
     /// off. Recorded on the trace so an auditor sees *why* the expensive gates were skipped or run.
@@ -631,6 +678,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
     let mut best: Option<(u32, ModelResponse)> = None;
     let mut served_rung: Option<u32> = None;
     let mut hard_error: Option<EngineOutcome> = None;
+    let mut rejected = Vec::new();
     let mut rate_limits = RateLimits::default();
     // Elastic decision on the most recent rung; on serve this is the served rung's decision, which
     // is what the trace records. Stays `None` while elastic is off.
@@ -685,7 +733,6 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                 // Transport / 429 / 5xx: abstain and fail over to the next rung.
                 let ms = elapsed_ms(start);
                 rate_limits.record(&err);
-                forget_translation(&mut hard_error);
                 attempts.push(Attempt {
                     rate_limit_retries: retries,
                     ..abstain_attempt(idx, model_str, provider.id(), reason::PROVIDER_ERROR, ms)
@@ -716,6 +763,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                     reason::PROVIDER_ERROR,
                     ms,
                 ));
+                rejected.extend(rejected_rung(&outcome, &err, idx, model_str));
                 hard_error = Some(outcome);
                 if climb {
                     continue;
@@ -854,6 +902,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
         best,
         served_rung,
         hard_error,
+        rejected,
         rate_limits,
         elastic: last_elastic,
         budget_stop,
@@ -873,6 +922,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
     let mut best: Option<(u32, ModelResponse)> = None;
     let mut served_rung: Option<u32> = None;
     let mut hard_error: Option<EngineOutcome> = None;
+    let mut rejected = Vec::new();
     let mut rate_limits = RateLimits::default();
     let mut budget_stop: Option<BudgetCap> = None;
 
@@ -974,7 +1024,6 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
             }
             Ok(Err(err)) if err.is_failover_eligible() => {
                 rate_limits.record(&err);
-                forget_translation(&mut hard_error);
                 attempts.push(Attempt {
                     rate_limit_retries: retries,
                     ..abstain_attempt(
@@ -1009,6 +1058,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                         reason::PROVIDER_ERROR,
                         ms,
                     ));
+                    rejected.extend(rejected_rung(&outcome, &err, idx as u32, model_str));
                     hard_error = Some(outcome);
                     pos += 1;
                     done = !climb;
@@ -1118,6 +1168,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
         best,
         served_rung,
         hard_error,
+        rejected,
         rate_limits,
         // The speculative engine intentionally ignores elastic (running every gate is always
         // bound-safe); no skip decision to record.
@@ -1147,9 +1198,18 @@ fn spawn_rung(ctx: &EnforceCtx<'_>, j: usize) -> Option<JoinHandle<RungCall>> {
 /// Ladder indices this request may attempt, in order: from `start_rung`, dropping ineligible
 /// `@batch` rungs, rungs the request cannot be translated for, rungs it cannot fit and rungs with
 /// no credential, THEN capped at `max_rungs` — so a skipped rung never uses up a slot of the cap.
-/// The second value records the rungs passed over (all but `@batch`).
+/// The second value records the rungs passed over (all but `@batch`). A pinned request has one
+/// candidate, whatever keeps it from running.
 fn eligible_rungs(ctx: &EnforceCtx<'_>) -> (Vec<usize>, Vec<SkippedRung>) {
-    let start = (ctx.start_rung as usize).min(ctx.ladder.len().saturating_sub(1));
+    eligible_from(ctx, ctx.start_rung, ctx.max_rungs)
+}
+
+fn eligible_from(
+    ctx: &EnforceCtx<'_>,
+    start: u32,
+    max_rungs: u32,
+) -> (Vec<usize>, Vec<SkippedRung>) {
+    let start = (start as usize).min(ctx.ladder.len().saturating_sub(1));
     let provider = |j: usize| {
         let m = ModelRef::parse(&ctx.ladder[j]).ok()?;
         ctx.providers.get(&m.provider)
@@ -1165,14 +1225,19 @@ fn eligible_rungs(ctx: &EnforceCtx<'_>) -> (Vec<usize>, Vec<SkippedRung>) {
         });
     };
     let mut candidates: Vec<usize> = Vec::new();
-    for j in start..ctx.ladder.len() {
+    let end = if ctx.pinned {
+        (start + 1).min(ctx.ladder.len())
+    } else {
+        ctx.ladder.len()
+    };
+    for j in start..end {
         match refusal(j) {
             Some(why) => skip(&mut skipped, j, why),
             None => candidates.push(j),
         }
     }
     // Every rung from the start up refused it, so the one that can carry it is below.
-    if candidates.is_empty() {
+    if candidates.is_empty() && !ctx.pinned {
         candidates = (0..start).filter(|&j| refusal(j).is_none()).collect();
     }
     // Sized once, and only if some rung has a known window.
@@ -1191,9 +1256,10 @@ fn eligible_rungs(ctx: &EnforceCtx<'_>) -> (Vec<usize>, Vec<SkippedRung>) {
             fits
         })
         .collect();
-    // With no usable rung at all, call them anyway: the provider's own 401 names the problem.
+    // With no usable rung at all, call them anyway: the provider's own 401 names the problem. A
+    // pinned rung is not called: the caller is told which rung has no key.
     let keyless = |j: &usize| provider(*j).is_some_and(|p| p.lacks_credential(ctx.auth));
-    if !rungs.iter().all(keyless) {
+    if ctx.pinned || !rungs.iter().all(keyless) {
         rungs.retain(|j| {
             let bare = keyless(j);
             if bare {
@@ -1202,13 +1268,19 @@ fn eligible_rungs(ctx: &EnforceCtx<'_>) -> (Vec<usize>, Vec<SkippedRung>) {
             !bare
         });
     }
-    if rungs.len() > ctx.max_rungs as usize {
-        rungs.truncate(ctx.max_rungs as usize);
+    if rungs.len() > max_rungs as usize {
+        rungs.truncate(max_rungs as usize);
         // Rungs past the cap were never in play, so their skips are not news.
         let last = rungs.last().map_or(0, |&j| j as u32);
         skipped.retain(|s| s.rung <= last);
     }
     (rungs, skipped)
+}
+
+/// Whether every rung could be called for this request, so the rung a start-rung draw names is the
+/// rung that runs and the draw's probability is that rung's.
+pub(crate) fn every_rung_runs(ctx: &EnforceCtx<'_>) -> bool {
+    eligible_from(ctx, 0, u32::MAX).0.len() == ctx.ladder.len()
 }
 
 /// Bytes of text per token assumed by the pre-flight LOWER bound. English and code run about 3-4
@@ -1642,6 +1714,7 @@ mod tests {
             elastic: None,
             features: Features::new(firstpass_core::TaskKind::CodeEdit),
             start_rung: 0,
+            pinned: false,
             tenant_id: "acme".into(),
             session_id: "sess-1".into(),
             prompt_hash: "deadbeef".into(),
@@ -1984,6 +2057,16 @@ mod tests {
         let (_, trace) = route_enforce(c).await;
         let tried: Vec<_> = trace.attempts.iter().map(|a| a.rung).collect();
         assert_eq!(tried, [0], "the rung that can carry it, and no other");
+
+        // Unless the caller named the rung.
+        let mut c = ctx(
+            &ladder, &gates, &req, &providers, &auth, &prices, None, &health,
+        );
+        c.start_rung = 1;
+        c.pinned = true;
+        let (_, trace) = route_enforce(c).await;
+        assert!(trace.attempts.is_empty());
+        assert_eq!(trace.skipped_rungs[0].reason, "untranslatable_document");
     }
 
     /// Fake `/v1/systemone` server: low probability for a candidate containing `NOT_GOOD_ENOUGH`,

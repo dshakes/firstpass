@@ -297,8 +297,9 @@ pub struct Trace {
     /// before this field existed still deserializes and re-derives the same hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ungated_reason: Option<String>,
-    /// Rungs passed over without an upstream call because the request could not fit them. Not
-    /// attempts: nothing was sent or billed. Absent when empty, so earlier receipts re-derive the
+    /// Rungs passed over without an upstream call because the request could not run on them. Not
+    /// attempts: nothing was billed. On a relay that followed rejected translations, also the rungs
+    /// that were called and refused (`rejected_<status>`). Absent when empty, so earlier receipts re-derive the
     /// same hash.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_rungs: Vec<SkippedRung>,
@@ -309,7 +310,7 @@ pub struct Trace {
     pub session_pin: Option<SessionPinDecision>,
 }
 
-/// A rung the router did not call (see [`Trace::skipped_rungs`]).
+/// A rung the request did not run on (see [`Trace::skipped_rungs`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SkippedRung {
     /// Ladder rung (0 = cheapest).

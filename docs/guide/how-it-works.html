@@ -182,7 +182,7 @@ ladder = [
 gates  = [&quot;non-empty&quot;]</code></pre></div>
 <p class="subh">No classifier — proof instead</p>
 <p>There is no per-prompt classifier deciding <em>which</em> model. The cheap model simply takes the first pass. An optional <a href="routing.html#startrung">learned start-rung bandit</a> can move the entry point for classes of traffic it has seen escalate — but that only sets where the cascade <em>begins</em>, never what it serves.</p>
-<div class="note info"><span class="nt">Under the hood</span> Firstpass forwards the entire request body verbatim, swapping only the <code>model</code> field. For routing decisions it reads: model name, tool count, image blocks, and request headers. It does not inspect, summarize, or rewrite the message history — and <code>tool_use</code>/<code>tool_result</code> blocks are forwarded byte-for-byte, not re-verified.</div>
+<div class="note info"><span class="nt">Under the hood</span> A rung that speaks your API is sent your own body with <code>model</code> set to that rung (<a href="providers.html#verbatim">what else can change</a>). For routing decisions Firstpass reads: model name, tool count, image blocks, and request headers. It does not inspect, summarize, or rewrite the message history — and <code>tool_use</code>/<code>tool_result</code> blocks keep their content; only an id the provider would refuse is replaced.</div>
 <div class="recap">The cheap rung opens every request. The gate — not a classifier — decides whether it stays there.</div>
 
 <h2 id="prove">2 · Prove<a class="anchor" href="#prove" aria-label="Link to this section">#</a></h2>

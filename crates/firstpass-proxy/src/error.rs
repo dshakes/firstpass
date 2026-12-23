@@ -302,11 +302,20 @@ impl ProxyError {
         let (kind, message) = (self.kind(), self.client_message());
         match dialect {
             Dialect::Anthropic => {
+                let kind = match self {
+                    ProxyError::BadRequestBody | ProxyError::BadRequest(_) => {
+                        "invalid_request_error"
+                    }
+                    _ => kind,
+                };
                 json!({ "type": "error", "error": { "type": kind, "message": message } })
             }
             Dialect::Openai => {
                 let (kind, code) = match self {
                     ProxyError::UpstreamRejected(r) => ("invalid_request_error", r.openai_code()),
+                    ProxyError::BadRequestBody | ProxyError::BadRequest(_) => {
+                        ("invalid_request_error", kind)
+                    }
                     _ => (kind, kind),
                 };
                 json!({ "error": { "type": kind, "code": code, "param": null, "message": message } })
@@ -330,7 +339,9 @@ impl ProxyError {
             ProxyError::UpstreamRejected(UpstreamRejection::ContextOverflow) => {
                 "context_length_exceeded"
             }
-            ProxyError::UpstreamRejected(_) => "invalid_prompt",
+            ProxyError::UpstreamRejected(_)
+            | ProxyError::BadRequestBody
+            | ProxyError::BadRequest(_) => "invalid_prompt",
             _ => "server_error",
         }
     }
