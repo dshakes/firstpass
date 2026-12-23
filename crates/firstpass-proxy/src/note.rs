@@ -368,8 +368,11 @@ impl Note {
     }
 
     fn stamp(&self, headers: &mut HeaderMap, success: bool) {
+        // A window is said upfront even when nothing else is: its text is sent before any verdict.
         if self.passthrough.get().is_none()
-            && (self.served.get().is_some() || (success && self.engaged.get().is_some()))
+            && (self.served.get().is_some()
+                || (success && self.engaged.get().is_some())
+                || self.windowed.get().is_some())
         {
             headers.insert(
                 HeaderName::from_static("x-firstpass-stream-mode"),
