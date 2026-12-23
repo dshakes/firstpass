@@ -284,6 +284,25 @@ impl ByokMeter {
         }
     }
 
+    /// Boot re-seed: add `usd` already spent today on `key` for `tenant` without issuing a receipt.
+    ///
+    /// Call before the trace writer starts so a spilled receipt is counted exactly once.
+    /// Only positive amounts are accepted; zero or negative are ignored.
+    /// The key is registered even if it is new, so the cap can fire on the first post-restart
+    /// request. No receipt chain entry is written — the chain resets from genesis after a restart.
+    pub fn seed(&self, key: &str, tenant: &str, usd: f64, now: jiff::Timestamp) {
+        if usd <= 0.0 {
+            return;
+        }
+        let Ok(mut g) = self.inner.lock() else {
+            return;
+        };
+        g.roll(crate::shadow::day_of(now));
+        if g.admits(tenant, key) {
+            g.entry(key).t.spent += usd;
+        }
+    }
+
     /// Release `admit`'s reservation, debit `trace`'s actual cost, extend the key's receipt chain,
     /// and return the receipt.
     pub fn record(&self, admit: &Admit, trace: &Trace) -> Option<Receipt> {

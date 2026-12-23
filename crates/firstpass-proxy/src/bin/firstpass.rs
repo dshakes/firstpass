@@ -70,6 +70,10 @@ PROVE:
 
 ADVANCED:
     firstpass key <subcommand>    virtual keys: create, revoke, list (run `firstpass key`)
+    firstpass store stats         row count, oldest/newest timestamp, chain head, DB size
+    firstpass store prune --before <DATE|DURATION>
+                                  delete receipts older than DATE (YYYY-MM-DD) or DURATION (e.g. 90d)
+                                  prints deleted count; run `firstpass checkpoint` after to anchor the new head
     firstpass mcp                 MCP over stdio (agent reads traces + submits feedback)
     firstpass --help | --version
 
@@ -280,6 +284,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "experiment" => cmd_experiment(&args),
         "modes" => cmd_modes(),
         "key" => cmd_key(&args[2..]),
+        "store" => cmd_store(&args[2..]),
         "mcp" => {
             // Synchronous stdio server; run it off the async runtime so nothing else contends.
             // Scoped to a single tenant (ADR 0004 §D3): `--tenant <id>` or the configured default.
@@ -338,6 +343,105 @@ fn cmd_key(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             });
         }
     }
+}
+
+/// `firstpass store stats|prune …` — trace-store management.
+///
+/// Exit codes: 0 success, 1 store error, 2 usage error.
+fn cmd_store(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let db_path = std::env::var("FIRSTPASS_DB").unwrap_or_else(|_| "firstpass.db".to_owned());
+    let sub = args.first().map(String::as_str).unwrap_or("--help");
+    match sub {
+        "stats" => match store::store_stats(&db_path) {
+            Ok(s) => {
+                println!("schema_version:      {}", s.schema_version);
+                println!("traces:              {}", s.trace_count);
+                println!("tool_receipts:       {}", s.tool_receipt_count);
+                println!(
+                    "oldest:              {}",
+                    s.oldest_ts.as_deref().unwrap_or("(empty)")
+                );
+                println!(
+                    "newest:              {}",
+                    s.newest_ts.as_deref().unwrap_or("(empty)")
+                );
+                println!("chain_head:          {}", s.chain_head);
+                println!(
+                    "db_size:             {} bytes (~{:.1} MiB)",
+                    s.db_size_bytes,
+                    s.db_size_bytes as f64 / (1024.0 * 1024.0)
+                );
+            }
+            Err(e) => {
+                eprintln!("firstpass store stats: {e}");
+                std::process::exit(1);
+            }
+        },
+        "prune" => {
+            // --before <DATE|DURATION>
+            let before = args
+                .windows(2)
+                .find(|w| w[0] == "--before")
+                .map(|w| w[1].as_str())
+                .unwrap_or_else(|| {
+                    eprintln!(
+                        "firstpass store prune: --before <DATE|DURATION> required\n\
+                         Examples:\n  --before 2026-01-01\n  --before 90d"
+                    );
+                    std::process::exit(2);
+                });
+
+            // --checkpoint <HASH> — required when rows exist to prune.
+            let checkpoint = args
+                .windows(2)
+                .find(|w| w[0] == "--checkpoint")
+                .map(|w| w[1].as_str());
+
+            // Parse duration shortcuts like "90d" into an absolute RFC 3339 datetime prefix.
+            let before_ts = if let Some(days_str) = before.strip_suffix('d') {
+                match days_str.parse::<u32>() {
+                    Ok(days) => {
+                        let cutoff = jiff::Timestamp::now() - jiff::Span::new().days(days as i64);
+                        cutoff.to_string()
+                    }
+                    Err(_) => {
+                        eprintln!(
+                            "firstpass store prune: invalid duration `{before}`; expected e.g. 90d"
+                        );
+                        std::process::exit(2);
+                    }
+                }
+            } else {
+                // Treat as a date prefix — SQLite ts >= prefix comparison is correct for RFC 3339.
+                before.to_owned()
+            };
+
+            match store::store_prune(&db_path, &before_ts, checkpoint) {
+                Ok(0) => println!("firstpass store prune: no rows before {before_ts}"),
+                Ok(n) => {
+                    println!("firstpass store prune: deleted {n} rows (ts < {before_ts})");
+                    println!(
+                        "Run `firstpass checkpoint` and publish its output to anchor the new chain head."
+                    );
+                }
+                Err(e) => {
+                    eprintln!("firstpass store prune: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        _ => {
+            println!(
+                "firstpass store <subcommand>\n\
+                 \n  stats             row counts, timestamps, chain head, DB size\
+                 \n  prune --before <DATE|DURATION> --checkpoint <HASH>\
+                 \n                    delete receipts older than DATE (YYYY-MM-DD) or DURATION (e.g. 90d)\
+                 \n                    --checkpoint is the hash of the last row to prune, from\
+                 \n                    `firstpass checkpoint` (publish it before pruning)"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// `firstpass modes` — print each routing-mode profile: what knobs it sets and its tradeoff.

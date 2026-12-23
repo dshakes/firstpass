@@ -635,9 +635,9 @@ fn classify_v4(
 pub struct PriceDef {
     /// The ladder id this price applies to, e.g. `"anthropic/claude-haiku-4-5"`.
     pub model: String,
-    /// USD per 1M input (prompt) tokens.
+    /// USD per 1M input (prompt) tokens, for requests at or below the long-context threshold.
     pub input_per_mtok: f64,
-    /// USD per 1M output (completion) tokens.
+    /// USD per 1M output (completion) tokens, for requests at or below the long-context threshold.
     pub output_per_mtok: f64,
     /// Fraction of the input rate billed for prompt-cache reads. Omit to keep the model's
     /// built-in value (0.1, or 0.25 for Gemini 2.5).
@@ -658,6 +658,17 @@ pub struct PriceDef {
     /// built in: an invented retirement date is worse than none.
     #[serde(default)]
     pub sunset: Option<jiff::civil::Date>,
+    /// Total input-token count (prompt + cache_write + cache_read) above which the long-context
+    /// rates apply. Required to activate tiered pricing; omit for flat pricing. Example: `200000`
+    /// for Gemini Pro's 200k threshold.
+    #[serde(default)]
+    pub long_context_threshold: Option<u64>,
+    /// USD per 1M input tokens above the threshold. Defaults to `input_per_mtok` when absent.
+    #[serde(default)]
+    pub long_context_input_per_mtok: Option<f64>,
+    /// USD per 1M output tokens above the threshold. Defaults to `output_per_mtok` when absent.
+    #[serde(default)]
+    pub long_context_output_per_mtok: Option<f64>,
 }
 
 /// `[[model_alias]]`: a stable name for a model.
@@ -2633,6 +2644,12 @@ impl Config {
                         p.cache_write_1h_multiplier,
                     )
                     .with_context_window(&p.model, p.context_window)
+                    .with_long_context_tier(
+                        &p.model,
+                        p.long_context_threshold,
+                        p.long_context_input_per_mtok,
+                        p.long_context_output_per_mtok,
+                    )
             })
     }
 
@@ -2664,7 +2681,14 @@ impl Config {
                 if prices.get(rung).is_none() {
                     return Err(Error::InvalidConfig(format!(
                         "route[{i}] challenger rung {rung:?} has no price. Declare it:\n\n\
-                         [[price]]\nmodel = {rung:?}\ninput_per_mtok = 0.0\noutput_per_mtok = 0.0\n\n\
+                         [[price]]\n\
+                         model = {rung:?}\n\
+                         input_per_mtok  = 0.0\n\
+                         output_per_mtok = 0.0\n\
+                         # Optional: long-context tiering (e.g. Gemini Pro > 200k tokens)\n\
+                         # long_context_threshold        = 200000\n\
+                         # long_context_input_per_mtok   = 0.0\n\
+                         # long_context_output_per_mtok  = 0.0\n\n\
                          (0.0 is correct only for a model you host yourself)"
                     )));
                 }
@@ -2705,7 +2729,14 @@ impl Config {
                     return Err(Error::InvalidConfig(format!(
                         "route[{i}] ladder rung {rung:?} has no price, so its cost would be \
                          recorded as $0.00 and any [budget] cap would never trip. Declare it:\n\n\
-                         [[price]]\nmodel = {rung:?}\ninput_per_mtok = 0.0\noutput_per_mtok = 0.0\n\n\
+                         [[price]]\n\
+                         model = {rung:?}\n\
+                         input_per_mtok  = 0.0\n\
+                         output_per_mtok = 0.0\n\
+                         # Optional: long-context tiering (e.g. Gemini Pro > 200k tokens)\n\
+                         # long_context_threshold        = 200000\n\
+                         # long_context_input_per_mtok   = 0.0\n\
+                         # long_context_output_per_mtok  = 0.0\n\n\
                          (use the real per-1M-token prices; 0.0 is correct only for a model you \
                          host yourself)"
                     )));

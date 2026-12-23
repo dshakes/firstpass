@@ -309,7 +309,7 @@ async fn vk_auth(
 /// `Authorization: Bearer sk-…` as their *provider* key are not mistaken for a tenant credential.
 /// When a client sends both, `x-firstpass-key` is the tenant credential and Authorization reaches
 /// the provider unchanged.
-fn extract_key(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn extract_key(headers: &HeaderMap) -> Option<String> {
     // Prefer the dedicated header — leaves Authorization for the upstream provider.
     if let Some(key) = headers
         .get(KEY_HEADER)

@@ -143,7 +143,42 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
     // `auth_header`, missing credential, forbidden upstream address) fire before anything binds.
     let mcp_gateway = crate::mcp_gateway::from_env(&config)?;
     let (traces, spill, writer) = store::open_with_receipts(&config.db_path, config.receipts_mode)?;
+
+    // Row 4: re-seed session spend and tenant day-cap spend from today's receipts. This runs AFTER
+    // the writer opens (so migrate() has set user_version) but BEFORE state is built, so the first
+    // live request sees the correct per-session and per-day totals.
+    let now = jiff::Timestamp::now();
+    let today = crate::vk::utc_day(now); // "YYYY-MM-DD" for SQLite ts >= prefix comparison
+    let byok: Arc<crate::byok::ByokMeter> = Default::default();
+    let sessions: Arc<crate::budget::SessionMeter> = Default::default();
+    if let Ok(conn) = store::open_migrated(&config.db_path) {
+        // Tenant day caps (operator-keyed, non-VK paths). Per-caller-key caps cannot be re-seeded
+        // (the key hash is not in the trace); those reset on restart.
+        match store::tenant_day_spend_since(&conn, &today) {
+            Ok(rows) => {
+                for (tenant, usd) in rows {
+                    byok.seed(&format!("anon:{tenant}"), &tenant, usd, now);
+                    tracing::debug!(%tenant, usd, "boot: re-seeded tenant day-cap spend");
+                }
+            }
+            Err(e) => tracing::warn!(err = %e, "boot: could not re-seed tenant day caps"),
+        }
+        // Session spend.
+        match store::session_spend_since(&conn, &today) {
+            Ok(rows) => {
+                let n = rows.len();
+                for (session, tenant, usd) in rows {
+                    let now_i = std::time::Instant::now();
+                    sessions.seed(&tenant, &session, usd, now_i);
+                }
+                tracing::debug!(n, "boot: re-seeded session spend");
+            }
+            Err(e) => tracing::warn!(err = %e, "boot: could not re-seed session spend"),
+        }
+    }
+
     let bind = config.bind.clone();
+    let db_path = config.db_path.clone();
     // Build the provider registry from any `[[provider]]` entries in the routing config (Groq,
     // Together, Ollama, …), on top of the built-in anthropic/openai defaults. No config => defaults.
     let provider_defs = config
@@ -282,8 +317,8 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
         providers,
         gate_health: Arc::new(gate_health),
         shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
-        byok: Default::default(),
-        sessions: Default::default(),
+        byok,
+        sessions,
         mcp_gateway,
         paired_ledger,
         experiments,
@@ -352,6 +387,8 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
         task.abort();
     }
     store::drain_writer(writer, WRITER_DRAIN).await;
+    // Release the writer lock so the next process can start immediately without a stale PID.
+    store::release_writer_lock(std::path::Path::new(&db_path));
     Ok(())
 }
 

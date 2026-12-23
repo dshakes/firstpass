@@ -97,6 +97,18 @@ pub struct ProxyConfig {
     pub operator_keys: OperatorKeys,
     /// SHA-256 of the routing config text `routing` was parsed from; `None` without one.
     pub config_hash: Option<String>,
+    /// Whether `GET /metrics` requires a valid tenant API key (default `false` = open).
+    ///
+    /// Set `FIRSTPASS_REQUIRE_METRICS_AUTH=true` to restrict Prometheus scraping to tenants or
+    /// operators that can supply a key. See the threat model for the tradeoff: opening `/metrics`
+    /// to unauthenticated scrapers leaks route-shape and cost metadata but no prompt content.
+    pub require_metrics_auth: bool,
+    /// Whether `GET /panel` requires a valid tenant API key (default `false` = open).
+    ///
+    /// The panel page fetches `/v1/receipts` (behind auth) itself; serving the HTML unauthenticated
+    /// leaks no receipt data. Set `FIRSTPASS_REQUIRE_PANEL_AUTH=true` if you do not want the UI
+    /// reachable without credentials (e.g. behind a corp proxy where the HTML URL itself is sensitive).
+    pub require_panel_auth: bool,
 }
 
 /// The operator's provider API keys, as read from `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and
@@ -298,6 +310,16 @@ impl ProxyConfig {
                 "1" | "true" | "yes" | "on"
             )
         });
+        let is_truthy = |k: &str| {
+            lookup(k).is_some_and(|s| {
+                matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+        };
+        let require_metrics_auth = is_truthy("FIRSTPASS_REQUIRE_METRICS_AUTH");
+        let require_panel_auth = is_truthy("FIRSTPASS_REQUIRE_PANEL_AUTH");
         let operator_key = |name: &str| lookup(name).filter(|v| !v.trim().is_empty());
         let operator_keys = OperatorKeys {
             anthropic: operator_key("ANTHROPIC_API_KEY"),
@@ -325,6 +347,8 @@ impl ProxyConfig {
             virtual_keys,
             operator_keys,
             config_hash,
+            require_metrics_auth,
+            require_panel_auth,
         })
     }
 

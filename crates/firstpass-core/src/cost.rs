@@ -10,11 +10,18 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Published price of a model, in USD per 1,000,000 tokens.
+///
+/// Optional long-context tiering: when `long_context_threshold` is set and the total input token
+/// count (input + cache_write + cache_read) exceeds it, the whole request is priced at
+/// `long_context_input_per_mtok` / `long_context_output_per_mtok` instead of the base rates.
+/// This is a step function (the entire request flips), which matches how Google bills Gemini Pro
+/// above 200 k tokens. Set only the fields that differ from the base rates in your `[[price]]`
+/// block; unset `long_context_*` fields default to the base rates.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ModelPrice {
-    /// USD per 1M input (prompt) tokens.
+    /// USD per 1M input (prompt) tokens, for requests at or below the long-context threshold.
     pub input_per_mtok: f64,
-    /// USD per 1M output (completion) tokens.
+    /// USD per 1M output (completion) tokens, for requests at or below the long-context threshold.
     pub output_per_mtok: f64,
     /// Fraction of the input rate billed for prompt-cache reads. Provider-specific (Anthropic
     /// 0.1, Gemini 2.5 0.25); defaults to [`CACHE_READ_MULTIPLIER`].
@@ -29,6 +36,16 @@ pub struct ModelPrice {
     /// defaults to [`CACHE_WRITE_1H_MULTIPLIER`].
     #[serde(default = "default_cache_write_1h_multiplier")]
     pub cache_write_1h_multiplier: f64,
+    /// Token count at which long-context pricing kicks in. The threshold is total input tokens
+    /// (prompt + cache_write + cache_read). `None` means flat pricing (the common case).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_context_threshold: Option<u64>,
+    /// USD per 1M input tokens above the threshold. Defaults to `input_per_mtok` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_context_input_per_mtok: Option<f64>,
+    /// USD per 1M output tokens above the threshold. Defaults to `output_per_mtok` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_context_output_per_mtok: Option<f64>,
 }
 
 /// Token counts of one model call, split the way providers bill them.
@@ -77,14 +94,41 @@ impl ModelPrice {
     /// request by orders of magnitude. A 190k-token cached prefix reports an `input_tokens` of
     /// about 20, so the receipt reads a fraction of a cent for a call that cost most of a dollar,
     /// and `[budget]` caps fed by that total never trip.
+    ///
+    /// When [`ModelPrice::long_context_threshold`] is set and total input tokens exceed it, the
+    /// rates from `long_context_input_per_mtok` / `long_context_output_per_mtok` replace the base
+    /// rates (step function; the entire request flips to the higher tier).
     #[must_use]
     pub fn cost_with_cache(&self, t: TokenUse) -> f64 {
+        // Long-context tier: total input (uncached + writes + reads) decides the rate tier.
+        // The step function flips the entire request — including 5-min and 1-hour cache writes —
+        // to the tiered input rate when total input exceeds the threshold.
+        let total_input = t
+            .input
+            .saturating_add(t.cache_write)
+            .saturating_add(t.cache_read);
+        let (in_rate, out_rate) = if let Some(threshold) = self.long_context_threshold {
+            if total_input > threshold {
+                (
+                    self.long_context_input_per_mtok
+                        .unwrap_or(self.input_per_mtok),
+                    self.long_context_output_per_mtok
+                        .unwrap_or(self.output_per_mtok),
+                )
+            } else {
+                (self.input_per_mtok, self.output_per_mtok)
+            }
+        } else {
+            (self.input_per_mtok, self.output_per_mtok)
+        };
+        // 1-hour vs 5-minute cache writes bill at their own multipliers against the tiered rate.
         let hourly = t.cache_write_1h.min(t.cache_write);
         let mtok = |n: u64| n as f64 / 1e6;
-        self.cost(t.input, t.output)
-            + mtok(t.cache_write - hourly) * self.input_per_mtok * self.cache_write_multiplier
-            + mtok(hourly) * self.input_per_mtok * self.cache_write_1h_multiplier
-            + mtok(t.cache_read) * self.input_per_mtok * self.cache_read_multiplier
+        mtok(t.input) * in_rate
+            + mtok(t.output) * out_rate
+            + mtok(t.cache_write - hourly) * in_rate * self.cache_write_multiplier
+            + mtok(hourly) * in_rate * self.cache_write_1h_multiplier
+            + mtok(t.cache_read) * in_rate * self.cache_read_multiplier
     }
 }
 
@@ -156,6 +200,9 @@ impl PriceTable {
                     cache_read_multiplier: CACHE_READ_MULTIPLIER,
                     cache_write_multiplier: CACHE_WRITE_MULTIPLIER,
                     cache_write_1h_multiplier: CACHE_WRITE_1H_MULTIPLIER,
+                    long_context_threshold: None,
+                    long_context_input_per_mtok: None,
+                    long_context_output_per_mtok: None,
                 },
             );
         };
@@ -230,6 +277,8 @@ impl PriceTable {
             .map_or((CACHE_WRITE_MULTIPLIER, CACHE_WRITE_1H_MULTIPLIER), |p| {
                 (p.cache_write_multiplier, p.cache_write_1h_multiplier)
             });
+        // Preserve any existing long-context tiering; `with_rates` only updates the base rates.
+        let existing = self.get(model);
         self.with_override(
             model,
             ModelPrice {
@@ -238,6 +287,9 @@ impl PriceTable {
                 cache_read_multiplier,
                 cache_write_multiplier,
                 cache_write_1h_multiplier,
+                long_context_threshold: existing.and_then(|p| p.long_context_threshold),
+                long_context_input_per_mtok: existing.and_then(|p| p.long_context_input_per_mtok),
+                long_context_output_per_mtok: existing.and_then(|p| p.long_context_output_per_mtok),
             },
         )
     }
@@ -259,6 +311,26 @@ impl PriceTable {
         self
     }
 
+    /// Set long-context tiering for a model. All three `Option` arguments are independent: a
+    /// `None` threshold removes tiering; `None` rates fall back to the model's base rates.
+    /// No-op when the model has no price entry.
+    #[must_use]
+    pub fn with_long_context_tier(
+        mut self,
+        model: &str,
+        threshold: Option<u64>,
+        input_per_mtok: Option<f64>,
+        output_per_mtok: Option<f64>,
+    ) -> Self {
+        if let Some(mut p) = self.prices.get(model).copied() {
+            p.long_context_threshold = threshold;
+            p.long_context_input_per_mtok = input_per_mtok;
+            p.long_context_output_per_mtok = output_per_mtok;
+            self.prices.insert(model.to_owned(), p);
+        }
+        self
+    }
+
     /// Look up a model's price by its `provider/model` key, or by a ladder rung
     /// `provider/model[@effort][@batch]` (see [`split_rung`]). An exact entry always wins; otherwise a
     /// rung prices as its base model — effort bills through output tokens, not the rate — scaled by
@@ -274,12 +346,16 @@ impl PriceTable {
         }
         let p = self.prices.get(base)?;
         let m = if batch { BATCH_MULTIPLIER } else { 1.0 };
+        // Batch multiplier scales base rates; long-context rates (if any) also scale with it.
         Some(ModelPrice {
             input_per_mtok: p.input_per_mtok * m,
             output_per_mtok: p.output_per_mtok * m,
             cache_read_multiplier: p.cache_read_multiplier,
             cache_write_multiplier: p.cache_write_multiplier,
             cache_write_1h_multiplier: p.cache_write_1h_multiplier,
+            long_context_threshold: p.long_context_threshold,
+            long_context_input_per_mtok: p.long_context_input_per_mtok.map(|r| r * m),
+            long_context_output_per_mtok: p.long_context_output_per_mtok.map(|r| r * m),
         })
     }
 
@@ -350,6 +426,9 @@ mod tests {
             cache_read_multiplier: 0.1,
             cache_write_multiplier: 1.25,
             cache_write_1h_multiplier: 2.0,
+            long_context_threshold: None,
+            long_context_input_per_mtok: None,
+            long_context_output_per_mtok: None,
         };
 
         // What a real cached Claude Code turn looks like: tiny uncached remainder, huge cache write.
@@ -412,6 +491,9 @@ mod tests {
             cache_read_multiplier: 0.1,
             cache_write_multiplier: 1.25,
             cache_write_1h_multiplier: 2.0,
+            long_context_threshold: None,
+            long_context_input_per_mtok: None,
+            long_context_output_per_mtok: None,
         };
         // 190k read from cache at 0.1x = $0.057, versus $0.57 had it been uncached input.
         let read = p.cost_with_cache(super::TokenUse {
@@ -433,6 +515,9 @@ mod tests {
             cache_read_multiplier: 0.1,
             cache_write_multiplier: 1.25,
             cache_write_1h_multiplier: 2.0,
+            long_context_threshold: None,
+            long_context_input_per_mtok: None,
+            long_context_output_per_mtok: None,
         };
         assert!(
             (p.cost_with_cache(super::TokenUse {
@@ -455,6 +540,9 @@ mod tests {
             cache_read_multiplier: 0.1,
             cache_write_multiplier: 1.25,
             cache_write_1h_multiplier: 2.0,
+            long_context_threshold: None,
+            long_context_input_per_mtok: None,
+            long_context_output_per_mtok: None,
         };
         // 1000 in * $3/M + 500 out * $15/M = 0.003 + 0.0075 = 0.0105
         assert!((p.cost(1000, 500) - 0.0105).abs() < 1e-12);
@@ -501,6 +589,9 @@ mod tests {
                 cache_read_multiplier: 0.1,
                 cache_write_multiplier: 1.25,
                 cache_write_1h_multiplier: 2.0,
+                long_context_threshold: None,
+                long_context_input_per_mtok: None,
+                long_context_output_per_mtok: None,
             },
         );
         assert_eq!(t.cost_usd("x/y", 1_000_000, 0).unwrap(), 2.0);
@@ -600,5 +691,199 @@ mod tests {
         );
         assert!((c.unwrap() - 2.0).abs() < 1e-12);
         assert!(t.get("x/none").is_none());
+    }
+
+    /// Long-context tiering: requests above the threshold flip to the higher rate; at or below
+    /// stay at the base rate; the threshold is the token count of total input (not just prompt).
+    #[test]
+    fn long_context_tiering_step_function() {
+        // Gemini-Pro style: ≤200k at $1.25/M input, >200k at $2.50/M input, $10/M output both.
+        let t = PriceTable::new().with_override(
+            "g/pro",
+            ModelPrice {
+                input_per_mtok: 1.25,
+                output_per_mtok: 10.0,
+                cache_read_multiplier: CACHE_READ_MULTIPLIER,
+                cache_write_multiplier: CACHE_WRITE_MULTIPLIER,
+                cache_write_1h_multiplier: CACHE_WRITE_1H_MULTIPLIER,
+                long_context_threshold: Some(200_000),
+                long_context_input_per_mtok: Some(2.50),
+                long_context_output_per_mtok: Some(10.0),
+            },
+        );
+
+        // 100k tokens: below threshold → base rate ($1.25/M)
+        let below = t
+            .cost_usd_with_cache(
+                "g/pro",
+                TokenUse {
+                    input: 100_000,
+                    ..TokenUse::default()
+                },
+            )
+            .unwrap();
+        assert!((below - 0.125).abs() < 1e-9, "below threshold: {below}");
+
+        // 200k tokens: AT threshold (not exceeding) → still base rate
+        let at = t
+            .cost_usd_with_cache(
+                "g/pro",
+                TokenUse {
+                    input: 200_000,
+                    ..TokenUse::default()
+                },
+            )
+            .unwrap();
+        assert!((at - 0.25).abs() < 1e-9, "at threshold: {at}");
+
+        // 200_001 tokens: just above threshold → long-context rate (2.50/M)
+        let above = t
+            .cost_usd_with_cache(
+                "g/pro",
+                TokenUse {
+                    input: 200_001,
+                    ..TokenUse::default()
+                },
+            )
+            .unwrap();
+        let expected_above = 200_001.0 / 1e6 * 2.50;
+        assert!(
+            (above - expected_above).abs() < 1e-6,
+            "above threshold: {above} expected {expected_above}"
+        );
+
+        // The step function means just-above costs MORE than just-below (there is a jump).
+        assert!(
+            above > at,
+            "tiered cost must exceed base cost at the boundary"
+        );
+
+        // Mutation-check: disabling the threshold makes all tokens bill at the base rate.
+        let flat = PriceTable::new()
+            .with_override(
+                "g/pro",
+                ModelPrice {
+                    input_per_mtok: 1.25,
+                    output_per_mtok: 10.0,
+                    cache_read_multiplier: CACHE_READ_MULTIPLIER,
+                    cache_write_multiplier: CACHE_WRITE_MULTIPLIER,
+                    cache_write_1h_multiplier: CACHE_WRITE_1H_MULTIPLIER,
+                    long_context_threshold: None, // disabled — this is the mutation
+                    long_context_input_per_mtok: Some(2.50),
+                    long_context_output_per_mtok: Some(10.0),
+                },
+            )
+            .cost_usd_with_cache(
+                "g/pro",
+                TokenUse {
+                    input: 200_001,
+                    ..TokenUse::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            flat < above,
+            "flat rate {flat} must be below tiered {above}"
+        );
+    }
+
+    /// Long-context tiering applies to the sum (input + cache_write + cache_read), not just input.
+    #[test]
+    fn long_context_threshold_counts_all_input_tokens() {
+        let t = PriceTable::new().with_override(
+            "g/pro",
+            ModelPrice {
+                input_per_mtok: 1.25,
+                output_per_mtok: 10.0,
+                cache_read_multiplier: CACHE_READ_MULTIPLIER,
+                cache_write_multiplier: CACHE_WRITE_MULTIPLIER,
+                cache_write_1h_multiplier: CACHE_WRITE_1H_MULTIPLIER,
+                long_context_threshold: Some(200_000),
+                long_context_input_per_mtok: Some(2.50),
+                long_context_output_per_mtok: None, // falls back to 10.0
+            },
+        );
+        // 10k uncached + 200k cache-read = 210k total → long-context tier
+        let tiered = t
+            .cost_usd_with_cache(
+                "g/pro",
+                TokenUse {
+                    input: 10_000,
+                    cache_read: 200_000,
+                    ..TokenUse::default()
+                },
+            )
+            .unwrap();
+        // All tokens priced at tiered rate (2.50/M input):
+        // 10k input * 2.50 + 200k cache_read * 2.50 * 0.1 = 0.025 + 0.05 = 0.075
+        assert!((tiered - 0.075).abs() < 1e-9, "got {tiered}");
+    }
+
+    /// One call that exercises every billing dimension simultaneously:
+    /// cache reads, 5-minute cache writes, 1-hour cache writes, and a long-context tier.
+    ///
+    /// Hand-computed expected value:
+    ///   model: $2/M input, $8/M output, cache_read×0.1, cache_write×1.25, cache_write_1h×2.0
+    ///   long-context threshold: 200_000 tokens; long-context rates: $4/M input, $10/M output
+    ///
+    ///   tokens: input=50_000, cache_read=160_000, cache_write=30_000 (of which 10_000 are 1-hour)
+    ///           output=20_000
+    ///
+    ///   total_input = 50_000 + 30_000 + 160_000 = 240_000  → exceeds threshold → tiered rates
+    ///
+    ///   cost = 50_000/1M * $4           [input at tiered rate]
+    ///        + 20_000/1M * $10          [output at tiered rate]
+    ///        + 20_000/1M * $4 * 1.25    [5-min cache writes at tiered rate]
+    ///        + 10_000/1M * $4 * 2.0     [1-hour cache writes at tiered rate]
+    ///        + 160_000/1M * $4 * 0.1   [cache reads at tiered rate]
+    ///       = 0.200 + 0.200 + 0.100 + 0.080 + 0.064
+    ///       = 0.644
+    #[test]
+    fn combined_cache_and_long_context_tier() {
+        let t = PriceTable::new().with_override(
+            "m/x",
+            ModelPrice {
+                input_per_mtok: 2.0,
+                output_per_mtok: 8.0,
+                cache_read_multiplier: 0.1,
+                cache_write_multiplier: 1.25,
+                cache_write_1h_multiplier: 2.0,
+                long_context_threshold: Some(200_000),
+                long_context_input_per_mtok: Some(4.0),
+                long_context_output_per_mtok: Some(10.0),
+            },
+        );
+        let tokens = TokenUse {
+            input: 50_000,
+            cache_write: 30_000,
+            cache_write_1h: 10_000,
+            cache_read: 160_000,
+            output: 20_000,
+        };
+        let cost = t.cost_usd_with_cache("m/x", tokens).unwrap();
+        // See hand-computed breakdown in the doc comment above.
+        assert!((cost - 0.644).abs() < 1e-9, "got {cost}");
+
+        // Mutation-check: disabling the threshold puts us at base rates.
+        // cost_base = 50k/M*2 + 20k/M*8 + 20k/M*2*1.25 + 10k/M*2*2 + 160k/M*2*0.1
+        //           = 0.1 + 0.16 + 0.05 + 0.04 + 0.032 = 0.382
+        let flat = PriceTable::new()
+            .with_override(
+                "m/x",
+                ModelPrice {
+                    input_per_mtok: 2.0,
+                    output_per_mtok: 8.0,
+                    cache_read_multiplier: 0.1,
+                    cache_write_multiplier: 1.25,
+                    cache_write_1h_multiplier: 2.0,
+                    long_context_threshold: None, // mutation: disable tier
+                    long_context_input_per_mtok: Some(4.0),
+                    long_context_output_per_mtok: Some(10.0),
+                },
+            )
+            .cost_usd_with_cache("m/x", tokens)
+            .unwrap();
+        assert!((flat - 0.382).abs() < 1e-9, "flat got {flat}");
+        assert!(cost > flat, "tiered cost {cost} must exceed flat {flat}");
     }
 }

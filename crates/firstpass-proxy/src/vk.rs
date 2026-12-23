@@ -1374,8 +1374,22 @@ pub fn floors<'a>(
     let input = u64::try_from(body.len())
         .unwrap_or(u64::MAX)
         .saturating_add(images.saturating_mul(IMAGE_INPUT_TOKENS));
+    // Use cost_with_cache (zero cache traffic) so the long-context tier is applied when
+    // body bytes already exceed the threshold. A floor estimated at the base rate would
+    // understate the worst case and allow a cap to be passed.
     Ok(models
-        .filter_map(|m| prices.get(m).map(|p| (m.to_owned(), p.cost(input, out))))
+        .filter_map(|m| {
+            prices.get(m).map(|p| {
+                (
+                    m.to_owned(),
+                    p.cost_with_cache(firstpass_core::cost::TokenUse {
+                        input,
+                        output: out,
+                        ..firstpass_core::cost::TokenUse::default()
+                    }),
+                )
+            })
+        })
         .collect())
 }
 
@@ -3671,6 +3685,74 @@ mod serving_tests {
             floor(b, 0),
             b.len() as f64,
             100.0 + DEFAULT_MAX_OUTPUT_TOKENS as f64,
+        );
+    }
+
+    /// `floors` applies the long-context tier when the request body exceeds the threshold.
+    ///
+    /// A request whose body bytes > the long-context threshold gets the higher per-token rate, so
+    /// the worst-case floor is higher. Using the base rate would underestimate and allow the cap
+    /// to be passed. `cost_with_cache` is the right primitive because it applies the tier first.
+    ///
+    /// Setup: model with $1/M base, $4/M long-context, threshold = 100 bytes.
+    /// Body: 150 bytes (> threshold) → long-context tier applies.
+    /// max_tokens = 10 → out = 10. cost = (150 * $4 + 10 * $4) / 1e6 (output rate = $4/M long-ctx).
+    ///
+    /// Wait, `floors` treats output at `out_rate`. `cost_with_cache` uses `long_context_output_per_mtok`
+    /// for output when the tier is active. Here, model price: in=$1, out=$2, lc_in=$4, lc_out=$8,
+    /// threshold=100.  body=150 bytes → input=150 (> 100) → tier active.
+    /// cost = (150 * $4 + 10 * $8) / 1e6.
+    ///
+    /// Mutation-check: without the tier, cost = (150 * $1 + 10 * $2) / 1e6 (smaller). If floors
+    /// used `p.cost()` instead of `p.cost_with_cache()`, the floor would be underestimated and
+    /// the cap could be passed for long-context requests.
+    #[test]
+    fn floors_applies_long_context_tier_to_budget_estimate() {
+        use firstpass_core::cost::PriceTable;
+        // Model: $1/M input, $2/M output at base. Long-context threshold = 100 bytes;
+        // above it: $4/M input, $8/M output.
+        let prices = PriceTable::new()
+            .with_rates("lc/model", 1.0, 2.0, None)
+            .with_long_context_tier("lc/model", Some(100), Some(4.0), Some(8.0));
+
+        // Body of 150 bytes (> threshold of 100). max_tokens = 10.
+        let body = serde_json::json!({"max_tokens": 10, "messages": "x".repeat(130)}).to_string();
+        let body_bytes = body.as_bytes();
+        let n = body_bytes.len() as f64;
+        assert!(
+            n > 100.0,
+            "body must exceed the 100-byte threshold; got {n}"
+        );
+
+        let f = floors(&prices, ["lc/model"].into_iter(), body_bytes, 0).unwrap();
+        // Long-context tier active: input rate = $4/M, output rate = $8/M.
+        let expected = (n * 4.0 + 10.0 * 8.0) / 1e6;
+        assert!(
+            (f["lc/model"] - expected).abs() < 1e-10,
+            "floor with long-context tier = {}, expected {expected}",
+            f["lc/model"]
+        );
+
+        // Mutation-check: without the tier (body < threshold), floor uses base rates.
+        let short_body = br#"{"max_tokens": 10}"#;
+        let n2 = short_body.len() as f64;
+        assert!(
+            n2 < 100.0,
+            "short body must be below the 100-byte threshold"
+        );
+        let f2 = floors(&prices, ["lc/model"].into_iter(), short_body, 0).unwrap();
+        let expected2 = (n2 * 1.0 + 10.0 * 2.0) / 1e6;
+        assert!(
+            (f2["lc/model"] - expected2).abs() < 1e-10,
+            "floor without tier = {}, expected {expected2}",
+            f2["lc/model"]
+        );
+        // The long-context floor must be strictly larger than the base-rate floor.
+        assert!(
+            f["lc/model"] > f2["lc/model"],
+            "long-context floor ({}) must exceed base-rate floor ({})",
+            f["lc/model"],
+            f2["lc/model"]
         );
     }
 

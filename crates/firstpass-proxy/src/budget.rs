@@ -12,8 +12,16 @@
 //! caps at its worst case: its real cost is unknown and the provider may still bill part of it.
 //! The receipt records only known cost, so capped spend can exceed the sum of receipts.
 //!
-//! State is per process and in memory: N replicas allow up to N times each cap, and a restart
-//! forgets session spend and today's spend.
+//! ## State across restarts (Row 4)
+//!
+//! | State                             | Survives restart? | Notes                                              |
+//! |-----------------------------------|-------------------|----------------------------------------------------|
+//! | Session per-USD spend             | Yes (re-seeded)   | Re-seeded from today's trace receipts at boot      |
+//! | Tenant per-day USD spend          | Yes (re-seeded)   | Re-seeded from today's trace receipts at boot      |
+//! | Per-caller-key day-cap spend      | No                | Caller key hash not in trace; resets on restart    |
+//! | Per-request and per-agent counts  | No                | In-flight counters; always zero at startup         |
+//! | Cache warmth / breaker pins       | No                | In-memory only; re-warm on new traffic             |
+//! | N replicas                        | —                 | N replicas allow up to N× each cap (per-process)   |
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -117,6 +125,29 @@ pub struct SessionMeter {
 }
 
 impl SessionMeter {
+    /// Boot re-seed: add `usd` already spent today on `(tenant, session)` without issuing a cap
+    /// gate or recording an event. Call before the trace writer starts so a restarted proxy starts
+    /// with the right session-spend total and the per-session cap still fires.
+    ///
+    /// Only positive amounts are accepted; zero or negative are ignored.
+    /// Sessions seeded here behave as "ledger-only" (no agent/request counters) until the first
+    /// live request arrives; they participate in TTL-eviction normally.
+    ///
+    /// **What does not survive restart**: agent/request counters, cache warmth, breaker pins, and
+    /// per-caller-key day-cap spend (see [`crate::budget`] module docs for the full state table).
+    pub fn seed(&self, tenant: &str, session: &str, usd: f64, now: Instant) {
+        if usd <= 0.0 {
+            return;
+        }
+        let Ok(mut all) = self.inner.lock() else {
+            return;
+        };
+        let key = session_key(tenant, session);
+        let g = all.entry(tenant.to_owned()).or_default();
+        let s = g.entry(key).or_insert_with(|| Session::new(now));
+        s.t.spent += usd;
+    }
+
     /// Move one request's reservation on `key` from `from` to `to`, if the cap allows it. A
     /// poisoned lock refuses.
     fn hold(&self, key: &str, from: f64, to: f64, cap: f64, now: Instant) -> bool {

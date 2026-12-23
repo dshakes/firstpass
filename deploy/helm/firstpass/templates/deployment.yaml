@@ -70,10 +70,15 @@ spec:
             - secretRef:
                 name: {{ . | quote }}
           {{- end }}
+          # /readyz checks config loaded + store writable. /healthz checks only that the process
+          # is alive. Use separate probes so a store hiccup triggers restart but not pod termination.
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+            failureThreshold: 3
           livenessProbe:
             httpGet:
               path: /healthz

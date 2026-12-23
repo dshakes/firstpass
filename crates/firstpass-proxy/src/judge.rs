@@ -338,6 +338,9 @@ mod tests {
                 cache_read_multiplier: 0.1,
                 cache_write_multiplier: 1.25,
                 cache_write_1h_multiplier: 2.0,
+                long_context_threshold: None,
+                long_context_input_per_mtok: None,
+                long_context_output_per_mtok: None,
             },
         );
         let g = JudgeGate::new(

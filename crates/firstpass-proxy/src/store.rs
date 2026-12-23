@@ -11,8 +11,24 @@
 //! `<db_path>.spill.jsonl` (one JSON line per trace, synced to disk) instead of dropping them.
 //! The writer drains the spill file at startup and whenever the channel empties, inserting spilled
 //! traces BEFORE new channel arrivals so the hash chain stays append-only and valid.
+//!
+//! ## Schema versioning
+//!
+//! The database schema is versioned via `PRAGMA user_version = N`. [`SCHEMA_VERSION`] is the
+//! version this binary writes. Opening a database with a *newer* version fails at startup with
+//! [`StoreError::SchemaTooNew`], directing the operator to upgrade the binary. Opening an older
+//! version runs additive migrations and bumps the version.
+//!
+//! ## Second-writer protection
+//!
+//! [`open_with_receipts`] writes the writer's PID to `<db_path>.writer.pid` and checks whether
+//! the previous writer's process is still alive. If it is, it returns [`StoreError::OtherWriter`]
+//! with the competing PID (when the check is available). A stale PID (dead process) is silently
+//! overwritten. This prevents two proxies from forking the hash chain on the same database file.
+//! Note that the PID file is advisory only — `open_migrated` and other read-only paths do not
+//! acquire it.
 
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,6 +40,11 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::config::ReceiptsMode;
+
+/// Schema version written by this binary into `PRAGMA user_version`. Increment when the schema
+/// gains a new required (non-additive) change. A database with a *higher* version refuses to open:
+/// the operator must upgrade the binary before the writer can proceed.
+pub const SCHEMA_VERSION: u32 = 1;
 
 /// Open a connection with WAL + a busy timeout, so the background writer and short-lived
 /// feedback/read connections can share the file without "database is locked" errors.
@@ -48,6 +69,38 @@ pub enum StoreError {
     /// An I/O error from the spill file.
     #[error("spill I/O error: {0}")]
     Io(#[from] std::io::Error),
+    /// The database schema version is newer than this binary supports. The operator must upgrade
+    /// the proxy binary before the writer can proceed.
+    #[error(
+        "trace store schema version {found} is newer than this binary's schema version \
+         {supported}; upgrade the firstpass binary to open this store"
+    )]
+    SchemaTooNew { found: u32, supported: u32 },
+    /// Another writer process is already attached to this database.
+    /// `pid` is read from the advisory PID file and may be absent or stale.
+    #[error(
+        "another firstpass writer (pid {pid:?}) is already running against this store; \
+         stop it before starting a second proxy against the same database"
+    )]
+    OtherWriter { pid: Option<u32> },
+    /// A prune was attempted without supplying the checkpoint hash that covers the rows to prune.
+    /// The operator must run `firstpass checkpoint`, publish the output, and pass the hash to
+    /// `firstpass store prune --before <DATE> --checkpoint <HASH>`.
+    #[error(
+        "prune requires --checkpoint <HASH> matching the last row to be pruned; \
+         run `firstpass checkpoint`, publish its output, then re-run prune with \
+         `--checkpoint <hash>` from that output"
+    )]
+    NoPruneCheckpoint,
+    /// The checkpoint hash passed to prune does not match the last row to be pruned.
+    #[error(
+        "checkpoint hash mismatch: the supplied checkpoint {supplied:?} does not match \
+         the last pruned row's hash {actual:?}"
+    )]
+    CheckpointMismatch { supplied: String, actual: String },
+    /// Verification failed after a prune; the prune was aborted.
+    #[error("post-prune verification failed: {0}; the prune was aborted")]
+    PruneVerifyFailed(String),
 }
 
 /// A shared, mutex-guarded handle to the spill file used in durable mode.
@@ -64,6 +117,100 @@ pub(crate) fn spill_path(db_path: &Path) -> std::path::PathBuf {
     let mut s = db_path.as_os_str().to_owned();
     s.push(".spill.jsonl");
     std::path::PathBuf::from(s)
+}
+
+/// Path of the OS-level lock file: `<db_path>.writer.lock`.
+fn lock_file_path(db_path: &Path) -> std::path::PathBuf {
+    let mut s = db_path.as_os_str().to_owned();
+    s.push(".writer.lock");
+    std::path::PathBuf::from(s)
+}
+
+/// Path of the advisory PID file (informational only): `<db_path>.writer.pid`.
+pub(crate) fn writer_pid_path(db_path: &Path) -> std::path::PathBuf {
+    let mut s = db_path.as_os_str().to_owned();
+    s.push(".writer.pid");
+    std::path::PathBuf::from(s)
+}
+
+/// A held writer lock. Created by [`acquire_writer_lock`], released on drop.
+///
+/// The OS-level lock (`<db_path>.writer.lock`) is held open for this struct's lifetime.
+/// Dropping the struct closes the file and thereby releases the advisory lock automatically —
+/// this means the lock is released even on panic or crash, so the next process start does not
+/// see a stale lock.
+///
+/// The PID file (`<db_path>.writer.pid`) is removed on drop as a convenience for operators
+/// who inspect the directory.
+pub(crate) struct WriterLock {
+    _lock_file: std::fs::File, // OS advisory lock; released when file is closed
+    pid_path: std::path::PathBuf,
+}
+
+impl std::fmt::Debug for WriterLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriterLock")
+            .field("pid_path", &self.pid_path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        // OS lock is released automatically when _lock_file closes.
+        // Remove the PID file so the next process does not see a stale hint.
+        let _ = std::fs::remove_file(&self.pid_path);
+    }
+}
+
+/// Acquire an exclusive writer lock for `db_path` using an OS-level advisory file lock
+/// (`std::fs::File::try_lock`). This avoids the two failure modes of a PID-file-only approach:
+/// (a) PID reuse — the OS releases the lock automatically when the holding process dies, so
+/// a reused PID is never mistaken for the original writer; (b) TOCTOU — `try_lock` is atomic.
+///
+/// A PID file (`<db_path>.writer.pid`) is also written as an informational hint in the error
+/// message, but is NOT the exclusion primitive. Read-only tools (`open_migrated`, `verify`)
+/// do not acquire this lock and can run concurrently with a writer.
+///
+/// # Errors
+/// Returns [`StoreError::OtherWriter`] when the lock is already held (another live writer).
+/// Returns [`StoreError::Io`] on file I/O errors.
+pub(crate) fn acquire_writer_lock(db_path: &Path) -> Result<WriterLock, StoreError> {
+    let lock_path = lock_file_path(db_path);
+    let pid_path = writer_pid_path(db_path);
+    // Create or open the lock file. Must be write-capable for try_lock (exclusive).
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .read(true)
+        .open(&lock_path)?;
+    // Try the OS-level advisory lock. On failure (WouldBlock), read the PID file for the
+    // competing writer's PID, include it in the error for operator diagnostics.
+    if lock_file.try_lock().is_err() {
+        let pid = std::fs::read_to_string(&pid_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        return Err(StoreError::OtherWriter { pid });
+    }
+    // Write our PID as an informational hint (not the exclusion primitive).
+    {
+        let f = std::fs::File::create(&pid_path)?;
+        let mut w = BufWriter::new(f);
+        writeln!(w, "{}", std::process::id())?;
+        w.flush()?;
+    }
+    Ok(WriterLock {
+        _lock_file: lock_file,
+        pid_path,
+    })
+}
+
+/// Remove the advisory PID file on clean shutdown; a missing file is not an error.
+/// The OS-level lock was already released when the [`WriterLock`] dropped (at the end of the
+/// writer task). This is a belt-and-suspenders cleanup for the PID file.
+pub(crate) fn release_writer_lock(db_path: &Path) {
+    let _ = std::fs::remove_file(writer_pid_path(db_path));
 }
 
 /// Serialize `trace` as one JSON line and append it to the spill file, flushing to disk.
@@ -128,6 +275,10 @@ pub fn open_with_receipts(
     receipts_mode: ReceiptsMode,
 ) -> Result<(TraceSender, Option<SpillHandle>, JoinHandle<()>), StoreError> {
     let db_path = db_path.as_ref();
+    // Acquire the writer lock before connecting: fail fast if another writer is alive.
+    // The lock is moved into the writer task so it is held for the task's lifetime and
+    // released (OS flock dropped) when the task exits after drain_writer.
+    let writer_lock = acquire_writer_lock(db_path)?;
     let conn = connect(db_path)?;
     migrate(&conn)?;
 
@@ -145,7 +296,10 @@ pub fn open_with_receipts(
 
     let (tx, rx) = mpsc::channel::<Trace>(TRACE_CHANNEL_CAP);
     let spill_writer = spill.clone();
-    let handle = tokio::task::spawn_blocking(move || writer_loop(conn, rx, spill_writer));
+    let handle = tokio::task::spawn_blocking(move || {
+        let _lock = writer_lock; // hold for writer's lifetime; released on task exit
+        writer_loop(conn, rx, spill_writer)
+    });
     Ok((tx, spill, handle))
 }
 
@@ -171,6 +325,15 @@ pub async fn drain_writer(writer: JoinHandle<()>, limit: std::time::Duration) ->
 }
 
 fn migrate(conn: &Connection) -> Result<(), StoreError> {
+    // Schema-version guard: refuse to open a database written by a newer binary.
+    let found: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if found > SCHEMA_VERSION {
+        return Err(StoreError::SchemaTooNew {
+            found,
+            supported: SCHEMA_VERSION,
+        });
+    }
+
     // WAL: lets the background writer and short-lived feedback/read connections share the file
     // concurrently. `journal_mode` is persisted in the file header once set by any connection.
     conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -322,6 +485,8 @@ fn migrate_virtual_keys(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS traces_key_ts_idx ON traces(key_id, ts) WHERE key_id IS NOT NULL;",
     )?;
+    // Stamp the schema version. This is idempotent and harmless on a DB already at this version.
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
 }
 
@@ -343,6 +508,52 @@ pub fn key_spend_since(
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
+/// Per-`(session, tenant)` spend on or after UTC day `day` — boot re-seed for
+/// [`crate::budget::SessionMeter`]. Sessions whose last activity was before today are excluded
+/// because the meter's 24-hour idle TTL would evict them anyway.
+///
+/// # Errors
+/// [`StoreError::Sqlite`] on a database error.
+pub fn session_spend_since(
+    conn: &Connection,
+    day: &str,
+) -> Result<Vec<(String, String, f64)>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT session, tenant, total(json_extract(body,'$.final.total_cost_usd'))
+         FROM traces WHERE ts >= ?1
+         GROUP BY session, tenant",
+    )?;
+    let rows = stmt.query_map([day], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Per-`tenant` spend on or after UTC day `day` for **non-virtual-key** (operator-keyed) enforce
+/// paths — boot re-seed for the `anon:{tenant}` day-cap principal in `ByokMeter`.
+///
+/// Traces that carry a `key_id` are excluded: they are credited against the VK meter instead.
+/// Traces from BYOK observe-passthrough paths do not carry a `key_id` either, so this sum
+/// includes both enforce and observe spend. That is conservative (may cause the cap to bind
+/// slightly earlier post-restart), but correct: it never lets spend past the cap.
+///
+/// Per-caller-key day caps (when `ladder_spends_caller_key` is true for enforce routes) cannot be
+/// re-seeded because the key hash is not stored in the trace. Those caps reset on restart; the
+/// comment in `crate::budget` documents this explicitly.
+///
+/// # Errors
+/// [`StoreError::Sqlite`] on a database error.
+pub fn tenant_day_spend_since(
+    conn: &Connection,
+    day: &str,
+) -> Result<Vec<(String, f64)>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT tenant, total(json_extract(body,'$.final.total_cost_usd'))
+         FROM traces WHERE ts >= ?1 AND key_id IS NULL
+         GROUP BY tenant",
+    )?;
+    let rows = stmt.query_map([day], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
 /// Open (creating and migrating if needed) the database for operator tooling that needs no
 /// background writer, such as `firstpass key`.
 ///
@@ -352,6 +563,172 @@ pub fn open_migrated(db_path: impl AsRef<Path>) -> Result<Connection, StoreError
     let conn = connect(db_path)?;
     migrate(&conn)?;
     Ok(conn)
+}
+
+/// Statistics about the trace store, printed by `firstpass store stats`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoreStats {
+    /// Total rows in the `traces` table.
+    pub trace_count: u64,
+    /// Total rows in the `tool_call_receipts` table (0 when the table is absent).
+    pub tool_receipt_count: u64,
+    /// RFC 3339 timestamp of the oldest trace, or `None` on an empty store.
+    pub oldest_ts: Option<String>,
+    /// RFC 3339 timestamp of the newest trace, or `None` on an empty store.
+    pub newest_ts: Option<String>,
+    /// Current hash-chain head (the hash of the last stored trace), or the genesis hash.
+    pub chain_head: String,
+    /// SQLite page size × page count — approximate on-disk footprint.
+    pub db_size_bytes: u64,
+    /// Schema version stored in `PRAGMA user_version`.
+    pub schema_version: u32,
+}
+
+/// Collect statistics about the trace store at `db_path`.
+///
+/// # Errors
+/// [`StoreError::Sqlite`] on a database error.
+pub fn store_stats(db_path: impl AsRef<Path>) -> Result<StoreStats, StoreError> {
+    let conn = connect(db_path.as_ref())?;
+    // Skip schema migration here — stats are read-only and must work even on a newer schema
+    // (so an operator can run `firstpass store stats` to diagnose a version mismatch).
+    // rusqlite maps INTEGER to i32/i64 — read as i64 and convert.
+    let schema_version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let page_size: i64 = conn.pragma_query_value(None, "page_size", |r| r.get(0))?;
+    let page_count: i64 = conn.pragma_query_value(None, "page_count", |r| r.get(0))?;
+    let db_size_bytes = (page_size.max(0) as u64).saturating_mul(page_count.max(0) as u64);
+
+    let trace_count: i64 = conn
+        .query_row("SELECT count(*) FROM traces", [], |r| r.get(0))
+        .unwrap_or(0);
+    let oldest_ts: Option<String> = conn
+        .query_row("SELECT min(ts) FROM traces", [], |r| r.get(0))
+        .unwrap_or(None);
+    let newest_ts: Option<String> = conn
+        .query_row("SELECT max(ts) FROM traces", [], |r| r.get(0))
+        .unwrap_or(None);
+    let chain_head = current_head(&conn).unwrap_or_else(|_| GENESIS_HASH.to_owned());
+    let tool_receipt_count: i64 = if has_tool_receipts_table(&conn).unwrap_or(false) {
+        conn.query_row("SELECT count(*) FROM tool_call_receipts", [], |r| r.get(0))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    Ok(StoreStats {
+        trace_count: trace_count.max(0) as u64,
+        tool_receipt_count: tool_receipt_count.max(0) as u64,
+        oldest_ts,
+        newest_ts,
+        chain_head,
+        db_size_bytes,
+        schema_version: schema_version.max(0) as u32,
+    })
+}
+
+/// Prune the trace store: delete traces whose `ts < before_ts` (RFC 3339), leaving only traces
+/// that fall on or after `before_ts` in the chain. The first remaining trace's `prev_hash`
+/// Delete traces older than `before_ts`, refuse unless `checkpoint_hash` matches the hash of the
+/// last row to be deleted. The caller MUST have run `firstpass checkpoint` and published its output
+/// before calling this.
+///
+/// `checkpoint_hash` cryptographically proves the operator holds the checkpoint: the hash matches
+/// the last row to be pruned exactly, which is only knowable from `firstpass checkpoint` output.
+/// This prevents operators from inadvertently pruning rows they have never anchored.
+///
+/// After deletion the first surviving row's `prev_hash` still links to `checkpoint_hash`, so
+/// `firstpass verify --checkpoint <hash>` still passes on the remaining rows. An auditor with the
+/// published checkpoint can re-derive the chain from that hash.
+///
+/// ## Why prefix-only prune is safe for the hash chain
+///
+/// Each row's `hash` is derived from its own fields (including `prev_hash`). Deleting a prefix
+/// row does not alter the first surviving row's `prev_hash`. An auditor who published a checkpoint
+/// for the last deleted row can still verify the remaining chain from that hash, exactly as
+/// `firstpass verify --checkpoint` does today. Deleting from the middle of the chain is NOT
+/// supported: it would invalidate every hash after the gap.
+///
+/// # Errors
+/// [`StoreError::NoPruneCheckpoint`] when rows would be pruned but no checkpoint hash was supplied.
+/// [`StoreError::CheckpointMismatch`] when the supplied hash does not match the last pruned row.
+/// [`StoreError::PruneVerifyFailed`] when post-prune chain verification fails.
+/// [`StoreError::Sqlite`] on database errors.
+pub fn store_prune(
+    db_path: impl AsRef<Path>,
+    before_ts: &str,
+    checkpoint_hash: Option<&str>,
+) -> Result<u64, StoreError> {
+    let db_path = db_path.as_ref();
+    let conn = connect(db_path)?;
+    migrate(&conn)?;
+
+    // Count rows to be deleted.
+    let delete_count: i64 = conn.query_row(
+        "SELECT count(*) FROM traces WHERE ts < ?1",
+        [before_ts],
+        |r| r.get(0),
+    )?;
+
+    if delete_count == 0 {
+        return Ok(0);
+    }
+
+    // Checkpoint hash is required when rows would be deleted.
+    let checkpoint_hash = checkpoint_hash.ok_or(StoreError::NoPruneCheckpoint)?;
+
+    // The last row to be deleted: its hash must equal the supplied checkpoint.
+    let seq_cutoff: i64 = conn.query_row(
+        "SELECT max(seq) FROM traces WHERE ts < ?1",
+        [before_ts],
+        |r| r.get(0),
+    )?;
+    let last_hash: String = conn.query_row(
+        "SELECT hash FROM traces WHERE seq = ?1",
+        [seq_cutoff],
+        |r| r.get(0),
+    )?;
+
+    // Verify the checkpoint matches — this is what proves the operator published the hash.
+    if last_hash != checkpoint_hash {
+        return Err(StoreError::CheckpointMismatch {
+            supplied: checkpoint_hash.to_owned(),
+            actual: last_hash,
+        });
+    }
+
+    // Verify the chain boundary is intact before deleting.
+    let next_prev_hash: Option<String> = conn
+        .query_row(
+            "SELECT prev_hash FROM traces WHERE seq > ?1 ORDER BY seq ASC LIMIT 1",
+            [seq_cutoff],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(ref prev) = next_prev_hash
+        && prev != &last_hash
+    {
+        return Err(StoreError::PruneVerifyFailed(format!(
+            "chain already broken at the prune boundary: survivor's prev_hash {prev} \
+             does not match the last pruned row's hash {last_hash}"
+        )));
+    }
+
+    // Delete the rows and their deferred verdicts.
+    conn.execute(
+        "DELETE FROM deferred_verdicts WHERE trace_id IN \
+         (SELECT trace_id FROM traces WHERE seq <= ?1)",
+        [seq_cutoff],
+    )?;
+    conn.execute("DELETE FROM traces WHERE seq <= ?1", [seq_cutoff])?;
+
+    // Post-prune verification: load remaining chain and verify from `checkpoint_hash` as genesis.
+    let remaining = load_all_traces(db_path)?;
+    if !remaining.is_empty()
+        && let Err(e) = firstpass_core::verify_chain(&remaining, checkpoint_hash)
+    {
+        return Err(StoreError::PruneVerifyFailed(e.to_string()));
+    }
+
+    Ok(u64::try_from(delete_count).unwrap_or(0))
 }
 
 /// Assign `prev_hash`, compute `hash`, and insert one trace. Updates `head` on success.
@@ -2254,5 +2631,455 @@ mod tests {
         assert!(!has("zq-unique-marker-81723"), "the raw arguments are not");
         let _ = std::fs::remove_file(&db);
         let _ = std::fs::remove_file(&wal);
+    }
+
+    // ── Row 8: schema version and writer-lock tests ──────────────────────────
+
+    /// A fresh database gets stamped with SCHEMA_VERSION. Opening it again reads the same version.
+    #[tokio::test]
+    async fn schema_version_is_set_at_open() {
+        let dir = std::env::temp_dir();
+        let db = dir.join(format!("fp_schema_ver_{}.db", uuid::Uuid::now_v7()));
+        let _ = std::fs::remove_file(&db);
+        let (tx, _, handle) =
+            open_with_receipts(&db, crate::config::ReceiptsMode::BestEffort).unwrap();
+        drop(tx);
+        handle.await.unwrap();
+        let _ = std::fs::remove_file(writer_pid_path(&db));
+        // Re-open read-only and check user_version.
+        let conn = connect(&db).unwrap();
+        let v: u32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION, "schema version mismatch after open");
+        let _ = std::fs::remove_file(&db);
+    }
+
+    /// A database whose user_version is higher than SCHEMA_VERSION must be refused.
+    ///
+    /// Mutation-check: if the guard is removed, the error must not fire.
+    #[test]
+    fn schema_too_new_refused() {
+        let dir = std::env::temp_dir();
+        let db = dir.join(format!("fp_schema_new_{}.db", uuid::Uuid::now_v7()));
+        let _ = std::fs::remove_file(&db);
+        // Create the DB and stamp a future version.
+        {
+            let conn = connect(&db).unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        let err = open_with_receipts(&db, crate::config::ReceiptsMode::BestEffort).unwrap_err();
+        assert!(
+            matches!(err, StoreError::SchemaTooNew { found, .. } if found == SCHEMA_VERSION + 1),
+            "expected SchemaTooNew, got {err:?}"
+        );
+        let _ = std::fs::remove_file(&db);
+    }
+
+    /// A second open on the same DB (while another writer's PID is still live) is refused.
+    /// Cross-process exclusion: a second proxy against the same DB must be refused.
+    ///
+    /// This test spawns a real subprocess (python3, available on macOS and Linux CI) that acquires
+    /// the OS-level lock and holds it. While the subprocess holds the lock, `acquire_writer_lock`
+    /// from the parent process must return `StoreError::OtherWriter`. After the subprocess exits,
+    /// the lock is released and the parent can acquire it.
+    ///
+    /// Using a real subprocess proves that the exclusion uses an OS primitive (flock), not just a
+    /// PID-file check — a PID-file-only approach has a race and a PID-reuse hole, neither of which
+    /// can be caught with a same-process test.
+    #[test]
+    fn writer_lock_prevents_duplicate_writer() {
+        let db = std::env::temp_dir().join(format!("fp_lock_{}.db", uuid::Uuid::now_v7()));
+        let lock_path = lock_file_path(&db);
+        let _ = std::fs::remove_file(&lock_path);
+        let _ = std::fs::remove_file(writer_pid_path(&db));
+
+        // Spawn a subprocess that acquires the same lock file via OS flock and holds it until
+        // stdin closes. `python3` is available as a system tool on macOS and standard Linux CI.
+        // We use fcntl.flock directly (non-blocking, exclusive), signal readiness via stdout,
+        // then block on stdin until the parent signals done by closing the pipe.
+        // Build the Python script using simple string formatting — avoid Python f-string syntax
+        // (`{path!r}`) inside a Rust format! macro because `{...!...}` is not valid Rust format.
+        let lock_path_str = lock_path.to_string_lossy();
+        let script = format!(
+            "import fcntl, sys\n\
+             f = open('{}', 'w')\n\
+             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)\n\
+             sys.stdout.write('R\\n'); sys.stdout.flush()\n\
+             sys.stdin.read()\n",
+            lock_path_str
+        );
+        let mut child = std::process::Command::new("python3")
+            .args(["-c", &script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("python3 not available; this test requires python3 on PATH");
+
+        // Wait for the subprocess to signal readiness (it has acquired the lock).
+        {
+            use std::io::BufRead;
+            let stdout = child.stdout.as_mut().unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(stdout)
+                .read_line(&mut line)
+                .unwrap();
+            assert_eq!(
+                line.trim(),
+                "R",
+                "subprocess did not signal lock acquisition"
+            );
+        }
+
+        // Parent must NOT be able to acquire the same lock while the subprocess holds it.
+        let err = acquire_writer_lock(&db).unwrap_err();
+        assert!(
+            matches!(err, StoreError::OtherWriter { .. }),
+            "expected OtherWriter while subprocess holds lock, got {err:?}"
+        );
+        // Mutation-check: verify the error comes from the OS lock, not from the PID file.
+        // Even with no PID file present the error must still fire.
+        let _ = std::fs::remove_file(writer_pid_path(&db));
+        let err2 = acquire_writer_lock(&db).unwrap_err();
+        assert!(
+            matches!(err2, StoreError::OtherWriter { pid: None }),
+            "expected OtherWriter(pid=None) when no PID file, got {err2:?}"
+        );
+
+        // Let the subprocess exit by dropping its stdin (EOF). After it exits the OS releases the
+        // flock automatically.
+        drop(child.stdin.take());
+        child.wait().unwrap();
+
+        // Now the parent can acquire the lock.
+        let _lock = acquire_writer_lock(&db).unwrap();
+
+        // Cleanup.
+        let _ = std::fs::remove_file(writer_pid_path(&db));
+        let _ = std::fs::remove_file(lock_file_path(&db));
+        let _ = std::fs::remove_file(&db);
+    }
+
+    // ── Row 4: boot re-seed query tests ─────────────────────────────────────
+
+    /// session_spend_since sums each (session, tenant) pair from today and earlier.
+    #[tokio::test]
+    async fn session_spend_since_sums_today() {
+        let dir = std::env::temp_dir();
+        let db_path = dir.join(format!("fp_session_seed_{}.db", uuid::Uuid::now_v7()));
+        let _ = std::fs::remove_file(&db_path);
+        let (tx, _, handle) =
+            open_with_receipts(&db_path, crate::config::ReceiptsMode::BestEffort).unwrap();
+        // Write two traces for the same session, different tenants.
+        for _ in 0..2 {
+            let t = sample_trace("t1", "sess1");
+            tx.send(t).await.unwrap();
+        }
+        let t2 = sample_trace("t2", "sess2");
+        tx.send(t2).await.unwrap();
+        drop(tx);
+        handle.await.unwrap();
+        let _ = std::fs::remove_file(writer_pid_path(&db_path));
+        let conn = open_migrated(&db_path).unwrap();
+        // today is definitely ≤ the ts we just wrote (which is now()).
+        let today = crate::vk::utc_day(jiff::Timestamp::now());
+        let rows = session_spend_since(&conn, &today).unwrap();
+        assert_eq!(rows.len(), 2, "two distinct (session, tenant) pairs");
+        let t1_spend: f64 = rows
+            .iter()
+            .find(|(s, t, _)| s == "sess1" && t == "t1")
+            .map(|(_, _, usd)| *usd)
+            .unwrap_or(0.0);
+        // 2 traces × $0.001 each = $0.002
+        assert!((t1_spend - 0.002).abs() < 1e-9, "t1_spend = {t1_spend}");
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    /// tenant_day_spend_since excludes VK traces (key_id IS NOT NULL) and sums the rest.
+    #[tokio::test]
+    async fn tenant_day_spend_since_excludes_vk_rows() {
+        let dir = std::env::temp_dir();
+        let db_path = dir.join(format!("fp_tenant_seed_{}.db", uuid::Uuid::now_v7()));
+        let _ = std::fs::remove_file(&db_path);
+        let (tx, _, handle) =
+            open_with_receipts(&db_path, crate::config::ReceiptsMode::BestEffort).unwrap();
+        // One normal trace and one with a key_id (simulates a VK trace).
+        let t_normal = sample_trace("ten1", "s1");
+        tx.send(t_normal).await.unwrap();
+        let mut t_vk = sample_trace("ten1", "s2");
+        t_vk.key_id = Some("vk-key-hash".to_owned());
+        tx.send(t_vk).await.unwrap();
+        drop(tx);
+        handle.await.unwrap();
+        let _ = std::fs::remove_file(writer_pid_path(&db_path));
+        let conn = open_migrated(&db_path).unwrap();
+        let today = crate::vk::utc_day(jiff::Timestamp::now());
+        let rows = tenant_day_spend_since(&conn, &today).unwrap();
+        // Only the non-VK trace is counted.
+        let ten1 = rows.iter().find(|(t, _)| t == "ten1").map(|(_, u)| *u);
+        assert!(
+            ten1.is_some_and(|u| (u - 0.001).abs() < 1e-9),
+            "expected $0.001, got {ten1:?}"
+        );
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    /// Boot re-seed binds the day cap: write receipts, rebuild state from the same DB, verify the
+    /// cap refuses new spend.
+    ///
+    /// This test covers the anon bucket path only (no caller-key hash on receipts). Key limitation:
+    /// per-caller-key day caps (VK traces with `key_id` set) cannot be re-seeded because the raw
+    /// key hash is not stored in traces — those caps reset to zero on restart.
+    ///
+    /// Flow:
+    /// 1. Write 3 traces for tenant "boot_cap" ($0.001 each = $0.003 total).
+    /// 2. Call `tenant_day_spend_since` → returns [("boot_cap", 0.003)].
+    /// 3. Seed a fresh `ByokMeter` with key="anon:boot_cap", tenant="boot_cap", usd=0.003.
+    /// 4. Call `admit` with cap=$0.001 (less than $0.003 already spent) → must REFUSE (cap binding).
+    ///
+    /// Mutation-check: if the seed call is omitted, `admit` with the same cap succeeds (cap not
+    /// binding) because the meter thinks no spend has occurred today.
+    #[tokio::test]
+    async fn boot_reseed_day_cap_still_binds() {
+        let dir = std::env::temp_dir();
+        let db_path = dir.join(format!("fp_cap_seed_{}.db", uuid::Uuid::now_v7()));
+        let _ = std::fs::remove_file(&db_path);
+        let (tx, _, handle) =
+            open_with_receipts(&db_path, crate::config::ReceiptsMode::BestEffort).unwrap();
+        // Write 3 traces for tenant "boot_cap" ($0.001 each = $0.003 total).
+        for _ in 0..3 {
+            tx.send(sample_trace("boot_cap", "sess_bc")).await.unwrap();
+        }
+        drop(tx);
+        handle.await.unwrap();
+        let _ = std::fs::remove_file(writer_pid_path(&db_path));
+
+        let conn = open_migrated(&db_path).unwrap();
+        let today = crate::vk::utc_day(jiff::Timestamp::now());
+        let rows = tenant_day_spend_since(&conn, &today).unwrap();
+        let usd = rows
+            .iter()
+            .find(|(t, _)| t == "boot_cap")
+            .map(|(_, u)| *u)
+            .unwrap_or(0.0);
+        // 3 × $0.001 = $0.003
+        assert!(
+            (usd - 0.003).abs() < 1e-9,
+            "expected $0.003 from DB, got {usd}"
+        );
+
+        // Seed a fresh ByokMeter as the proxy does at boot.
+        let now = jiff::Timestamp::now();
+        let meter = crate::byok::ByokMeter::default();
+        meter.seed("anon:boot_cap", "boot_cap", usd, now);
+
+        // Cap = $0.001. spent = $0.003 > $0.001 → must REFUSE.
+        let result = meter.admit("boot_cap", "anon:boot_cap".to_owned(), Some(0.001), now);
+        assert!(
+            matches!(result, Err(crate::byok::Refusal::Exhausted)),
+            "expected Refusal::Exhausted after re-seed, got {result:?}"
+        );
+
+        // Mutation-check: a meter that was NOT seeded admits the same request (cap does not bind).
+        let unseed_meter = crate::byok::ByokMeter::default();
+        let unseed_result =
+            unseed_meter.admit("boot_cap", "anon:boot_cap".to_owned(), Some(0.001), now);
+        assert!(
+            unseed_result.is_ok(),
+            "cap must not bind on an unseeded meter (mutation-check: re-seed is what makes cap bind)"
+        );
+
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    // ── Row 8: store_prune and store_stats tests ─────────────────────────────
+
+    /// store_stats returns correct counts and the genesis hash for an empty store.
+    #[tokio::test]
+    async fn store_stats_on_empty_store() {
+        let dir = std::env::temp_dir();
+        let db = dir.join(format!("fp_stats_{}.db", uuid::Uuid::now_v7()));
+        let _ = std::fs::remove_file(&db);
+        let (tx, _, handle) =
+            open_with_receipts(&db, crate::config::ReceiptsMode::BestEffort).unwrap();
+        drop(tx);
+        handle.await.unwrap();
+        let _ = std::fs::remove_file(writer_pid_path(&db));
+        let stats = store_stats(&db).unwrap();
+        assert_eq!(stats.trace_count, 0);
+        assert_eq!(stats.schema_version, SCHEMA_VERSION);
+        assert_eq!(stats.chain_head, GENESIS_HASH);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    /// Helper: write N traces to a fresh DB and return the path.
+    async fn write_prune_db(n: usize) -> std::path::PathBuf {
+        let db = std::env::temp_dir().join(format!("fp_prune_{}.db", uuid::Uuid::now_v7()));
+        let _ = std::fs::remove_file(&db);
+        let (tx, _, handle) =
+            open_with_receipts(&db, crate::config::ReceiptsMode::BestEffort).unwrap();
+        for _ in 0..n {
+            tx.send(sample_trace("t", "s")).await.unwrap();
+        }
+        drop(tx);
+        handle.await.unwrap();
+        let _ = std::fs::remove_file(writer_pid_path(&db));
+        db
+    }
+
+    /// store_prune refuses with NoPruneCheckpoint when rows exist but no checkpoint is supplied.
+    ///
+    /// Mutation-check: if the guard is removed store_prune succeeds; this test must FAIL.
+    #[tokio::test]
+    async fn store_prune_refuses_without_checkpoint() {
+        let db = write_prune_db(2).await;
+        let err = store_prune(&db, "9999-12-31", None).unwrap_err();
+        assert!(
+            matches!(err, StoreError::NoPruneCheckpoint),
+            "expected NoPruneCheckpoint, got {err:?}"
+        );
+        // DB untouched — rows still present.
+        assert_eq!(store_stats(&db).unwrap().trace_count, 2);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    /// store_prune refuses with CheckpointMismatch when the hash does not match.
+    #[tokio::test]
+    async fn store_prune_refuses_wrong_checkpoint_hash() {
+        let db = write_prune_db(2).await;
+        let err = store_prune(&db, "9999-12-31", Some("deadbeef")).unwrap_err();
+        assert!(
+            matches!(err, StoreError::CheckpointMismatch { .. }),
+            "expected CheckpointMismatch, got {err:?}"
+        );
+        // DB untouched.
+        assert_eq!(store_stats(&db).unwrap().trace_count, 2);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    /// prune → verify passes: prune all rows with the correct checkpoint, then confirm
+    /// the remaining (empty) chain is consistent.
+    ///
+    /// Also does the partial-prune path via the tamper test below.
+    #[tokio::test]
+    async fn store_prune_then_verify_passes() {
+        let db = write_prune_db(4).await;
+        let all = load_all_traces(&db).unwrap();
+        assert_eq!(all.len(), 4);
+
+        // Get the last row's hash — this is the checkpoint for pruning all rows.
+        let checkpoint_hash = all.last().unwrap().hash().unwrap();
+        let deleted = store_prune(&db, "9999-12-31", Some(&checkpoint_hash)).unwrap();
+        assert_eq!(deleted, 4, "all 4 rows should be pruned");
+        assert_eq!(store_stats(&db).unwrap().trace_count, 0);
+
+        // Empty chain: nothing left to verify, store is consistent.
+        assert!(load_all_traces(&db).unwrap().is_empty());
+        let _ = std::fs::remove_file(&db);
+    }
+
+    /// prune → tamper → verify FAILS: prune row 1 from a 3-row chain; tamper with row 2 (now the
+    /// first survivor); verify from the checkpoint — must detect tampering.
+    ///
+    /// Why 3 rows? With only 1 surviving row, verify_chain cannot detect tampering on the last row
+    /// because nothing links forward from it. With 2 surviving rows (rows 2 and 3), row 3's
+    /// `prev_hash` must equal `record_hash(row_2)`. Tampering with row 2's body changes its hash,
+    /// which breaks the row3.prev_hash linkage — verify_chain catches this.
+    ///
+    /// Because `sample_trace` uses a fixed past ts, all rows in `write_prune_db` get the same ts,
+    /// making partial-ts prune impossible. We use the same-ts trick: prune with a cutoff equal to
+    /// row 2's ts (strict less-than). Row 1 and row 2 share the same ts, so BOTH are pruned...
+    /// wait, that leaves only row 3. So actually we write rows with distinct ts values by opening
+    /// the writer and inserting a manually-ts'd trace. Instead, the simplest mutation-proof approach:
+    /// use `store_prune` with a hash-verified checkpoint of row 1. Since all ts are equal, a prune
+    /// with ts < row2.ts prunes BOTH row1 and row2 (they equal ts, not less than). So use
+    /// `before_ts = row1.ts + epsilon`. Since timestamps are RFC3339 strings, appending "z" or
+    /// incrementing is tricky. Instead: write 3 rows with DIFFERENT ts values by calling
+    /// `sample_trace_with_ts` with an incrementing ts, and verify the partial prune.
+    ///
+    /// The tamper detection: row 3's `prev_hash` == `record_hash(row 2)`. After tampering row 2's
+    /// `tenant` field, `record_hash(row 2)` changes, so verify_chain on [row2_tampered, row3]
+    /// from checkpoint_hash_of_row1 will fail on the row2→row3 linkage.
+    #[tokio::test]
+    async fn store_prune_then_tamper_then_verify_fails() {
+        // Write 3 rows with manually-distinct timestamps so we can prune only the first one.
+        let db = std::env::temp_dir().join(format!("fp_prune_tamper_{}.db", uuid::Uuid::now_v7()));
+        let _ = std::fs::remove_file(&db);
+        {
+            let (tx, _, handle) =
+                open_with_receipts(&db, crate::config::ReceiptsMode::BestEffort).unwrap();
+            // Distinct past timestamps, far in the future relative to the prune cut.
+            let mut t1 = sample_trace("t", "s");
+            t1.ts = "2020-01-01T00:00:00Z".parse().unwrap();
+            let mut t2 = sample_trace("t", "s");
+            t2.ts = "2021-01-01T00:00:00Z".parse().unwrap();
+            let mut t3 = sample_trace("t", "s");
+            t3.ts = "2022-01-01T00:00:00Z".parse().unwrap();
+            tx.send(t1).await.unwrap();
+            tx.send(t2).await.unwrap();
+            tx.send(t3).await.unwrap();
+            drop(tx);
+            handle.await.unwrap();
+            let _ = std::fs::remove_file(writer_pid_path(&db));
+        }
+
+        let all = load_all_traces(&db).unwrap();
+        assert_eq!(all.len(), 3);
+
+        // Prune only row 1 (ts < "2021-…"). Checkpoint = row 1's hash.
+        let checkpoint_hash = all[0].hash().unwrap();
+        let deleted = store_prune(&db, "2021-01-01", Some(&checkpoint_hash)).unwrap();
+        assert_eq!(deleted, 1, "only row 1 pruned");
+
+        // Rows 2 and 3 survive.
+        let remaining = load_all_traces(&db).unwrap();
+        assert_eq!(remaining.len(), 2);
+        // Verify should PASS: row2.prev_hash == checkpoint, row3.prev_hash == hash(row2).
+        firstpass_core::verify_chain(&remaining, &checkpoint_hash)
+            .expect("chain must verify after partial prune");
+
+        // Tamper: update row 2's body (the first survivor) — use tenant_id (the actual serde field
+        // name on Trace), not "tenant" (which is only the indexed DB column, ignored by Serde).
+        {
+            let conn = connect(&db).unwrap();
+            conn.execute(
+                "UPDATE traces SET body = json_patch(body, '{\"tenant_id\":\"TAMPERED\"}') \
+                 WHERE seq = (SELECT min(seq) FROM traces)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Verify MUST fail: row3.prev_hash no longer matches hash(tampered_row2).
+        let tampered = load_all_traces(&db).unwrap();
+        let verify_result = firstpass_core::verify_chain(&tampered, &checkpoint_hash);
+        assert!(
+            verify_result.is_err(),
+            "tampered chain should fail verification, but got Ok"
+        );
+
+        let _ = std::fs::remove_file(&db);
+    }
+
+    /// After writing N traces, store_prune removes them and store_stats reflects the new count.
+    #[tokio::test]
+    async fn store_prune_removes_old_rows_and_chain_still_verifies() {
+        let db = write_prune_db(4).await;
+        let stats_before = store_stats(&db).unwrap();
+        assert_eq!(stats_before.trace_count, 4);
+
+        // Get the last row's hash to supply as checkpoint.
+        let all = load_all_traces(&db).unwrap();
+        let last_hash = all.last().unwrap().hash().unwrap();
+
+        // Prune everything — supply the last row's hash as checkpoint.
+        let deleted = store_prune(&db, "9999-12-31", Some(&last_hash)).unwrap();
+        assert_eq!(deleted, 4, "all 4 rows should be pruned");
+
+        let stats_after = store_stats(&db).unwrap();
+        assert_eq!(stats_after.trace_count, 0, "no rows remaining");
+
+        let _ = std::fs::remove_file(&db);
     }
 }

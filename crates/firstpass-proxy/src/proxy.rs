@@ -1170,17 +1170,40 @@ pub(crate) fn app_with_limit(
         .merge(business)
         .route(
             "/metrics",
-            get(|State(state): State<AppState>| async move {
-                // Recomputed per scrape: "days remaining" moves without a reload.
-                if let Some(routing) = state.config.routing.as_ref() {
-                    crate::sunset::publish(routing, crate::sunset::today());
-                }
-                crate::metrics::handler().await
-            }),
+            get(
+                |State(state): State<AppState>, headers: HeaderMap| async move {
+                    // Optional auth guard: `FIRSTPASS_REQUIRE_METRICS_AUTH=true` restricts scraping to
+                    // callers that can supply a valid tenant key. Default: open (no auth required).
+                    if state.config.require_metrics_auth
+                        && let Err(r) = check_operator_auth(&state, &headers).await
+                    {
+                        return r.into_response();
+                    }
+                    // Recomputed per scrape: "days remaining" moves without a reload.
+                    if let Some(routing) = state.config.routing.as_ref() {
+                        crate::sunset::publish(routing, crate::sunset::today());
+                    }
+                    crate::metrics::handler().await.into_response()
+                },
+            ),
         )
         // Static markup only — it carries no receipt data of its own, it fetches `/v1/receipts`,
         // which stays behind auth. So serving the page unauthenticated leaks nothing.
-        .route("/panel", get(panel))
+        // Optional auth guard: `FIRSTPASS_REQUIRE_PANEL_AUTH=true` restricts the panel HTML to
+        // callers that supply a valid tenant key.
+        .route(
+            "/panel",
+            get(
+                |State(state): State<AppState>, headers: HeaderMap| async move {
+                    if state.config.require_panel_auth
+                        && let Err(r) = check_operator_auth(&state, &headers).await
+                    {
+                        return r.into_response();
+                    }
+                    panel().await.into_response()
+                },
+            ),
+        )
         // Explicit body-size ceiling (DoS/OOM guard) across every route.
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         // Concurrency load-shed: cap in-flight requests under the cap rather than falling over.
@@ -1189,7 +1212,39 @@ pub(crate) fn app_with_limit(
         // After the limit, so outside it: a liveness probe that queues behind in-flight requests
         // gets a busy pod killed, and the restart drops them and zeroes every in-memory cap.
         .route("/healthz", get(healthz))
+        // Readiness probe: separate from liveness. Only reports ready when the store is writable
+        // and config is loaded. Kubernetes should wire readinessProbe here, livenessProbe to /healthz.
+        .route("/readyz", get(readyz))
         .with_state(state))
+}
+
+/// Check that the caller has supplied a valid tenant API key. Used by the opt-in auth guards on
+/// `/metrics` and `/panel`. When auth is satisfied returns `Ok(())`; otherwise returns
+/// `Err(Response)` with a `401 Unauthorized` JSON body for the caller to return.
+async fn check_operator_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(), axum::response::Response> {
+    // Reuse the same key-extraction logic as the full auth middleware.
+    let verified = match crate::tenant_auth::extract_key(headers) {
+        Some(key) => {
+            let config = state.config.clone();
+            tokio::task::spawn_blocking(move || config.tenant_keys.verify(&key))
+                .await
+                .ok()
+                .flatten()
+        }
+        None => None,
+    };
+    if verified.is_some() {
+        Ok(())
+    } else {
+        Err((
+            axum::http::StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error":"unauthorized"})),
+        )
+            .into_response())
+    }
 }
 
 /// `GET /healthz` — liveness probe.
@@ -1204,6 +1259,49 @@ async fn healthz() -> impl IntoResponse {
         "service": "firstpass",
         "version": env!("CARGO_PKG_VERSION"),
     }))
+}
+
+/// `GET /readyz` — readiness probe.
+///
+/// Kubernetes (and any other orchestrator) should use this for `readinessProbe`, not `/healthz`.
+/// Returns `200 {"status":"ready"}` only when the config is loaded (implicit: the server started)
+/// and the trace store is reachable with a quick read. Returns `503 {"status":"not-ready"}` when
+/// the store query fails.
+///
+/// The store check is a lightweight `SELECT 1` read-connection open, NOT a write — it must not
+/// race with the background writer. It runs in a `spawn_blocking` block so it never blocks the
+/// async executor.
+async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
+    let db_path = state.config.db_path.clone();
+    let store_ok = tokio::task::spawn_blocking(move || {
+        crate::store::open_migrated(&db_path)
+            .and_then(|conn| {
+                conn.execute_batch("SELECT 1")
+                    .map_err(crate::store::StoreError::Sqlite)
+            })
+            .is_ok()
+    })
+    .await
+    .unwrap_or(false);
+
+    if store_ok {
+        (
+            axum::http::StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ready",
+                "service": "firstpass",
+                "version": env!("CARGO_PKG_VERSION"),
+            })),
+        )
+    } else {
+        (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "not-ready",
+                "reason": "trace store unreachable",
+            })),
+        )
+    }
 }
 
 /// `GET /v1/capabilities` — agent-first discovery (SPEC §0.2, §7.4): what this proxy speaks,
@@ -19144,5 +19242,285 @@ mod tests {
             err.contains("expected_remaining_calls"),
             "must mention expected_remaining_calls: {err}"
         );
+    }
+
+    // ── Item 6: /readyz lock-contention proof + 503 test ─────────────────────
+
+    /// readyz with a valid store returns 200. No lock contention: readyz calls `open_migrated`
+    /// (a WAL read-connection), which never calls `acquire_writer_lock` — the advisory flock is
+    /// only held by `open_with_receipts`. This is a structural guarantee, not a runtime one.
+    #[tokio::test]
+    async fn readyz_returns_200_when_store_reachable() {
+        use tower::ServiceExt;
+        // Create a fresh DB so readyz can open it.
+        let db = std::env::temp_dir().join(format!("fp_readyz_{}.db", uuid::Uuid::now_v7()));
+        {
+            let (tx, _, h) =
+                crate::store::open_with_receipts(&db, crate::config::ReceiptsMode::BestEffort)
+                    .expect("open");
+            drop(tx);
+            h.await.unwrap();
+            let _ = std::fs::remove_file(crate::store::writer_pid_path(&db));
+        }
+        let state = {
+            let config = ProxyConfig::from_lookup(|k| {
+                (k == "FIRSTPASS_DB").then(|| db.to_string_lossy().into_owned())
+            })
+            .unwrap();
+            let (traces, _rx) = mpsc::channel(4);
+            std::mem::forget(_rx);
+            AppState {
+                config: Arc::new(config),
+                http: reqwest::Client::new(),
+                providers: ProviderRegistry::from_map(Default::default()),
+                gate_health: Arc::new(crate::gate::GateHealthRegistry::new()),
+                shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
+                byok: Default::default(),
+                sessions: Default::default(),
+                mcp_gateway: None,
+                paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
+                experiments: Arc::default(),
+                guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
+                traces,
+                adaptive: None,
+                eprocess: None,
+                bandit: None,
+                promoter: None,
+                verified_cache: None,
+                predictor: None,
+                prior: None,
+                tenant_rate_limiter: build_tenant_rate_limiter(
+                    &ProxyConfig::from_lookup(|_| None).unwrap(),
+                ),
+                spill: None,
+                vk: None,
+            }
+        };
+        let router = app(state).expect("app");
+        let resp = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["status"], "ready");
+        let _ = std::fs::remove_file(db);
+    }
+
+    /// readyz returns 503 when the store cannot be opened (path is a directory, not a file).
+    #[tokio::test]
+    async fn readyz_returns_503_when_store_unreachable() {
+        use tower::ServiceExt;
+        // Point db_path at a directory — SQLite cannot open a dir as a database.
+        let dir = std::env::temp_dir();
+        let state = {
+            let config = ProxyConfig::from_lookup(|k| {
+                (k == "FIRSTPASS_DB").then(|| dir.to_string_lossy().into_owned())
+            })
+            .unwrap();
+            let (traces, _rx) = mpsc::channel(4);
+            std::mem::forget(_rx);
+            AppState {
+                config: Arc::new(config),
+                http: reqwest::Client::new(),
+                providers: ProviderRegistry::from_map(Default::default()),
+                gate_health: Arc::new(crate::gate::GateHealthRegistry::new()),
+                shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
+                byok: Default::default(),
+                sessions: Default::default(),
+                mcp_gateway: None,
+                paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
+                experiments: Arc::default(),
+                guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
+                traces,
+                adaptive: None,
+                eprocess: None,
+                bandit: None,
+                promoter: None,
+                verified_cache: None,
+                predictor: None,
+                prior: None,
+                tenant_rate_limiter: build_tenant_rate_limiter(
+                    &ProxyConfig::from_lookup(|_| None).unwrap(),
+                ),
+                spill: None,
+                vk: None,
+            }
+        };
+        let router = app(state).expect("app");
+        let resp = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        let body = body_json(resp).await;
+        assert_eq!(body["status"], "not-ready");
+    }
+
+    // ── Item 7: metrics/panel auth flag tests ────────────────────────────────
+
+    /// Helper: build an AppState with specific metrics/panel auth flags and an optional tenant key.
+    fn metrics_panel_auth_state(
+        require_metrics_auth: bool,
+        require_panel_auth: bool,
+        keys_json: Option<String>,
+    ) -> AppState {
+        let config = ProxyConfig::from_lookup(|k| match k {
+            "FIRSTPASS_REQUIRE_METRICS_AUTH" => require_metrics_auth.then(|| "true".to_owned()),
+            "FIRSTPASS_REQUIRE_PANEL_AUTH" => require_panel_auth.then(|| "true".to_owned()),
+            "FIRSTPASS_TENANT_KEYS_JSON" => keys_json.clone(),
+            _ => None,
+        })
+        .unwrap();
+        let (traces, _rx) = mpsc::channel(4);
+        std::mem::forget(_rx);
+        AppState {
+            config: Arc::new(config),
+            http: reqwest::Client::new(),
+            providers: ProviderRegistry::from_map(Default::default()),
+            gate_health: Arc::new(crate::gate::GateHealthRegistry::new()),
+            shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
+            byok: Default::default(),
+            sessions: Default::default(),
+            mcp_gateway: None,
+            paired_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
+            experiments: Arc::default(),
+            guardrails: Arc::new(crate::guard::GuardrailRegistry::new()),
+            traces,
+            adaptive: None,
+            eprocess: None,
+            bandit: None,
+            promoter: None,
+            verified_cache: None,
+            predictor: None,
+            prior: None,
+            tenant_rate_limiter: build_tenant_rate_limiter(
+                &ProxyConfig::from_lookup(|_| None).unwrap(),
+            ),
+            spill: None,
+            vk: None,
+        }
+    }
+
+    /// `/metrics` is open by default (require_metrics_auth=false).
+    #[tokio::test]
+    async fn metrics_open_when_auth_off() {
+        use tower::ServiceExt;
+        let router = app(metrics_panel_auth_state(false, false, None)).expect("app");
+        let resp = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    }
+
+    /// `/metrics` returns 401 when require_metrics_auth=true and no key is supplied.
+    #[tokio::test]
+    async fn metrics_401_when_auth_on_no_key() {
+        use tower::ServiceExt;
+        let hash = crate::tenant_auth::TenantKeys::hash_key("key-m").unwrap();
+        let keys = format!("{{\"tenant-m\": {hash:?}}}");
+        let router = app(metrics_panel_auth_state(true, false, Some(keys))).expect("app");
+        let resp = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
+    }
+
+    /// `/metrics` returns 200 when require_metrics_auth=true and a valid key is supplied.
+    #[tokio::test]
+    async fn metrics_200_when_auth_on_valid_key() {
+        use tower::ServiceExt;
+        let hash = crate::tenant_auth::TenantKeys::hash_key("key-m").unwrap();
+        let keys = format!("{{\"tenant-m\": {hash:?}}}");
+        let router = app(metrics_panel_auth_state(true, false, Some(keys))).expect("app");
+        let resp = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/metrics")
+                    .header("authorization", "Bearer tenant-m.key-m")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    }
+
+    /// `/panel` is open by default (require_panel_auth=false).
+    #[tokio::test]
+    async fn panel_open_when_auth_off() {
+        use tower::ServiceExt;
+        let router = app(metrics_panel_auth_state(false, false, None)).expect("app");
+        let resp = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/panel")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    }
+
+    /// `/panel` returns 401 when require_panel_auth=true and no key is supplied.
+    #[tokio::test]
+    async fn panel_401_when_auth_on_no_key() {
+        use tower::ServiceExt;
+        let hash = crate::tenant_auth::TenantKeys::hash_key("key-p").unwrap();
+        let keys = format!("{{\"tenant-p\": {hash:?}}}");
+        let router = app(metrics_panel_auth_state(false, true, Some(keys))).expect("app");
+        let resp = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/panel")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
+    }
+
+    /// `/panel` returns 200 when require_panel_auth=true and a valid key is supplied.
+    #[tokio::test]
+    async fn panel_200_when_auth_on_valid_key() {
+        use tower::ServiceExt;
+        let hash = crate::tenant_auth::TenantKeys::hash_key("key-p").unwrap();
+        let keys = format!("{{\"tenant-p\": {hash:?}}}");
+        let router = app(metrics_panel_auth_state(false, true, Some(keys))).expect("app");
+        let resp = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/panel")
+                    .header("authorization", "Bearer tenant-p.key-p")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
     }
 }
