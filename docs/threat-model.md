@@ -41,7 +41,9 @@ The proxy reads `x-api-key` (Anthropic) / `Authorization: Bearer` (OpenAI)
 straight off the inbound request (`provider.rs:117,218`) or an env var
 fallback for local single-operator use (`config.rs:61-70`) and forwards it
 to the built-in provider of that vendor, never to a `[[provider]]` unless it sets
-`forward_caller_key`. It is never written to the trace store, and a gate
+`forward_caller_key`. An un-gated relay carries only the credential of the vendor it goes to
+(`upstream.rs`). One case cannot be told apart: a bearer sent to `/v1/messages` with no `x-api-key`
+is relayed to Anthropic, because that is how Claude OAuth authenticates. It is never written to the trace store, and a gate
 subprocess never receives it (`subprocess.rs:11`: "A gate never gets the API
 keys or anything beyond the candidate + request metadata it needs.").
 

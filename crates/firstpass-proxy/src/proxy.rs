@@ -37,7 +37,7 @@ use crate::error::{ProxyError, UpstreamRejection};
 use crate::gate::{GateHealthRegistry, aggregate_with_policy, mark_blocking, resolve_gates};
 use crate::note;
 use crate::provider::{
-    Auth, ChatMessage, ModelRequest, ModelResponse, ProviderRegistry, StopReason,
+    Auth, ChatMessage, ModelRequest, ModelResponse, ProviderRegistry, StopReason, latency_of,
 };
 use crate::router::{EnforceCtx, EngineOutcome, route_enforce};
 use crate::store;
@@ -2032,6 +2032,7 @@ impl ShadowJob {
             route,
             providers,
             shape,
+            self.auth.latency.is_some(),
         ) {
             return None;
         }
@@ -2251,6 +2252,7 @@ async fn evaluate_shadow(job: ShadowJob, actual_cost_usd: f64) -> ShadowSignal {
         elastic: None,
         features: job.features,
         start_rung: 0,
+        pinned: false,
         tenant_id: job.tenant.clone(),
         session_id: job.session_id,
         prompt_hash: prompt_hash(&state.config.prompt_salt, &job.body),
@@ -2463,6 +2465,7 @@ fn spawn_paired_challenger(
             elastic: None,
             features,
             start_rung: 0,
+            pinned: false,
             tenant_id: tenant.clone(),
             session_id: session_id.clone(),
             prompt_hash: prompt_hash(&state.config.prompt_salt, &body),
@@ -2794,9 +2797,12 @@ async fn messages(
                 &route,
                 &state.providers,
                 Dialect::Anthropic,
+                latency_of(&headers).is_some(),
             ) {
                 // A stream that may still fall back to passthrough claims nothing upfront.
-                if !(is_stream_request(&body) && may_relay(&route, &state.providers)) {
+                if !(is_stream_request(&body)
+                    && may_relay(&state, &route, latency_of(&headers).is_some()))
+                {
                     note::engaged(!route.gates.is_empty());
                 }
                 return handle_enforce(
@@ -2816,17 +2822,18 @@ async fn messages(
             // Structured request that can't be routed faithfully (flag off, or a ladder rung's
             // dialect doesn't carry structured content verbatim yet): transparent observe
             // passthrough — correct and un-gated beats routed and corrupted.
-            if note::pin().is_some() {
-                return note::reject_pin(Dialect::Anthropic, PIN_UNCARRIABLE);
-            }
-            note::ungated(ungated_cause(
+            let cause = ungated_cause(
                 &features,
                 &body,
                 routing.escalation.enforce_structured,
                 &route,
                 &state.providers,
                 Dialect::Anthropic,
-            ));
+            );
+            if note::pin().is_some() {
+                return note::reject_pin(Dialect::Anthropic, &pin_unusable(cause));
+            }
+            note::ungated(cause);
             tracing::info!(
                 "enforce route matched but structured request can't be routed faithfully (flag/ladder); serving via observe passthrough"
             );
@@ -2888,6 +2895,17 @@ fn rung_provider(
     providers.get(rung.split('/').next().unwrap_or_default())
 }
 
+/// The rungs of `ladder` this request may use: the walk drops an `@batch` rung unless the request
+/// declared `x-firstpass-latency`, so what such a rung could carry is beside the point. A ladder of
+/// nothing else is left whole, for the walk to report.
+fn runnable(ladder: &[String], latency: bool) -> std::borrow::Cow<'_, [String]> {
+    let batch = |rung: &String| firstpass_core::cost::split_rung(rung).2;
+    if latency || !ladder.iter().any(batch) || ladder.iter().all(batch) {
+        return ladder.into();
+    }
+    ladder.iter().filter(|r| !batch(r)).cloned().collect()
+}
+
 /// [`enforce_can_handle`] for a whole route: the incumbent ladder AND the challenger ladder, if
 /// any, must both be able to carry the request. If either cannot, the request is passed through
 /// regardless of which arm it would have been in, so the exclusion is arm-independent.
@@ -2898,6 +2916,7 @@ fn enforce_can_handle_route(
     route: &Route,
     providers: &crate::provider::ProviderRegistry,
     inbound: Dialect,
+    latency: bool,
 ) -> bool {
     std::iter::once(&route.ladder)
         .chain(route.challenger.iter().map(|c| &c.ladder))
@@ -2906,7 +2925,7 @@ fn enforce_can_handle_route(
                 features,
                 body,
                 enforce_structured,
-                ladder,
+                &runnable(ladder, latency),
                 providers,
                 inbound,
             )
@@ -2934,10 +2953,16 @@ fn ungated_cause(
         .unwrap_or("ladder_dialect_mismatch")
 }
 
-/// Whether a Messages request falls back to passthrough if every rung rejects its translation. A
-/// ladder with an Anthropic rung sent the client's own body, so its error is the answer.
-fn may_relay(route: &Route, providers: &crate::provider::ProviderRegistry) -> bool {
-    note::pin().is_none() && all_translated(route, providers)
+/// Whether a Messages request falls back to passthrough if every rung rejects its translation. Not
+/// when a rung speaks Anthropic: it was sent the client's own body, so its error is the answer. Not
+/// when a gate on this route withholds what fails it: a relay is served unchecked.
+fn may_relay(state: &AppState, route: &Route, latency: bool) -> bool {
+    note::pin().is_none()
+        && !block_on_fail(state).iter().any(|g| route.gates.contains(g))
+        && runnable(&route.ladder, latency).iter().all(|rung| {
+            rung_provider(rung, &state.providers)
+                .is_some_and(|p| !p.carries_structured_verbatim(Dialect::Anthropic))
+        })
 }
 
 fn is_rejected_translation(e: &ProxyError) -> bool {
@@ -2945,14 +2970,6 @@ fn is_rejected_translation(e: &ProxyError) -> bool {
         e,
         ProxyError::UpstreamRejected(UpstreamRejection::Translation)
     )
-}
-
-/// Whether no rung speaks Anthropic, so every rung is sent a translated body.
-fn all_translated(route: &Route, providers: &crate::provider::ProviderRegistry) -> bool {
-    route.ladder.iter().all(|rung| {
-        rung_provider(rung, providers)
-            .is_some_and(|p| !p.carries_structured_verbatim(Dialect::Anthropic))
-    })
 }
 
 /// Record which configured route this request matched, whatever its mode.
@@ -2964,11 +2981,13 @@ fn note_route(routing: &firstpass_core::config::Config, features: &Features) {
     }
 }
 
-const PIN_UNCARRIABLE: &str =
-    "the model named by x-firstpass-model cannot carry this request's content faithfully";
+/// Why a pinned rung cannot answer; `why` is the token a receipt would carry.
+fn pin_unusable(why: &str) -> String {
+    format!("the model named by x-firstpass-model cannot serve this request: {why}")
+}
 
-/// [`note::apply_pin`] with the latency declaration read the way the providers read it. A pinned
-/// rung the request cannot fit is a 400 too, unless `condense` could still shrink the request.
+/// [`note::apply_pin`], refusing a pinned rung the request cannot fit too, unless `condense` could
+/// still shrink the request.
 #[allow(clippy::result_large_err)]
 fn pinned_route(
     state: &AppState,
@@ -2977,8 +2996,7 @@ fn pinned_route(
     route: Route,
     dialect: Dialect,
 ) -> Result<Route, Response> {
-    let has_latency = Auth::from_headers(headers, dialect).latency.is_some();
-    let route = note::apply_pin(headers, route, dialect, has_latency)?;
+    let route = note::apply_pin(headers, route, dialect, latency_of(headers).is_some())?;
     if headers.contains_key(note::PIN_HEADER)
         && routing_cfg_condense(state).is_none()
         && let Some(window) = route
@@ -3012,7 +3030,7 @@ fn skips_enforce(
     if resolve_mode(headers, route, &state.config) == RoutingMode::Observe {
         note::ungated("mode_observe");
     } else if headers.contains_key(note::PIN_HEADER) {
-        return Some(note::reject_pin(dialect, PIN_UNCARRIABLE));
+        return Some(note::reject_pin(dialect, &pin_unusable(reason)));
     } else {
         note::ungated(reason);
     }
@@ -3520,7 +3538,7 @@ async fn handle_enforce(
     // resolves, the gated result streams out as the usual Anthropic event sequence (ADR 0005 P3);
     // a pipeline error becomes an SSE `error` event (status is already 200 by then — the SSE
     // error frame is the in-band channel the protocol defines for exactly this).
-    let may_relay = may_relay(route, &state.providers);
+    let may_relay = may_relay(state, route, latency_of(headers).is_some());
     let relay = (
         state.clone(),
         headers.clone(),
@@ -3552,9 +3570,9 @@ async fn handle_enforce(
                     note::ungated("translation_rejected");
                     let (state, headers, body, session, tenant, vk) = relay;
                     match without_stream(&body) {
-                        Ok(body) => {
+                        Ok(send) => {
                             let resp =
-                                observe_passthrough(state, headers, body, session, tenant, vk);
+                                relay_anthropic(state, headers, body, send, session, tenant, vk);
                             relayed_value(resp.await).await
                         }
                         Err(e) => Err(e),
@@ -3597,7 +3615,7 @@ async fn handle_enforce(
 async fn enforce_pipeline_inner(
     state: &AppState,
     body: &Bytes,
-    base_request: ModelRequest,
+    mut base_request: ModelRequest,
     auth: Auth,
     features: Features,
     route: &Route,
@@ -3626,6 +3644,9 @@ async fn enforce_pipeline_inner(
         ),
         block_on_fail(state),
     );
+    let rungs = route.challenger.iter().flat_map(|c| &c.ladder);
+    crate::translate::check_ids(&mut base_request.raw, route.ladder.iter().chain(rungs))
+        .map_err(|why| ProxyError::BadRequest(why.to_owned()))?;
     let has_session = session_header.is_some();
     let session_id = session_header.unwrap_or_else(|| Uuid::now_v7().to_string());
 
@@ -4000,7 +4021,6 @@ async fn enforce_pipeline_inner(
         .increment(1);
     }
 
-    let mut base_request = base_request;
     // Prompt-cache breakpoints on the stable prefix, when the operator has opted in. Off by
     // default: a cache write costs 1.25x and only repays on reuse, which is a fact about their
     // traffic rather than something this code can infer.
@@ -4067,6 +4087,7 @@ async fn enforce_pipeline_inner(
         elastic,
         features,
         start_rung,
+        pinned: pin.is_some(),
         // The tenant stamped on the enforce trace is the resolved identity from the auth layer
         // (authenticated key, or the static default when auth is off) — never the request body.
         tenant_id: tenant,
@@ -4221,10 +4242,17 @@ async fn enforce_pipeline_inner(
         return Ok(entry.response);
     }
 
+    // Had some rung been unable to run, drawing it would have run another, so the draw's probability
+    // is not that of the rung that did. Such a receipt logs none, and off-policy estimates skip it.
+    let propensity = propensity.filter(|_| crate::router::every_rung_runs(&ctx));
     let (outcome, mut trace) = route_enforce(ctx).await;
     trace.request.cache_key = cache_key;
     // The gated answer exists from here; what follows is bookkeeping measured in microseconds.
     trace.final_.ttfb_ms = note::elapsed_ms();
+    // The pinned rung was never called, and this is why.
+    let pin_skipped = (pin.is_some() && trace.attempts.is_empty())
+        .then(|| trace.skipped_rungs.first().map(|s| s.reason.clone()))
+        .flatten();
     let budget_stop = trace.final_.budget_stop;
     if let Some(cap) = budget_stop {
         crate::budget::count_stop(cap);
@@ -4528,13 +4556,15 @@ async fn enforce_pipeline_inner(
     // 4xx rungs cost $0, so no spend is lost). `offer_trace` also drives the failure metric.
     // A pinned request never falls back, so its failure is recorded here like any other.
     // Likewise a request translated for every rung and rejected by all of them.
-    let translated = api == "anthropic.messages" && all_translated(route, &state.providers);
-    let shape_fallback = pin.is_none()
-        && match &outcome {
-            EngineOutcome::Failed(m) => m == crate::router::RESPONSES_SHAPE_UNSUPPORTED,
-            EngineOutcome::Rejected(UpstreamRejection::Translation) => translated,
-            _ => false,
-        };
+    let shape_fallback = match &outcome {
+        EngineOutcome::Failed(m) => {
+            pin.is_none() && m == crate::router::RESPONSES_SHAPE_UNSUPPORTED
+        }
+        EngineOutcome::Rejected(UpstreamRejection::Translation) => {
+            api == "anthropic.messages" && may_relay(state, route, auth.latency.is_some())
+        }
+        _ => false,
+    };
     if !shape_fallback {
         // Only the served rung's answer is rendered back to the client.
         if let EngineOutcome::Served(resp) = &outcome
@@ -4613,7 +4643,9 @@ async fn enforce_pipeline_inner(
         EngineOutcome::RateLimited(retry_after) => {
             Err(ProxyError::UpstreamRateLimited(retry_after))
         }
-        EngineOutcome::Failed(msg) => Err(ProxyError::Engine(msg)),
+        EngineOutcome::Failed(msg) => Err(pin_skipped.map_or(ProxyError::Engine(msg), |why| {
+            ProxyError::BadRequest(pin_unusable(&why))
+        })),
         EngineOutcome::Rejected(r) => Err(ProxyError::UpstreamRejected(r)),
         EngineOutcome::OverBudget(cap) => Err(ProxyError::SpendCap(cap)),
     }
@@ -4844,7 +4876,9 @@ fn sse_error_event(e: &ProxyError) -> String {
         &mut out,
         "error",
         &match e {
-            ProxyError::UpstreamRejected(_) => e.body(Dialect::Anthropic),
+            ProxyError::UpstreamRejected(_)
+            | ProxyError::BadRequestBody
+            | ProxyError::BadRequest(_) => e.body(Dialect::Anthropic),
             _ => serde_json::json!({
                 "type": "error",
                 "error": { "type": "api_error", "message": e.client_message() }
@@ -5261,6 +5295,21 @@ async fn observe_passthrough(
     state: AppState,
     headers: HeaderMap,
     body: Bytes,
+    session_header: Option<String>,
+    tenant: String,
+    vk: Option<Arc<crate::vk::Grant>>,
+) -> Response {
+    let send = body.clone();
+    relay_anthropic(state, headers, body, send, session_header, tenant, vk).await
+}
+
+/// [`observe_passthrough`] of `body`, sending `send`: the same request, or the same without its
+/// `stream` when the client's stream is already open. The receipt is about what the client sent.
+async fn relay_anthropic(
+    state: AppState,
+    headers: HeaderMap,
+    body: Bytes,
+    send: Bytes,
     mut session_header: Option<String>,
     tenant: String,
     vk: Option<Arc<crate::vk::Grant>>,
@@ -5284,7 +5333,7 @@ async fn observe_passthrough(
     };
     note::passthrough("anthropic", body_model(&body).as_deref());
     // Streaming requests are relayed chunk-by-chunk rather than buffered (SPEC §7.4).
-    if is_stream_request(&body) {
+    if is_stream_request(&send) {
         return observe_stream(state, headers, body, session_header, tenant, key).await;
     }
     // A VK records this call (and its floor) before it is sent.
@@ -5296,7 +5345,7 @@ async fn observe_passthrough(
         &state.http,
         &state.config.upstream_anthropic,
         &headers,
-        body.clone(),
+        send,
     )
     .await;
     let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -5429,6 +5478,7 @@ fn stream_trace_callback(
     let spill = state.spill.clone();
     let byok = state.byok.clone();
     let ungated_reason = note::ungated_reason();
+    let passed_over = note::take_passed_over();
     let breaker = note::breaker();
     let wire = note::wire();
     let request_note = note::current();
@@ -5529,6 +5579,7 @@ fn stream_trace_callback(
         // request-borne.
         trace.tenant_id = tenant;
         trace.ungated_reason = ungated_reason;
+        trace.skipped_rungs = passed_over;
         trace.final_.breaker = breaker;
         wire.apply(&mut trace.request.features);
         // A receipt with no session header carries its own trace id: nothing to look up again.
@@ -5846,6 +5897,7 @@ fn spawn_trace(
     let spill = state.spill.clone();
     let byok = state.byok.clone();
     let ungated_reason = note::ungated_reason();
+    let passed_over = note::take_passed_over();
     let breaker = note::breaker();
     let wire = note::wire();
     let request_note = note::current();
@@ -5874,6 +5926,7 @@ fn spawn_trace(
         // Stamp the resolved tenant identity — never the config default nor anything request-borne.
         trace.tenant_id = tenant;
         trace.ungated_reason = ungated_reason;
+        trace.skipped_rungs = passed_over;
         trace.final_.breaker = breaker;
         wire.apply(&mut trace.request.features);
         // A receipt with no session header carries its own trace id: nothing to look up again.
@@ -5935,7 +5988,7 @@ fn session_id(session_header: Option<&str>, trace_id: Uuid) -> String {
 
 /// Salted hash of the raw request body — the only trace of the prompt that ever touches
 /// storage (SPEC: never log or persist raw prompt text).
-fn prompt_hash(salt: &str, body: &[u8]) -> String {
+pub(crate) fn prompt_hash(salt: &str, body: &[u8]) -> String {
     let mut salted = Vec::with_capacity(salt.len() + body.len());
     salted.extend_from_slice(salt.as_bytes());
     salted.extend_from_slice(body);
@@ -7274,6 +7327,22 @@ async fn observe_passthrough_openai_path(
     state: AppState,
     headers: HeaderMap,
     body: Bytes,
+    session_header: Option<String>,
+    tenant: String,
+    path: &'static str,
+    vk: Option<Arc<crate::vk::Grant>>,
+) -> Response {
+    let send = body.clone();
+    relay_openai(state, headers, body, send, session_header, tenant, path, vk).await
+}
+
+/// [`observe_passthrough_openai_path`] of `body`, sending `send` (see [`relay_anthropic`]).
+#[allow(clippy::too_many_arguments)]
+async fn relay_openai(
+    state: AppState,
+    headers: HeaderMap,
+    body: Bytes,
+    send: Bytes,
     mut session_header: Option<String>,
     tenant: String,
     path: &'static str,
@@ -7297,7 +7366,7 @@ async fn observe_passthrough_openai_path(
         Err(blocked) => return *blocked,
     };
     note::passthrough("openai", body_model(&body).as_deref());
-    if is_stream_request(&body) {
+    if is_stream_request(&send) {
         return observe_stream_openai_path(state, headers, body, session_header, tenant, path, key)
             .await;
     }
@@ -7311,7 +7380,7 @@ async fn observe_passthrough_openai_path(
         &state.config.upstream_openai,
         path,
         &headers,
-        body.clone(),
+        send,
     )
     .await;
     let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -7536,6 +7605,7 @@ async fn chat_completions(
                 &route,
                 &state.providers,
                 Dialect::Openai,
+                latency_of(&headers).is_some(),
             ) {
                 note::engaged(!route.gates.is_empty());
                 return handle_enforce_openai(
@@ -7552,17 +7622,18 @@ async fn chat_completions(
                 )
                 .await;
             }
-            if note::pin().is_some() {
-                return note::reject_pin(Dialect::Openai, PIN_UNCARRIABLE);
-            }
-            note::ungated(ungated_cause(
+            let cause = ungated_cause(
                 &features,
                 &body,
                 routing.escalation.enforce_structured,
                 &route,
                 &state.providers,
                 Dialect::Openai,
-            ));
+            );
+            if note::pin().is_some() {
+                return note::reject_pin(Dialect::Openai, &pin_unusable(cause));
+            }
+            note::ungated(cause);
             tracing::info!(
                 "enforce route matched but OpenAI structured request can't be routed faithfully (flag/ladder); serving via observe passthrough"
             );
@@ -7737,6 +7808,7 @@ async fn responses(
                 &route,
                 &state.providers,
                 Dialect::Openai,
+                latency_of(&headers).is_some(),
             ) {
                 // A served call to a `custom` tool must go back as a `custom_tool_call`.
                 let custom_tools = crate::responses::custom_tool_names(&parsed);
@@ -7817,7 +7889,10 @@ async fn responses(
                 }
                 if untranslatable {
                     if note::pin().is_some() {
-                        return note::reject_pin(Dialect::Openai, PIN_UNCARRIABLE);
+                        return note::reject_pin(
+                            Dialect::Openai,
+                            &pin_unusable("untranslatable_content"),
+                        );
                     }
                     note::ungated("untranslatable_content");
                     tracing::info!(
@@ -7886,17 +7961,18 @@ async fn responses(
                     Err(e) => e.into_response(),
                 };
             }
-            if note::pin().is_some() {
-                return note::reject_pin(Dialect::Openai, PIN_UNCARRIABLE);
-            }
-            note::ungated(ungated_cause(
+            let cause = ungated_cause(
                 &features,
                 &chat_body,
                 routing.escalation.enforce_structured,
                 &route,
                 &state.providers,
                 Dialect::Openai,
-            ));
+            );
+            if note::pin().is_some() {
+                return note::reject_pin(Dialect::Openai, &pin_unusable(cause));
+            }
+            note::ungated(cause);
         }
     }
     observe_passthrough_openai_path(
@@ -7931,10 +8007,12 @@ async fn native_fallback_value(
         Option<Arc<crate::vk::Grant>>,
     ),
 ) -> Result<Value, ProxyError> {
-    let resp = observe_passthrough_openai_path(
+    let send = without_stream(&body)?;
+    let resp = relay_openai(
         state,
         headers,
-        without_stream(&body)?,
+        body,
+        send,
         session,
         tenant,
         crate::upstream::OPENAI_RESPONSES_PATH,
@@ -8370,6 +8448,7 @@ async fn gemini_generate_content(
                 &route,
                 &state.providers,
                 Dialect::Openai,
+                latency_of(&headers).is_some(),
             ) {
                 note::engaged(!route.gates.is_empty());
                 if is_streaming {
@@ -8422,17 +8501,18 @@ async fn gemini_generate_content(
                     Err(e) => e.into_response(),
                 };
             }
-            if note::pin().is_some() {
-                return note::reject_pin(Dialect::Gemini, PIN_UNCARRIABLE);
-            }
-            note::ungated(ungated_cause(
+            let cause = ungated_cause(
                 &features,
                 &chat_body,
                 routing.escalation.enforce_structured,
                 &route,
                 &state.providers,
                 Dialect::Openai,
-            ));
+            );
+            if note::pin().is_some() {
+                return note::reject_pin(Dialect::Gemini, &pin_unusable(cause));
+            }
+            note::ungated(cause);
         }
     }
 
@@ -16648,6 +16728,8 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_ne!(t.final_.served_from, ServedFrom::Error, "stream={stream}");
+            let sent = prompt_hash(&state.config.prompt_salt, turn.as_bytes());
+            assert_eq!(t.request.prompt_hash, sent, "stream={stream}");
             assert_eq!(
                 t.request.api, "openai.chat_completions",
                 "the passthrough receipt, not the native one (stream={stream})"

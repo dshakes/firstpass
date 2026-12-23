@@ -79,15 +79,16 @@ passed through with the reason. Full tables: `docs/guide/providers.html`.
 
 ## Header forwarding
 
-Forwarded verbatim on all proxy paths:
+Each relay forwards the headers of the vendor it goes to and drops every other:
 
-| Header | Purpose |
-|--------|---------|
-| `x-api-key` | Anthropic API-key auth |
-| `authorization` | Bearer token (OAuth / Claude subscription) |
-| `anthropic-version` | API version negotiation |
-| `anthropic-beta` | Feature flags (tool_use, extended thinking, …) |
-| `content-type` | Body encoding |
+| Header | Relayed to | Purpose |
+|--------|------------|---------|
+| `x-api-key` | Anthropic | API-key auth |
+| `authorization` | OpenAI; Anthropic when there is no `x-api-key` | Bearer token (OpenAI key, or Claude OAuth) |
+| `x-goog-api-key` | Gemini | API-key auth |
+| `anthropic-version` | Anthropic | API version negotiation |
+| `anthropic-beta` | Anthropic | Feature flags (tool_use, extended thinking, …) |
+| `content-type` | all | Body encoding |
 
 ## Gaps
 

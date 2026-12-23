@@ -97,7 +97,7 @@
 <div class="recap">The surface: <b>four inbound proxies</b>, one feedback intake, one capability query, and the standard health + metrics pair.</div>
 
 <h2 id="messages">Chat &amp; messages<a class="anchor" href="#messages" aria-label="Link to this section">#</a></h2>
-<div class="tldr">The inbound endpoints are <b>drop-in replacements</b> for direct provider calls. Send the exact same request body you were already sending; Firstpass rewrites only the <code>model</code> field to whichever rung is selected and forwards everything else verbatim — tools, <code>cache_control</code>, streaming, all of it.</div>
+<div class="tldr">The inbound endpoints are <b>drop-in replacements</b> for direct provider calls. Send the exact same request body you were already sending; Firstpass sets <code>model</code> to whichever rung is selected and forwards the rest of your body to a rung that speaks the same API, <code>tools</code> and <code>cache_control</code> included, apart from a <a href="providers.html#verbatim">few repairs</a>.</div>
 <p class="subh">Drop-in for each dialect</p>
 <p>The inbound endpoints are drop-in: keep your existing request body, point it at Firstpass, and it routes, gates, and serves. Override the mode per request with a header (<a href="routing.html#precedence">precedence</a>).</p>
 <div class="codeblock"><div class="cb-head"><span>bash</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>curl http://localhost:8080/v1/messages \
@@ -107,9 +107,9 @@
     &quot;model&quot;: &quot;auto&quot;,
     &quot;messages&quot;: [{&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: &quot;Write a function to merge two sorted lists.&quot;}]
   }&#x27;</code></pre></div>
-<div class="note"><span class="nt">Key idea</span> The forwarding is <strong>verbatim except for <code>model</code></strong>. Firstpass reads <code>model</code>, <code>tools</code> count, and image blocks to decide the rung; it then rewrites <code>model</code> to the selected rung's model string and forwards the entire request body unchanged. Tool schemas, <code>cache_control</code> blocks, and all other fields pass through byte-for-byte. If you set <code>cache_control</code>, provider-side prompt caching still works — Firstpass doesn't interfere with it.</div>
+<div class="note"><span class="nt">Key idea</span> A same-dialect rung gets <strong>your own body</strong>, not a rebuilt one. Firstpass reads <code>model</code>, <code>tools</code> count, and image blocks to decide the rung; it then sets <code>model</code> to the selected rung's model string and removes <code>stream</code>, since the gate needs the whole answer. Tool schemas and <code>cache_control</code> blocks keep their content. The few other things it may change are listed <a href="providers.html#verbatim">here</a>. If you set <code>cache_control</code>, provider-side prompt caching still works — Firstpass doesn't interfere with it.</div>
 <div class="note info"><span class="nt">Under the hood</span> SSE streaming is <strong>buffered to the gate</strong> before the response is served, then <strong>re-emitted as SSE</strong>. From the client's perspective the response format is identical to what the provider would send — you see the same streaming chunks. The buffering is what lets the gate run on the complete output before it is committed as the served answer.</div>
-<div class="recap">The inbound endpoints are <b>drop-in</b>: change only the base URL; the request body is forwarded verbatim with only the <code>model</code> field rewritten to the selected rung.</div>
+<div class="recap">The inbound endpoints are <b>drop-in</b>: change only the base URL; a same-dialect rung gets your own body with <code>model</code> set to that rung.</div>
 
 <h2 id="feedback">Feedback<a class="anchor" href="#feedback" aria-label="Link to this section">#</a></h2>
 <div class="tldr">When a request's true outcome becomes known after the fact — CI green, reviewer approved, user rejected — <b>report it via <code>POST /v1/feedback</code></b>. This is what drives adaptive calibration: without outcome signals the serve threshold is static; with them it self-tunes to your real workload.</div>
@@ -159,7 +159,7 @@ curl http://localhost:8080/healthz           # 200 when ready</code></pre></div>
 <div class="tblwrap"><table>
   <thead><tr><th>Header</th><th>Effect</th></tr></thead>
   <tbody>
-    <tr><td><code>x-firstpass-model</code></td><td>Pin the request to one rung of its route's ladder (exact rung string): gates run, nothing escalates, any other value is a 400. Ignored in observe.</td></tr>
+    <tr><td><code>x-firstpass-model</code></td><td>Pin the request to one rung of its route's ladder (exact rung string): gates run, nothing escalates, any other value is a 400. If that rung cannot run (no key, content it cannot carry, too small a window), the request is a 400 that says why, and no other rung is called. Ignored in observe.</td></tr>
     <tr><td><code>x-firstpass-mode</code></td><td>Override the routing mode for this request (highest precedence).</td></tr>
     <tr><td><code>x-firstpass-session</code></td><td>Group requests into one session for the audit trail and session promotion. Taken verbatim, trimmed and capped at 256 bytes; a blank value is ignored. Without it, agent session headers and body fields are used, else each request is its own session (<a href="agents.html#sessions">sessions</a>).</td></tr>
     <tr><td><code>x-firstpass-agent</code></td><td>The calling agent, matched by <code>match = { agent = "..." }</code> on a <code>[[route]]</code>. When absent or blank it is inferred from the User-Agent of Claude Code (<code>claude-cli/</code>), Codex (<code>codex_cli_rs/</code>) and Gemini CLI (<code>GeminiCLI</code>); other clients, such as aider, still need the header.</td></tr>
@@ -187,11 +187,12 @@ curl http://localhost:8080/healthz           # 200 when ready</code></pre></div>
   <thead><tr><th>Provider answered</th><th>You get</th></tr></thead>
   <tbody>
     <tr><td>400, 401, 402, 403, 404, 413, 422</td><td>The same status, at once, with no further rung tried. SDKs do not retry these.</td></tr>
-    <tr><td>400 or 422 to a body Firstpass <a href="providers.html#matrix">translated</a> for that rung</td><td>The next rung. If none serves: a relay (Anthropic clients on an all-translated ladder), else <code>400</code>.</td></tr>
+    <tr><td>400 or 422 to a body Firstpass <a href="providers.html#matrix">translated</a> for that rung</td><td>The next rung. If every rung called answers this way: a <a href="providers.html#rejected">relay</a> (Anthropic clients on an all-translated ladder with no guard gate), else <code>400</code>. If another rung failed in passing: <code>502</code>.</td></tr>
     <tr><td>400 or 413 naming the context window</td><td>The next rung. If none fits: <code>400</code>, message <code>prompt is too long…</code>, OpenAI code <code>context_length_exceeded</code>.</td></tr>
     <tr><td>429</td><td>A retry, then the next rung. If every rung is rate limited: <code>429</code> with <code>retry-after</code>.</td></tr>
     <tr><td>5xx, or no answer</td><td>The next rung. If none answers: <code>502</code> <code>engine_error</code>.</td></tr>
     <tr><td>408, 409, or an unreadable answer</td><td><code>502</code> <code>engine_error</code>, which SDKs may retry.</td></tr>
+    <tr><td>Nothing: a tool-call id is not a string, or more than 65,536 ids would have to be rewritten, or their replacements are already in use more than 64 times</td><td><code>400</code> <code>invalid_request_error</code>, with no provider called.</td></tr>
   </tbody>
 </table></div>
 <p>If an earlier rung already produced an answer, that answer is served instead. A streamed request has already received its <code>200</code>, so the error is the last event.</p>

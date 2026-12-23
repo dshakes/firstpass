@@ -1023,7 +1023,7 @@ All are optional and omitted when absent, so older receipts re-derive the same h
 | Field | Meaning |
 |---|---|
 | `ungated_reason` | why an answer on an enforce route was not gated, or `no_gate_ran` |
-| `skipped_rungs[]` | `{rung, model, reason}` for rungs not called: the request could not fit, could not be translated for the rung, or its provider had no credential |
+| `skipped_rungs[]` | `{rung, model, reason}` for rungs not called: the request could not fit, could not be translated for the rung, or its provider had no credential; on a `translation_rejected` relay also rungs called and refused, `rejected_<status>` |
 | `session_pin` | `{rule, pinned_before, pinned_after, switch}` (§8.4) |
 | `attempts[].losses[]` | loss ledger: `{kind, direction, count, detail?}`; fixed vocabulary, never content |
 | `attempts[].gate_ms`, `final.ttfb_ms` | latency split (§7.1a) |
@@ -1034,22 +1034,32 @@ All are optional and omitted when absent, so older receipts re-derive the same h
 disclosed in `x-firstpass-losses`, counted in `firstpass_translation_losses_total{kind,direction}`
 and shown by `firstpass explain`. Kind tokens are a contract: add, never rename.
 
-**Mixed-dialect ladders.** A rung that speaks the client's dialect gets its body with only `model`
-swapped. Any other rung gets a translation built for it from that same body, never from another
-translation. Content whose loss would change the question (documents, server tools, unsupported
+**Mixed-dialect ladders.** A rung that speaks the client's dialect gets the client's own body with
+`model` set and `stream` removed. Tool-call ids and thinking settings its vendor would reject are
+repaired in it, on the record, and configured `@effort` and `prompt_cache` are applied. Any other
+rung gets a translation built for it from that same body, never from another translation. Content whose loss would change the question (documents, server tools, unsupported
 images, `inference_geo`) skips the rung; when no rung can carry the request it is relayed un-gated
 with the reason. A 400 or 422 on a translated body climbs the ladder, because the fault may be the
-translation's (one on the client's own body stops it, §7.2); when every rung of an
-Anthropic-inbound ladder is translated and none accepts it, the request is relayed
-(`translation_rejected`), and any other client gets a 400. Tool-call ids a vendor would reject are replaced by a one-to-one,
-deterministic mapping. A caller's credential reaches only the built-in
+translation's (one on the client's own body stops it, §7.2). When every rung of an
+Anthropic-inbound ladder is translated and every rung called answered 400 or 422, the request is
+relayed (`translation_rejected`), unless it is pinned or a gate of the route is in
+`[guard] block_on_fail`. In every other case the client gets the error; the order in which the rungs
+failed does not change this. Tool-call ids a vendor would reject are replaced by a one-to-one,
+deterministic mapping. The work is linear in the request, and a request with a non-string id, more
+than 65,536 ids to replace, or more than 64 collisions with ids it already uses is a 400 before any
+upstream call. A caller's credential, on a rung or on a relay, reaches only the built-in
 provider of its own vendor, or a `[[provider]]` with `forward_caller_key = true`; a `[[provider]]` with
 no key of its own is sent no credential. The matrix and the full
 loss table are in `docs/guide/providers.html`.
 
 **Response headers.** `x-firstpass-served-model`, `-rung`, `-route`, `-reason`, `-gated`,
 `-ungated-reason`, `-losses`, `-model-sunset`, `-stream-mode`. A request's `x-firstpass-model` pins it
-to one exact rung of its route's ladder; anything else is a 400.
+to one exact rung of its route's ladder; anything else is a 400. So is a pinned rung that cannot run,
+whatever the reason, and no other rung is called.
+
+**Start-rung propensity.** `policy.propensity` is the probability that the policy chose the start
+rung. When some rung of the ladder could not run for this request, drawing it would have run another,
+so the field is omitted and off-policy estimates leave the receipt out.
 
 ### 9.5 Chain checkpoints
 

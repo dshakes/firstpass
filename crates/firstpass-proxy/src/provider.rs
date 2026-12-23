@@ -486,12 +486,6 @@ impl Auth {
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .map(str::to_owned);
-        let latency = headers
-            .get("x-firstpass-latency")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| firstpass_core::config::parse_window(v).ok())
-            .filter(|d| !d.is_zero())
-            .map(|d| d.min(MAX_BATCH_WINDOW));
         Self {
             anthropic_key,
             openai_key,
@@ -499,7 +493,7 @@ impl Auth {
             anthropic_beta,
             anthropic_version,
             gemini_key,
-            latency,
+            latency: latency_of(headers),
             no_ambient: false,
             grant: None,
         }
@@ -676,6 +670,16 @@ fn strip_extra_content(messages: Option<&mut Value>) {
 pub(crate) fn wire_model(model: &str) -> &str {
     let model = firstpass_core::cost::split_rung(model).0;
     model.split_once('/').map_or(model, |(_, m)| m)
+}
+
+/// How long the caller will wait, from `x-firstpass-latency`. `None` when absent or unreadable.
+pub(crate) fn latency_of(headers: &HeaderMap) -> Option<std::time::Duration> {
+    headers
+        .get("x-firstpass-latency")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| firstpass_core::config::parse_window(v).ok())
+        .filter(|d| !d.is_zero())
+        .map(|d| d.min(MAX_BATCH_WINDOW))
 }
 
 /// Longest `x-firstpass-latency` honoured: the Message Batches API's own processing window. The
