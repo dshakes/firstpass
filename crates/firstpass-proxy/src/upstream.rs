@@ -272,6 +272,25 @@ pub fn client_builder() -> reqwest::ClientBuilder {
     builder
 }
 
+/// A response body of at most `max` bytes. A larger one is an error: reading it whole would let an
+/// upstream choose how much memory this process uses.
+///
+/// # Errors
+/// [`ProxyError::Upstream`] on a transport failure, [`ProxyError::UpstreamTooLarge`] past `max`.
+pub(crate) async fn read_bounded(
+    mut response: reqwest::Response,
+    max: usize,
+) -> Result<Bytes, ProxyError> {
+    let mut body = bytes::BytesMut::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > max {
+            return Err(ProxyError::UpstreamTooLarge(max));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body.freeze())
+}
+
 /// Resolves nothing but `localhost`, so a unit test that ladders a built-in host (`groq/…`) fails
 /// instead of calling it.
 #[cfg(test)]

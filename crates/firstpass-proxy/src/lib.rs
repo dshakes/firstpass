@@ -60,6 +60,7 @@ pub mod output_guard;
 pub(crate) mod patch_grammar;
 pub mod prior;
 pub mod provider;
+pub mod provider_cli;
 pub mod proxy;
 pub mod reload;
 pub mod responses;

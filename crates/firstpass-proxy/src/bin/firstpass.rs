@@ -31,6 +31,9 @@ START:
         [--mode observe|enforce]  set answers without prompting (safe for scripted / agent use)
         [--yes] [--no-config]     skip confirmations / skip config generation
         [--preset coding-agent]   coding-agent config (Claude Code or Codex; auto-detected)
+    firstpass provider list | add <preset> | test <name-or-url>
+                                  plug in a local or other host: print its config block, and
+                                  check that the host answers
     firstpass offboard            undo: strip the rc line, stop the proxy, print the unset
     firstpass doctor              validate config, provider key, and gate binaries
     firstpass upgrade             upgrade in place, or print the install command
@@ -125,6 +128,7 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
              Agents: claude, codex, gemini, openai.\n\
              Refuses if no proxy is listening on FIRSTPASS_BIND.",
         ),
+        "provider" => Some(firstpass_proxy::provider_cli::USAGE),
         "kiosk" => Some(
             "firstpass kiosk\n\
              \n\
@@ -261,6 +265,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         "launch" => firstpass_proxy::launch::run(&args[2..]).await,
+        "provider" => cmd_provider(&args[2..]).await,
         "upgrade" => cmd_upgrade(),
         "onboard" => cmd_onboard(args.iter().any(|a| a == "--apply")).await,
         "offboard" => cmd_offboard(),
@@ -340,6 +345,22 @@ fn cmd_key(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             });
         }
     }
+}
+
+/// `firstpass provider …`: exit codes are [`firstpass_proxy::provider_cli::Output::code`].
+async fn cmd_provider(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let load = || {
+        ProxyConfig::from_env()
+            .map(|c| c.routing)
+            .map_err(|e| e.to_string())
+    };
+    let out = firstpass_proxy::provider_cli::run(args, load).await;
+    print!("{}", out.stdout);
+    eprint!("{}", out.stderr);
+    if out.code != 0 {
+        std::process::exit(out.code);
+    }
+    Ok(())
 }
 
 /// `firstpass store stats …` — trace-store management.
