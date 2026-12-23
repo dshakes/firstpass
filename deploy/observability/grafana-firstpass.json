@@ -1,0 +1,517 @@
+{
+  "title": "Firstpass",
+  "uid": "firstpass-core",
+  "schemaVersion": 39,
+  "tags": [
+    "firstpass"
+  ],
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "refresh": "30s",
+  "templating": {
+    "list": []
+  },
+  "panels": [
+    {
+      "type": "stat",
+      "title": "Wrong answers served, against target",
+      "id": 1,
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 6,
+        "h": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "firstpass_realized_served_failure",
+          "legendFormat": "realized"
+        },
+        {
+          "refId": "B",
+          "expr": "firstpass_served_failure_target",
+          "legendFormat": "target"
+        }
+      ],
+      "description": "From outcomes posted to /v1/feedback. Empty means unmeasured, not zero.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Saved against always-top, 24h",
+      "id": 2,
+      "gridPos": {
+        "x": 6,
+        "y": 0,
+        "w": 6,
+        "h": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(firstpass_savings_usd_total[24h])) / sum(increase(firstpass_baseline_usd_total[24h]))",
+          "legendFormat": "saved"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 0
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Spend, 24h",
+      "id": 3,
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 4,
+        "h": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(firstpass_cost_usd_total[24h]))",
+          "legendFormat": "spent"
+        }
+      ],
+      "description": "Compare with your [budget] caps.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Receipts lost, 24h",
+      "id": 4,
+      "gridPos": {
+        "x": 16,
+        "y": 0,
+        "w": 4,
+        "h": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(firstpass_traces_dropped_total[24h]))",
+          "legendFormat": "lost"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Gates switched off",
+      "id": 5,
+      "gridPos": {
+        "x": 20,
+        "y": 0,
+        "w": 4,
+        "h": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(firstpass_gate_auto_disabled_total) or vector(0)",
+          "legendFormat": "off"
+        }
+      ],
+      "description": "Since the last restart.",
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Answers by rung and model",
+      "id": 6,
+      "gridPos": {
+        "x": 0,
+        "y": 5,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (rung, model) (rate(firstpass_served_rung_total[5m]))",
+          "legendFormat": "rung {{rung}} {{model}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Escalations per routed request",
+      "id": 7,
+      "gridPos": {
+        "x": 12,
+        "y": 5,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(firstpass_escalations_total[5m])) / sum(rate(firstpass_enforce_latency_ms_count[5m]))",
+          "legendFormat": "escalations"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Gate abstain share",
+      "id": 8,
+      "gridPos": {
+        "x": 0,
+        "y": 13,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (gate_id) (rate(firstpass_gate_verdict_total{verdict=\"abstain\"}[15m])) / sum by (gate_id) (rate(firstpass_gate_verdict_total[15m]))",
+          "legendFormat": "{{gate_id}}"
+        }
+      ],
+      "description": "A gate that abstains is not checking anything.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Gate pass share",
+      "id": 9,
+      "gridPos": {
+        "x": 12,
+        "y": 13,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (gate_id) (rate(firstpass_gate_verdict_total{verdict=\"pass\"}[15m])) / sum by (gate_id) (rate(firstpass_gate_verdict_total[15m]))",
+          "legendFormat": "{{gate_id}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Spend against always-top",
+      "id": 10,
+      "gridPos": {
+        "x": 0,
+        "y": 21,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(firstpass_cost_usd_total[5m])) * 3600",
+          "legendFormat": "spend per hour"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(firstpass_baseline_usd_total[5m])) * 3600",
+          "legendFormat": "always-top per hour"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(rate(firstpass_gate_cost_usd_total[5m])) * 3600",
+          "legendFormat": "of which gates"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Spend by class",
+      "id": 11,
+      "gridPos": {
+        "x": 12,
+        "y": 21,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (class) (rate(firstpass_spend_usd_total[5m])) * 3600",
+          "legendFormat": "{{class}} per hour"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Budget and breaker stops",
+      "id": 12,
+      "gridPos": {
+        "x": 0,
+        "y": 29,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (budget) (rate(firstpass_budget_stops_total[5m]))",
+          "legendFormat": "budget {{budget}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (breaker, action) (rate(firstpass_breaker_trips_total[5m]))",
+          "legendFormat": "breaker {{breaker}} ({{action}})"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Upstream failures and 429 retries",
+      "id": 13,
+      "gridPos": {
+        "x": 12,
+        "y": 29,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (provider) (rate(firstpass_upstream_failures_total[5m]))",
+          "legendFormat": "{{provider}} failures"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (provider) (rate(firstpass_rate_limit_retries_total[5m]))",
+          "legendFormat": "{{provider}} 429 retries"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Time this proxy adds",
+      "id": 14,
+      "gridPos": {
+        "x": 0,
+        "y": 37,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "firstpass_proxy_overhead_ms{quantile=\"0.5\"}",
+          "legendFormat": "p50"
+        },
+        {
+          "refId": "B",
+          "expr": "firstpass_proxy_overhead_ms{quantile=\"0.95\"}",
+          "legendFormat": "p95"
+        }
+      ],
+      "description": "Model and gate time are not included.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Model and gate time, p95",
+      "id": 15,
+      "gridPos": {
+        "x": 12,
+        "y": 37,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "firstpass_attempt_latency_ms{quantile=\"0.95\"}",
+          "legendFormat": "{{provider}} rung {{rung}}"
+        },
+        {
+          "refId": "B",
+          "expr": "firstpass_gate_latency_ms{quantile=\"0.95\"}",
+          "legendFormat": "gate {{gate_id}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Served without a gate check",
+      "id": 16,
+      "gridPos": {
+        "x": 0,
+        "y": 45,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (reason) (rate(firstpass_ungated_total[5m]))",
+          "legendFormat": "{{reason}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Receipt and export health",
+      "id": 17,
+      "gridPos": {
+        "x": 12,
+        "y": 45,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(firstpass_traces_dropped_total[5m]))",
+          "legendFormat": "receipts lost"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(firstpass_receipts_spilled_total[5m]))",
+          "legendFormat": "receipts spilled"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(rate(firstpass_otel_spans_dropped_total[5m]))",
+          "legendFormat": "spans dropped"
+        },
+        {
+          "refId": "D",
+          "expr": "sum(rate(firstpass_otel_export_failures_total[5m]))",
+          "legendFormat": "export failures"
+        }
+      ],
+      "description": "All of these should be zero.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "cps"
+        },
+        "overrides": []
+      }
+    }
+  ]
+}

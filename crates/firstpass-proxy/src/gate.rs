@@ -580,6 +580,8 @@ impl GateHealth {
                     error_rate = rate,
                     "gate exceeded its error budget — auto-disabled (ALARM)"
                 );
+                metrics::counter!("firstpass_gate_auto_disabled_total", "gate_id" => gate_id.to_owned())
+                    .increment(1);
             }
         }
     }

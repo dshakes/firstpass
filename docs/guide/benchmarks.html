@@ -52,6 +52,7 @@
 <a href="benchmarks.html" aria-current="page"><span class="num">15</span>Benchmarks</a>
 <a href="experiments.html"><span class="num">16</span>Choose by proof</a>
 <a href="agents.html"><span class="num">17</span>Coding agents</a>
+<a href="evaluation.html"><span class="num">18</span>Evaluation</a>
 </div>
 </nav></aside>
 <main class="content" id="main">
@@ -74,12 +75,12 @@
 <div class="chips">
   <div class="chip"><div class="cn">974</div><div class="cl">tasks</div></div>
   <div class="chip"><div class="cn">77<span class="u">%</span></div><div class="cl">candidate oracle pass-rate</div></div>
-  <div class="chip good"><div class="cn">5.5<span class="u">%</span></div><div class="cl">calibrated risk</div></div>
+  <div class="chip good"><div class="cn">4.2<span class="u">%</span></div><div class="cl">served-failure at the strictest threshold</div></div>
   <div class="chip"><div class="cn">7.7<span class="u">%</span></div><div class="cl">served-failure at threshold</div></div>
   <div class="chip good"><div class="cn">82<span class="u">%</span></div><div class="cl">served (cheap tier)</div></div>
 </div>
 <div class="figure"><svg class="fp-svg" viewBox="0 0 1000 340" role="img" aria-labelledby="gcT">
-<title id="gcT">On 974 MBPP tasks: the realized served-failure rate is 7.7%, below the 10% distribution-free target line at 95% confidence, with calibrated risk 5.5%. Separately, 82% of requests are served from the cheap tier.</title>
+<title id="gcT">On 974 MBPP tasks: the realized served-failure rate is 7.7%, below the 10% distribution-free target line at 95% confidence, and 4.2% at the strictest threshold. Separately, 82% of requests are served from the cheap tier.</title>
 <!-- left: served-failure bar vs target -->
 <text x="60" y="40" class="ink" font-size="13" font-weight="640">Served-failure vs the ≤10% target</text>
 <!-- axis -->
@@ -89,13 +90,13 @@
 <!-- target line at 10% -->
 <line x1="120" y1="100" x2="470" y2="100" class="fail-s" stroke-width="1.6" stroke-dasharray="6 4"/>
 <text x="466" y="94" text-anchor="end" class="fail" font-size="11" font-weight="640">10% target (95% conf.)</text>
-<!-- bars: calibrated risk 5.5, realized 7.7 -->
-<rect x="170" y="176" width="90" height="94" rx="5" class="accent"/>
-<text x="215" y="168" text-anchor="middle" class="accent-ink" font-size="13" font-weight="680">5.5%</text>
-<text x="215" y="286" text-anchor="middle" class="ink-mut" font-size="11">calibrated risk</text>
+<!-- bars: strictest threshold 4.2, threshold 0.500 7.7 -->
+<rect x="170" y="199" width="90" height="71" rx="5" class="accent"/>
+<text x="215" y="191" text-anchor="middle" class="accent-ink" font-size="13" font-weight="680">4.2%</text>
+<text x="215" y="286" text-anchor="middle" class="ink-mut" font-size="11">strictest threshold</text>
 <rect x="300" y="139" width="90" height="131" rx="5" class="pass"/>
 <text x="345" y="131" text-anchor="middle" class="pass" font-size="13" font-weight="680">7.7%</text>
-<text x="345" y="286" text-anchor="middle" class="ink-mut" font-size="11">realized served-fail</text>
+<text x="345" y="286" text-anchor="middle" class="ink-mut" font-size="11">threshold 0.500</text>
 <!-- right: cheap-tier donut/bar -->
 <text x="560" y="40" class="ink" font-size="13" font-weight="640">Where requests are served</text>
 <rect x="560" y="120" width="380" height="46" rx="8" class="track"/>
@@ -115,8 +116,9 @@
 </g>
 </svg></div>
 <p class="subh">Reading the numbers</p>
-<p>The raw artifact also records the gate's real error: a 14.7% false-accept rate (P(full visible pass | incorrect)) and 0.0% false-reject. The conformal step is what turns that imperfect gate into a certified serve threshold. See <a href="guarantee.html">The guarantee</a> for the math.</p>
-<div class="note info"><span class="nt">Under the hood</span> <b>Served-failure</b> is not a system error — it means the gate cleared the cheap-rung output, Firstpass served it, and then the oracle (the unit test) found it incorrect. The gate is imperfect by design: with a 14.7% false-accept rate, some incorrect outputs slip through. The conformal step converts that imperfect gate into a certified bound — given the gate's calibrated error on held-out data, it guarantees the realized served-failure rate stays under 10% at 95% confidence. The 7.7% result demonstrates the bound holds in practice.</div>
+<p>The raw artifact also records the gate's real error: a 14.7% false-accept rate (P(full visible pass | incorrect)) and 0.0% false-reject. Calibration is what turns that imperfect gate into a certified serve threshold. See <a href="guarantee.html">The guarantee</a> for the math.</p>
+<div class="note info"><span class="nt">Under the hood</span> <b>Served-failure</b> is not a system error — it means the gate cleared the cheap-rung output, Firstpass served it, and then the oracle (the unit test) found it incorrect. The gate is imperfect by design: with a 14.7% false-accept rate, some incorrect outputs slip through. Calibration turns that imperfect gate into a threshold with a bound. Here the threshold was set and measured on the same tasks.</div>
+<div class="note warn"><span class="nt">Correction</span> The run printed a calibrated risk of 5.5%. That figure came from a defect, since fixed: it stopped partway through a group of answers with the same score. Counted whole, the default method certifies only the strictest threshold, where 4.2% of served answers were wrong. The exact-binomial <code>ltt</code> method certifies the 0.500 threshold and its 7.7%. Held-out figures are in <a href="evaluation.html#scorecard">Evaluation</a>.</div>
 <div class="note"><span class="nt">Key idea</span> The <b>82% figure</b> is the efficiency number: four out of five requests never needed a strong-model call. The <b>7.7% served-failure rate</b> is the safety number: of the cheap-tier serves, how often does the unit test disagree? Both hold simultaneously — that is the point of the conformal bound.</div>
 <div class="recap">82% cheap-tier, 7.7% served-failure, 974 live tasks, real unit-test gates — one committed artifact, one command to reproduce.</div>
 

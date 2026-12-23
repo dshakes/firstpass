@@ -10,8 +10,9 @@ into an SLA, and points at the mechanism that holds it.
 > threshold), no more than **α** are wrong, at confidence **1 − δ**, distribution-free.
 
 - **α** (target served-failure rate) and **δ** (confidence) are yours to set. The published
-  benchmark uses α = 0.10, δ = 0.05 and earns it empirically at 5.5% calibrated risk on 974
-  real MBPP tasks ([artifact](../benchmarks/mbpp-live-base.txt)).
+  benchmark uses α = 0.10, δ = 0.05. On 974 real MBPP tasks served failure was 7.7%, measured on
+  the set used to calibrate ([artifact](../benchmarks/mbpp-live-base.txt),
+  [correction](../benchmarks/README.md#corrections)).
 - **Distribution-free** means no assumption about your traffic's shape — the bound comes from
   conformal / Learn-then-Test finite-sample statistics, not a model of your workload.
 - "Wrong" is defined by *your* gate. The guarantee is about the gate's served-failure rate;
@@ -31,9 +32,10 @@ into an SLA, and points at the mechanism that holds it.
 
 ## Making it contractual
 
-- **Instrument the SLO**: alert when `firstpass_realized_served_failure` exceeds α over your
-  measurement window (the committed [Grafana dashboard](../observability/grafana-firstpass.json)
-  colors this panel red at 0.10).
+- **Instrument the SLO**: alert when `firstpass_realized_served_failure` exceeds
+  `firstpass_served_failure_target` (the shipped
+  [alert rules](../../deploy/observability/firstpass-alerts.yml) do this, and the
+  [Grafana dashboard](../../deploy/observability/grafana-firstpass.json) plots both).
 - **Prove compliance after the fact**: the served-failure rate is computed from the same sealed,
   hash-chained receipts an auditor can independently verify (`firstpass export` +
   `firstpass verify`, see [receipt-audit.md](receipt-audit.md)). The number in the SLA and the

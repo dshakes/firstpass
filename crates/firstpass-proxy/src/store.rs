@@ -335,17 +335,19 @@ pub fn open_migrated(db_path: impl AsRef<Path>) -> Result<Connection, StoreError
 
 /// Assign `prev_hash`, compute `hash`, and insert one trace. Updates `head` on success.
 /// Logs and skips on hash or insert failure — one bad record must not wedge the pipeline.
-fn write_trace(conn: &Connection, trace: &mut Trace, head: &mut String) {
+pub(crate) fn write_trace(conn: &Connection, trace: &mut Trace, head: &mut String) {
     trace.prev_hash = head.clone();
     let hash = match trace.hash() {
         Ok(h) => h,
         Err(err) => {
             tracing::error!(%err, trace_id = %trace.trace_id, "trace writer: hash failed, dropping");
+            metrics::counter!("firstpass_traces_dropped_total").increment(1);
             return;
         }
     };
     if let Err(err) = insert(conn, trace, &hash) {
         tracing::error!(%err, trace_id = %trace.trace_id, "trace writer: insert failed, dropping");
+        metrics::counter!("firstpass_traces_dropped_total").increment(1);
         return;
     }
     *head = hash;
@@ -394,6 +396,7 @@ fn drain_spill(conn: &Connection, spill: &SpillHandle, head: &mut String) {
             Ok(t) => t,
             Err(e) => {
                 tracing::error!(%e, "drain_spill: bad JSON line, skipping");
+                metrics::counter!("firstpass_traces_dropped_total").increment(1);
                 continue;
             }
         };
