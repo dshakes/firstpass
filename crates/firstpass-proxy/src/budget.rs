@@ -403,8 +403,11 @@ struct Held {
     settled: bool,
     /// A call was sent under this hold.
     sent: bool,
-    /// Spend that is not on the receipt (see [`Hold::charge`]).
+    /// Spend that is not on the receipt (see [`Hold::charge`] and [`Hold::lost`]).
     extra: f64,
+    /// The part of `extra` that no reservation covers: charged since the last one, for something
+    /// that was never reserved.
+    outside: f64,
     /// The call's usage was not read to its end: debit at least what was reserved.
     unproven: bool,
 }
@@ -513,6 +516,7 @@ impl Hold {
             return Err(BudgetCap::PerDayUsd);
         }
         h.reserved = to;
+        h.outside = 0.0;
         Ok(())
     }
 
@@ -527,13 +531,22 @@ impl Hold {
     /// was lost). What the provider bills for it is unknown, so the caps are debited its worst
     /// case; the receipt records only known cost.
     pub(crate) fn cancelled(&self, model: &str) {
-        self.charge(self.estimate(model));
+        self.lost(self.estimate(model));
     }
 
-    /// Debit `usd` to the caps on top of what the receipt records.
+    /// [`Hold::cancelled`] for a call reserved at `usd`.
+    pub(crate) fn lost(&self, usd: f64) {
+        if let Ok(mut h) = self.held.lock() {
+            h.extra += billable(usd);
+        }
+    }
+
+    /// Debit `usd` to the caps on top of what the receipt records, for spend that was never
+    /// reserved (a gate's own model call).
     pub(crate) fn charge(&self, usd: f64) {
         if let Ok(mut h) = self.held.lock() {
             h.extra += billable(usd);
+            h.outside += billable(usd);
         }
     }
 
@@ -598,11 +611,14 @@ impl Hold {
 impl Drop for Hold {
     /// Never settled: whatever was sent for it may have been billed.
     fn drop(&mut self) {
-        // `reserved` already holds `extra`, which is charged either way.
-        let usd = self
-            .held
-            .get_mut()
-            .map_or(0.0, |h| if h.sent { h.reserved - h.extra } else { 0.0 });
+        // `extra` is charged either way. `reserved` already holds all of it but `outside`.
+        let usd = self.held.get_mut().map_or(0.0, |h| {
+            if h.sent {
+                h.reserved - h.extra + h.outside
+            } else {
+                0.0
+            }
+        });
         self.settle_usd(usd);
     }
 }
@@ -706,6 +722,24 @@ mod tests {
         drop(sent);
         let next = hold(9.0, 1.5, "k");
         assert_eq!(next.reserve("a/x", 0.0), Err(BudgetCap::PerDayUsd));
+
+        // Dropped unsettled after its gates were paid for: the call's worst case and the gates.
+        let gated = hold(9.0, 9.0, "gated");
+        assert_eq!(gated.reserve("a/x", 0.0), Ok(()));
+        gated.sent();
+        gated.charge(0.5);
+        drop(gated);
+        let fits = |day: f64, key: &str| hold(99.0, day, key).reserve("a/x", 0.0);
+        assert_eq!(fits(2.25, "gated"), Err(BudgetCap::PerDayUsd), "gates");
+        assert_eq!(fits(2.5, "gated"), Ok(()));
+        // A lost call is the one that was reserved, so it is not charged twice.
+        let lost = hold(99.0, 9.0, "lost");
+        assert_eq!(lost.reserve("a/x", 0.0), Ok(()));
+        lost.sent();
+        lost.cancelled("a/x");
+        drop(lost);
+        assert_eq!(fits(2.0, "lost"), Ok(()), "a lost call was charged twice");
+        assert_eq!(fits(1.75, "lost"), Err(BudgetCap::PerDayUsd));
     }
 
     #[test]

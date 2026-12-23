@@ -4632,7 +4632,7 @@ async fn enforce_pipeline_inner(
                     let Some(joined) = joined else {
                         // The client left; what is still running is cancelled with the set.
                         if let Some(hold) = &probe_hold {
-                            hold.charge(worst * join_set.len() as f64);
+                            hold.lost(worst * join_set.len() as f64);
                         }
                         break;
                     };
@@ -4645,7 +4645,7 @@ async fn enforce_pipeline_inner(
                             let billed =
                                 failed.map_or(true, |r| r.is_err_and(|e| e.may_be_billed()));
                             if let Some(hold) = probe_hold.as_ref().filter(|_| billed) {
-                                hold.charge(worst);
+                                hold.lost(worst);
                             }
                             continue;
                         }

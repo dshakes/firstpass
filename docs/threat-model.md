@@ -88,6 +88,11 @@ warning, not an OOM.
   `firstpass verify --checkpoint '<line>'`. Nothing after it is covered.
 - A receipt proves what Firstpass observed and what the provider **reported**
   serving, not which model the provider actually ran.
+- With more than one replica there is one chain per replica, and each receipt names its
+  replica and how many there are. `firstpass verify` over the set of exports names a chain
+  that is missing, duplicated or mixed. It trusts the count the receipts state: a replica
+  left out of every export, with the others stating a smaller count, passes unless a
+  published manifest names it. A store does not start under another replica's identity.
 
 ### 3. Untrusted model-generated code (bench sandbox)
 
@@ -123,6 +128,29 @@ documented gap, not a shipped control (see
 running Firstpass today is running it single-tenant, on their own
 infrastructure, under their own trust.
 
+### 6. Request capacity and spend caps
+
+Anyone who can reach the listener can try to hold its capacity or spend its budget.
+
+| STRIDE | Risk | Mitigation in place | Residual risk |
+| --- | --- | --- | --- |
+| Denial of service | Clients that leave, or a vendor that hangs, hold every request slot | A call whose client left ends after `FIRSTPASS_DISCONNECT_GRACE_SECS` (default 30); a request body must arrive within `FIRSTPASS_BODY_TIMEOUT_SECS` (default 60) or gets a 408; buffered relays end after 600 s; `/metrics` has its own limit; `/readyz` answers 503 once every slot has been held for the stuck threshold | With authentication off, clients that send headers and no body can occupy slots for one body time limit at a time, and repeat. A front proxy or a per-client connection limit is the control |
+| Denial of service | One caller uses up a cap others share | The day cap is reserved before each call and settled after; calls with no credential are metered in their own `nokey:{tenant}` bucket, so they cannot refuse paid traffic | Reservations are worst-case, so abandoned or lost calls are charged in full to the bucket they share. Gate spend is charged after the fact and can pass a cap. Caps are per process: N replicas each enforce cap/N, and changing N during a day can allow up to twice `per_day_usd` that day |
+| Tampering | A restart or crash resets the day cap | Settled spend is stored and read back at start; open reservations are not stored | A kill can lose the last moments of settled spend and any call still in flight |
+
+### 7. Text shown before it is verified (`stream = "window"`)
+
+In window mode a client reads the first rung's answer while it is produced, and the gates run at the
+end. A failure after text was released ends the stream with an error event and is recorded and counted
+as a served failure. The mode is off by default and is refused on a route with a blocking guard gate.
+The residual risk is the point of the mode: a client can act on text that then fails its gates.
+
+### 8. Release artifacts
+
+Release files and the container image are configured to carry GitHub artifact attestations and an
+SBOM. No release has been cut with that configuration yet, so the attestations are **unproven** until
+one is, and a user who does not verify them gets no protection from them.
+
 ## Summary table
 
 | Trust boundary | Primary risk | Status |
@@ -132,4 +160,8 @@ infrastructure, under their own trust.
 | Bench sandbox | Container escape | Fail-closed + gVisor-preferred; `runc` fallback is a disclosed, not eliminated, gap |
 | Gate subprocess | Injection via candidate | Stdin-only contract closes the injection vector; gate binary itself is operator-trusted |
 | Gate error budget | Cross-tenant DoS | Not a live risk single-tenant; would need per-tenant budgets before multi-tenant GA |
+| Request capacity | Slots held by absent clients | Bounded by grace and body time limits; headers-only clients still need a front proxy when authentication is off |
+| Spend caps | A shared cap used up, or passed | Reserved before each call; per process, and gate spend is charged afterwards |
+| Window streaming | Text read before its gates ran | Opt-in; failures are recorded and counted, not prevented |
+| Release artifacts | A tampered binary or image | Attestations and SBOM configured, not yet proven by a release |
 | Multi-tenant / hosted plane | Everything above, at higher stakes | Does not exist — ADR 0001 proposed, not built |
