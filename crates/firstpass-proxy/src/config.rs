@@ -375,18 +375,7 @@ fn hash_of(toml: &str) -> String {
 /// Built-in prices with the operator's `[[price]]` overrides pinned on top, so savings math
 /// tracks the contract, not a stale list.
 fn price_table(routing: Option<&RoutingConfig>) -> PriceTable {
-    let mut prices = PriceTable::defaults();
-    for p in routing.iter().flat_map(|c| &c.price_defs) {
-        prices = prices.with_rates(
-            &p.model,
-            p.input_per_mtok,
-            p.output_per_mtok,
-            p.cache_read_multiplier,
-        );
-        prices = prices.with_cache_write_multiplier(&p.model, p.cache_write_multiplier);
-        prices = prices.with_context_window(&p.model, p.context_window);
-    }
-    prices
+    routing.map_or_else(PriceTable::defaults, RoutingConfig::price_table)
 }
 
 #[cfg(test)]

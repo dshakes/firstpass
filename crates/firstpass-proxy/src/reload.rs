@@ -114,17 +114,16 @@ impl Reloader {
     /// # Errors
     /// If the signal handler cannot be installed.
     #[cfg(unix)]
-    pub fn listen_sighup(&self) -> std::io::Result<()> {
+    pub fn listen_sighup(&self) -> std::io::Result<tokio::task::JoinHandle<()>> {
         use tokio::signal::unix::{SignalKind, signal};
         let mut hup = signal(SignalKind::hangup())?;
         let this = self.clone();
-        tokio::spawn(async move {
+        Ok(tokio::spawn(async move {
             while hup.recv().await.is_some() {
                 // Logged and counted inside; a refused reload keeps the old config.
                 let _ = this.reload().await;
             }
-        });
-        Ok(())
+        }))
     }
 
     /// Re-read the config file and swap it in. Logs and counts the outcome.

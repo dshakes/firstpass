@@ -1,13 +1,120 @@
 //! Structured, no-leak errors (SPEC §7.4: "errors are structured, never prose an agent
 //! must parse").
 //!
-//! Every error the proxy returns to a caller is `{"error": {"type": "...", "message": "..."}}`.
+//! Every error the proxy returns to a caller is `{"error": {"type": "...", "message": "..."}}`,
+//! plus what the inbound API's own SDK looks for on the model endpoints ([`native_errors`]).
 //! Nothing here ever includes a stack trace, an API key, or raw prompt text.
 
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use serde::Serialize;
+use firstpass_core::Dialect;
+use serde_json::{Value, json};
+
+/// A rung's provider refused the request for a reason the caller (or operator) has to fix, so
+/// sending it again changes nothing. Carries the class only: never the upstream's body or host.
+///
+/// 408, 409 and 425 are deliberately absent (they are worth a retry), as are 429 and 5xx, which
+/// fail over to the next rung.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpstreamRejection {
+    /// 400: the request itself is malformed for this model.
+    InvalidRequest,
+    /// 401.
+    Unauthenticated,
+    /// 402: the provider account is out of credit.
+    Billing,
+    /// 403.
+    Forbidden,
+    /// 404: no such model for this credential.
+    ModelNotFound,
+    /// 413: the body is over the provider's byte limit.
+    TooLarge,
+    /// 422.
+    Unprocessable,
+    /// The conversation fits the context window of no rung (400, or 413 naming tokens).
+    ContextOverflow,
+}
+
+impl UpstreamRejection {
+    /// The class of a non-overflow upstream status; `None` when it is not the caller's to fix.
+    #[must_use]
+    pub fn from_status(status: u16) -> Option<Self> {
+        Some(match status {
+            400 => Self::InvalidRequest,
+            401 => Self::Unauthenticated,
+            402 => Self::Billing,
+            403 => Self::Forbidden,
+            404 => Self::ModelNotFound,
+            413 => Self::TooLarge,
+            422 => Self::Unprocessable,
+            _ => return None,
+        })
+    }
+
+    fn status(self) -> StatusCode {
+        match self {
+            Self::InvalidRequest | Self::ContextOverflow => StatusCode::BAD_REQUEST,
+            Self::Unauthenticated => StatusCode::UNAUTHORIZED,
+            Self::Billing => StatusCode::PAYMENT_REQUIRED,
+            Self::Forbidden => StatusCode::FORBIDDEN,
+            Self::ModelNotFound => StatusCode::NOT_FOUND,
+            Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::Unprocessable => StatusCode::UNPROCESSABLE_ENTITY,
+        }
+    }
+
+    /// Anthropic's `error.type` for this class.
+    fn anthropic_type(self) -> &'static str {
+        match self {
+            Self::InvalidRequest | Self::ContextOverflow | Self::Unprocessable => {
+                "invalid_request_error"
+            }
+            Self::Unauthenticated => "authentication_error",
+            Self::Billing => "billing_error",
+            Self::Forbidden => "permission_error",
+            Self::ModelNotFound => "not_found_error",
+            Self::TooLarge => "request_too_large",
+        }
+    }
+
+    /// OpenAI's `error.code` for this class.
+    fn openai_code(self) -> &'static str {
+        match self {
+            Self::InvalidRequest | Self::Unprocessable => "invalid_request",
+            Self::ContextOverflow => "context_length_exceeded",
+            Self::Unauthenticated => "invalid_api_key",
+            Self::Billing => "insufficient_quota",
+            Self::Forbidden => "permission_denied",
+            Self::ModelNotFound => "model_not_found",
+            Self::TooLarge => "request_too_large",
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::InvalidRequest | Self::Unprocessable => {
+                "the model provider rejected the request as invalid. Sending it again will not \
+                 help; the provider's reason is in the proxy's log."
+            }
+            // Opens with the phrase agents look for before they compact a conversation.
+            Self::ContextOverflow => {
+                "prompt is too long: it does not fit the maximum context length of any model on \
+                 this route"
+            }
+            Self::Unauthenticated | Self::Forbidden => {
+                "the model provider rejected the credential. Check the API key this request was \
+                 sent with, or the operator's key for that provider."
+            }
+            Self::Billing => "the model provider refused the call: its account is out of credit",
+            Self::ModelNotFound => {
+                "the model provider does not know a model on this route, or the credential cannot \
+                 use it"
+            }
+            Self::TooLarge => "the request body is larger than the model provider accepts",
+        }
+    }
+}
 
 /// Errors that can surface on the request path.
 #[derive(Debug, thiserror::Error)]
@@ -28,6 +135,10 @@ pub enum ProxyError {
     /// The escalation engine could not serve any output (every rung errored).
     #[error("{0}")]
     Engine(String),
+
+    /// The provider refused the request itself; the same status class is returned to the caller.
+    #[error("upstream rejected the request: {0:?}")]
+    UpstreamRejected(UpstreamRejection),
 
     /// A referenced resource does not exist (e.g. feedback for an unknown trace id).
     #[error("{0}")]
@@ -81,6 +192,7 @@ impl ProxyError {
             ProxyError::Upstream(_) => "upstream_error",
             ProxyError::BadRequestBody | ProxyError::BadRequest(_) => "bad_request",
             ProxyError::Engine(_) => "engine_error",
+            ProxyError::UpstreamRejected(r) => r.anthropic_type(),
             ProxyError::NotFound(_) => "not_found",
             ProxyError::Unauthorized => "unauthorized",
             ProxyError::Internal(_) => "internal_error",
@@ -96,6 +208,7 @@ impl ProxyError {
         match self {
             ProxyError::Upstream(_) | ProxyError::Engine(_) => StatusCode::BAD_GATEWAY,
             ProxyError::BadRequestBody | ProxyError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            ProxyError::UpstreamRejected(r) => r.status(),
             ProxyError::NotFound(_) => StatusCode::NOT_FOUND,
             ProxyError::Unauthorized => StatusCode::UNAUTHORIZED,
             ProxyError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -119,13 +232,7 @@ impl ProxyError {
             ProxyError::BadRequest(m) | ProxyError::NotFound(m) => m.clone(),
             ProxyError::BadRequestBody => "failed to read request body".to_owned(),
             ProxyError::Upstream(_) => "upstream request failed".to_owned(),
-            // The status class alone names no host and echoes no body, and it is the one thing
-            // the caller can act on: without it a rejected key reads as a broken router.
-            ProxyError::Engine(d) if d == "upstream http 401" || d == "upstream http 403" => {
-                "no rung could serve a valid response: the model provider rejected the \
-                 credential. Check the API key this request was sent with."
-                    .to_owned()
-            }
+            ProxyError::UpstreamRejected(r) => r.message().to_owned(),
             ProxyError::Engine(_) => "no rung could serve a valid response".to_owned(),
             ProxyError::Unauthorized => "unauthorized".to_owned(),
             ProxyError::Internal(_) => "internal error".to_owned(),
@@ -178,35 +285,104 @@ fn breaker_reason(kind: firstpass_core::BreakerKind) -> &'static str {
     }
 }
 
-#[derive(Serialize)]
-struct ErrorBody<'a> {
-    error: ErrorDetail<'a>,
+impl ProxyError {
+    /// The body in the shape the inbound API's SDK expects. A superset of the plain body, so
+    /// `error.type` and `error.message` are readable the same way on every endpoint.
+    pub(crate) fn body(&self, dialect: Dialect) -> Value {
+        let (kind, message) = (self.kind(), self.client_message());
+        match dialect {
+            Dialect::Anthropic => {
+                json!({ "type": "error", "error": { "type": kind, "message": message } })
+            }
+            Dialect::Openai => {
+                let (kind, code) = match self {
+                    ProxyError::UpstreamRejected(r) => ("invalid_request_error", r.openai_code()),
+                    _ => (kind, kind),
+                };
+                json!({ "error": { "type": kind, "code": code, "param": null, "message": message } })
+            }
+            Dialect::Gemini => {
+                let status = self.status();
+                json!({ "error": {
+                    "code": status.as_u16(),
+                    "status": google_status(status),
+                    "type": kind,
+                    "message": message,
+                } })
+            }
+        }
+    }
+
+    /// `error.code` of a `response.failed` event. OpenAI's own values: Codex compacts on the
+    /// first, gives up on the second and retries the third.
+    pub(crate) fn responses_code(&self) -> &'static str {
+        match self {
+            ProxyError::UpstreamRejected(UpstreamRejection::ContextOverflow) => {
+                "context_length_exceeded"
+            }
+            ProxyError::UpstreamRejected(_) => "invalid_prompt",
+            _ => "server_error",
+        }
+    }
 }
 
-#[derive(Serialize)]
-struct ErrorDetail<'a> {
-    #[serde(rename = "type")]
-    kind: &'a str,
-    message: &'a str,
+/// The `google.rpc.Code` name for an HTTP status, as Gemini's `error.status`.
+fn google_status(status: StatusCode) -> &'static str {
+    match status.as_u16() {
+        400 | 413 | 422 => "INVALID_ARGUMENT",
+        401 => "UNAUTHENTICATED",
+        402 | 429 => "RESOURCE_EXHAUSTED",
+        403 => "PERMISSION_DENIED",
+        404 => "NOT_FOUND",
+        502..=504 => "UNAVAILABLE",
+        _ => "INTERNAL",
+    }
+}
+
+/// Left on an error response so [`native_errors`] can re-render the body.
+#[derive(Clone)]
+struct Native(std::sync::Arc<ProxyError>);
+
+/// The API a model endpoint speaks; `None` for Firstpass's own endpoints.
+fn dialect_of(path: &str) -> Option<Dialect> {
+    match path {
+        "/v1/messages" | "/v1/messages/count_tokens" => Some(Dialect::Anthropic),
+        "/v1/chat/completions" | "/v1/responses" => Some(Dialect::Openai),
+        p if p.starts_with("/v1beta/models/") => Some(Dialect::Gemini),
+        _ => None,
+    }
+}
+
+/// Middleware: give every [`ProxyError`] on a model endpoint its inbound API's own envelope,
+/// wherever it was raised (auth and rate limiting included). Relayed upstream errors carry no
+/// [`Native`] and pass through untouched.
+pub(crate) async fn native_errors(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let dialect = dialect_of(request.uri().path());
+    let mut response = next.run(request).await;
+    let (Some(dialect), Some(Native(e))) = (dialect, response.extensions_mut().remove::<Native>())
+    else {
+        return response;
+    };
+    *response.body_mut() = axum::body::Body::from(e.body(dialect).to_string());
+    response
+        .headers_mut()
+        .remove(axum::http::header::CONTENT_LENGTH);
+    response
 }
 
 impl IntoResponse for ProxyError {
     fn into_response(self) -> Response {
-        let status = self.status();
         let kind = self.kind();
         // Log the full detail server-side for the variants whose detail must not reach the caller,
         // so operators keep the diagnostic while clients get an opaque message.
         if self.detail_is_internal() {
             tracing::warn!(kind, detail = %self, "request error");
         }
-        let message = self.client_message();
-        let body = ErrorBody {
-            error: ErrorDetail {
-                kind,
-                message: &message,
-            },
-        };
-        let mut response = (status, Json(body)).into_response();
+        let body = json!({ "error": { "type": kind, "message": self.client_message() } });
+        let mut response = (self.status(), Json(body)).into_response();
         if let ProxyError::UpstreamRateLimited(Some(wait)) = self {
             // Whole seconds, rounded up: `retry-after` has no finer unit.
             let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
@@ -214,6 +390,9 @@ impl IntoResponse for ProxyError {
                 .headers_mut()
                 .insert(axum::http::header::RETRY_AFTER, secs.into());
         }
+        response
+            .extensions_mut()
+            .insert(Native(std::sync::Arc::new(self)));
         response
     }
 }
@@ -235,10 +414,18 @@ mod tests {
 
     #[test]
     fn a_rejected_credential_is_named_to_the_caller() {
-        let msg = ProxyError::Engine("upstream http 401".to_owned()).client_message();
-        assert!(msg.contains("rejected the credential"), "{msg}");
-        let other = ProxyError::Engine("upstream http 500".to_owned()).client_message();
-        assert_eq!(other, "no rung could serve a valid response");
+        for status in [401, 403] {
+            let e = ProxyError::UpstreamRejected(UpstreamRejection::from_status(status).unwrap());
+            assert_eq!(e.status().as_u16(), status);
+            assert!(e.client_message().contains("rejected the credential"));
+        }
+    }
+
+    #[test]
+    fn retryable_upstream_statuses_are_not_rejections() {
+        for status in [408, 409, 425, 429, 500, 502, 503, 529] {
+            assert_eq!(UpstreamRejection::from_status(status), None, "{status}");
+        }
     }
 
     #[tokio::test]

@@ -50,12 +50,12 @@ pub mod verdict;
 pub use config::{
     AbstainPolicy, AuthScheme, BanditAlgorithm, BanditConfig, Breaker, Budget, Config,
     ConsistencyDef, DecisionDef, Dialect, DowngradePolicy, Escalation, GateDef, JudgeDef,
-    McpServerDef, Mode, ModePreset, ModelAlias, ModelRef, OnExhausted, PredictorConfig, PriceDef,
-    PriorConfig, ProbeConfig, ProviderDef, Route, RoutingMode, SessionConfig, SessionPolicy,
-    SessionPromotion, UpgradeSignal,
+    McpServerDef, Mode, ModePreset, ModelAlias, ModelRef, OnExhausted, OnRefusal, PredictorConfig,
+    PriceDef, PriorConfig, ProbeConfig, ProviderDef, Route, RoutingMode, SessionConfig,
+    SessionPolicy, SessionPromotion, UpgradeSignal,
 };
 pub use conformal::{ConformalResult, calibrate, served_failure_rate};
-pub use cost::{ModelPrice, PriceTable};
+pub use cost::{ModelPrice, PriceTable, TokenUse};
 pub use error::{Error, Result};
 pub use features::{AgentType, FEATURE_VERSION, Features, RequestClass, TaskKind};
 pub use guardrail::{Guardrail, GuardrailAction, GuardrailVerdict};

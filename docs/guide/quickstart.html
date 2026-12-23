@@ -52,6 +52,7 @@
 <a href="benchmarks.html"><span class="num">15</span>Benchmarks</a>
 <a href="experiments.html"><span class="num">16</span>Choose by proof</a>
 <a href="agents.html"><span class="num">17</span>Coding agents</a>
+<a href="evaluation.html"><span class="num">18</span>Evaluation</a>
 </div>
 </nav></aside>
 <main class="content" id="main">
@@ -226,14 +227,14 @@ firstpass doctor  --json     # JSON health: healthy bool, checks[].fix_cmd on ev
 
 <h2 id="coding-agent">Coding agents in one command<a class="anchor" href="#coding-agent" aria-label="Link to this section">#</a></h2>
 <div class="tldr">One preset for Claude Code or Codex: routes on the agent's own request labels, pins the main loop to one model per session, runs the breakers in dry run, and leaves everything experimental off. <code>onboard</code> detects the <code>claude</code> or <code>codex</code> CLI on PATH and chooses this preset automatically — no flag needed.</div>
-<div class="codeblock"><div class="cb-head"><span>bash</span></div><pre><code>firstpass onboard          # auto-detects claude/codex CLI and uses the coding-agent preset
+<div class="codeblock"><div class="cb-head"><span>bash</span></div><pre><code>firstpass onboard          # finds the claude/codex CLI and plans the coding-agent routes, observe only
 firstpass onboard --apply  # apply the plan (writes firstpass.toml, starts proxy, runs self-test)
 firstpass launch claude    # or: firstpass launch codex
 
-# Without a coding CLI on PATH, use the explicit flag:
+# To enforce (the ladder's model answers), ask for the preset by name:
 firstpass onboard --preset coding-agent --apply</code></pre></div>
 <p><code>--provider anthropic|openai</code> picks the ladders; without it the preset uses whichever of <code>ANTHROPIC_API_KEY</code> / <code>OPENAI_API_KEY</code> is set (Anthropic if both or neither). <code>--mode observe</code> writes the same routes without enforcing. An existing <code>firstpass.toml</code> is never overwritten.</p>
-<div class="note warn"><span class="nt">Read before you apply</span> This preset <b>enforces</b>: the ladder's model answers, not the one you picked in your agent. Savings are not guaranteed, and the ladders are a starting hypothesis, not a measured recommendation. Request-class routes match only when Claude Code is started with <code>firstpass launch claude</code> or with <code>CLAUDE_CODE_GATEWAY_HINT_HEADERS=1</code>; <code>firstpass doctor</code> reports the unlabelled share. On Anthropic, a call built for a larger model is never sent to Haiku, because Haiku rejects some of its fields and a 400 does not escalate.</div>
+<div class="note warn"><span class="nt">Read before you apply</span> Asked for by name (<code>--preset coding-agent</code>) or with <code>--mode enforce</code>, this preset <b>enforces</b>: the ladder's model answers, not the one you picked in your agent. Savings are not guaranteed, and the ladders are a starting hypothesis, not a measured recommendation. Request-class routes match only when Claude Code is started with <code>firstpass launch claude</code> or with <code>CLAUDE_CODE_GATEWAY_HINT_HEADERS=1</code>; <code>firstpass doctor</code> reports the unlabelled share. On Anthropic, a call built for a larger model is never sent to Haiku, because Haiku rejects some of its fields and a 400 does not escalate.</div>
 <p>The Anthropic file:</p>
 <div class="codeblock"><div class="cb-head"><span>toml · firstpass.toml</span></div><pre><code># firstpass.toml: coding-agent preset, written by `firstpass onboard --preset coding-agent`.
 #   FIRSTPASS_CONFIG=./firstpass.toml firstpass up     (inert unless FIRSTPASS_CONFIG names it)
@@ -330,7 +331,7 @@ helm install fp deploy/helm/firstpass \
 <ul>
   <li><strong>One replica.</strong> The receipt store is SQLite and each replica would keep its own hash chain. Updates recreate the pod, so expect a short outage.</li>
   <li><strong>Who can spend your key.</strong> A provider key in the Secret is used for requests that bring none. Keep the Service cluster-internal, restrict it with a NetworkPolicy, or turn on tenant auth.</li>
-  <li><strong>Termination.</strong> SIGTERM starts a graceful shutdown. A stream still open when the grace period ends is cut off.</li>
+  <li><strong>Termination.</strong> SIGTERM starts a graceful shutdown. A stream still open when the grace period ends is cut off. Once requests finish, the proxy waits up to 5 seconds for queued receipts to reach the store and logs a warning if they have not.</li>
   <li><strong>Uninstall keeps the receipts.</strong> The volume claim is not deleted by <code>helm uninstall</code>.</li>
   <li><strong>Metrics and traces.</strong> <code>serviceMonitor.enabled=true</code> for the Prometheus Operator; set <code>OTEL_EXPORTER_OTLP_ENDPOINT</code> under <code>env</code> for <a href="https://github.com/dshakes/firstpass/blob/main/docs/observability/opentelemetry.md" rel="noopener">trace export</a>.</li>
 </ul>

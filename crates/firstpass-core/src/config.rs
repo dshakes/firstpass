@@ -642,6 +642,9 @@ pub struct PriceDef {
     /// built-in value (1.25); set 1.0 for a provider that charges no write premium.
     #[serde(default)]
     pub cache_write_multiplier: Option<f64>,
+    /// The same for writes with a one-hour lifetime. Omit to keep the built-in value (2.0).
+    #[serde(default)]
+    pub cache_write_1h_multiplier: Option<f64>,
     /// Context window in tokens (input plus output). A rung whose window the request cannot fit
     /// is skipped before it is called. Omit when unsure: unknown is never skipped.
     #[serde(default)]
@@ -929,6 +932,20 @@ pub struct Route {
     /// How an enforced answer reaches a streaming client. Absent = `buffer`.
     #[serde(default)]
     pub stream: StreamMode,
+    /// What a refusal does to the ladder. Absent = `serve`.
+    #[serde(default)]
+    pub on_refusal: OnRefusal,
+}
+
+/// A route's `on_refusal` key: what happens when a rung declines to answer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnRefusal {
+    /// Stop and hand the client the refusal, with its reason on the receipt.
+    #[default]
+    Serve,
+    /// Treat it as a failed attempt and climb.
+    Escalate,
 }
 
 /// A route's `stream` key: how an enforced answer reaches a streaming client.
@@ -958,7 +975,8 @@ pub struct Match {
     /// Require a specific task kind.
     #[serde(default)]
     pub task_kind: Option<TaskKind>,
-    /// Require the language to be one of these (or this one, if a bare string).
+    /// Reserved: rejected by [`Config::parse`], because nothing sets [`Features::language`] on a
+    /// request and a route that names one could never fire.
     #[serde(default)]
     pub language: Option<StringOrVec>,
     /// Require what the agent says this request is: `main`, `subagent`, `workflow`,
@@ -1095,7 +1113,7 @@ pub enum UpgradeSignal {
     /// A gate failure on the pinned rung triggers an escalation; the session re-pins to the rung
     /// that passed.
     GateFail,
-    /// (future) Repeated tool-call errors trigger an upgrade.
+    /// Reserved: rejected by [`Config::parse`], because nothing acts on it.
     RepeatToolErrors,
 }
 
@@ -2002,6 +2020,24 @@ impl Config {
                      streaming upstream call); remove the key or set \"buffer\""
                 )));
             }
+            // Both parsed for a while and did nothing. The keys stay known so the message can say
+            // why, where `unknown field` could not.
+            if route.match_.language.is_some() {
+                return Err(Error::InvalidConfig(format!(
+                    "route[{i}]: match.language can never match: nothing detects a request's \
+                     language, so this route would silently never fire; remove the key (match on \
+                     agent, subagent, request_class, agent_type or client_model instead)"
+                )));
+            }
+            if let Some(s) = &route.session
+                && s.upgrade_on.contains(&UpgradeSignal::RepeatToolErrors)
+            {
+                return Err(Error::InvalidConfig(format!(
+                    "route[{i}]: session.upgrade_on = \"repeat_tool_errors\" is not implemented \
+                     and would never upgrade a session; use \"gate_fail\" ([breaker] \
+                     max_repeat_tool_calls stops repeated failing calls)"
+                )));
+            }
             // A `*` anywhere else would be compared literally, so the route would never match.
             if let Some(m) = &route.match_.client_model
                 && (m.is_empty() || m.strip_suffix('*').unwrap_or(m).contains('*'))
@@ -2278,6 +2314,7 @@ impl Config {
                 || !ok(price.output_per_mtok)
                 || !price.cache_read_multiplier.is_none_or(ok)
                 || !price.cache_write_multiplier.is_none_or(ok)
+                || !price.cache_write_1h_multiplier.is_none_or(ok)
             {
                 return Err(Error::InvalidConfig(format!(
                     "price for {:?} must be finite and >= 0",
@@ -2595,7 +2632,11 @@ impl Config {
                         p.output_per_mtok,
                         p.cache_read_multiplier,
                     )
-                    .with_cache_write_multiplier(&p.model, p.cache_write_multiplier)
+                    .with_cache_write_multipliers(
+                        &p.model,
+                        p.cache_write_multiplier,
+                        p.cache_write_1h_multiplier,
+                    )
                     .with_context_window(&p.model, p.context_window)
                     .with_long_context_tier(
                         &p.model,
@@ -3594,15 +3635,38 @@ decision = { provider = "typesafe", timeout_ms = 0 }
     }
 
     #[test]
+    fn keys_that_could_never_act_are_rejected_with_the_reason() {
+        let route = |m: &str, extra: &str| {
+            format!(
+                "[[route]]\nmatch = {{ {m} }}\nmode = \"enforce\"\n\
+                 ladder = [\"anthropic/claude-haiku-4-5\"]\n{extra}"
+            )
+        };
+        let err = |toml: String| Config::parse(&toml).unwrap_err().to_string();
+        for lang in ["\"rust\"", "[\"rust\", \"go\"]"] {
+            let e = err(route(&format!("language = {lang}"), ""));
+            assert!(e.contains("can never match"), "{e}");
+        }
+        let session =
+            |on: &str| format!("[route.session]\npolicy = \"pin\"\nupgrade_on = [{on}]\n");
+        let e = err(route("", &session("\"gate_fail\", \"repeat_tool_errors\"")));
+        assert!(e.contains("not implemented"), "{e}");
+        assert!(Config::parse(&route("", &session("\"gate_fail\""))).is_ok());
+    }
+
+    #[test]
     fn cache_ttl_and_write_multiplier_parse_and_are_validated() {
         let price = "[[price]]\nmodel = \"x/y\"\ninput_per_mtok = 1.0\noutput_per_mtok = 1.0\n";
         let c = Config::parse(&format!(
-            "{price}cache_write_multiplier = 1.0\n[cache_ttl_secs]\nopenai = 600\n"
+            "{price}cache_write_multiplier = 1.0\ncache_write_1h_multiplier = 1.5\n\
+             [cache_ttl_secs]\nopenai = 600\n"
         ))
         .expect("valid");
         assert_eq!(c.cache_ttl_secs.get("openai"), Some(&600));
         let p = c.price_table().get("x/y").expect("priced");
         assert!((p.cache_write_multiplier - 1.0).abs() < 1e-12);
+        assert!((p.cache_write_1h_multiplier - 1.5).abs() < 1e-12);
+        assert!(Config::parse(&format!("{price}cache_write_1h_multiplier = -1.0\n")).is_err());
         assert!(Config::parse(&format!("{price}cache_write_multiplier = -1.0\n")).is_err());
         assert!(Config::parse("[cache_ttl_secs]\nopenai = 0\n").is_err());
         assert!(Config::parse("[cache_ttl_secs]\nopenai = 86401\n").is_err());

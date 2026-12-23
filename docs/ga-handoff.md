@@ -23,7 +23,7 @@ person, a clock, a credential, or an external party. This is that list.
 - **30-day self-host soak** (SPEC §M3, [runbook](runbooks/soak.md)): run the proxy on real
   agent traffic for 30 continuous days with the false-pass SLO alarm armed. This is the GA
   gate that no amount of code replaces. The observability for it is committed
-  ([Grafana dashboard](observability/grafana-firstpass.json)); durable receipts
+  ([Grafana dashboard](../deploy/observability/grafana-firstpass.json)); durable receipts
   (`FIRSTPASS_RECEIPTS=durable`) mean the audit chain survives the whole window.
 - **Live bandit A/B**: promote `algorithm = "thompson"` to default only after a real
   thompson-vs-ucb1 run on your workload shows the win (ADR 0007). Same for flipping the

@@ -356,11 +356,14 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
         .config_hash
         .as_ref()
         .and_then(|_| std::env::var_os("FIRSTPASS_CONFIG"));
+    let mut sighup: Option<tokio::task::JoinHandle<()>> = None;
     let router = match config_path {
         Some(path) => {
             let reloader = crate::reload::Reloader::new(state, path.into())?;
             #[cfg(unix)]
-            reloader.listen_sighup()?;
+            {
+                sighup = Some(reloader.listen_sighup()?);
+            }
             reloader.router()
         }
         None => app(state)?,
@@ -387,13 +390,21 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
         worker.shutdown(std::time::Duration::from_secs(3)).await;
     }
 
-    // Dropping `traces` (via `state`, already out of scope) closes the channel; wait for the
-    // writer to flush and exit before the process ends.
-    drop(writer);
+    // The writer exits when the last sender is dropped. The server's went with the router; the
+    // SIGHUP listener holds another, and detached work (receipts being built, shadow and paired
+    // calls) may hold more for a moment, hence the bounded wait.
+    if let Some(task) = sighup.take() {
+        task.abort();
+    }
+    store::drain_writer(writer, WRITER_DRAIN).await;
     // Release the writer lock so the next process can start immediately without a stale PID.
     store::release_writer_lock(std::path::Path::new(&db_path));
     Ok(())
 }
+
+/// How long shutdown waits for queued receipts to reach the store. Under the 10 s `docker stop`
+/// allows before it kills the process.
+const WRITER_DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Resolves on Ctrl-C or, on unix, SIGTERM: what `docker stop` and a Kubernetes pod termination
 /// send. Without it the process ignores the request and is killed when the grace period ends.
