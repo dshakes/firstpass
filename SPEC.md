@@ -515,7 +515,8 @@ A common and fair worry. The precise answer:
   failover, which is a sellable feature by itself).
 - **Which provider errors fail over, and which are returned.** Transport errors, 429 (after its
   retries) and 5xx fail over. A 400 or 413 that names the context window climbs, since a taller rung
-  may fit it. A 400, 404 or 422 on a native Responses request climbs, then falls back to passthrough.
+  may fit it. A 400, 404 or 422 on a native Responses request climbs, and is
+  relayed only as §9.4 allows.
   A 400 or 422 on a body Firstpass translated for the rung climbs too (§9.4).
   Any other 400, 401, 402, 403, 404, 413 or 422 stops the ladder and is returned to the caller with
   that status: a taller rung would hide a broken key, model id or request behind a bigger bill. If no
@@ -634,7 +635,7 @@ fallback, and never reaches the verified cache. If no rung is free of blocking f
 ends as HTTP 502 `engine_error`. A blocking gate that is not in the route's `gates` never runs. An
 id that is neither built in nor defined, or that is in `escalation.elastic.expensive_gates`, is
 rejected at parse. Nothing is redacted or rewritten. Only model output on the enforce path is scanned: observe
-passthrough, and any enforce-to-passthrough fallback, is not, and there is no input-side check.
+passthrough, and any enforce-to-passthrough fallback (§9.4 says which a blocking gate stops), is not, and there is no input-side check.
 Verified-cache replays are not re-scanned. `firstpass_guard_blocked_total{gate}` counts withheld
 attempts. These are precision-first patterns, not a classifier; for broader detection supply a
 subprocess `[[gate]]` and list it in `block_on_fail`.
@@ -1023,7 +1024,7 @@ All are optional and omitted when absent, so older receipts re-derive the same h
 | Field | Meaning |
 |---|---|
 | `ungated_reason` | why an answer on an enforce route was not gated, or `no_gate_ran` |
-| `skipped_rungs[]` | `{rung, model, reason}` for rungs not called: the request could not fit, could not be translated for the rung, or its provider had no credential; on a `translation_rejected` relay also rungs called and refused, `rejected_<status>` |
+| `skipped_rungs[]` | `{rung, model, reason}` for rungs not called: the request could not fit, could not be translated for the rung, or its provider had no credential; on a `translation_rejected` or `native_shape_unsupported` relay also rungs called and refused, `rejected_<status>` |
 | `session_pin` | `{rule, pinned_before, pinned_after, switch}` (§8.4) |
 | `attempts[].losses[]` | loss ledger: `{kind, direction, count, detail?}`; fixed vocabulary, never content |
 | `attempts[].gate_ms`, `final.ttfb_ms` | latency split (§7.1a) |
@@ -1043,8 +1044,12 @@ with the reason. A 400 or 422 on a translated body climbs the ladder, because th
 translation's (one on the client's own body stops it, §7.2). When every rung of an
 Anthropic-inbound ladder is translated and every rung called answered 400 or 422, the request is
 relayed (`translation_rejected`), unless it is pinned or a gate of the route is in
-`[guard] block_on_fail`. In every other case the client gets the error; the order in which the rungs
-failed does not change this. Tool-call ids a vendor would reject are replaced by a one-to-one,
+`[guard] block_on_fail`. The same rule relays a native Responses request that every rung called
+answered 400, 404 or 422 (`native_shape_unsupported`). In every other case the client gets the
+error; the order in which the rungs failed does not change this. So a blocking guard stops every
+relay that follows a called rung. It does not stop a request relayed before any call because no rung
+can carry it: that answer is unchecked, and the response (`gated=false`) and receipt
+(`ungated_reason`) say so. Tool-call ids a vendor would reject are replaced by a one-to-one,
 deterministic mapping. The work is linear in the request, and a request with a non-string id, more
 than 65,536 ids to replace, or more than 64 collisions with ids it already uses is a 400 before any
 upstream call. A caller's credential, on a rung or on a relay, reaches only the built-in
@@ -1059,7 +1064,8 @@ whatever the reason, and no other rung is called.
 
 **Start-rung propensity.** `policy.propensity` is the probability that the policy chose the start
 rung. When some rung of the ladder could not run for this request, drawing it would have run another,
-so the field is omitted and off-policy estimates leave the receipt out.
+so the field is omitted and off-policy estimates leave the receipt out. With no such field on any
+receipt, `firstpass ope --start-rung` gives no estimate (`null` with `--json`) and says why.
 
 ### 9.5 Chain checkpoints
 

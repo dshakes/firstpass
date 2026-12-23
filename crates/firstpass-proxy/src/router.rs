@@ -271,7 +271,7 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
             )
         }
         (_, None) => {
-            // A withheld response outranks a shape-fallback hint: falling back to passthrough
+            // A withheld response outranks a relayable rejection: falling back to passthrough
             // would hand the client an ungated answer in place of the one the guard blocked.
             let withheld = attempts.iter().any(|a| is_blocked(&ctx, &a.gates));
             let outcome = if withheld {
@@ -284,13 +284,13 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
                 // Every rung was tried or sized, and none fits.
                 EngineOutcome::Rejected(UpstreamRejection::ContextOverflow)
             } else {
-                // A rejected translation is the outcome only when it is the whole story, in
+                // A relayable rejection is the outcome only when it is the whole story, in
                 // whatever order the rungs answered.
                 let fits_none =
                     |a: &Attempt| overflowed(a) || rejected.iter().any(|r| r.rung == a.rung);
                 match hard_error {
-                    Some(EngineOutcome::Rejected(UpstreamRejection::Translation))
-                        if rejected.len() != attempts.len() =>
+                    Some(EngineOutcome::Rejected(r))
+                        if r.is_relayable() && rejected.len() != attempts.len() =>
                     {
                         if attempts.iter().all(fits_none) {
                             // Shortening the conversation is what can still help.
@@ -301,10 +301,7 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
                         }
                     }
                     Some(outcome) => {
-                        if matches!(
-                            outcome,
-                            EngineOutcome::Rejected(UpstreamRejection::Translation)
-                        ) {
+                        if matches!(outcome, EngineOutcome::Rejected(r) if r.is_relayable()) {
                             crate::note::passed_over(skipped.iter().cloned().chain(rejected));
                         }
                         outcome
@@ -402,8 +399,8 @@ fn overflowed(a: &Attempt) -> bool {
         .any(|g| g.reason.as_deref() == Some(reason::CONTEXT_OVERFLOW))
 }
 
-/// The rung and status behind an [`UpstreamRejection::Translation`], for the receipt of the relay
-/// that may follow.
+/// The rung and status behind a rejection that [`UpstreamRejection::is_relayable`], for the receipt
+/// of the relay that may follow.
 fn rejected_rung(
     outcome: &EngineOutcome,
     err: &ProviderError,
@@ -411,14 +408,13 @@ fn rejected_rung(
     model: &str,
 ) -> Option<SkippedRung> {
     match (outcome, err) {
-        (
-            EngineOutcome::Rejected(UpstreamRejection::Translation),
-            ProviderError::Http { status, .. },
-        ) => Some(SkippedRung {
-            rung,
-            model: model.to_owned(),
-            reason: format!("rejected_{status}"),
-        }),
+        (EngineOutcome::Rejected(r), ProviderError::Http { status, .. }) if r.is_relayable() => {
+            Some(SkippedRung {
+                rung,
+                model: model.to_owned(),
+                reason: format!("rejected_{status}"),
+            })
+        }
         _ => None,
     }
 }
@@ -438,7 +434,7 @@ struct LadderRun {
     best: Option<(u32, ModelResponse)>,
     served_rung: Option<u32>,
     hard_error: Option<EngineOutcome>,
-    /// Rungs whose provider rejected the body Firstpass translated for it.
+    /// Rungs whose provider gave a rejection that [`UpstreamRejection::is_relayable`].
     rejected: Vec<SkippedRung>,
     rate_limits: RateLimits,
     /// Elastic verification decision on the served (or last-attempted) rung, `None` when elastic is
@@ -1506,11 +1502,6 @@ pub(crate) fn rejection(status: u16, body: &str) -> Option<UpstreamRejection> {
     UpstreamRejection::from_status(status)
 }
 
-/// The `EngineOutcome::Failed` message when every rung rejected a native Responses request's shape
-/// (see [`is_unsupported_shape`]). The proxy matches it to fall back to passthrough; it is never
-/// shown to a client.
-pub const RESPONSES_SHAPE_UNSUPPORTED: &str = "responses request shape unsupported by every rung";
-
 /// Whether a rung's 400/404/422 on a native Responses request means "this rung cannot serve this
 /// request shape" (an unsupported `reasoning`/`text.format`/hosted tool, or a base URL with no
 /// `/v1/responses`) rather than a fatal error. Only native requests: a Chat-shaped 4xx stays hard,
@@ -1531,7 +1522,8 @@ fn is_unsupported_shape(err: &ProviderError, base: &ModelRequest) -> bool {
 /// Which upstream errors do what:
 /// - transport errors, 429 and 5xx: fail over to the next rung (429 is retried first)
 /// - 400/413 that names the context window: climb, since a taller rung may fit it
-/// - 400/404/422 on a native Responses request: climb, then fall back to passthrough
+/// - 400/404/422 on a native Responses request: climb. If none serves:
+///   [`UpstreamRejection::Shape`]
 /// - 400/422 on a body Firstpass translated for this rung: climb. The client did not write that
 ///   body, so the fault may be the translation's or the model's (one without tools, say), and the
 ///   next rung gets its own. If none serves: [`UpstreamRejection::Translation`]
@@ -1549,8 +1541,7 @@ fn hard_error_outcome(
     base: &ModelRequest,
 ) -> (EngineOutcome, bool) {
     if is_unsupported_shape(err, base) {
-        let shape = RESPONSES_SHAPE_UNSUPPORTED.to_owned();
-        return (EngineOutcome::Failed(shape), true);
+        return (EngineOutcome::Rejected(UpstreamRejection::Shape), true);
     }
     let outcome = match err {
         ProviderError::Http { status, body, .. } => {
@@ -2704,7 +2695,7 @@ mod tests {
     }
 
     /// A native Responses request a cheap rung rejects (400/404/422) climbs instead of aborting;
-    /// if every rung rejects it the outcome is the fall-back-to-passthrough marker. Auth, rate
+    /// if every rung rejects it the outcome is the rejection the proxy may relay. Auth, rate
     /// limit and Chat-shaped 4xx stay hard errors, so the second rung is never tried for them.
     #[tokio::test]
     async fn native_responses_shape_rejection_climbs_but_other_4xx_stay_hard() {
@@ -2747,7 +2738,7 @@ mod tests {
             c.speculation = spec;
             let (out, _) = route_enforce(c).await;
             assert!(
-                matches!(&out, EngineOutcome::Failed(m) if m == RESPONSES_SHAPE_UNSUPPORTED),
+                matches!(out, EngineOutcome::Rejected(UpstreamRejection::Shape)),
                 "spec={spec}: {out:?}"
             );
 

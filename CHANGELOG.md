@@ -20,6 +20,15 @@
   65,536 ids to replace, or more than 64 collisions is a 400 before any provider is called.
 
 ### Fixed
+- **A blocking guard also stops the native Responses relay.** When every rung refused a Responses
+  request's shape, or one did and another failed in passing, the request was relayed un-gated even
+  with a gate of the route in `[guard] block_on_fail`. It now follows the `translation_rejected` rule:
+  relayed only when every rung called refused it and nothing on the route blocks, with each refusal in
+  `skipped_rungs`. **Behaviour change:** otherwise the client gets the error: 400 when every rung
+  refused it (also when pinned, which was a 502) or the prompt fits none, 502 when a rung failed in
+  passing.
+- **`firstpass ope --start-rung` no longer prints $0 when no receipt has a propensity.** It says there
+  is nothing to estimate and why; the new `--json` gives `"estimate": null` and `no_estimate_reason`.
 - **A pinned request is never served by another model.** If the rung named by `x-firstpass-model`
   cannot run (no key, content it cannot carry, too small a window), the request is a 400 that says
   why and no other rung is called, also when `[escalation.condense]` is on.
