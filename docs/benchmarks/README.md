@@ -48,7 +48,7 @@ Artifacts are never edited. Where a figure in one no longer reproduces, it is li
 
 | Artifact | It says | Now | Why |
 |---|---|---|---|
-| `mbpp-live-base.txt` | calibrated risk 5.5% at threshold 0.500 | Not valid. By hand from the printed rates: about 63 wrong of 813 at that threshold (7.7%), which the default method does not certify at 10% and the exact-binomial `ltt` method does. The default method certifies the strictest threshold: about 33 wrong of 783 (4.2%). | Calibration stopped inside a group of tied scores. Fixed. |
+| `mbpp-live-base.txt` | calibrated risk 5.5% at threshold 0.500 | Not valid. By hand from the printed rates: about 63 wrong of 813 at that threshold (7.7%), which the `conformal` method (the default at the time) does not certify at 10% and the exact-binomial `ltt` method (now the default) does. The `conformal` method certifies the strictest threshold: about 33 wrong of 783 (4.2%). | Calibration stopped inside a group of tied scores. Fixed. |
 | `mbpp-974-opus.txt` | threshold 0.5, calibration risk 3.79%, held-out 5.21% of 403 | threshold 1.0, 3.30%, 3.05% of 394 | Same defect. |
 | `mbpp-974-opus.txt`, `mbpp-974-sonnet-k5.txt` | meta-verifier section, 487 held-out | The current code scores 974. Opus: first-pass 0.9333 at $2.9961, was 0.9343 at $1.4674. Sonnet: 0.9230 at $15.2522, was 0.9240 at $7.7321. | The scoring code changed after the run. |
 | `swebench-60-stratified.txt` | $0.80 per resolved task | $0.75 | The $0.80 charges both rungs on every task. Firstpass stops when the first passes. |

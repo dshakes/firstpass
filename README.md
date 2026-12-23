@@ -168,7 +168,7 @@ Session budgets and breakers key on headers the client sends. They stop accident
 
 What has been run against which client: [compatibility matrix](docs/benchmarks/agent-compat.md) (observe mode, fake upstream).
 
-**Providers.** Built in: `anthropic`, `openai`, `groq`, `deepseek`, `together`, `fireworks`, `mistral`, `openrouter`, `xai`, `cerebras`. Gemini, AWS Bedrock, Google Vertex, Azure, Ollama or vLLM need a `[[provider]]` block ([example config](firstpass.example.toml)). Every rung needs a price; models without a built-in one need a `[[price]]` block. The Anthropic path was live-verified in earlier work; the other adapters are tested against local mocks only. Nothing unreleased has been run against a live provider.
+**Providers.** Built in: `anthropic`, `openai`, `groq`, `deepseek`, `together`, `fireworks`, `mistral`, `openrouter`, `xai`, `cerebras`. Gemini, AWS Bedrock, Google Vertex, Azure and local servers (Ollama, LM Studio, vLLM, llama.cpp) need a `[[provider]]` block: `firstpass provider add ollama` prints one, and `firstpass provider test` checks it ([example config](firstpass.example.toml)). Every rung needs a price; models without a built-in one need a `[[price]]` block. The Anthropic path was live-verified in earlier work; the other adapters are tested against local mocks only. Nothing unreleased has been run against a live provider.
 
 ## Evidence
 
@@ -177,7 +177,7 @@ Each number links to a committed artifact. Each belongs to one dataset and ladde
 | Finding | Kind of run |
 |---|---|
 | 974 MBPP coding tasks, haiku to opus: gating added **+15.2 points** of success over always-cheap (95% CI 12.9 to 17.5) and made no task worse than always-cheap. It cost **57% less** per success than always-opus and was **2.3 points less** successful ([artifact](docs/benchmarks/mbpp-policy-974-opus.txt)). On this workload opus is no better than sonnet; against a sonnet top rung the saving is **12%** ([artifact](docs/benchmarks/mbpp-policy-974.txt)). The gate's asserts are also in the prompt. | Live calls |
-| Same tasks, target of at most 10% served failure at 95% confidence: served failure **7.7%**, about 83% (813 of 974) served by the cheap model, gate false-accept rate 14.7%. The exact-binomial `ltt` method certifies that threshold; the default method does not. Measured on the set used to calibrate, not held out ([artifact](docs/benchmarks/mbpp-live-base.txt), [correction](docs/benchmarks/README.md#corrections)). | Live calls, one run |
+| Same tasks, target of at most 10% served failure at 95% confidence: served failure **7.7%**, about 83% (813 of 974) served by the cheap model, gate false-accept rate 14.7%. The exact-binomial `ltt` method (the default) certifies that threshold; the older `conformal` method does not. Measured on the set used to calibrate, not held out ([artifact](docs/benchmarks/mbpp-live-base.txt), [correction](docs/benchmarks/README.md#corrections)). | Live calls, one run |
 | 500 SWE-bench Verified agent runs per model: **no per-request cascade beat always using the top model.** Choosing one model for the whole workload solved 374 against 384 (difference not significant, though non-inferiority within 1 point was not shown) at **71% lower cost** ([numbers](docs/benchmarks/agentic-real-runs.md)). | Replay of public runs |
 | Certified selection: MBPP **halted** the cheaper model (84.6% against 95.4%); APPS (290 problems) stayed **undecided**. The run also exposed three Firstpass bugs, since fixed ([write-up](docs/benchmarks/live-certified-selection.md)). | Live calls |
 

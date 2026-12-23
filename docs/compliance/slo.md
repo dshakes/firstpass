@@ -9,7 +9,7 @@ document states the bound and its conditions precisely enough to write into an S
 > threshold), no more than **α** are wrong, at confidence **1 − δ**, for a threshold calibrated
 > with `--method ltt` on labelled outcomes exchangeable with the traffic served.
 
-The default `conformal` method adds a Hoeffding slack at each candidate threshold without a
+The older `conformal` method adds a Hoeffding slack at each candidate threshold without a
 multiple-testing correction, so quote the confidence level for `ltt`.
 
 - **α** (target served-failure rate) and **δ** (confidence) are yours to set. The published

@@ -110,7 +110,7 @@
   </tbody>
 </table></div>
 <p>All rows are <code>firstpass-bench --suite</code>, which takes seconds and prints the same bytes for the same commit. The <a href="https://github.com/dshakes/firstpass/blob/main/docs/benchmarks/scorecard.md">full scorecard</a> adds gate precision and recall, escalation, held-out bounds, data hashes and the caveats to read before quoting a row. The <a href="https://github.com/dshakes/firstpass/blob/main/docs/benchmarks/README.md">benchmarks README</a> gives a second command for each row that has one.</p>
-<div class="note warn"><span class="nt">Read the bounds table too</span> With the suite's held-out split, the default <code>conformal</code> method certified no threshold on these replays: about 487 calibration items are too few for it at a 10% target. The exact-binomial <code>ltt</code> method certified one on each 974-task replay. Neither certified one on SWE-bench.</div>
+<div class="note warn"><span class="nt">Read the bounds table too</span> With the suite's held-out split, the older <code>conformal</code> method (the default before this release) certified no threshold on these replays: about 487 calibration items are too few for it at a 10% target. The exact-binomial <code>ltt</code> method certified one on each 974-task replay. Neither certified one on SWE-bench.</div>
 
 <h2 id="labels">What the labels mean<a class="anchor" href="#labels" aria-label="Link to this section">#</a></h2>
 <div class="tblwrap"><table>
