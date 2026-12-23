@@ -532,8 +532,9 @@ pub enum RouteClass {
     Model(Dialect),
     /// A $0 model-route call (count tokens): operator key injected; not checked or budgeted (D3).
     Free(Dialect),
-    /// A Gemini action other than generate / countTokens. It would be relayed with no receipt,
-    /// so its spend could not be metered: refused for VK requests (fail closed).
+    /// Everything not listed here: a Gemini action other than generate / countTokens, an
+    /// embeddings, batch or stored-response relay, and any route added later. Its spend is not
+    /// metered against a key, so VK requests are refused (fail closed).
     Unmetered,
     /// The MCP gateway (`/mcp/*`): a virtual key is a model-spend credential only, so it is
     /// refused here with the opaque 401 a legacy key gets on a model route (third review).
@@ -549,6 +550,8 @@ pub fn route_class(path: &str) -> RouteClass {
         "/v1/messages" => RouteClass::Model(Dialect::Anthropic),
         "/v1/messages/count_tokens" => RouteClass::Free(Dialect::Anthropic),
         "/v1/chat/completions" | "/v1/responses" => RouteClass::Model(Dialect::Openai),
+        "/v1/feedback" | "/v1/capabilities" | "/v1/models" | "/v1/receipts" | "/v1/experiments"
+        | "/v1/spend" => RouteClass::Other,
         p if p == "/mcp" || p.starts_with("/mcp/") => RouteClass::Mcp,
         p => match p.strip_prefix("/v1beta/models/") {
             // Classified on the DECODED segment, through the same validator the handler routes
@@ -564,7 +567,7 @@ pub fn route_class(path: &str) -> RouteClass {
                     _ => RouteClass::Unmetered,
                 }
             }
-            None => RouteClass::Other,
+            None => RouteClass::Unmetered,
         },
     }
 }
@@ -4124,6 +4127,68 @@ mod serving_tests {
                 hits[1].dump
             );
         }
+    }
+
+    /// A route nobody listed is refused for a virtual key and never runs, so one added later is
+    /// closed until someone decides otherwise. The relays are such routes.
+    #[tokio::test]
+    async fn a_route_nobody_listed_is_refused_for_virtual_keys() {
+        use axum::routing::any;
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(
+            &db,
+            &upstream,
+            None,
+            &["anthropic", "openai"],
+            &[],
+        ))
+        .await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let ran = Arc::new(AtomicU32::new(0));
+        let count = ran.clone();
+        let unlisted = axum::Router::new()
+            .route(
+                "/v1/added-later",
+                any(move || async move { count.fetch_add(1, Ordering::SeqCst).to_string() }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                h.state.clone(),
+                crate::tenant_auth::auth_middleware,
+            ));
+        let router = unlisted.merge(app(h.state.clone()).unwrap());
+        for (method, uri) in [
+            ("GET", "/v1/added-later"),
+            ("POST", "/v1/embeddings"),
+            ("POST", "/v1/messages/batches"),
+            ("GET", "/v1/messages/batches/b1"),
+            ("POST", "/v1/messages/batches/b1/cancel"),
+            ("GET", "/v1/messages/batches/b1/results"),
+            ("GET", "/v1/responses/r1"),
+            ("DELETE", "/v1/responses/r1"),
+            ("POST", "/v1/responses/r1/cancel"),
+            ("GET", "/v1/responses/r1/input_items"),
+        ] {
+            for (key, want) in [
+                (Some(k.plaintext()), StatusCode::BAD_REQUEST),
+                (None, StatusCode::UNAUTHORIZED),
+            ] {
+                let mut req = axum::http::Request::builder().method(method).uri(uri);
+                if let Some(key) = key {
+                    req = req.header("x-firstpass-key", key);
+                }
+                let req = req.body(Body::from("{}")).unwrap();
+                let got = router.clone().oneshot(req).await.unwrap().status();
+                assert_eq!(got, want, "{method} {uri}");
+            }
+        }
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+        assert!(mock.hits().is_empty());
+        // The listed ones still answer.
+        let listed = axum::http::Request::get("/v1/spend").header("x-firstpass-key", k.plaintext());
+        let got = router.oneshot(listed.body(Body::empty()).unwrap()).await;
+        assert_eq!(got.unwrap().status(), StatusCode::OK);
     }
 
     // ── Finding 5: verification under load ──────────────────────────────────────────────

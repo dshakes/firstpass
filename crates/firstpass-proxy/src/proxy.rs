@@ -535,19 +535,19 @@ fn emit_trace(
 }
 
 /// An inbound model request, as `[breaker]` sees it.
-struct BreakerRequest<'a> {
-    headers: &'a HeaderMap,
-    body: &'a Bytes,
-    tenant: &'a str,
-    provider: &'static str,
-    api: &'static str,
-    vk: Option<&'a Arc<crate::vk::Grant>>,
+pub(crate) struct BreakerRequest<'a> {
+    pub(crate) headers: &'a HeaderMap,
+    pub(crate) body: &'a Bytes,
+    pub(crate) tenant: &'a str,
+    pub(crate) provider: &'static str,
+    pub(crate) api: &'static str,
+    pub(crate) vk: Option<&'a Arc<crate::vk::Grant>>,
 }
 
 /// `[breaker]`, checked once per request by each model handler before anything else is reserved
 /// or sent, so it covers enforce and observe alike. A refusal is receipted and returned; a warn
 /// is left on the request's note for its receipt.
-fn breaker_check(state: &AppState, req: BreakerRequest<'_>) -> Option<Box<Response>> {
+pub(crate) fn breaker_check(state: &AppState, req: BreakerRequest<'_>) -> Option<Box<Response>> {
     let breaker = &state.config.routing.as_ref()?.breaker;
     if !breaker.any() {
         return None;
@@ -656,7 +656,7 @@ fn agent_ref(headers: &HeaderMap) -> Option<crate::budget::AgentRef> {
 /// How an observe passthrough is metered: the VK grant when there is one (VK requests skip
 /// `byok_gate`: the injected operator key is not a BYOK key), else the BYOK gate as before.
 /// Either is then wrapped in the `per_session_usd` hold when that cap is set.
-fn observe_meter(
+pub(crate) fn observe_meter(
     state: &AppState,
     vk: Option<Arc<crate::vk::Grant>>,
     headers: &HeaderMap,
@@ -729,14 +729,14 @@ fn observe_meter(
 }
 
 /// What [`observe_meter`] needs to know about the call it is about to forward.
-struct ObserveCall<'a> {
+pub(crate) struct ObserveCall<'a> {
     /// Filled from the body when `per_session_usd` needs a session and no header gave one.
-    session: &'a mut Option<String>,
-    tenant: &'a str,
-    body: &'a Bytes,
-    model: Option<String>,
-    provider: &'static str,
-    api: &'static str,
+    pub(crate) session: &'a mut Option<String>,
+    pub(crate) tenant: &'a str,
+    pub(crate) body: &'a Bytes,
+    pub(crate) model: Option<String>,
+    pub(crate) provider: &'static str,
+    pub(crate) api: &'static str,
 }
 
 /// ADR 0017 D3 + D4, checked once per request before any branch. With VK mode off: `Ok`,
@@ -815,7 +815,7 @@ fn vk_check(
 }
 
 /// The request body's top-level `model`, for [`vk_check`].
-fn body_model(body: &[u8]) -> Option<String> {
+pub(crate) fn body_model(body: &[u8]) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct M {
         model: String,
@@ -1141,6 +1141,7 @@ pub(crate) fn app_with_limit(
             "/v1beta/models/{model_action}",
             post(gemini_generate_content),
         )
+        .merge(crate::relay::routes())
         .route("/v1/feedback", post(feedback))
         .route("/v1/capabilities", get(capabilities))
         .route("/v1/models", get(models))
@@ -5880,7 +5881,7 @@ fn process_sse_line(line: &[u8], usage: &mut SseUsage) {
 /// must never affect what the caller sees. `resp_body` is `Some` for a forwarded response and
 /// `None` when the upstream call failed outright.
 #[allow(clippy::too_many_arguments)]
-fn spawn_trace(
+pub(crate) fn spawn_trace(
     state: &AppState,
     req_body: Bytes,
     resp_body: Option<Bytes>,
@@ -6099,6 +6100,58 @@ fn response_usage(body: &[u8]) -> ResponseUsage {
     }
 }
 
+/// What a relayed call cost, or `None` when its model has no price. Model names are compared
+/// without a leading `{provider}/`, which a caller may or may not have written.
+///
+/// A dated snapshot in the response (`claude-haiku-4-5-20251001`) may have no price of its own: it
+/// takes the request model's, but only when it is a snapshot of it. Any other unpriced response
+/// model must not be billed at the request model's price.
+fn billed_cost(
+    config: &ProxyConfig,
+    provider: &str,
+    model: &str,
+    req_model: Option<&str>,
+    billed: firstpass_core::TokenUse,
+) -> Option<f64> {
+    let prefix = format!("{provider}/");
+    let bare = |m: &str| m.strip_prefix(&prefix).unwrap_or(m).to_owned();
+    let price = |m: &str| {
+        let priced = config
+            .prices
+            .cost_usd_with_cache(&format!("{prefix}{m}"), billed);
+        priced.ok()
+    };
+    let (model, req_model) = (bare(model), bare(req_model.unwrap_or("unknown")));
+    price(&model).or_else(|| {
+        is_snapshot_of(&model, &req_model)
+            .then(|| price(&req_model))
+            .flatten()
+    })
+}
+
+/// [`billed_cost`] of a response about to be receipted by [`build_trace`], which records an
+/// unknown cost as 0. `None` too when the response reported no usage.
+pub(crate) fn observed_cost(
+    config: &ProxyConfig,
+    provider: &str,
+    resp_body: &[u8],
+    req_model: Option<&str>,
+) -> Option<f64> {
+    let usage = response_usage(resp_body);
+    let billed = firstpass_core::TokenUse {
+        input: usage.in_tokens,
+        cache_write: usage.cache_write_tokens,
+        cache_write_1h: usage.cache_write_1h_tokens,
+        cache_read: usage.cache_read_tokens,
+        output: usage.out_tokens,
+    };
+    if billed.input + billed.cache_write + billed.cache_read + billed.output == 0 {
+        return None;
+    }
+    let model = usage.model.as_deref().or(req_model)?;
+    billed_cost(config, provider, model, req_model, billed)
+}
+
 /// Build the observe-mode trace for a request that was successfully forwarded and answered.
 ///
 /// `api` is the wire API name recorded in the trace (e.g. `"anthropic.messages"`,
@@ -6137,41 +6190,8 @@ fn build_trace(
         .unwrap_or("unknown")
         .to_owned();
 
-    let cost_usd = config
-        .prices
-        .cost_usd_with_cache(
-            // A model already written as `{provider}/name` must not become `{provider}/{provider}/name`.
-            &format!(
-                "{provider}/{}",
-                model
-                    .strip_prefix(&format!("{provider}/"))
-                    .unwrap_or(&model)
-            ),
-            billed,
-        )
-        .or_else(|_| {
-            // Dated model snapshot (e.g. `claude-haiku-4-5-20251001`) may have no price entry;
-            // fall back to the request model only when the response model is a recognised
-            // date-versioned snapshot of it. An unrelated unpriced response model stays at $0.
-            //
-            // Strip a leading `{provider}/` from both sides so `"openai/gpt-4.1-mini"` in the
-            // request body does not produce a double-prefixed key `"openai/openai/gpt-4.1-mini"`.
-            let bare_req = req_model.as_deref().unwrap_or("unknown");
-            let bare_req = bare_req
-                .strip_prefix(&format!("{provider}/"))
-                .unwrap_or(bare_req);
-            let bare_resp = model
-                .strip_prefix(&format!("{provider}/"))
-                .unwrap_or(&model);
-            if is_snapshot_of(bare_resp, bare_req) {
-                config
-                    .prices
-                    .cost_usd_with_cache(&format!("{provider}/{bare_req}"), billed)
-            } else {
-                Err(firstpass_core::error::Error::UnknownModel(model.clone()))
-            }
-        })
-        .unwrap_or(0.0);
+    let cost_usd =
+        billed_cost(config, provider, &model, req_model.as_deref(), billed).unwrap_or(0.0);
 
     let resp_json: Value = serde_json::from_slice(resp_body).unwrap_or_default();
     let attempt = Attempt {
@@ -6285,44 +6305,8 @@ fn build_stream_trace_from_usage(
         .unwrap_or("unknown")
         .to_owned();
 
-    let cost_usd = config
-        .prices
-        .cost_usd_with_cache(
-            // A model already written as `{provider}/name` must not become `{provider}/{provider}/name`.
-            &format!(
-                "{provider}/{}",
-                model
-                    .strip_prefix(&format!("{provider}/"))
-                    .unwrap_or(&model)
-            ),
-            billed,
-        )
-        .or_else(|_| {
-            // Dated model snapshot (e.g. `claude-haiku-4-5-20251001`) may have no price entry;
-            // fall back to the request model only when the response model is a recognised
-            // date-versioned snapshot of it (e.g. `claude-haiku-4-5-20251001` is a snapshot of
-            // `claude-haiku-4-5`). An unrelated unpriced model does NOT get billed at the request
-            // model's price — it stays at $0 so the discrepancy is visible in the audit trace.
-            //
-            // Also strip a leading `{provider}/` from the request model so a caller that writes
-            // `"model": "openai/gpt-4.1-mini"` does not produce a double-prefixed lookup key.
-            let bare_req = req_model.as_deref().unwrap_or("unknown");
-            let bare_req = bare_req
-                .strip_prefix(&format!("{provider}/"))
-                .unwrap_or(bare_req);
-            // Strip provider prefix from response model too (same defence).
-            let bare_resp = model
-                .strip_prefix(&format!("{provider}/"))
-                .unwrap_or(&model);
-            if is_snapshot_of(bare_resp, bare_req) {
-                config
-                    .prices
-                    .cost_usd_with_cache(&format!("{provider}/{bare_req}"), billed)
-            } else {
-                Err(firstpass_core::error::Error::UnknownModel(model.clone()))
-            }
-        })
-        .unwrap_or(0.0);
+    let cost_usd =
+        billed_cost(config, provider, &model, req_model.as_deref(), billed).unwrap_or(0.0);
 
     // `"max_tokens"` is Anthropic's stop_reason; `"length"` is OpenAI's finish_reason for
     // the same condition.

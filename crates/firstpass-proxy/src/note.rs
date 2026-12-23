@@ -126,6 +126,10 @@ pub(crate) fn route(ix: usize) {
     });
 }
 
+/// The [`ungated`] reason of a relayed call whose cost is not known: its receipt's
+/// `total_cost_usd` is 0 because the field is a number, not because the call was free.
+pub(crate) const COST_UNKNOWN: &str = "cost_unknown";
+
 pub(crate) fn ungated(reason: &'static str) {
     with(|n| {
         let _ = n.ungated.set(reason);

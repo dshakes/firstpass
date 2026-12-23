@@ -4,7 +4,7 @@
 //! byte-for-byte, and the response comes back byte-for-byte. Firstpass never inspects,
 //! injects, or logs the API key.
 
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use bytes::Bytes;
 
 use crate::error::ProxyError;
@@ -31,6 +31,39 @@ const OPENAI_REQUEST_HEADERS: &[&str] = &[
 pub const OPENAI_SCOPE_HEADERS: [&str; 3] =
     ["openai-organization", "openai-project", "openai-beta"];
 
+/// The vendor a relayed path belongs to, and so whose credential headers it may carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Vendor {
+    Anthropic,
+    Openai,
+}
+
+/// Relay one request to `{base}{path}` with only `vendor`'s own headers, returning the response
+/// unread. The caller validates anything from the client that `path` holds.
+///
+/// # Errors
+/// [`ProxyError::Upstream`] on a transport-level failure (see [`forward_anthropic`]).
+pub(crate) async fn relay(
+    client: &reqwest::Client,
+    vendor: Vendor,
+    base: &str,
+    method: Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, HeaderMap, reqwest::Response), ProxyError> {
+    let allowed = match vendor {
+        Vendor::Anthropic => ANTHROPIC_REQUEST_HEADERS,
+        Vendor::Openai => OPENAI_REQUEST_HEADERS,
+    };
+    let response = with_method(client, method, base, path, allowed, headers, body)
+        .send()
+        .await?;
+    let status = response.status();
+    let out_headers = passthrough_headers(&response);
+    Ok((status, out_headers, response))
+}
+
 /// Build an upstream POST request to `{base}{path}`, forwarding the headers in `allowed` and the
 /// caller's body byte-for-byte. Shared by the buffered and streaming paths of both vendors.
 fn build_request(
@@ -41,8 +74,20 @@ fn build_request(
     headers: &HeaderMap,
     body: Bytes,
 ) -> reqwest::RequestBuilder {
+    with_method(client, Method::POST, base, path, allowed, headers, body)
+}
+
+fn with_method(
+    client: &reqwest::Client,
+    method: Method,
+    base: &str,
+    path: &str,
+    allowed: &[&str],
+    headers: &HeaderMap,
+    body: Bytes,
+) -> reqwest::RequestBuilder {
     let url = format!("{}{path}", base.trim_end_matches('/'));
-    let mut req = client.post(url);
+    let mut req = client.request(method, url);
     // An Anthropic client authenticates with `x-api-key` or, signed in by OAuth, with a bearer.
     // Sent beside an `x-api-key` the bearer is another vendor's. Alone it cannot be told apart
     // from one, so it is relayed as the Anthropic credential the path says it is.

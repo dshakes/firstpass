@@ -64,6 +64,7 @@ pub mod prior;
 pub mod provider;
 pub mod provider_cli;
 pub mod proxy;
+mod relay;
 pub mod reload;
 pub mod responses;
 pub mod router;

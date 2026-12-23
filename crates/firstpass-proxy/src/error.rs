@@ -377,8 +377,9 @@ struct Native(std::sync::Arc<ProxyError>);
 /// The API a model endpoint speaks; `None` for Firstpass's own endpoints.
 fn dialect_of(path: &str) -> Option<Dialect> {
     match path {
-        "/v1/messages" | "/v1/messages/count_tokens" => Some(Dialect::Anthropic),
-        "/v1/chat/completions" | "/v1/responses" => Some(Dialect::Openai),
+        "/v1/chat/completions" | "/v1/embeddings" => Some(Dialect::Openai),
+        p if p == "/v1/messages" || p.starts_with("/v1/messages/") => Some(Dialect::Anthropic),
+        p if p == "/v1/responses" || p.starts_with("/v1/responses/") => Some(Dialect::Openai),
         p if p.starts_with("/v1beta/models/") => Some(Dialect::Gemini),
         _ => None,
     }

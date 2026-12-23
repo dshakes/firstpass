@@ -262,7 +262,7 @@ async fn vk_auth(
     }
     if class == RouteClass::Unmetered {
         return ProxyError::BadRequest(
-            "this Gemini action is not available with virtual keys".to_owned(),
+            "this endpoint is not available with virtual keys".to_owned(),
         )
         .into_response();
     }
