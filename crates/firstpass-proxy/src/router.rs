@@ -9,8 +9,10 @@
 use crate::calibrate::gate_score;
 use crate::error::UpstreamRejection;
 use crate::gate::{Gate, GateHealthRegistry, aggregate_with_policy, evaluate_all};
-use crate::provider::{Auth, ModelRequest, ModelResponse, ProviderError, ProviderRegistry};
-use firstpass_core::config::OnExhausted;
+use crate::provider::{
+    Auth, ModelRequest, ModelResponse, ProviderError, ProviderRegistry, StopReason,
+};
+use firstpass_core::config::{OnExhausted, OnRefusal};
 use firstpass_core::verdict::reason;
 use firstpass_core::{
     Attempt, BudgetCap, ElasticAction, ElasticDecision, Features, FinalOutcome, GENESIS_HASH,
@@ -66,6 +68,8 @@ pub struct EnforceCtx<'a> {
     pub budget_per_request_usd: Option<f64>,
     /// What a cap that stops escalation does (`[budget] on_exhausted`).
     pub on_exhausted: OnExhausted,
+    /// What a refusal does to the ladder (`[[route]] on_refusal`).
+    pub on_refusal: OnRefusal,
     /// Session and day caps, checked before every upstream call. `None` = neither applies.
     pub hold: Option<&'a crate::budget::Hold>,
     /// Hard ceiling on rungs attempted this request.
@@ -162,6 +166,7 @@ async fn run_ladder(ctx: &EnforceCtx<'_>) -> LadderRun {
         prices: ctx.prices,
         budget_per_request_usd: ctx.budget_per_request_usd,
         on_exhausted: ctx.on_exhausted,
+        on_refusal: ctx.on_refusal,
         hold: ctx.hold,
         max_rungs: ctx.max_rungs,
         rate_limit_retries: ctx.rate_limit_retries,
@@ -437,6 +442,33 @@ fn is_blocked(ctx: &EnforceCtx<'_>, gate_results: &[GateResult]) -> bool {
                 .iter()
                 .any(|g| g.blocks_on_fail() && g.id() == r.gate_id)
     })
+}
+
+/// Apply the stop-reason rules on top of the serve decision: `(serve, verdict, halt)`, where
+/// `halt` ends the ladder and hands the client this answer as the best attempt.
+///
+/// - **Refusal**, `on_refusal = "serve"` (default): halt, verdict `Abstain`. A pricier model is not
+///   asked to overrule a refusal unless the operator says so, and it is neither a pass (so it is
+///   not cached) nor a quality failure. `"escalate"`: a `Fail`, so the ladder climbs.
+/// - **Paused turn**: serve it if the gates pass; if not, halt with `Abstain`, because only the
+///   client can continue the turn and another model would start it over.
+/// - Anything else, and any answer a blocking guard gate withheld: unchanged.
+fn settle_stop(
+    ctx: &EnforceCtx<'_>,
+    resp: &ModelResponse,
+    blocked: bool,
+    serve: bool,
+    verdict: Verdict,
+) -> (bool, Verdict, bool) {
+    match resp.stop_reason() {
+        _ if blocked => (serve, verdict, false),
+        Some(StopReason::Refusal) => match ctx.on_refusal {
+            OnRefusal::Serve => (false, Verdict::Abstain, true),
+            OnRefusal::Escalate => (false, Verdict::Fail, false),
+        },
+        Some(StopReason::PauseTurn) if !serve => (false, Verdict::Abstain, true),
+        _ => (serve, verdict, false),
+    }
 }
 
 /// Why nothing was served when a blocking gate withheld output. Generic on purpose: it reaches
@@ -763,6 +795,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                     } else {
                         should_serve(ctx.serve_threshold, &gate_results, verdict)
                     };
+                let (serve, verdict, halt) = settle_stop(ctx, &resp, blocked, serve, verdict);
                 last_elastic = elastic_decision;
                 attempts.push(Attempt {
                     losses: Vec::new(),
@@ -773,7 +806,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                     in_tokens: resp.in_tokens,
                     cache_write_tokens: resp.cache_write_tokens,
                     cache_write_1h_tokens: resp.usage().cache_write_1h,
-                    stop_reason: None,
+                    stop_reason: resp.stop_reason().map(|r| r.as_str().to_owned()),
                     cache_read_tokens: resp.cache_read_tokens,
                     out_tokens: resp.out_tokens,
                     cost_usd: model_cost,
@@ -791,6 +824,9 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
 
                 if serve {
                     served_rung = Some(idx);
+                    break;
+                }
+                if halt {
                     break;
                 }
                 // Gate failed → escalate, unless the budget is already spent and a next rung exists.
@@ -1012,6 +1048,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                 let verdict = aggregate_with_policy(&gate_results, &fail_closed);
                 let blocked = is_blocked(ctx, &gate_results);
                 let serve = !blocked && should_serve(ctx.serve_threshold, &gate_results, verdict);
+                let (serve, verdict, halt) = settle_stop(ctx, &resp, blocked, serve, verdict);
                 attempts.push(Attempt {
                     losses: Vec::new(),
                     reported_model: resp.reported_model(),
@@ -1021,7 +1058,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                     in_tokens: resp.in_tokens,
                     cache_write_tokens: resp.cache_write_tokens,
                     cache_write_1h_tokens: resp.usage().cache_write_1h,
-                    stop_reason: None,
+                    stop_reason: resp.stop_reason().map(|r| r.as_str().to_owned()),
                     cache_read_tokens: resp.cache_read_tokens,
                     out_tokens: resp.out_tokens,
                     cost_usd: model_cost,
@@ -1039,6 +1076,8 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
 
                 if serve {
                     served_rung = Some(idx as u32);
+                    done = true;
+                } else if halt {
                     done = true;
                 } else if let Some(cap) = ctx.budget_per_request_usd
                     && spent >= cap
@@ -1538,6 +1577,7 @@ mod tests {
             prices,
             budget_per_request_usd: budget,
             on_exhausted: OnExhausted::default(),
+            on_refusal: OnRefusal::default(),
             hold: None,
             max_rungs: 3,
             rate_limit_retries: 2,
@@ -1553,6 +1593,116 @@ mod tests {
             api: "anthropic.messages".into(),
             policy_id: "static-ladder@v0".into(),
         }
+    }
+
+    /// Haiku stops with `reason`, sonnet answers normally; both engines must agree. Returns the
+    /// serving rung, where it came from, and haiku's attempt.
+    async fn stop_run(
+        reason: &str,
+        text: &str,
+        on_refusal: OnRefusal,
+        gates: &[Box<dyn Gate>],
+    ) -> (Option<u32>, ServedFrom, usize, Attempt) {
+        let ladder = vec![HAIKU.to_owned(), SONNET.to_owned()];
+        let req = base_request();
+        let mut runs = Vec::new();
+        for speculation in [0, 1] {
+            let stopped = ModelResponse {
+                raw: serde_json::json!({ "stop_reason": reason }),
+                ..resp(HAIKU, text)
+            };
+            let providers = registry(vec![
+                ("anthropic", HAIKU, Ok(stopped)),
+                ("anthropic", SONNET, Ok(resp(SONNET, "whole answer"))),
+            ]);
+            let (auth, prices) = (Auth::default(), PriceTable::defaults());
+            let health = GateHealthRegistry::new();
+            let mut c = ctx(
+                &ladder, gates, &req, &providers, &auth, &prices, None, &health,
+            );
+            c.speculation = speculation;
+            c.on_refusal = on_refusal;
+            let (out, mut t) = route_enforce(c).await;
+            assert!(matches!(out, EngineOutcome::Served(_)), "{reason}: {out:?}");
+            let n = t.attempts.len();
+            runs.push((
+                t.final_.served_rung,
+                t.final_.served_from,
+                n,
+                t.attempts.remove(0),
+            ));
+        }
+        let speculative = runs.remove(1);
+        let serial = runs.remove(0);
+        assert_eq!(serial.0, speculative.0, "{reason}");
+        assert_eq!(serial.1, speculative.1, "{reason}");
+        assert_eq!(serial.2, speculative.2, "{reason}");
+        assert_eq!(serial.3.verdict, speculative.3.verdict, "{reason}");
+        assert_eq!(serial.3.stop_reason, speculative.3.stop_reason, "{reason}");
+        serial
+    }
+
+    #[tokio::test]
+    async fn stop_reasons_decide_whether_the_ladder_climbs() {
+        use Verdict::{Abstain, Fail, Pass};
+        let gates: Vec<Box<dyn Gate>> = vec![Box::new(NonEmptyGate)];
+        let serve = OnRefusal::Serve;
+        let (first, best) = (ServedFrom::Attempt, ServedFrom::BestAttempt);
+        for (reason, text, on_refusal, rung, from, tried, verdict) in [
+            // A refusal is served as is: with text the gates would pass, or with none.
+            ("refusal", "I can't help", serve, 0, best, 1, Abstain),
+            ("refusal", "", serve, 0, best, 1, Abstain),
+            ("refusal", "no", OnRefusal::Escalate, 1, first, 2, Fail),
+            // A paused turn passes on its merits and never moves to another model.
+            ("pause_turn", "so far", serve, 0, first, 1, Pass),
+            ("pause_turn", "", serve, 0, best, 1, Abstain),
+            // Cut off by the window: `non-empty` fails it although there is text.
+            (
+                "model_context_window_exceeded",
+                "half an ans",
+                serve,
+                1,
+                first,
+                2,
+                Fail,
+            ),
+        ] {
+            let (r, f, n, a) = stop_run(reason, text, on_refusal, &gates).await;
+            assert_eq!((r, f, n), (Some(rung), from, tried), "{reason} {text:?}");
+            assert_eq!(a.verdict, verdict, "{reason} {text:?}");
+            assert_eq!(a.stop_reason.as_deref(), Some(reason));
+            assert_eq!(a.truncated, reason.starts_with("model_context"), "{reason}");
+        }
+        // The caller's own cap is not a gate failure.
+        let (r, f, _, a) = stop_run("max_tokens", "half", serve, &gates).await;
+        assert_eq!((r, f), (Some(0), first));
+        assert_eq!((a.truncated, a.stop_reason), (true, None));
+    }
+
+    /// A refusal a blocking guard gate withheld is a failed attempt: the ladder climbs past it.
+    #[tokio::test]
+    async fn a_blocked_refusal_is_not_served() {
+        let gates = crate::gate::mark_blocking(
+            vec![Box::new(crate::gate::JsonValidGate)],
+            &["json-valid".to_owned()],
+        );
+        let ladder = vec![HAIKU.to_owned(), SONNET.to_owned()];
+        let refused = ModelResponse {
+            raw: serde_json::json!({"stop_reason": "refusal"}),
+            ..resp(HAIKU, "no")
+        };
+        let providers = registry(vec![
+            ("anthropic", HAIKU, Ok(refused)),
+            ("anthropic", SONNET, Ok(resp(SONNET, "{}"))),
+        ]);
+        let (req, auth, prices) = (base_request(), Auth::default(), PriceTable::defaults());
+        let health = GateHealthRegistry::new();
+        let (_, trace) = route_enforce(ctx(
+            &ladder, &gates, &req, &providers, &auth, &prices, None, &health,
+        ))
+        .await;
+        assert_eq!(trace.attempts[0].verdict, Verdict::Fail);
+        assert_eq!(trace.final_.served_rung, Some(1));
     }
 
     #[tokio::test]

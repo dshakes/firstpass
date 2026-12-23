@@ -36,7 +36,9 @@ use crate::config::ProxyConfig;
 use crate::error::ProxyError;
 use crate::gate::{GateHealthRegistry, aggregate_with_policy, mark_blocking, resolve_gates};
 use crate::note;
-use crate::provider::{Auth, ChatMessage, ModelRequest, ModelResponse, ProviderRegistry};
+use crate::provider::{
+    Auth, ChatMessage, ModelRequest, ModelResponse, ProviderRegistry, StopReason,
+};
 use crate::router::{EnforceCtx, EngineOutcome, route_enforce};
 use crate::store;
 use crate::tenant_auth::{TenantId, auth_middleware};
@@ -2133,6 +2135,7 @@ async fn evaluate_shadow(job: ShadowJob, actual_cost_usd: f64) -> ShadowSignal {
         prices: &state.config.prices,
         budget_per_request_usd: budget,
         on_exhausted: Default::default(),
+        on_refusal: route.on_refusal,
         hold: None,
         max_rungs,
         rate_limit_retries,
@@ -2341,6 +2344,7 @@ fn spawn_paired_challenger(
             prices: &state.config.prices,
             budget_per_request_usd: budget,
             on_exhausted: Default::default(),
+            on_refusal: route.on_refusal,
             hold: None,
             max_rungs,
             rate_limit_retries,
@@ -3968,6 +3972,7 @@ async fn enforce_pipeline_inner(
             .as_ref()
             .map(|c| c.budget.on_exhausted)
             .unwrap_or_default(),
+        on_refusal: route.on_refusal,
         hold: hold.as_ref(),
         max_rungs,
         rate_limit_retries,
@@ -4833,15 +4838,15 @@ fn parse_model_request(body: &[u8]) -> Option<ModelRequest> {
 /// - `"tool_calls"` → `"tool_use"` (model invoked a tool)
 /// - `"length"` → `"max_tokens"` (output-token limit reached)
 /// - `"stop"` → `"end_turn"` (normal completion)
-/// - `"content_filter"` → `"end_turn"` (conservative: treated as end-of-turn)
+/// - `"content_filter"` → `"refusal"`
+/// - Mistral's `"model_length"` → `"model_context_window_exceeded"`
 /// - anything else → passed through (forward-compatible with future values)
 fn openai_finish_reason_to_anthropic(finish_reason: &str) -> &str {
     match finish_reason {
         "tool_calls" => "tool_use",
         "length" => "max_tokens",
         "stop" => "end_turn",
-        "content_filter" => "end_turn",
-        other => other,
+        other => StopReason::parse(other).map_or(other, |r| r.as_str()),
     }
 }
 
@@ -4904,7 +4909,7 @@ fn gemini_finish_reason_to_anthropic(reason: &str) -> &str {
     match reason {
         "MAX_TOKENS" => "max_tokens",
         "STOP" => "end_turn",
-        other => other,
+        other => StopReason::parse(other).map_or(other, |r| r.as_str()),
     }
 }
 
@@ -4954,6 +4959,9 @@ fn anthropic_response_json(resp: &ModelResponse) -> Value {
                 .and_then(Value::as_str)
                 .map(gemini_finish_reason_to_anthropic)
         })
+        // A refusal named elsewhere than in the stop value.
+        .filter(|r| *r != "end_turn")
+        .or_else(|| resp.stop_reason().map(StopReason::as_str))
         .unwrap_or("end_turn");
     let stop_reason_str = if stop_reason_str == "tool_use" && !has_tool_use {
         "end_turn"
@@ -5663,7 +5671,9 @@ fn process_sse_line(line: &[u8], usage: &mut SseUsage) {
                     .and_then(Value::as_str)
                     .map(str::to_owned);
             }
-            if t == "response.incomplete" {
+            if let Some(stop) = json.get("response").and_then(StopReason::of) {
+                usage.stop_reason = Some(stop.as_str().to_owned());
+            } else if t == "response.incomplete" {
                 usage.stop_reason = Some("length".to_owned());
             }
             usage.completed = true;
@@ -5680,6 +5690,11 @@ fn process_sse_line(line: &[u8], usage: &mut SseUsage) {
                 .filter(|fr| !fr.is_empty() && *fr != "FINISH_REASON_UNSPECIFIED")
             {
                 usage.stop_reason = Some(fr.to_owned());
+                usage.completed = true;
+            }
+            // A blocked prompt streams no candidate, only the block reason.
+            if json.pointer("/promptFeedback/blockReason").is_some() {
+                usage.stop_reason = Some(StopReason::Refusal.as_str().to_owned());
                 usage.completed = true;
             }
             if json.pointer("/usageMetadata/promptTokenCount").is_some() {
@@ -6021,6 +6036,7 @@ fn build_trace(
         })
         .unwrap_or(0.0);
 
+    let resp_json: Value = serde_json::from_slice(resp_body).unwrap_or_default();
     let attempt = Attempt {
         gate_ms: None,
         losses: Vec::new(),
@@ -6031,7 +6047,7 @@ fn build_trace(
         in_tokens,
         cache_write_tokens,
         cache_write_1h_tokens: billed.cache_write_1h,
-        stop_reason: None,
+        stop_reason: StopReason::of(&resp_json).map(|r| r.as_str().to_owned()),
         cache_read_tokens,
         out_tokens,
         cost_usd,
@@ -6039,8 +6055,7 @@ fn build_trace(
         gates: Vec::new(),
         verdict: Verdict::Pass,
         rate_limit_retries: 0,
-        truncated: serde_json::from_slice::<Value>(resp_body)
-            .is_ok_and(|v| crate::provider::hit_output_limit(&v)),
+        truncated: crate::provider::hit_output_limit(&resp_json),
     };
 
     let mut trace = base_trace(config, req_body, latency_ms, session_header, api);
@@ -6174,10 +6189,11 @@ fn build_stream_trace_from_usage(
 
     // `"max_tokens"` is Anthropic's stop_reason; `"length"` is OpenAI's finish_reason for
     // the same condition.
+    let stop = usage.stop_reason.as_deref().and_then(StopReason::parse);
     let truncated = matches!(
         usage.stop_reason.as_deref(),
         Some("max_tokens") | Some("length") | Some("MAX_TOKENS")
-    );
+    ) || stop == Some(StopReason::ContextWindow);
 
     let (verdict, served_from, served_rung) = match outcome {
         StreamOutcome::Served => (Verdict::Pass, ServedFrom::Attempt, Some(0u32)),
@@ -6195,7 +6211,7 @@ fn build_stream_trace_from_usage(
         in_tokens,
         cache_write_tokens,
         cache_write_1h_tokens: billed.cache_write_1h,
-        stop_reason: None,
+        stop_reason: stop.map(|r| r.as_str().to_owned()),
         cache_read_tokens,
         out_tokens,
         cost_usd,
@@ -6897,6 +6913,12 @@ pub(crate) fn openai_response_json(resp: &ModelResponse) -> Value {
     let (content_text, tool_calls) = extract_openai_content_and_tools(&resp.raw, &resp.text);
     let finish_reason = if resp.truncated() {
         "length"
+    } else if resp.stop_reason() == Some(StopReason::Refusal)
+        // OpenAI refuses with `stop` and a `refusal` text; its SDKs read `content_filter` as an
+        // error, so that pair stays as sent.
+        && resp.raw.pointer("/choices/0/finish_reason") != Some(&Value::from("stop"))
+    {
+        "content_filter"
     } else if tool_calls.is_some() {
         "tool_calls"
     } else {
@@ -6908,6 +6930,13 @@ pub(crate) fn openai_response_json(resp: &ModelResponse) -> Value {
     });
     if let Some(tc) = tool_calls {
         message["tool_calls"] = tc;
+    }
+    if let Some(refusal) = resp
+        .raw
+        .pointer("/choices/0/message/refusal")
+        .filter(|r| r.is_string())
+    {
+        message["refusal"] = refusal.clone();
     }
     // OpenAI's `prompt_tokens` includes cached input; `in_tokens` is the uncached remainder.
     let prompt_tokens = resp.in_tokens + resp.cache_read_tokens + resp.cache_write_tokens;
@@ -6997,6 +7026,12 @@ fn openai_sse_from_message(message: &Value, include_usage: bool) -> String {
         let content_chunk = chunk(serde_json::json!({ "content": text }));
         out.push_str("data: ");
         out.push_str(&content_chunk.to_string());
+        out.push_str("\n\n");
+    }
+
+    if let Some(refusal) = msg.and_then(|m| m.get("refusal")) {
+        out.push_str("data: ");
+        out.push_str(&chunk(serde_json::json!({ "refusal": refusal })).to_string());
         out.push_str("\n\n");
     }
 
@@ -9793,6 +9828,7 @@ mod tests {
         use firstpass_core::config::{Match, Mode};
         Route {
             stream: Default::default(),
+            on_refusal: Default::default(),
             match_: Match::default(),
             mode: Mode::Enforce,
             ladder: vec!["anthropic/claude-haiku-4-5".to_owned()],
@@ -15513,7 +15549,8 @@ mod tests {
         let cases = [
             ("length", "max_tokens"),
             ("stop", "end_turn"),
-            ("content_filter", "end_turn"),
+            ("content_filter", "refusal"),
+            ("model_length", "model_context_window_exceeded"),
         ];
         for (finish_reason, expected_stop_reason) in cases {
             let resp = ModelResponse {
@@ -17704,6 +17741,107 @@ mod tests {
                 assert!((t.final_.savings_usd - 2.0 * want).abs() < 1e-12);
             }
         }
+    }
+
+    /// A refusal reaches each dialect as that API's own refusal value, streamed or not, without a
+    /// second upstream call, and its receipt says why.
+    #[tokio::test]
+    async fn a_refusal_reaches_every_dialect_and_the_receipt() {
+        const REFUSED: &str = r#"{"model":"claude-haiku-4-5","content":[{"type":"text","text":"no"}],"stop_reason":"refusal","usage":{"input_tokens":1,"output_tokens":1}}"#;
+        let keys = [("x-api-key", "k"), ("authorization", "Bearer k")];
+        for (uri, body, want) in [
+            (
+                "/v1/messages",
+                ANTHROPIC_PLAIN,
+                r#""stop_reason":"refusal""#,
+            ),
+            (
+                "/v1/chat/completions",
+                CHAT,
+                r#""finish_reason":"content_filter""#,
+            ),
+            (
+                "/v1/responses",
+                RESPONSES,
+                r#""incomplete_details":{"reason":"content_filter"}"#,
+            ),
+            (GEMINI_URI, GEMINI, r#""finishReason":"SAFETY""#),
+        ] {
+            let (state, mut rx, hits) = canned_state(200, REFUSED).await;
+            let streamed = body.replacen('{', r#"{"stream":true,"#, 1);
+            let bodies = if uri == GEMINI_URI {
+                vec![body]
+            } else {
+                vec![body, &streamed]
+            };
+            for body in &bodies {
+                let resp = post(&state, uri, &keys, body).await;
+                let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(text.contains(want), "{uri}: {text}");
+                let t = next_trace(&mut rx).await;
+                assert_eq!(t.attempts.len(), 1, "{uri}");
+                assert_eq!(t.attempts[0].stop_reason.as_deref(), Some("refusal"));
+            }
+            let calls = hits.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(calls, bodies.len(), "{uri}: one call each");
+        }
+    }
+
+    /// Observe receipts name the stop too, on both of their builders.
+    #[tokio::test]
+    async fn observe_receipts_record_the_stop_reason() {
+        const PLAIN: &str = r#"{"model":"claude-haiku-4-5","content":[],"stop_reason":"model_context_window_exceeded","usage":{"input_tokens":1,"output_tokens":1}}"#;
+        const SSE: &str = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"model_context_window_exceeded\"},\"usage\":{\"output_tokens\":2}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+        let streamed = ANTHROPIC_PLAIN.replacen('{', r#"{"stream":true,"#, 1);
+        for (body, upstream) in [(ANTHROPIC_PLAIN, PLAIN), (streamed.as_str(), SSE)] {
+            let (state, mut rx, _) = canned_state(200, upstream).await;
+            let headers = [("x-api-key", "k"), ("x-firstpass-mode", "observe")];
+            let resp = post(&state, "/v1/messages", &headers, body).await;
+            axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let a = next_trace(&mut rx).await.attempts.remove(0);
+            assert_eq!(
+                a.stop_reason.as_deref(),
+                Some("model_context_window_exceeded")
+            );
+            assert!(a.truncated);
+        }
+        // The other two APIs' streams name it elsewhere.
+        for line in [
+            r#"data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"}}}"#,
+            r#"data: {"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":3}}"#,
+        ] {
+            let mut usage = SseUsage::default();
+            process_sse_line(line.as_bytes(), &mut usage);
+            let stop = usage.stop_reason.as_deref().and_then(StopReason::parse);
+            assert_eq!(stop, Some(StopReason::Refusal), "{line}");
+        }
+    }
+
+    /// OpenAI's own refusal shape survives to a Chat client, streamed or not.
+    #[test]
+    fn an_openai_refusal_text_reaches_a_chat_client() {
+        let resp = ModelResponse {
+            model: "openai/gpt-4o".to_owned(),
+            text: String::new(),
+            in_tokens: 1,
+            cache_write_tokens: 0,
+            cache_read_tokens: 0,
+            out_tokens: 1,
+            raw: serde_json::json!({"choices": [{"finish_reason": "stop",
+                "message": {"content": null, "refusal": "I can't"}}]}),
+        };
+        let out = openai_response_json(&resp);
+        assert_eq!(out["choices"][0]["message"]["refusal"], "I can't");
+        assert_eq!(out["choices"][0]["finish_reason"], "stop");
+        assert!(openai_sse_from_message(&out, false).contains(r#"{"refusal":"I can't"}"#));
+        assert_eq!(anthropic_response_json(&resp)["stop_reason"], "refusal");
+        let responses = crate::responses::response_from_chat(&out, &[]);
+        assert_eq!(responses["incomplete_details"]["reason"], "content_filter");
     }
 
     const REFUSAL_BODY: &str = r#"{"error":{"message":"leaky detail from host.internal"}}"#;

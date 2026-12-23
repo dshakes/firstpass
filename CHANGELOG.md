@@ -102,6 +102,12 @@
   The provider's own body and host are never echoed. 429, 5xx, 408 and 409 behave as before.
 - **Errors use the inbound API's envelope:** Anthropic gets the top-level `"type": "error"`, OpenAI
   `code` and `param`, Gemini `code` and `status`. `error.type` and `error.message` keep their place.
+- **Refused, paused and window-limited answers are recognised.** Receipts gain
+  `attempts[].stop_reason`. A refusal is served without climbing by default (new route key
+  `on_refusal = "escalate"` climbs instead) and is no longer cached as a pass; an answer cut off by
+  the model's context window is `truncated` and fails `non-empty`. Translated clients now see
+  `refusal` / `content_filter` / `SAFETY` where they saw a normal stop, and a Gemini answer blocked
+  before any output is no longer an engine error.
 - **Two config keys that did nothing are now rejected at parse:** `match.language` (nothing detects a
   request's language, so the route never fired) and `upgrade_on = ["repeat_tool_errors"]`. A config
   that has either no longer starts; remove the key.

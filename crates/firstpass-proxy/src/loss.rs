@@ -280,7 +280,8 @@ pub(crate) fn response(raw: &Value, api: &str) -> Vec<LossEntry> {
     } else if let Some(msg) = raw.pointer("/choices/0/message") {
         add(
             Kind::RefusalDropped,
-            usize::from(has(msg.get("refusal"))),
+            // Chat clients get it verbatim; the others get the stop reason only.
+            usize::from(has(msg.get("refusal")) && (anthropic || responses || gemini)),
             None,
         );
         add(
@@ -348,7 +349,8 @@ pub(crate) fn response(raw: &Value, api: &str) -> Vec<LossEntry> {
             if anthropic {
                 r == "content_filter"
             } else {
-                !matches!(r, "stop" | "length" | "tool_calls")
+                let chat = !(responses || gemini);
+                !matches!(r, "stop" | "length" | "tool_calls") && !(chat && r == "content_filter")
             }
         });
         add(Kind::StopReasonMapped, usize::from(mapped), None);

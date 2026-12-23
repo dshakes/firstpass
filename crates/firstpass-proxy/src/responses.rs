@@ -73,6 +73,7 @@
 use serde_json::{Map, Value};
 
 use crate::loss::Kind;
+use crate::provider::StopReason;
 
 /// Convert a Responses request body into a Chat Completions one.
 ///
@@ -810,6 +811,18 @@ pub fn output_text(resp: &Value) -> String {
     text
 }
 
+/// Whether a Responses object answered with a `refusal` part.
+#[must_use]
+pub fn has_refusal(resp: &Value) -> bool {
+    resp.get("output")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|i| i.get("content").and_then(Value::as_array))
+        .flatten()
+        .any(|p| p.get("type").and_then(Value::as_str) == Some("refusal"))
+}
+
 /// The client-executed tool calls in a Responses object's `output`, as the gate layer's
 /// `(name, json_args)` pairs: a `function_call`'s `arguments` string, or a `custom_tool_call`'s
 /// freeform `input` wrapped as `{"input": ...}` — the shape [`native_gate_tools`] declares for it.
@@ -980,15 +993,19 @@ pub fn response_from_chat(chat: &Value, custom_tools: &[String]) -> Value {
     // An earlier version of this reported a tool-call turn as `incomplete` by analogy: the model
     // is waiting, so surely it is not complete. That is wrong against the spec and would stall any
     // client that checks `status == "completed"` before reading `output`.
-    let truncated = chat
+    let incomplete = match chat
         .pointer("/choices/0/finish_reason")
         .and_then(Value::as_str)
-        == Some("length");
-    if truncated {
+    {
+        Some("length") => Some("max_output_tokens"),
+        _ if StopReason::of(chat) == Some(StopReason::Refusal) => Some("content_filter"),
+        _ => None,
+    };
+    if let Some(reason) = incomplete {
         resp.insert("status".to_owned(), Value::String("incomplete".to_owned()));
         resp.insert(
             "incomplete_details".to_owned(),
-            serde_json::json!({ "reason": "max_output_tokens" }),
+            serde_json::json!({ "reason": reason }),
         );
     } else {
         resp.insert("status".to_owned(), Value::String("completed".to_owned()));

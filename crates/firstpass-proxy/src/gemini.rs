@@ -49,6 +49,7 @@
 use serde_json::{Map, Value};
 
 use crate::loss::Kind;
+use crate::provider::StopReason;
 
 // ── inbound (Gemini → Chat) ───────────────────────────────────────────────────
 
@@ -495,6 +496,11 @@ pub fn response_from_chat(chat: &Value) -> Value {
         .and_then(Value::as_str)
         .map(chat_finish_reason_to_gemini)
         .unwrap_or("STOP");
+    let finish_reason = if StopReason::of(chat) == Some(StopReason::Refusal) {
+        "SAFETY"
+    } else {
+        finish_reason
+    };
 
     let mut parts: Vec<Value> = Vec::new();
 

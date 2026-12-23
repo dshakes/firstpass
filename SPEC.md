@@ -733,6 +733,15 @@ implies `subagent`; else `unknown`. `task_kind` is set only for agent type `expl
 nothing infers `code_edit`, `test_gen`, `extract` or `chat`. `match.language` is rejected at parse:
 nothing detects a request's language, so the route could never fire.
 
+**Stop reasons.** `[[route]] on_refusal = "serve"` (default) ends the ladder on a refusal and serves
+it as the best attempt with verdict `abstain`: it is not cached and is not a gate pass or failure (a
+paired experiment, which counts only gate passes as success, scores it 0 on either arm).
+`"escalate"` makes it a failed attempt. A `pause_turn` answer is served if its gates pass; otherwise
+it is served without climbing, because only the client can continue that turn. An answer cut off by
+the model's context window is `truncated` and fails `non-empty`; one cut off by the caller's own
+`max_tokens` is `truncated` and does not. Each dialect receives its own refusal value (`refusal`,
+`content_filter`, `SAFETY`).
+
 The headers are client claims. They choose among the routes the operator configured and nothing
 else: virtual-key allow-lists and budgets are checked against the route they select. A client can
 claim any class, so do not give a class a weaker route than you would give any caller.
@@ -942,7 +951,10 @@ provider drift from workload change, **never changes routing**, and is per proce
       // with a one-hour lifetime, billed at 2x (`[[price]] cache_write_1h_multiplier`).
       "in_tokens": 8123, "cache_write_tokens": 0, "cache_read_tokens": 0, "out_tokens": 512,
       "cost_usd": 0.0031, "latency_ms": 1740,
-      // `truncated`: present (true) only when the model stopped at the output-token limit.
+      // `truncated`: present (true) only when the answer was cut off, at the output-token limit or
+      // the model's context window.
+      // `stop_reason`: present only for `refusal`, `pause_turn` or `model_context_window_exceeded`
+      // (Anthropic's names, used for every provider's equivalent). See "Stop reasons" in §8.4.
       // `reported_model`: the model id the provider's response said it served (Anthropic/OpenAI
       // `model`, Gemini `modelVersion`); omitted when absent. Provider self-report: it pins the
       // snapshot and flags declared substitution, it does not detect a provider that misreports.

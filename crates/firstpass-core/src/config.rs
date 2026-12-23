@@ -921,6 +921,20 @@ pub struct Route {
     /// How an enforced answer reaches a streaming client. Absent = `buffer`.
     #[serde(default)]
     pub stream: StreamMode,
+    /// What a refusal does to the ladder. Absent = `serve`.
+    #[serde(default)]
+    pub on_refusal: OnRefusal,
+}
+
+/// A route's `on_refusal` key: what happens when a rung declines to answer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnRefusal {
+    /// Stop and hand the client the refusal, with its reason on the receipt.
+    #[default]
+    Serve,
+    /// Treat it as a failed attempt and climb.
+    Escalate,
 }
 
 /// A route's `stream` key: how an enforced answer reaches a streaming client.
