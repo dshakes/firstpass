@@ -200,11 +200,17 @@ Your numbers will differ. Receipts record the always-top counterfactual, so meas
 
 **It is the wrong tool if your output cannot be checked.** For open-ended prose the available gates (a judge, self-consistency) are weaker than a test or a schema.
 
-It is not a hosted service, a prompt-based classifier, or a multi-replica gateway: the Helm chart runs one pod because each replica would keep its own receipt chain.
+It is not a hosted service or a prompt-based classifier.
+
+**More than one replica** works, with limits ([guide](https://dshakes.github.io/firstpass/guide/quickstart.html#replicas)):
+- Each of N replicas enforces an equal share of the session, day and shadow caps. Together they stay under the cap, but a caller whose requests all reach one replica is refused at cap/N.
+- Virtual keys, the MCP gateway, and a challenger without a shared Redis log need one replica. With more, the proxy does not start.
+- An audit needs every replica's export. `firstpass verify` checks the set and names one that is missing. Reports read one replica's receipts and say so.
+- No autoscaling: the caps and the receipts both depend on the number of replicas.
 
 **Not verified:**
 - Anything in the unreleased work against a live provider.
-- The Helm chart beyond one install on a local kind cluster.
+- The Helm chart beyond one install of one replica on a local kind cluster. Several replicas are tested as local processes, not on a cluster.
 - Session-pinning savings on live traffic.
 - Effort rungs on current Claude models against the live API.
 - The non-Anthropic provider adapters against live endpoints.
@@ -214,7 +220,6 @@ It is not a hosted service, a prompt-based classifier, or a multi-replica gatewa
 **Not built:**
 - Streaming while verifying. Enforced answers are buffered, checked, then sent; `stream = "window"` is rejected at parse.
 - Pruning the receipt store in place. Rotate the database file instead ([store runbook](docs/runbooks/store.md)).
-- Multiple replicas. A receipt store takes one writer.
 
 **Status:** pre-1.0. No external security audit or soak period yet. The GA checklist is public ([ADR 0003](docs/adr/0003-production-ga-readiness.md)).
 

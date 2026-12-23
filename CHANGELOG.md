@@ -19,6 +19,9 @@
 - **The receipt store moves to schema 2 on first start**, and an older binary then refuses to open it.
   The change only adds a table: to go back, stop the proxy and run
   `sqlite3 firstpass.db 'PRAGMA user_version = 1'`.
+- **From one replica to more:** publish a checkpoint first. The old volume claim is kept, with its chain,
+  to archive and verify on its own. The new pods start new chains and do not know what was spent earlier
+  that day, so change `replicaCount` at 00:00 UTC if the caps matter.
 - **Auditors upgrade before replicas are turned on.** An older `firstpass verify` drops the new
   `replica` field before hashing, so it reports a chain that has it as tampered.
 - A rung whose model holds a `/` used to fail and pass the request to the next rung. It is now served,
@@ -31,6 +34,15 @@
   and checks the set: exit 5 names a replica whose chain is missing, and a chain given twice or mixing
   replicas exits 1. With neither variable set, receipts and their hashes do not change
   ([ADR 0022](docs/adr/0022-replica-chains.md)).
+- **More than one replica, with limits.** The Helm chart takes `replicaCount`. At 1 it renders what it
+  did before. Above 1 it is a StatefulSet with a volume per pod, kept on scale-down and uninstall. The
+  replicas share no counter, so each enforces 1/N of the session, day and shadow caps and runs the risk
+  controller at `delta`/N: together they stay under the cap, but a caller whose requests all reach one
+  replica is refused at cap/N. Virtual keys, the MCP gateway, a challenger without `redis_url` and the
+  default prompt salt stop such a proxy from starting. Reports, the panel and the read endpoints name
+  their replica, and `calibrate` refuses a store that holds one replica's share of the traffic. No
+  autoscaling. Tested as local processes; not run on a cluster
+  ([guide](docs/guide/quickstart.html#replicas)).
 
 ### Security
 - **Release provenance and SBOM.** Releases cut from here on get GitHub artifact attestations for every

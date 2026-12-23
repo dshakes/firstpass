@@ -299,7 +299,7 @@ the metrics are in `docs/guide/api.html#mcp-gateway`.
 **Limits.** HTTP transport only (no stdio upstreams). One shared operator credential per upstream,
 so no per-user OAuth. Tool results are not scanned. Argument validation covers a subset of JSON
 Schema and marks partial validation on the receipt. Session bindings, tool pins and caches are
-per-process, so multi-replica deployments are not supported yet. A tool that silently drops out of
+per-process, so the gateway does not start with more than one replica (§9.5). A tool that silently drops out of
 later listings stays callable under its last admitted definition until a list-changed notification
 or re-listing. SSE streams have an idle timeout only. `firstpass verify --file` does not cover tool
 receipts.
@@ -414,7 +414,7 @@ to the file named by `FIRSTPASS_DB` is the authorisation.
 Responses receipts are priced from the final `response.completed` / `response.incomplete` usage.
 
 **Known limits.**
-- Budgets are per process: N replicas allow up to N times each cap.
+- Budgets are per process, so virtual keys do not start with more than one replica (§9.5).
 - A restart re-seeds from receipts and forgets floor surcharges and in-flight reservations.
 - A process abort (release builds abort on panic) and shutdown lose dispatched-but-unreceipted calls.
 - Input-tier pricing above 200k prompt tokens is priced flat. The 32,768-token default output cap can
@@ -1095,6 +1095,13 @@ the hash, and a checkpoint names its chain `traces@<id>`. `verify` takes `--file
 chain and checks the set: each chain names one replica, no two chains claim the same one, and every
 replica that receipts or checkpoints say exists is present. A missing chain exits 5; a duplicated or
 mixed one exits 1. There is no order across chains.
+
+With `FIRSTPASS_REPLICAS` = N above 1, each replica enforces 1/N of `per_session_usd`, `per_day_usd` and
+a shadow's `max_usd_per_day`, and runs the e-process at `delta`/N, at startup and on every config reload.
+`per_request_usd` is not divided. The proxy refuses to start with virtual keys, the MCP gateway, a
+challenger without `redis_url`, or the default prompt salt. `/v1/receipts`, `/v1/spend`,
+`/v1/experiments` and `/v1/capabilities` carry `replica: {id, of}`, and feedback on a receipt another
+replica wrote is a 404 that says so.
 
 ### 9.6 Certificate statement and gate false accepts
 

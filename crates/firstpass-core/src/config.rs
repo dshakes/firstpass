@@ -1207,8 +1207,9 @@ pub enum OnExhausted {
 /// Spend caps. `None` means "no cap". A cap must be a finite number `>= 0`.
 ///
 /// Spend is what receipts record: model attempts plus gate costs. Shadow, paired-challenger and
-/// probe calls are measurement and are not counted. All caps are **per process** and in memory, as
-/// virtual-key caps are: N replicas allow up to N times each cap, and a restart forgets spend.
+/// probe calls are measurement and are not counted. All caps are enforced **per process**; with
+/// `FIRSTPASS_REPLICAS` = N the proxy divides the session and day caps by N (ADR 0022). A restart
+/// reads today's spend back from the store.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {
@@ -1242,7 +1243,7 @@ pub const MAX_TRACKED_AGENTS: u32 = 256;
 /// Applied to enforce and observe passthrough, all inbound dialects, before anything is sent
 /// upstream. Session-scoped breakers use the `(tenant, session)` identity `[budget]` uses; a
 /// request with no derivable session is exempt from them. State is **per process** and in memory:
-/// N replicas allow up to N times each limit, a restart forgets it, and a session idle for 24 h
+/// a session spread over N replicas can reach N times each limit, a restart forgets it, and a session idle for 24 h
 /// starts over. A config reload keeps it.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]

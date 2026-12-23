@@ -32,7 +32,7 @@ dead process is not a problem: `flock(2)` releases on process exit, so the next 
 cleanly. The lock is advisory: read-only tools (`firstpass verify`, `firstpass store stats`,
 `firstpass trace`) do not acquire it.
 
-**Multiple replicas:** each replica must use its own database file, on its own local or
+**Several replicas:** each replica must use its own database file, on its own local or
 `ReadWriteOnce` volume. Shared databases are not supported; two writers fork the hash chain. Do not put
 the store on a network filesystem to get around this: the lock is advisory, and how it behaves there is
 not something to rest an audit chain on. See "Replicas" below.
