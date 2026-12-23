@@ -233,3 +233,116 @@ async fn rotation_archive_verifies_independently_of_new_store() {
         "cross-store checkpoint should NOT pass"
     );
 }
+
+// --- Replica chains (ADR 0022) ------------------------------------------------------------------
+
+/// A store of `n` receipts written by replica `id` of `of`, and its export.
+async fn replica_store(id: &str, of: u32, n: usize) -> (PathBuf, String) {
+    let db = std::env::temp_dir().join(format!("fp-set-{}.db", uuid::Uuid::now_v7()));
+    append_as(&db, id, of, n).await;
+    let export = db.with_extension("jsonl");
+    std::fs::write(&export, run(&db, &["export"]).stdout).unwrap();
+    (db, export.to_str().unwrap().to_owned())
+}
+
+async fn append_as(db: &Path, id: &str, of: u32, n: usize) {
+    let replica = firstpass_core::ReplicaRef::new(id, of).unwrap();
+    let mode = firstpass_proxy::config::ReceiptsMode::BestEffort;
+    let (tx, _spill, writer) = store::open_as(db, mode, Some(replica)).unwrap();
+    for i in 0..n {
+        tx.send(trace(&format!("s{i}"))).await.unwrap();
+    }
+    drop(tx);
+    writer.await.unwrap();
+}
+
+/// `verify` over `files`, with no store and no environment.
+fn verify_set(files: &[&str], manifest: Option<&Path>) -> Output {
+    let mut args = vec!["verify"];
+    for f in files {
+        args.extend(["--file", f]);
+    }
+    if let Some(m) = manifest {
+        args.extend(["--checkpoint", m.to_str().unwrap()]);
+    }
+    run(Path::new("/nonexistent/fp.db"), &args)
+}
+
+#[tokio::test]
+async fn a_set_of_replica_chains_verifies_only_when_whole() {
+    let (db0, f0) = replica_store("fp-0", 3, 2).await;
+    let (db1, f1) = replica_store("fp-1", 3, 3).await;
+    let empty = db0.with_extension("empty");
+    std::fs::write(&empty, "").unwrap();
+    let empty = empty.to_str().unwrap();
+    let f2 = format!("fp-2={empty}");
+
+    let lines = [checkpoint(&db0), checkpoint(&db1)];
+    assert!(
+        lines[1].starts_with("firstpass-checkpoint v1 traces@fp-1 3 "),
+        "{lines:?}"
+    );
+    let manifest = db0.with_extension("manifest");
+    std::fs::write(&manifest, lines.join("\n")).unwrap();
+
+    let whole = verify_set(&[&f0, &f1, &f2], Some(&manifest));
+    assert_eq!(whole.status.code(), Some(0), "{}", stdout(&whole));
+    assert!(stdout(&whole).contains("OK: fp-1: 3 receipts"));
+
+    // An empty export with no name proves nothing about fp-2.
+    for files in [&[&f0, &f1][..], &[&f0, &f1, &empty.to_owned()][..]] {
+        let files: Vec<&str> = files.iter().map(|f| f.as_str()).collect();
+        let o = verify_set(&files, None);
+        assert_eq!(o.status.code(), Some(5), "{}", stdout(&o));
+        assert!(
+            stdout(&o).contains("MISSING: no chain given for replica fp-2"),
+            "{}",
+            stdout(&o)
+        );
+    }
+    // Calling a chain that has a checkpoint empty is truncation, not absence.
+    let f1_empty = format!("fp-1={empty}");
+    let o = verify_set(&[&f0, &f1_empty, &f2], Some(&manifest));
+    assert_eq!(o.status.code(), Some(3), "{}", stdout(&o));
+
+    let twice = verify_set(&[&f0, &f1, &f1, &f2], None);
+    assert_eq!(twice.status.code(), Some(1), "{}", stdout(&twice));
+    assert!(stdout(&twice).contains("DUPLICATE: 2 chains claim to be replica fp-1"));
+
+    let short = db1.with_extension("short.jsonl");
+    let text = std::fs::read_to_string(&f1).unwrap();
+    std::fs::write(&short, text.lines().next().unwrap()).unwrap();
+    let short = short.to_str().unwrap();
+    let o = verify_set(&[&f0, short, &f2], Some(&manifest));
+    assert_eq!(o.status.code(), Some(3), "{}", stdout(&o));
+    assert!(stdout(&o).contains("TRUNCATED: traces@fp-1 has 1 receipts"));
+
+    // JSON says the same, and one replica's own store is one chain of three.
+    let o = run(&db0, &["verify", "--json"]);
+    assert_eq!(o.status.code(), Some(5));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!((&v["valid"], &v["replica"]), (&true.into(), &"fp-0".into()));
+    assert_eq!(v["set"][0]["problem"], "missing");
+}
+
+/// A store that ran alone and then became replica 0 keeps the checkpoint name it had.
+#[tokio::test]
+async fn a_store_that_becomes_a_replica_keeps_its_old_checkpoint() {
+    let db = db_with(&["a", "b"]).await;
+    let old = checkpoint(&db);
+    append_as(&db, "fp-0", 1, 1).await;
+    let o = verify(&db, &old);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert!(checkpoint(&db).starts_with("firstpass-checkpoint v1 traces 3 "));
+}
+
+/// A verified edit to a label breaks the chain like any other edit.
+#[tokio::test]
+async fn editing_a_replica_label_breaks_the_chain() {
+    let (_db, f) = replica_store("fp-0", 2, 2).await;
+    let text = std::fs::read_to_string(&f).unwrap();
+    std::fs::write(&f, text.replace("\"of\":2", "\"of\":1")).unwrap();
+    let o = verify_set(&[&f], None);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    assert!(stdout(&o).contains("TAMPERED"));
+}

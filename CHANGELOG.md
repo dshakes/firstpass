@@ -16,8 +16,18 @@
   - **A judge or consistency model with a control character.**
 - A judge or consistency model with no provider still loads and works as it did: `"qwen"` calls the
   provider `qwen` with the model `qwen`, and a name that is no provider skips the gate with a warning.
+- **Auditors upgrade before replicas are turned on.** An older `firstpass verify` drops the new
+  `replica` field before hashing, so it reports a chain that has it as tampered.
 - A rung whose model holds a `/` used to fail and pass the request to the next rung. It is now served,
   so traffic and spend can move to it.
+
+### Added
+- **Receipts can name their replica.** With `FIRSTPASS_REPLICA_ID` (a name ending in a number, `fp-1`)
+  and `FIRSTPASS_REPLICAS` set, every receipt carries `replica: {id, of}` inside the hash, and
+  `firstpass checkpoint` names the chain `traces@fp-1`. `firstpass verify` takes `--file` more than once
+  and checks the set: exit 5 names a replica whose chain is missing, and a chain given twice or mixing
+  replicas exits 1. With neither variable set, receipts and their hashes do not change
+  ([ADR 0022](docs/adr/0022-replica-chains.md)).
 
 ### Security
 - **Release provenance and SBOM.** Releases cut from here on get GitHub artifact attestations for every

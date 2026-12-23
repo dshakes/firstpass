@@ -2276,6 +2276,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            replica: None,
             audit: None,
         };
         let t0 = mk(GENESIS_HASH, "s0");
@@ -2508,6 +2509,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            replica: None,
             audit: None,
         }
     }
@@ -2680,6 +2682,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            replica: None,
             audit: None,
         };
 
@@ -2800,6 +2803,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            replica: None,
             audit: None,
         };
         let ex = explain_trace(&t);

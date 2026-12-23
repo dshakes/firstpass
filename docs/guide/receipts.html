@@ -252,6 +252,13 @@ firstpass verify --file receipts.jsonl</code></pre></div>
 firstpass verify --checkpoint checkpoints.txt</code></pre></div>
 <p><code>verify</code> exits <code>1</code> for a broken chain, <code>2</code> when it could not check, <code>3</code> for truncation and <code>4</code> for a rewrite. A checkpoint covers records up to its position and nothing after. A receipt records what Firstpass observed and what the provider <em>reported</em> serving, not which model ran.</p>
 
+<h2 id="replicas">Replicas: one chain each<a class="anchor" href="#replicas" aria-label="Link to this section">#</a></h2>
+<div class="tldr">Each replica writes its own chain. Every receipt names the replica that wrote it and how many there were, inside the hash, so leaving a chain out of an audit shows.</div>
+<p>Set <code>FIRSTPASS_REPLICA_ID</code> (a stable name ending in a number, such as <code>fp-1</code>) and <code>FIRSTPASS_REPLICAS</code> on each replica. With neither set, receipts are exactly as before. An auditor collects every replica's export and a manifest: a file with each replica's <code>firstpass checkpoint</code> line.</p>
+<div class="codeblock"><div class="cb-head"><span>bash</span></div><pre><code>firstpass verify --file fp-0.jsonl --file fp-1.jsonl --file fp-2.jsonl \
+  --checkpoint manifest.txt</code></pre></div>
+<p>A missing chain exits <code>5</code> and is named. A chain given twice, or one that mixes two replicas, exits <code>1</code>. One replica's own store is one chain of several, so <code>verify</code> there checks it and still exits <code>5</code>. A replica scaled away stays in the set: keep its volume or its export. There is no order across chains, only within each. The auditor's <code>firstpass</code> must be at least as new as the receipts. Design: <a href="https://github.com/dshakes/firstpass/blob/main/docs/adr/0022-replica-chains.md" rel="noopener">ADR 0022</a>; steps: <a href="https://github.com/dshakes/firstpass/blob/main/docs/runbooks/store.md" rel="noopener">store runbook</a>.</p>
+
 <h2 id="tool-receipts">MCP tool-call receipts (experimental)<a class="anchor" href="#tool-receipts" aria-label="Link to this section">#</a></h2>
 <div class="tldr">When the experimental <a href="configuration.html#mcp-gateway">MCP gateway</a> is on, every <code>tools/call</code> it forwards or denies by policy gets a record in a <b>second hash chain</b>, separate from the trace chain above. Traces and <code>firstpass verify</code> output are unchanged for anyone who never enables the gateway.</div>
 <div class="note warn"><span class="nt">Status</span> Experimental and <b>default-off</b> behind <code>FIRSTPASS_MCP_GATEWAY=1</code>. It is pending external security review and is not yet recommended for production use with untrusted tenants.</div>
@@ -294,7 +301,7 @@ firstpass verify --checkpoint checkpoints.txt</code></pre></div>
 
 <nav class="pager" aria-label="Pagination"><a class="prev" href="guarantee.html"><span class="dir">← Previous</span><span class="t">The guarantee</span></a><a class="next" href="providers.html"><span class="dir">Next →</span><span class="t">Providers</span></a></nav>
 </main>
-<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#why" class="">Why receipts</a><a href="#chain" class="">The hash chain</a><a href="#record" class="">A real receipt</a><a href="#export" class="">Export &amp; verify</a><a href="#checkpoints" class="">Checkpoints</a><a href="#tool-receipts" class="">MCP tool receipts</a><a href="#durable" class="">Durable never-drop</a><a href="#compliance" class="">Compliance</a></nav>
+<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#why" class="">Why receipts</a><a href="#chain" class="">The hash chain</a><a href="#record" class="">A real receipt</a><a href="#export" class="">Export &amp; verify</a><a href="#checkpoints" class="">Checkpoints</a><a href="#replicas" class="">Replicas</a><a href="#tool-receipts" class="">MCP tool receipts</a><a href="#durable" class="">Durable never-drop</a><a href="#compliance" class="">Compliance</a></nav>
 </div>
 <footer class="foot"><div class="wrap">
   <div class="cols">

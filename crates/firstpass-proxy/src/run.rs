@@ -142,7 +142,11 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
     // MCP gateway (ADR 0018), default-off. First, so its startup refusals (open relay, bad
     // `auth_header`, missing credential, forbidden upstream address) fire before anything binds.
     let mcp_gateway = crate::mcp_gateway::from_env(&config)?;
-    let (traces, spill, writer) = store::open_with_receipts(&config.db_path, config.receipts_mode)?;
+    let (traces, spill, writer) = store::open_as(
+        &config.db_path,
+        config.receipts_mode,
+        config.replica.clone(),
+    )?;
 
     // Row 4: re-seed session spend from today's receipts. This runs AFTER the writer opens (so
     // migrate() has set user_version) but BEFORE state is built, so the first live request sees

@@ -102,7 +102,7 @@ mod tests {
     fn a_receipt_the_database_refuses_is_counted() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         let mut head = firstpass_core::GENESIS_HASH.to_owned();
-        let body = scrape(|| crate::store::write_trace(&conn, &mut receipt(), &mut head));
+        let body = scrape(|| crate::store::write_trace(&conn, &mut receipt(), &mut head, None));
         assert!(body.contains("firstpass_traces_dropped_total 1"), "{body}");
         assert_eq!(
             head,

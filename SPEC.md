@@ -1035,6 +1035,7 @@ All are optional and omitted when absent, so older receipts re-derive the same h
 | `ungated_reason` | why an answer on an enforce route was not gated, or `no_gate_ran` |
 | `skipped_rungs[]` | `{rung, model, reason}` for rungs not called: the request could not fit, could not be translated for the rung, or its provider had no credential; on a `translation_rejected` or `native_shape_unsupported` relay also rungs called and refused, `rejected_<status>` |
 | `session_pin` | `{rule, pinned_before, pinned_after, switch}` (§8.4) |
+| `replica` | `{id, of}`: the replica that wrote the receipt, and how many were configured (§9.5) |
 | `attempts[].losses[]` | loss ledger: `{kind, direction, count, detail?}`; fixed vocabulary, never content |
 | `attempts[].gate_ms`, `final.ttfb_ms` | latency split (§7.1a) |
 | `attempts[].rate_limit_retries` | 429s retried on that rung |
@@ -1087,6 +1088,13 @@ store from rewriting or truncating all of it. `firstpass checkpoint` prints
 `firstpass verify --checkpoint <line|file>` exits 1 (broken), 2 (could not check), 3 (truncated) or
 4 (rewritten). Records after the checkpoint are not covered. A receipt records the provider's report
 of the model served, not proof of it.
+
+**Replicas (ADR 0022).** Each replica keeps its own chain. With `FIRSTPASS_REPLICA_ID` (a DNS label
+ending in `-<ordinal>`) and `FIRSTPASS_REPLICAS` set, every receipt carries `replica: {id, of}` inside
+the hash, and a checkpoint names its chain `traces@<id>`. `verify` takes `--file [ID=]PATH` once per
+chain and checks the set: each chain names one replica, no two chains claim the same one, and every
+replica that receipts or checkpoints say exists is present. A missing chain exits 5; a duplicated or
+mixed one exits 1. There is no order across chains.
 
 ### 9.6 Certificate statement and gate false accepts
 

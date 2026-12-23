@@ -852,6 +852,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            replica: None,
             audit: None,
         };
         trace.recompute_savings();
@@ -967,6 +968,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            replica: None,
             audit: None,
         };
         trace.recompute_savings();
@@ -1405,6 +1407,7 @@ serve_threshold = 0.75
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            replica: None,
             audit: None,
         };
         trace.recompute_savings();

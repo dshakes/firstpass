@@ -4,7 +4,7 @@
 use std::env;
 use std::num::NonZeroU32;
 
-use firstpass_core::{Config as RoutingConfig, Mode, PriceTable, RoutingMode};
+use firstpass_core::{Config as RoutingConfig, Mode, PriceTable, ReplicaRef, RoutingMode};
 
 /// The built-in prompt salt used when `FIRSTPASS_PROMPT_SALT` is unset. Fine for local
 /// development; an operator should set their own before handling real traffic, since a
@@ -109,6 +109,9 @@ pub struct ProxyConfig {
     /// leaks no receipt data. Set `FIRSTPASS_REQUIRE_PANEL_AUTH=true` if you do not want the UI
     /// reachable without credentials (e.g. behind a corp proxy where the HTML URL itself is sensitive).
     pub require_panel_auth: bool,
+    /// Which replica this process is, and of how many (`FIRSTPASS_REPLICA_ID` and
+    /// `FIRSTPASS_REPLICAS`, ADR 0022). `None` with both unset. Stamped on every receipt.
+    pub replica: Option<ReplicaRef>,
 }
 
 /// The operator's provider API keys, as read from `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and
@@ -171,6 +174,11 @@ pub enum ConfigError {
     /// `vk_` tenant id). Refusing to start is deliberate: serving would be a silent fail-open.
     #[error("virtual keys: {0}")]
     VirtualKeys(String),
+
+    /// The replica settings are incomplete, malformed, or ask for something more than one replica
+    /// cannot do correctly (ADR 0022).
+    #[error("replicas: {0}")]
+    Replica(String),
 }
 
 impl ProxyConfig {
@@ -327,6 +335,8 @@ impl ProxyConfig {
             gemini: operator_key("GEMINI_API_KEY"),
         };
 
+        let replica = replica_from(lookup("FIRSTPASS_REPLICA_ID"), lookup("FIRSTPASS_REPLICAS"))?;
+
         Ok(Self {
             bind,
             upstream_anthropic,
@@ -349,6 +359,7 @@ impl ProxyConfig {
             config_hash,
             require_metrics_auth,
             require_panel_auth,
+            replica,
         })
     }
 
@@ -365,6 +376,24 @@ impl ProxyConfig {
             config_hash: Some(hash_of(toml)),
             ..self.clone()
         })
+    }
+}
+
+/// The replica identity from its two variables: both or neither.
+fn replica_from(id: Option<String>, of: Option<String>) -> Result<Option<ReplicaRef>, ConfigError> {
+    match (id, of) {
+        (None, None) => Ok(None),
+        (Some(id), Some(of)) => {
+            let of = of.trim().parse().map_err(|_| {
+                ConfigError::Replica(format!("FIRSTPASS_REPLICAS={of:?} is not a whole number"))
+            })?;
+            ReplicaRef::new(id.trim(), of)
+                .map(Some)
+                .map_err(|e| ConfigError::Replica(e.to_string()))
+        }
+        _ => Err(ConfigError::Replica(
+            "set FIRSTPASS_REPLICA_ID and FIRSTPASS_REPLICAS together, or neither".to_owned(),
+        )),
     }
 }
 
@@ -469,6 +498,46 @@ mod tests {
             ProxyConfig::from_lookup(|key| (key == "FIRSTPASS_MODE").then(|| "enforce".to_owned()))
                 .unwrap();
         assert_eq!(cfg.mode, Mode::Enforce);
+    }
+
+    #[test]
+    fn replica_identity_is_both_variables_or_neither() {
+        let load = |id: Option<&str>, of: Option<&str>| {
+            ProxyConfig::from_lookup(|k| {
+                match k {
+                    "FIRSTPASS_REPLICA_ID" => id,
+                    "FIRSTPASS_REPLICAS" => of,
+                    "FIRSTPASS_PROMPT_SALT" => Some("s3cret"),
+                    _ => None,
+                }
+                .map(str::to_owned)
+            })
+            .map(|c| c.replica)
+        };
+        assert_eq!(load(None, None).unwrap(), None);
+        let r = load(Some("my-fp-2"), Some("3")).unwrap().unwrap();
+        assert_eq!((r.id.as_str(), r.of), ("my-fp-2", 3));
+        for (id, of) in [
+            (Some("fp-0"), None),
+            (None, Some("3")),
+            (Some("fp-3"), Some("3")), // ordinals start at 0
+            (Some("fp-0"), Some("0")),
+            (Some("fp-0"), Some("1001")),
+            (Some("fp-0"), Some("three")),
+            (Some("fp"), Some("3")),
+            (Some("fp-"), Some("3")),
+            (Some("-0"), Some("3")),
+            (Some("fp-01"), Some("3")),
+            (Some("FP-0"), Some("3")),
+            (Some("fp.x-0"), Some("3")),
+            (Some(""), Some("")),
+        ] {
+            let got = load(id, of);
+            assert!(
+                matches!(got, Err(ConfigError::Replica(_))),
+                "{id:?} {of:?}: {got:?}"
+            );
+        }
     }
 
     #[test]

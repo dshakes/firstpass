@@ -60,8 +60,9 @@ pub use error::{Error, Result};
 pub use features::{AgentType, FEATURE_VERSION, Features, RequestClass, TaskKind};
 pub use guardrail::{Guardrail, GuardrailAction, GuardrailVerdict};
 pub use hashchain::{
-    Chained, Checkpoint, CheckpointStatus, GENESIS_HASH, TOOL_RECEIPT_CHAIN, TRACE_CHAIN,
-    canonical_json, record_hash, verify_chain,
+    Chained, Checkpoint, CheckpointStatus, GENESIS_HASH, ReplicaChain, SetProblem,
+    TOOL_RECEIPT_CHAIN, TRACE_CHAIN, canonical_json, check_replica_set, record_hash,
+    trace_chain_name, verify_chain,
 };
 pub use ltt::{LttDiagnostic, LttResult};
 pub use predictor::PassPredictor;
@@ -75,7 +76,8 @@ pub use switch::{BreakEven, SwitchCost, SwitchDecision, SwitchTraffic, switch_co
 pub use trace::{
     Attempt, AuditRecord, BreakerAction, BreakerKind, BreakerTrip, BudgetCap, DeferredVerdict,
     ElasticAction, ElasticDecision, ExperimentRecord, FamilyRecord, FinalOutcome, LossDirection,
-    LossEntry, LossKind, PinRule, PolicyRef, ProbeRegime, ProbeSignal, RequestInfo, ServedFrom,
-    SessionPinDecision, SkippedRung, SwitchArithmetic, Trace,
+    LossEntry, LossKind, MAX_REPLICAS, PinRule, PolicyRef, ProbeRegime, ProbeSignal, ReplicaRef,
+    RequestInfo, ServedFrom, SessionPinDecision, SkippedRung, SwitchArithmetic, Trace,
+    split_replica_id,
 };
 pub use verdict::{GateResult, Score, Verdict};

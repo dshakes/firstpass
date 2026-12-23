@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use firstpass_core::tool_receipt::ToolCallReceipt;
-use firstpass_core::{DeferredVerdict, GENESIS_HASH, Score, Trace, Verdict};
+use firstpass_core::{DeferredVerdict, GENESIS_HASH, ReplicaRef, Score, Trace, Verdict};
 use rusqlite::{Connection, OptionalExtension as _};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -256,6 +256,19 @@ pub fn open_with_receipts(
     db_path: impl AsRef<Path>,
     receipts_mode: ReceiptsMode,
 ) -> Result<(TraceSender, Option<SpillHandle>, JoinHandle<()>), StoreError> {
+    open_as(db_path, receipts_mode, None)
+}
+
+/// [`open_with_receipts`] for one replica of several (ADR 0022): the writer stamps `replica` on
+/// every receipt it stores, spilled ones included. `None` stamps nothing.
+///
+/// # Errors
+/// As [`open_with_receipts`].
+pub fn open_as(
+    db_path: impl AsRef<Path>,
+    receipts_mode: ReceiptsMode,
+    replica: Option<ReplicaRef>,
+) -> Result<(TraceSender, Option<SpillHandle>, JoinHandle<()>), StoreError> {
     let db_path = db_path.as_ref();
     // Acquire the writer lock before connecting: fail fast if another writer is alive.
     // The lock is moved into the writer task so it is held for the task's lifetime and
@@ -280,7 +293,7 @@ pub fn open_with_receipts(
     let spill_writer = spill.clone();
     let handle = tokio::task::spawn_blocking(move || {
         let _lock = writer_lock; // hold for writer's lifetime; released on task exit
-        writer_loop(conn, rx, spill_writer)
+        writer_loop(conn, rx, spill_writer, replica.as_ref())
     });
     Ok((tx, spill, handle))
 }
@@ -607,9 +620,15 @@ pub fn store_stats(db_path: impl AsRef<Path>) -> Result<StoreStats, StoreError> 
     })
 }
 
-/// Assign `prev_hash`, compute `hash`, and insert one trace. Updates `head` on success.
+/// Stamp the replica, assign `prev_hash`, compute `hash`, and insert one trace. Updates `head` on success.
 /// Logs and skips on hash or insert failure — one bad record must not wedge the pipeline.
-pub(crate) fn write_trace(conn: &Connection, trace: &mut Trace, head: &mut String) {
+pub(crate) fn write_trace(
+    conn: &Connection,
+    trace: &mut Trace,
+    head: &mut String,
+    replica: Option<&ReplicaRef>,
+) {
+    trace.replica = replica.cloned();
     trace.prev_hash = head.clone();
     let hash = match trace.hash() {
         Ok(h) => h,
@@ -633,7 +652,12 @@ pub(crate) fn write_trace(conn: &Connection, trace: &mut Trace, head: &mut Strin
 ///
 /// ponytail: reads the entire file into memory; the spill file is bounded by the channel size
 /// and trace sizes, so this is fine in practice. Stream-parse if traces grow very large.
-fn drain_spill(conn: &Connection, spill: &SpillHandle, head: &mut String) {
+fn drain_spill(
+    conn: &Connection,
+    spill: &SpillHandle,
+    head: &mut String,
+    replica: Option<&ReplicaRef>,
+) {
     // Hold the lock for the entire drain: prevents concurrent spill writers from appending
     // new lines mid-drain, which would corrupt ordering.
     let mut guard = spill.lock().unwrap_or_else(|e| e.into_inner());
@@ -674,7 +698,7 @@ fn drain_spill(conn: &Connection, spill: &SpillHandle, head: &mut String) {
                 continue;
             }
         };
-        write_trace(conn, &mut trace, head);
+        write_trace(conn, &mut trace, head, replica);
     }
     tracing::info!(drained = n, "spill file drained into trace store");
 
@@ -694,7 +718,12 @@ fn drain_spill(conn: &Connection, spill: &SpillHandle, head: &mut String) {
 ///
 /// In durable mode (`spill` is `Some`): drains the spill file at startup and whenever the
 /// channel empties, so spilled traces always land BEFORE later channel traces in the chain.
-fn writer_loop(conn: Connection, mut rx: mpsc::Receiver<Trace>, spill: Option<SpillHandle>) {
+fn writer_loop(
+    conn: Connection,
+    mut rx: mpsc::Receiver<Trace>,
+    spill: Option<SpillHandle>,
+    replica: Option<&ReplicaRef>,
+) {
     let mut head = match current_head(&conn) {
         Ok(h) => h,
         Err(err) => {
@@ -705,23 +734,23 @@ fn writer_loop(conn: Connection, mut rx: mpsc::Receiver<Trace>, spill: Option<Sp
 
     // Startup drain: recover any traces spilled during a previous run's backpressure.
     if let Some(ref s) = spill {
-        drain_spill(&conn, s, &mut head);
+        drain_spill(&conn, s, &mut head, replica);
     }
 
     loop {
         let Some(mut trace) = rx.blocking_recv() else {
             break;
         };
-        write_trace(&conn, &mut trace, &mut head);
+        write_trace(&conn, &mut trace, &mut head, replica);
 
         // Fast-drain: pull any immediately available channel items, then drain spill when
         // the channel is momentarily empty so spilled traces land before the next wave.
         loop {
             match rx.try_recv() {
-                Ok(mut t) => write_trace(&conn, &mut t, &mut head),
+                Ok(mut t) => write_trace(&conn, &mut t, &mut head, replica),
                 Err(mpsc::error::TryRecvError::Empty) => {
                     if let Some(ref s) = spill {
-                        drain_spill(&conn, s, &mut head);
+                        drain_spill(&conn, s, &mut head, replica);
                     }
                     break;
                 }
@@ -733,7 +762,7 @@ fn writer_loop(conn: Connection, mut rx: mpsc::Receiver<Trace>, spill: Option<Sp
 
     // Channel closed: one final spill drain to capture any last-moment spills.
     if let Some(ref s) = spill {
-        drain_spill(&conn, s, &mut head);
+        drain_spill(&conn, s, &mut head, replica);
     }
 }
 
@@ -1680,6 +1709,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            replica: None,
             audit: None,
         };
         trace.recompute_savings();
@@ -2107,7 +2137,9 @@ mod tests {
         }
 
         // Open in durable mode: startup drain inserts the spilled trace first.
-        let (tx, _spill, handle) = open_with_receipts(&db_path, ReceiptsMode::Durable).unwrap();
+        let me = ReplicaRef::new("fp-1", 2).unwrap();
+        let (tx, _spill, handle) =
+            open_as(&db_path, ReceiptsMode::Durable, Some(me.clone())).unwrap();
         // Send a new channel trace after the store is open (arrives after startup drain).
         let channel_trace = sample_trace("t", "channel");
         tx.try_send(channel_trace.clone()).unwrap();
@@ -2125,6 +2157,8 @@ mod tests {
             traces[1].trace_id, channel_trace.trace_id,
             "channel trace must follow spilled trace"
         );
+        // Both carry this replica, including the one spilled before it had a chance to.
+        assert!(traces.iter().all(|t| t.replica.as_ref() == Some(&me)));
         verify_chain(&traces, GENESIS_HASH).unwrap();
 
         let _ = std::fs::remove_file(&db_path);

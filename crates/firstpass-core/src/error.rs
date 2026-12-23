@@ -38,6 +38,10 @@ pub enum Error {
     )]
     BadCheckpoint(String),
 
+    /// A replica identity was not well formed.
+    #[error("{0}")]
+    BadReplica(String),
+
     /// TOML config failed to parse.
     #[error("config parse error: {0}")]
     Config(#[from] toml::de::Error),
