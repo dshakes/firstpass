@@ -6,7 +6,7 @@
 use std::fmt::Write as _;
 
 use firstpass_core::config::BUILTIN_OPENAI_COMPATIBLE;
-use firstpass_core::{AuthScheme, Config, Dialect, ProviderDef};
+use firstpass_core::{AuthScheme, Config, Dialect, ModelRef, ProviderDef};
 use serde_json::{Value, json};
 
 /// How long `test` waits for a host.
@@ -65,9 +65,9 @@ const PRESETS: &[Preset] = &[
     },
     Preset {
         name: "vllm",
-        about: "a vLLM server, started with --served-model-name so the name has no slash",
+        about: "a vLLM server; the model is the name it serves",
         base_url: "http://localhost:8000",
-        model: "qwen2.5-coder-7b",
+        model: "Qwen/Qwen2.5-Coder-7B-Instruct",
         azure: false,
     },
     Preset {
@@ -251,11 +251,11 @@ fn add(args: &[String]) -> Result<String, String> {
         return Err("leave /v1 off the base URL: Firstpass appends it".to_owned());
     }
     let model = plain("--model", args.value("--model").unwrap_or(preset.model))?;
-    // `ModelRef::parse` takes one slash; a second fails every request, not the config parse.
-    if model.contains('/') {
+    // Only what the config parser would refuse; this names the flag instead of a rung.
+    if ModelRef::parse(&format!("{id}/{model}")).is_err() || (preset.azure && model.contains('/')) {
         return Err(
-            "--model must not contain `/`: a ladder rung is `provider/model` with one slash; \
-                    give the model an alias on the server"
+            "--model must be a model name: no empty, `.` or `..` part between slashes, and \
+                    no `/` in an Azure deployment"
                 .to_owned(),
         );
     }
@@ -548,7 +548,7 @@ mod tests {
                 "--base-url",
                 "https://gpu.internal:9000/",
                 "--model",
-                "m",
+                "Qwen/Qwen2.5-Coder-7B",
                 "--key-env",
                 "GPU_KEY",
             ],
@@ -561,7 +561,7 @@ mod tests {
             (p.id.as_str(), p.base_url.as_str(), p.api_key_env.as_deref()),
             ("gpu", "https://gpu.internal:9000", Some("GPU_KEY"))
         );
-        assert_eq!(config.price_defs[0].model, "gpu/m");
+        assert_eq!(config.price_defs[0].model, "gpu/Qwen/Qwen2.5-Coder-7B");
 
         for (args, want) in [
             (&["add"][..], "preset is missing"),
@@ -582,7 +582,11 @@ mod tests {
             (&["add", "ollama", "--base-url", "http://h?key=k"], "query"),
             (&["add", "ollama", "--base-url", "file:///etc"], "http://"),
             (&["add", "ollama", "--model", "a\"\nb"], "--model must be"),
-            (&["add", "vllm", "--model", "org/m"], "must not contain `/`"),
+            (
+                &["add", "vllm", "--model", "a/../m"],
+                "must be a model name",
+            ),
+            (&["add", "azure", "--model", "a/b"], "no `/` in an Azure"),
             (&["add", "ollama", "--key-env", "sk-abc"], "not a key"),
             (&["remove"], "unknown subcommand"),
             (&["list", "--jsn"], "unknown flag"),

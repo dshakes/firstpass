@@ -5632,6 +5632,24 @@ mod serving_tests {
             "openai/gpt-4o"
         ));
         assert!(model_allowed(&[], "anything/x"));
+        // A model name with slashes: matched whole, and never by the vendor inside it.
+        let or = "openrouter/anthropic/claude-sonnet-5";
+        for (allowed, model, want) in [
+            (or, or, true),
+            (or, "openrouter/anthropic/claude-sonnet-5@low", true),
+            ("openrouter/anthropic/*", or, true),
+            ("openrouter/*", or, true),
+            ("anthropic/*", or, false),
+            ("openrouter/openai/*", or, false),
+            (or, "anthropic/claude-sonnet-5", false),
+        ] {
+            assert!(is_model_pattern(allowed));
+            assert_eq!(
+                model_allowed(&[allowed.to_owned()], model),
+                want,
+                "{allowed} {model}"
+            );
+        }
     }
 
     #[test]

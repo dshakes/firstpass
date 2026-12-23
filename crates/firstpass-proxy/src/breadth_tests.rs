@@ -367,6 +367,48 @@ async fn openai_scope_headers_are_relayed_to_openai_only_in_observe() {
     }
 }
 
+// ── Model names with slashes ─────────────────────────────────────────────────
+
+/// A host whose model ids hold slashes: the body gets the whole id, the path is the usual one, the
+/// receipt has its price, and a pin names the rung exactly.
+#[tokio::test]
+async fn a_model_name_with_slashes_is_served_priced_and_pinned() {
+    // The built-in hosts' addresses are real, so `openrouter` is pointed here the documented way.
+    for (host, model) in [
+        ("openrouter", "anthropic/claude-sonnet-5"),
+        ("fireworks", "accounts/fireworks/models/m"),
+    ] {
+        let (url, calls) = upstream(|_| (200, openai_ok())).await;
+        let rung = format!("{host}/{model}@low");
+        let extra = format!(
+            "[[provider]]\nid = \"{host}\"\ndialect = \"openai\"\nbase_url = \"{url}/api\"\n\
+             api_key_env = \"CARGO_PKG_NAME\"\n\
+             [[price]]\nmodel = \"{host}/{model}\"\ninput_per_mtok = 1e6\noutput_per_mtok = 0.0\n"
+        );
+        let (state, mut rx) = app_state(&url, &["openai/gpt-4.1-mini", &rung], &extra);
+        for uri in [CHAT, MESSAGES] {
+            let headers = [("x-firstpass-model", rung.as_str())];
+            let (status, text) = post(&state, uri, &headers, &hi()).await;
+            assert_eq!(status, 200, "{uri}: {text}");
+            let call = calls.lock().unwrap().pop().unwrap();
+            assert_eq!(call.path, "/api/v1/chat/completions");
+            let body: Value = serde_json::from_str(&call.body).unwrap();
+            assert_eq!(body["model"], model);
+            assert_eq!(body["reasoning_effort"], "low");
+            let trace = rx.recv().await.unwrap();
+            let a = &trace.attempts[0];
+            assert_eq!((a.model.as_str(), a.provider.as_str()), (&*rung, host));
+            // At $1 a token, the price shows as the token count.
+            assert!(a.in_tokens > 0);
+            assert_eq!(a.cost_usd, a.in_tokens as f64);
+        }
+        // Not a rung: the same id without its host.
+        let headers = [("x-firstpass-model", model)];
+        assert_eq!(post(&state, CHAT, &headers, &hi()).await.0, 400);
+        assert!(calls.lock().unwrap().is_empty());
+    }
+}
+
 // ── The provider, agent and API guides ───────────────────────────────────────
 
 /// Every TOML example in these pages is a config the binary loads, and no OpenAI-dialect base URL

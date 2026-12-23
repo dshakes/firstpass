@@ -364,12 +364,13 @@ impl ProviderDef {
 }
 
 /// Whether `s` can be one path segment or query value of a URL as it is: letters, digits, `.`,
-/// `_`, `-`, starting with a letter or digit (so never `.` or `..`), at most 64 bytes.
-fn is_url_safe_name(s: &str) -> bool {
-    s.len() <= 64
+/// `_`, `-` and `extra`, starting with a letter or digit (so never `.` or `..`), at most `max`
+/// bytes. No `/`, `?`, `#` or `%`, which is what keeps it one segment.
+fn is_url_safe_name(s: &str, max: usize, extra: &[u8]) -> bool {
+    s.len() <= max
         && s.starts_with(|c: char| c.is_ascii_alphanumeric())
         && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b) || extra.contains(&b))
 }
 
 /// What to do when an upstream MCP tool's definition changes after first being seen (ADR 0018 D3).
@@ -1998,7 +1999,8 @@ pub fn parse_window(s: &str) -> Result<Duration> {
     Ok(Duration::from_secs(secs))
 }
 
-/// A parsed `provider/model` reference.
+/// A parsed `provider/model` reference. The provider is the text before the first `/`; the model is
+/// all of the rest, so it may hold more (`openrouter/anthropic/claude-sonnet-5`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelRef {
     /// Provider segment, e.g. `anthropic`.
@@ -2011,10 +2013,14 @@ impl ModelRef {
     /// Parse a `provider/model` string.
     ///
     /// # Errors
-    /// Returns [`Error::BadModelRef`] if the input is not exactly one `provider/model` pair.
+    /// Returns [`Error::BadModelRef`] if there is no `/`, a part between slashes is empty, `.` or
+    /// `..`, or it holds whitespace or a control character. A provider that puts the model in a
+    /// URL allows less: see [`Config::parse`].
     pub fn parse(s: &str) -> Result<Self> {
+        let clean = !s.chars().any(|c| c.is_whitespace() || c.is_control())
+            && s.split('/').all(|part| !matches!(part, "" | "." | ".."));
         match s.split_once('/') {
-            Some((p, m)) if !p.is_empty() && !m.is_empty() && !m.contains('/') => Ok(Self {
+            Some((p, m)) if clean => Ok(Self {
                 provider: p.to_owned(),
                 model: m.to_owned(),
             }),
@@ -2038,6 +2044,7 @@ impl Config {
         let mut config: Self = toml::from_str(toml_str)?;
         // First, so every check below sees concrete models.
         config.resolve_aliases()?;
+        config.validate_models()?;
         // A nonsensical rollout percent must fail loudly at parse: silently clamping it would
         // ramp a different amount of traffic than the operator asked for, and they would only
         // notice via a savings figure that never moved.
@@ -2777,26 +2784,62 @@ impl Config {
         Ok(())
     }
 
-    /// The Azure URL is built from the deployment (the rung's model) and `api_version`, so
-    /// neither may hold anything that could change its path or query.
-    fn validate_azure(&self) -> Result<()> {
-        let gate_models = self.gate_defs.iter().flat_map(|g| {
-            let judge = g.judge.as_ref().map(|j| &j.model);
-            judge
-                .into_iter()
-                .chain(g.consistency.as_ref().map(|c| &c.model))
-        });
-        let models: Vec<&str> = self
-            .routes
-            .iter()
-            .flat_map(|r| {
+    /// Every model this config can call is a `provider/model`, so none is refused for its form on
+    /// the first request instead. Most providers take the model in the request body. Four build
+    /// their URL from it, and there it may hold nothing that could add to the path or query.
+    fn validate_models(&self) -> Result<()> {
+        let mut models: Vec<(String, &String)> = Vec::new();
+        for (i, r) in self.routes.iter().enumerate() {
+            models.extend(
                 r.ladder
                     .iter()
-                    .chain(r.challenger.iter().flat_map(|c| &c.ladder))
-            })
-            .chain(gate_models)
-            .map(|m| crate::cost::split_rung(m).0)
-            .collect();
+                    .map(|m| (format!("route[{i}] ladder rung"), m)),
+            );
+            let challengers = r.challenger.iter().flat_map(|c| &c.ladder);
+            models.extend(challengers.map(|m| (format!("route[{i}] challenger rung"), m)));
+        }
+        for g in &self.gate_defs {
+            let judge = g.judge.as_ref().map(|j| &j.model);
+            let used = judge
+                .into_iter()
+                .chain(g.consistency.as_ref().map(|c| &c.model));
+            models.extend(used.map(|m| (format!("gate {:?} model", g.id), m)));
+        }
+        for (what, rung) in models {
+            // `@low` and `@batch` are the rung's, not the model's.
+            let m = ModelRef::parse(crate::cost::split_rung(rung).0).map_err(|_| {
+                Error::InvalidConfig(format!(
+                    "{what} {rung:?} is not a `provider/model` string (no spaces, no empty, `.` or \
+                     `..` part)"
+                ))
+            })?;
+            let Some(p) = self.providers.iter().rev().find(|p| p.id == m.provider) else {
+                continue;
+            };
+            let (max, extra, kind) = match (p.auth, p.dialect) {
+                (AuthScheme::AzureApiKey, _) => (64, "", "an Azure deployment"),
+                // Model ids like `anthropic.claude-3-5-haiku-20241022-v1:0`.
+                (AuthScheme::AwsSigv4, _) => (256, ":", "a Bedrock model"),
+                // Model ids like `claude-haiku-4-5@20251001`.
+                (AuthScheme::GcpOauth, _) => (256, "@", "a Vertex model"),
+                // No `:`: what follows one is the method to call.
+                (AuthScheme::ApiKey, Dialect::Gemini) => (256, "", "a Gemini model"),
+                (AuthScheme::ApiKey, Dialect::Openai | Dialect::Anthropic) => continue,
+            };
+            if !is_url_safe_name(&m.model, max, extra.as_bytes()) {
+                return Err(Error::InvalidConfig(format!(
+                    "{what} {rung:?}: {:?} is not {kind} name. It becomes part of the URL, so it may \
+                     hold letters, digits and `._-{extra}` only, start with a letter or digit, and be \
+                     at most {max} long",
+                    m.model
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Settings an Azure provider needs, and `api_version`, which goes into its URL.
+    fn validate_azure(&self) -> Result<()> {
         for p in &self.providers {
             let bad = |why: String| {
                 Err(Error::InvalidConfig(format!(
@@ -2816,7 +2859,11 @@ impl Config {
             if p.key_envs().next().is_none() {
                 return bad("auth = \"azure_api_key\" needs api_key_env or api_key_envs".to_owned());
             }
-            if !p.api_version.as_deref().is_some_and(is_url_safe_name) {
+            if !p
+                .api_version
+                .as_deref()
+                .is_some_and(|v| is_url_safe_name(v, 64, b""))
+            {
                 return bad(
                     "auth = \"azure_api_key\" needs api_version, e.g. \"2024-10-21\"".to_owned(),
                 );
@@ -2829,15 +2876,6 @@ impl Config {
                      https://<resource>.openai.azure.com, with no /openai, query or fragment: \
                      the rest of the path is added per request",
                     p.base_url
-                ));
-            }
-            let deployments = models.iter().filter_map(|m| m.split_once('/'));
-            if let Some((_, name)) = deployments
-                .into_iter()
-                .find(|(id, name)| *id == p.id && !is_url_safe_name(name))
-            {
-                return bad(format!(
-                    "{name:?} is not a deployment name (letters, digits, `.`, `_`, `-`, at most 64)"
                 ));
             }
         }
@@ -3256,11 +3294,11 @@ consistency = { model = "anthropic/claude-haiku-4-5", k = 5, threshold = 0.6 }
             long.as_str(),
         ] {
             let e = parse(good, rung, "").unwrap_err().to_string();
-            assert!(e.contains("not a deployment name"), "{rung}: {e}");
+            assert!(e.contains(&format!("{rung:?}")), "{rung}: {e}");
         }
         let judge = "[[gate]]\nid = \"j\"\njudge = { model = \"azure/../x\", threshold = 0.5, rubric = \"r\" }\n";
         let e = parse(good, "azure/m", judge).unwrap_err().to_string();
-        assert!(e.contains("not a deployment name"), "judge: {e}");
+        assert!(e.contains("azure/../x"), "judge: {e}");
 
         for (from, to, want) in [
             ("2024-10-21", "2024&x=1", "needs api_version"),
@@ -3596,7 +3634,191 @@ project = "my-gcp-project"
         assert_eq!(m.model, "claude-haiku-4-5");
         assert!(ModelRef::parse("no-slash").is_err());
         assert!(ModelRef::parse("/model").is_err());
-        assert!(ModelRef::parse("a/b/c").is_err());
+        for (rung, provider, model) in [
+            (
+                "openrouter/anthropic/claude-sonnet-5",
+                "openrouter",
+                "anthropic/claude-sonnet-5",
+            ),
+            (
+                "fireworks/accounts/fireworks/models/x",
+                "fireworks",
+                "accounts/fireworks/models/x",
+            ),
+            ("ollama/qwen2.5-coder:7b", "ollama", "qwen2.5-coder:7b"),
+            (
+                "vertex/claude-haiku-4-5@20251001",
+                "vertex",
+                "claude-haiku-4-5@20251001",
+            ),
+        ] {
+            let m = ModelRef::parse(rung).unwrap();
+            assert_eq!((m.provider.as_str(), m.model.as_str()), (provider, model));
+            assert_eq!(format!("{}/{}", m.provider, m.model), rung);
+        }
+        for bad in [
+            "",
+            "/",
+            "a/",
+            "a//b",
+            "a/b/",
+            "a/b//c",
+            "a/..",
+            "a/../b",
+            "a/b/..",
+            "a/./b",
+            "../b",
+            "a/b c",
+            " a/b",
+            "a/b\n",
+            "a/b\u{0}c",
+            "a/b\u{a0}c",
+        ] {
+            assert!(ModelRef::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    const PRICED: &str = "input_per_mtok = 2.0\noutput_per_mtok = 4.0\n";
+
+    /// One provider and every place a model can be named, each a `provider/model`.
+    fn with_models(
+        provider: &str,
+        ladder: &str,
+        challenger: &str,
+        judge: &str,
+        cons: &str,
+    ) -> String {
+        let mut toml = format!(
+            "{provider}\n[[route]]\nmatch = {{}}\nmode = \"enforce\"\n\
+             ladder = [{ladder:?}, \"anthropic/claude-haiku-4-5\"]\n[route.challenger]\nladder = [{challenger:?}]\npercent = 10\n\
+             [[gate]]\nid = \"j\"\njudge = {{ model = {judge:?}, threshold = 0.5 }}\n\
+             [[gate]]\nid = \"c\"\nconsistency = {{ model = {cons:?}, threshold = 0.5 }}\n"
+        );
+        for m in std::collections::BTreeSet::from([ladder, challenger]) {
+            let base = crate::cost::split_rung(m).0;
+            toml += &format!("[[price]]\nmodel = {base:?}\n{PRICED}");
+        }
+        toml
+    }
+
+    /// A model with slashes loads wherever a model is named, prices, and keeps its suffixes.
+    #[test]
+    fn a_model_name_with_slashes_loads_and_is_priced() {
+        const M: &str = "openrouter/anthropic/claude-sonnet-5";
+        for rung in [M.to_owned(), format!("{M}@low"), format!("{M}@high@batch")] {
+            let c = Config::parse(&with_models("", &rung, M, M, M)).unwrap();
+            let price = c.price_table().get(&rung).unwrap();
+            let want = if rung.ends_with("@batch") { 1.0 } else { 2.0 };
+            assert_eq!(price.input_per_mtok, want, "{rung}");
+            assert_eq!(crate::cost::split_rung(&rung).0, M);
+        }
+        let alias = format!(
+            "[[model_alias]]\nalias = \"best\"\ntarget = {M:?}\n[[price]]\nmodel = {M:?}\n{PRICED}\
+             [[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"best\"]\n"
+        );
+        let c = Config::parse(&alias);
+        assert_eq!(c.unwrap().routes[0].ladder, [M]);
+    }
+
+    /// Whatever a request would refuse is refused here, with the place it was written.
+    #[test]
+    fn a_model_that_is_no_reference_is_refused_at_parse_wherever_it_is_named() {
+        const OK: &str = "openai/gpt-4.1-mini";
+        for bad in [
+            "no-slash",
+            "openai/",
+            "/m",
+            "openai//m",
+            "openai/a/../b",
+            "openai/..",
+            "openai/a b",
+            "openai/a\tb",
+            "openai/@low",
+            "openai/..@low",
+        ] {
+            for (at, want) in [
+                (0, "route[0] ladder rung"),
+                (1, "route[0] challenger rung"),
+                (2, "gate \"j\" model"),
+                (3, "gate \"c\" model"),
+            ] {
+                let mut m = [OK; 4];
+                m[at] = bad;
+                let e = Config::parse(&with_models("", m[0], m[1], m[2], m[3]))
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    e.contains(want) && e.contains(&format!("{bad:?}")),
+                    "{bad:?}: {e}"
+                );
+            }
+        }
+    }
+
+    /// On the providers that build a URL from the model, nothing that could add a path segment, a
+    /// query, a fragment or another method gets past the parser, wherever the model is named.
+    #[test]
+    fn a_model_that_could_change_a_url_is_refused_at_parse() {
+        let block = |lines: &str| format!("[[provider]]\nid = \"p\"\n{lines}\n");
+        let gemini = block("dialect = \"gemini\"\nbase_url = \"http://h\"");
+        let bedrock =
+            block("dialect = \"anthropic\"\nauth = \"aws_sigv4\"\nregion = \"us-east-1\"");
+        let vertex =
+            block("dialect = \"anthropic\"\nauth = \"gcp_oauth\"\nregion = \"r\"\nproject = \"p\"");
+        let azure = block(
+            "dialect = \"openai\"\nauth = \"azure_api_key\"\nbase_url = \"https://r.openai.azure.com\"\n\
+             api_version = \"2024-10-21\"\napi_key_env = \"K\"",
+        );
+        let body = block("dialect = \"openai\"\nbase_url = \"http://h\"");
+        let anthropic = block("dialect = \"anthropic\"\nbase_url = \"http://h\"");
+        let long = "a".repeat(257);
+        for (provider, good, bad) in [
+            (&gemini, "gemini-2.5-pro", "m:streamGenerateContent"),
+            (
+                &bedrock,
+                "us.anthropic.claude-3-5-haiku-20241022-v1:0",
+                "m@1",
+            ),
+            (&vertex, "claude-haiku-4-5@20251001", "m:streamRawPredict"),
+            (&azure, "gpt-4.1_mini", "m:x"),
+        ] {
+            let good = format!("p/{good}");
+            let parse =
+                |m: [&str; 4]| Config::parse(&with_models(provider, m[0], m[1], m[2], m[3]));
+            parse([&good; 4]).unwrap();
+            for bad in [
+                bad,
+                "a/b",
+                "../../evil",
+                "a/../../evil",
+                "..",
+                ".",
+                ".a",
+                "x?y=1",
+                "x#z",
+                "x%2Fy",
+                "x%2e%2e",
+                "x\\y",
+                "a b",
+                "\u{e9}",
+                "",
+                &long,
+            ] {
+                let bad = format!("p/{bad}");
+                for at in 0..4 {
+                    let mut m = [good.as_str(); 4];
+                    m[at] = &bad;
+                    let e = parse(m).unwrap_err().to_string();
+                    assert!(e.contains(&format!("{bad:?}")), "{provider}{bad}: {e}");
+                }
+            }
+        }
+        // These send the model in the body, where its punctuation means nothing.
+        for provider in [&body, &anthropic] {
+            for m in ["p/a/b:free", "p/a?b#c%2F"] {
+                Config::parse(&with_models(provider, m, m, m, m)).unwrap();
+            }
+        }
     }
 
     #[test]

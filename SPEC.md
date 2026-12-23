@@ -1060,7 +1060,9 @@ deterministic mapping. The work is linear in the request, and a request with a n
 than 65,536 ids to replace, or more than 64 collisions with ids it already uses is a 400 before any
 upstream call. A caller's credential, on a rung or on a relay, reaches only the built-in
 provider of its own vendor, or a `[[provider]]` with `forward_caller_key = true`; a `[[provider]]` with
-no key of its own is sent no credential. A provider with `api_key_envs` (2 to 8 keys, OpenAI dialect or
+no key of its own is sent no credential. A rung is `provider/model`, split at the first `/`; a model that
+is put in a URL (Gemini, Azure, Bedrock, Vertex) may hold no `/`, `?`, `#` or `%`, and a config with one is
+refused at parse. A provider with `api_key_envs` (2 to 8 keys, OpenAI dialect or
 Azure) is called at most once per key that is set, moving to the next only on a 429. The matrix and the full
 loss table are in `docs/guide/providers.html`.
 

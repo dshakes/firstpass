@@ -128,7 +128,7 @@
   <tbody>
     <tr><td>Anthropic</td><td><code>anthropic/*</code></td><td>Built in. Live-verified end to end.</td></tr>
     <tr><td>OpenAI</td><td><code>openai/*</code></td><td>Built in.</td></tr>
-    <tr><td>Groq, DeepSeek, Together, Fireworks, Mistral, OpenRouter, xAI, Cerebras</td><td><code>groq/*</code>, <code>deepseek/*</code>, <code>together/*</code>, <code>fireworks/*</code>, <code>mistral/*</code>, <code>openrouter/*</code>, <code>xai/*</code>, <code>cerebras/*</code></td><td>Base URL built in; set the host's own key (<code>GROQ_API_KEY</code> and so on). A model name that itself contains a <code>/</code> cannot be used.</td></tr>
+    <tr><td>Groq, DeepSeek, Together, Fireworks, Mistral, OpenRouter, xAI, Cerebras</td><td><code>groq/*</code>, <code>deepseek/*</code>, <code>together/*</code>, <code>fireworks/*</code>, <code>mistral/*</code>, <code>openrouter/*</code>, <code>xai/*</code>, <code>cerebras/*</code></td><td>Base URL built in; set the host's own key (<code>GROQ_API_KEY</code> and so on). The model is everything after the first <code>/</code>: <code>openrouter/anthropic/claude-sonnet-5</code>, <code>fireworks/accounts/fireworks/models/&lt;name&gt;</code>.</td></tr>
   </tbody>
 </table></div>
 <p>Keys come from your environment; Firstpass never proxies through a billing account of its own. <strong>BYOK, zero markup</strong> — you pay the provider exactly what you would without Firstpass in the path.</p>
@@ -145,7 +145,8 @@ base_url = &quot;https://api.internal.example.com&quot;   # no /v1
 dialect  = &quot;openai&quot;        # openai | anthropic | gemini
 auth     = &quot;api_key&quot;       # api_key (default) | aws_sigv4 | gcp_oauth</code></pre></div>
 <p>Leave <code>/v1</code> off: Firstpass appends <code>/v1/chat/completions</code> itself, so a base URL ending in <code>/v1</code> sends every call to <code>/v1/v1/…</code>.</p>
-<p>Then use it in a ladder like any other: <code>myllm/mixtral-8x22b</code>. The model name may not contain a <code>/</code>. Such a rung loads, and then every request to it fails.</p>
+<p>Then use it in a ladder like any other: <code>myllm/mixtral-8x22b</code>. The provider is the text before the first <code>/</code>; the model is the rest, slashes included, and is sent as it is.</p>
+<p id="model-names">A model name may not hold spaces or an empty, <code>.</code> or <code>..</code> part. Four kinds of provider build their URL from it, so there it is letters, digits, <code>.</code>, <code>_</code> and <code>-</code>, starting with a letter or digit: Gemini, Azure, Bedrock (also <code>:</code>) and Vertex (also <code>@</code>). A Bedrock ARN is therefore not accepted. Any other name is refused when the config is read, in a ladder, a challenger, a judge or a consistency gate, and the message names the rung.</p>
 <div class="note warn"><span class="nt">Common mistake</span> Setting <code>dialect</code> based on the model <em>brand</em> rather than what the <em>endpoint</em> actually speaks. <code>dialect</code> controls how Firstpass serializes the outbound request body — it's an endpoint property, not a model property. A Bedrock endpoint that hosts a Claude model but exposes the Anthropic Messages wire format needs <code>dialect = "anthropic"</code>; an OpenAI-compatible gateway fronting any model needs <code>dialect = "openai"</code>. Wrong dialect = serialization mismatch at the provider, not a Firstpass error.</div>
 <div class="recap">A handful of fields — <code>id</code>, <code>base_url</code>, <code>dialect</code>, <code>auth</code> — is all it takes to onboard <b>any endpoint</b> as a rung.</div>
 <p>Add <code>api_key_env</code> if the endpoint needs a key. Without it the endpoint gets no credential: your callers' keys are not sent to it (<a href="#keys">keys</a>).</p>
@@ -167,7 +168,7 @@ output_per_mtok = 0.0</code></pre></div>
 <ul>
   <li><b>The price is <code>0.0</code> because you host the model.</b> It is written out so that you can see it; Firstpass does not assume it.</li>
   <li><b><code>provider test</code></b> takes the <code>id</code> of a <code>[[provider]]</code> in the config named by <code>FIRSTPASS_CONFIG</code>, a preset name, or a URL. Only a provider from your config is sent a key, and only its own.</li>
-  <li><b>vLLM:</b> start the server with <code>--served-model-name</code> and a name without <code>/</code>. <b>llama.cpp:</b> start it with <code>--port 8081</code>, since Firstpass itself listens on 8080.</li>
+  <li><b>vLLM:</b> give the name the server serves; a <code>/</code> in it is fine. <b>llama.cpp:</b> start it with <code>--port 8081</code>, since Firstpass itself listens on 8080.</li>
 </ul>
 
 <h2 id="azure">Azure OpenAI<a class="anchor" href="#azure" aria-label="Link to this section">#</a></h2>

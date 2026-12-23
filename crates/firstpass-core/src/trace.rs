@@ -716,6 +716,9 @@ impl Attempt {
         };
         let (base, _, _) = crate::cost::split_rung(&self.model);
         let requested = base.split_once('/').map_or(base, |(_, m)| m);
+        if reported == requested {
+            return false;
+        }
         let reported = reported.strip_prefix("models/").unwrap_or(reported);
         if reported == requested {
             return false;
@@ -1203,7 +1206,14 @@ mod tests {
     /// Provider-reported model vs the requested rung, table-driven.
     #[test]
     fn model_mismatch_table() {
-        let cases: [(&str, Option<&str>, bool); 22] = [
+        let cases: [(&str, Option<&str>, bool); 25] = [
+            (
+                "openrouter/openai/gpt-5@low",
+                Some("openai/gpt-5-2026-01-01"),
+                false,
+            ),
+            ("openrouter/openai/gpt-5", Some("anthropic/gpt-5"), true),
+            ("host/models/m", Some("models/m"), false),
             ("anthropic/claude-haiku-4-5", None, false),
             (
                 "anthropic/claude-haiku-4-5",

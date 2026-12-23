@@ -23,6 +23,12 @@
   `/v1/experiments` and `/v1/spend` work as before.
 
 ### Fixed
+- **Model names may contain `/`.** `openrouter/anthropic/claude-sonnet-5`, or a Together or Fireworks
+  id, used to load as a rung and then fail on every request. The provider is now the text before the
+  first `/` and the model is the rest. **Behaviour change:** a model name a request could not use is
+  now refused when the config is read, with the rung named: one with spaces or an empty, `.` or `..`
+  part, and on Gemini, Azure, Bedrock and Vertex, whose URLs hold the model, one with anything but
+  letters, digits, `.`, `_`, `-` (and `:` on Bedrock, `@` on Vertex).
 - **The custom provider example in the docs had `/v1` in its base URL**, which sent calls to `/v1/v1/…`.
 - **A blocking guard also stops the native Responses relay.** When every rung refused a Responses
   request's shape, or one did and another failed in passing, the request was relayed un-gated even

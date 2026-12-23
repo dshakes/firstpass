@@ -297,6 +297,9 @@ mod tests {
         assert_eq!(a, id("claude-haiku-4-5-20251001"));
         assert_eq!(a.model, "claude-haiku-4-5");
         assert_eq!(id("gpt-4.1-2025-04-14").model, "gpt-4.1");
+        // Only the provider's own prefix goes, so a vendor inside the name stays part of it.
+        let or = |m: &str| CacheIdentity::new("openrouter", m, None).model;
+        assert_eq!(or("openrouter/openai/gpt-5@low"), "openai/gpt-5");
         assert_eq!(id("claude-sonnet-5@low").effort, Some("low"));
         assert_ne!(id("claude-sonnet-5@low"), id("claude-sonnet-5@high"));
         assert_ne!(
