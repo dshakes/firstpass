@@ -341,7 +341,6 @@
 ### Fixed
 - **A window stream always says so in its headers.** `x-firstpass-stream-mode: window` was missing when
   a Messages client was served by another vendor's rung.
-- **A hold dropped without settling charges gate spend made after its last reservation.**
 - **`deploy/helm/tests/kind-replicas.sh` runs with kubectl older than 1.31.** It has now been run on a
   local kind cluster.
 - **`per_day_usd` survives a restart.** The day's spend was in memory, so every restart lifted the cap
