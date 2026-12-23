@@ -52,6 +52,7 @@
 <a href="benchmarks.html"><span class="num">15</span>Benchmarks</a>
 <a href="experiments.html"><span class="num">16</span>Choose by proof</a>
 <a href="agents.html"><span class="num">17</span>Coding agents</a>
+<a href="evaluation.html"><span class="num">18</span>Evaluation</a>
 </div>
 </nav></aside>
 <main class="content" id="main">
@@ -60,11 +61,11 @@
 <h1>Overview</h1>
 <p class="page-sub">Firstpass is an open-source adaptive LLM router. Every request opens on the cheapest model in a ladder; a gate checks the actual output; it serves the first output that passes and escalates one rung only on gate failure. Every decision gets a tamper-evident, hash-chained receipt.</p>
 
-<div class="tldr">Firstpass is an <b>open-source verification layer for LLM serving</b>. Your own check runs on the real output of every request and only what passes is served; routing is the consequence, not the mechanism. Every request opens on the cheapest model; a gate <b>proves the real output</b> before serving it; on gate failure, it escalates exactly one rung. On 974 real coding tasks that recovered <b>+15.2 points</b> of quality over the cheap model alone and made <b>zero of those tasks worse</b> (<a href="benchmarks.html">artifacts</a>). Four moves — <b>Route → Prove → Escalate → Learn</b> — on every request. It sits as an HTTP reverse proxy between your agent and any provider; your agent code doesn't change.</div>
+<div class="tldr">Firstpass is an <b>open-source verification layer for LLM serving</b>. Your own check runs on the real output of every request and only what passes is served; routing is the consequence, not the mechanism. Every request opens on the cheapest model; a gate <b>proves the real output</b> before serving it; on gate failure, it escalates exactly one rung. On 974 real coding tasks that recovered <b>+15.2 points</b> of quality over the cheap model alone and made <b>zero of those tasks worse</b> (haiku to opus, one run) (<a href="benchmarks.html">artifacts</a>). Four moves — <b>Route → Prove → Escalate → Learn</b> — on every request. It sits as an HTTP reverse proxy between your agent and any provider; your agent code doesn't change.</div>
 
 <div class="chips">
   <div class="chip good"><div class="cn">≤10<span class="u">%</span></div><div class="cl">served-failure, 95% conf.</div></div>
-  <div class="chip"><div class="cn">82<span class="u">%</span></div><div class="cl">served from cheap tier</div></div>
+  <div class="chip"><div class="cn">83<span class="u">%</span></div><div class="cl">served from cheap tier</div></div>
   <div class="chip"><div class="cn">974</div><div class="cl">real tasks in the live bound</div></div>
   <div class="chip"><div class="cn">Apache-2.0</div><div class="cl">open source, Rust</div></div>
 </div>
@@ -74,11 +75,11 @@
 <p class="subh">Prediction-based routing and its limits</p>
 <p>Most model gateways route by <em>prediction</em>: a classifier reads the prompt and guesses which model can handle it, before a single token of output exists. If the guess is wrong, you find out in production — and there's no artifact explaining why the request went where it did.</p>
 <p class="subh">How proof routing works</p>
-<p>Firstpass routes by <strong>proof</strong>. It opens on the cheapest model, then <strong>gates the real output</strong> — runs your tests, checks a schema, asks a judge, or measures self-consistency. If the output passes, it serves. If it fails, it escalates exactly one rung and gates again. The cheap model handles most traffic; the expensive model is spent only when the cheap one is provably not enough.</p>
+<p>Firstpass routes by <strong>proof</strong>. It opens on the cheapest model, then <strong>gates the real output</strong> — runs your tests, checks a schema, asks a judge, or measures self-consistency. If the output passes, it serves. If it fails, it escalates exactly one rung and gates again. The cheap model handles most traffic; the expensive model is spent only when the cheap one's answer is not good enough for the gate.</p>
 <p>The positioning is one line: <strong>proof over prediction</strong> — verified cascade routing.</p>
 <div class="note"><span class="nt">Key idea</span> The "proof" is your definition of good — a test suite, a JSON schema, a pass/fail judge, or self-consistency across samples. Firstpass supplies the escalation machinery and the audit; you supply the criterion. That means routing is decided by the thing you already trust, not an opaque classifier — and every decision is explained by a gate result on the actual output, captured in a hash-chained receipt.</div>
 <div class="note"><span class="nt">Honest novelty</span> The cascade mechanism itself is prior art. Firstpass is not claiming to have invented cheap-model-first escalation. What is new is the combination in the section below — the audit, the calibration, and the guarantee wrapped around the cascade.</div>
-<div class="recap">Firstpass routes by <b>proof</b> — the cheap model attempts first, the gate decides from the real output, and only a provably failed gate triggers escalation.</div>
+<div class="recap">Firstpass routes by <b>proof</b> — the cheap model attempts first, the gate decides from the real output, and a failed gate (or a failed call) triggers escalation.</div>
 
 <h2 id="moves">The four moves<a class="anchor" href="#moves" aria-label="Link to this section">#</a></h2>
 <div class="tldr"><b>Route</b> opens the cheapest rung — no per-prompt prediction. <b>Prove</b> runs your gate on the real output. <b>Escalate</b> goes one rung on gate failure, budget-capped. <b>Learn</b> feeds outcomes back to self-tune the serve threshold. All four run on every request, in order, and your agent sees a single round-trip.</div>
@@ -128,11 +129,11 @@
   <div class="row"><div class="k">Learn</div><div class="v">Deferred outcomes feed back through <code>/v1/feedback</code>; adaptive conformal moves the serve threshold under drift.</div></div>
 </div>
 <p><a href="how-it-works.html">How it works</a> follows a single request through all four in detail.</p>
-<div class="note info"><span class="nt">Under the hood</span> Firstpass is an HTTP reverse proxy sitting below your agent. It accepts the same <code>POST /v1/messages</code> (Anthropic), <code>POST /v1/chat/completions</code> (OpenAI), or <code>POST /v1/responses</code> (OpenAI Responses — including tool calls, translated both ways) your agent would send to a provider, swaps only the <code>model</code> field when routing, and forwards everything else verbatim. SSE streaming is buffered so the gate can run, then re-emitted as SSE — your agent sees a normal response. The four moves all happen in that buffer window, transparently.</div>
+<div class="note info"><span class="nt">Under the hood</span> Firstpass is an HTTP reverse proxy sitting below your agent. It accepts the same <code>POST /v1/messages</code> (Anthropic), <code>POST /v1/chat/completions</code> (OpenAI), or <code>POST /v1/responses</code> (OpenAI Responses — including tool calls, translated both ways) your agent would send to a provider, sets the <code>model</code> field when routing, and forwards the rest of your own body to rungs that speak the same API (<a href="providers.html#verbatim">what else can change</a>). SSE streaming is buffered so the gate can run, then re-emitted as SSE — your agent sees a normal response. The four moves all happen in that buffer window, transparently.</div>
 <div class="recap">Every request follows Route → Prove → Escalate → Learn in a single round-trip; your agent points at Firstpass the same way it points at any provider.</div>
 
 <h2 id="novelty">What is actually new<a class="anchor" href="#novelty" aria-label="Link to this section">#</a></h2>
-<div class="tldr">The cascade idea — cheap model first, escalate on failure — is prior art. What Firstpass adds: <b>tamper-evident hash-chained audit</b>, <b>outcome-calibrated serve threshold</b>, <b>zero-retrain model onboarding</b>, <b>predict-to-start + verify-to-serve</b>, and a <b>distribution-free served-failure guarantee</b> earned from a real run.</div>
+<div class="tldr">The cascade idea — cheap model first, escalate on failure — is prior art. What Firstpass adds: <b>tamper-evident hash-chained audit</b>, <b>outcome-calibrated serve threshold</b>, <b>zero-retrain model onboarding</b>, <b>predict-to-start + verify-to-serve</b>, and a <b>served-failure bound</b> computed from labelled outcomes.</div>
 <p>Five things, and Firstpass is precise about which are novel versus assembled from known parts:</p>
 <p class="subh">The five novelties, precisely stated</p>
 <ol>
@@ -140,15 +141,15 @@
   <li><strong>Outcome-feedback calibration of the serve threshold.</strong> Real outcomes — not prompt features — move the threshold that decides serve-versus-escalate. See <a href="guarantee.html#adaptive">Adaptive conformal</a>.</li>
   <li><strong>Zero-retrain model onboarding.</strong> Add a rung as <code>provider/model</code>; there is no classifier to retrain when models change. See <a href="providers.html">Providers</a>.</li>
   <li><strong>Predict-to-start, verify-to-serve.</strong> A learned start-rung bandit predicts <em>where to begin</em>; the gate still proves <em>what to serve</em>. Prediction sets the entry point; proof sets the exit. See <a href="routing.html#startrung">Learned start-rung</a>.</li>
-  <li><strong>A served-failure guarantee.</strong> A distribution-free bound on how often a wrong answer is served, earned from a real run. See <a href="guarantee.html">The guarantee</a>.</li>
+  <li><strong>A served-failure bound.</strong> A statistical bound on how often a wrong answer is served, valid for a calibrated threshold, at a chosen confidence, while traffic looks like the calibration data. See <a href="guarantee.html">The guarantee</a>.</li>
 </ol>
-<div class="note"><span class="nt">Key idea</span> "Prediction sets the entry point; proof sets the exit." A learned bandit can pick a smarter starting rung for efficiency — but the gate is still what decides whether that output is served. Speed and correctness are separate problems, solved by separate mechanisms, and neither undermines the other.</div>
-<div class="recap">The five novelties are separable and stackable — audit, calibration, and the guarantee each add value independently and compound when combined.</div>
+<div class="note"><span class="nt">Key idea</span> "Prediction sets the entry point; proof sets the exit." A learned bandit can pick a smarter starting rung for efficiency — but the gate is still what decides whether that output is served. Speed and correctness are separate problems, solved by separate mechanisms, and the gate runs whichever rung is the start.</div>
+<div class="recap">The five additions are separable: audit, calibration and the bound each work on their own.</div>
 
 <h2 id="jev">Decision-model routers (Jev) vs Firstpass<a class="anchor" href="#jev" aria-label="Link to this section">#</a></h2>
 <div class="tldr">TypeSafe's <b>Jev</b> answers one cheap closed-form question per query and routes by picking a model tier directly, then serves that tier's output <b>unverified</b>. Firstpass's thesis is narrower: <b>predict the start, verify what's served</b> — the same cheap signal can pick where the ladder opens, but the gate still runs on every attempt. <code>[escalation.prior]</code> is <b>experimental, default-off</b>: the original sim verdict was <b>PRIOR=STOP</b>, a second pre-registration replayed on real MBPP data with <b>OpenJev</b> now reads <b>PROCEED</b> (see below); a third found blending a learned signal into it is <b>BLEND-NEUTRAL</b>; the <code>decision</code> gate measured against OpenJev is <b>NOT-RECOMMENDED</b> (hosted Jev still unmeasured).</div>
 <p>A new class of "System One" decision models — TypeSafe's <strong>Jev</strong> — answers one cheap closed-form question per query ($0.042/M input tokens, no text generation) and routes a query to a model tier by asking it to pick the tier directly. Products built on it (<code>jev-router</code>, <code>prismhq/jev-router</code>) then <strong>serve that tier's output unverified</strong>.</p>
-<p>Firstpass takes the same cheap signal and puts it somewhere narrower: the existing start-rung bandit already had a slot for a per-query prior on <em>where the ladder opens</em>. The gate still runs on every attempt — a wrong prediction costs money or latency, never a wrong answer shipped.</p>
+<p>Firstpass takes the same cheap signal and puts it somewhere narrower: the existing start-rung bandit already had a slot for a per-query prior on <em>where the ladder opens</em>. The gate still runs on every attempt — a wrong start costs money or latency; what is served still has to get through the gate, which can itself be wrong.</p>
 <p class="subh">The measured gap (simulation, not live)</p>
 <p>In Firstpass's own simulation harness (<code>cargo run -p firstpass-bench</code>, a simulation, not a live result), a Jev-style router that serves unverified output shows a much higher served-failure rate than the gated arm across the noise levels tested. Methodology and addenda: <a href="https://github.com/dshakes/firstpass/blob/main/docs/adr/0013-verified-predictive-routing.md" rel="noopener">ADR 0013</a>.</p>
 <div class="note"><span class="nt">Status: simulation said STOP, real-data replay says PROCEED</span> The original pre-registered simulation (synthetic σ-sweep) found the fused arm tying plain Firstpass at σ=0 and losing at higher noise — that's history now. A second pre-registration replayed the same prior mechanism on 2,418 real recorded MBPP outcomes across three ladders, using <b>OpenJev</b> (Apache-2.0, run locally — <b>not</b> TypeSafe's hosted Jev) as the prior source: pooled $/success <b>$0.01126 → $0.01075 (−4.6%)</b>, CI of the difference <code>[-0.00074, -0.00031]</code> excludes 0, served-failure held (0.0786 → 0.0778). <b>Verdict: PROCEED.</b> The win is ladder-dependent (−6.3% haiku→sonnet, −2.4% haiku→opus, 0% on the ~20x-price-ratio gpt-4.1-mini→gpt-5.5 ladder) and OpenJev says nothing about hosted Jev's own accuracy. <code>[escalation.prior]</code> stays <b>default-off</b> — the replay is evidence about the prior mechanism, not about the hosted vendor. Full numbers: <a href="https://github.com/dshakes/firstpass/blob/main/docs/benchmarks/openjev-prior-replay.md" rel="noopener">openjev-prior-replay.md</a>.</div>
@@ -187,22 +188,22 @@ decision = { provider = &quot;typesafe&quot;, model = &quot;jev-latest&quot;, th
 <div class="recap">Firstpass fits best when you have a definition of "good" you can run, and a cost problem you can see in the bill.</div>
 
 <h2 id="status">Status<a class="anchor" href="#status" aria-label="Link to this section">#</a></h2>
-<div class="tldr">Firstpass is <b>shipped and running</b> (0.9.x, pre-1.0). The "Shipped &amp; verified" column is available and on by default. The "Next / research" column is gated on further validation — nothing there ships as a default, and every feature is <b>opt-in only</b>.</div>
-<p>Firstpass is <strong>pre-1.0 (0.9.x)</strong>, and honest about the line between shipped and researched.</p>
+<div class="tldr">Firstpass is <b>shipped and running</b> (pre-1.0). The "Shipped" column is in the code with tests; several items are off by default. The "Next / research" column is not yet validated, and nothing in it is on by default.</div>
+<p>Firstpass is <strong>pre-1.0</strong>. The table separates what has shipped from what is still research.</p>
 <p class="subh">Shipped vs. in progress</p>
 <div class="tblwrap"><table>
-  <thead><tr><th>Shipped &amp; verified</th><th>Next / research</th></tr></thead>
+  <thead><tr><th>Shipped</th><th>Next / research</th></tr></thead>
   <tbody>
-    <tr><td>Both wire dialects, structured enforce</td><td>Elastic verification (validated, phasing in)</td></tr>
-    <tr><td>All six gate kinds (incl. experimental, unmeasured <code>decision</code>)</td><td>Per-query difficulty prediction</td></tr>
-    <tr><td>Start-rung bandit, speculation, failover</td><td>Session-level routing</td></tr>
-    <tr><td>Conformal guarantee + Learn-then-Test</td><td>Hosted plane (gated on external audit)</td></tr>
+    <tr><td>Both wire dialects, structured enforce</td><td>Elastic verification (offline validation only)</td></tr>
+    <tr><td>Gate kinds (incl. experimental, unmeasured <code>decision</code>)</td><td>Per-query difficulty prediction</td></tr>
+    <tr><td>Start-rung bandit, speculation, failover</td><td>Joint rung and sample-count routing</td></tr>
+    <tr><td>Conformal + Learn-then-Test calibration</td><td>Hosted plane (gated on external audit)</td></tr>
     <tr><td>Adaptive threshold, OPE, savings/evals</td><td>30-day soak</td></tr>
     <tr><td>Receipts + export/verify + durable mode</td><td></td></tr>
     <tr><td>Modes, provider-smoke CI</td><td></td></tr>
   </tbody>
 </table></div>
-<div class="note info"><span class="nt">Under the hood</span> Elastic verification (ADR 0008) is implemented and config-gated but <strong>off by default</strong>. Enable it by supplying a calibrated λ under <code>escalation.elastic</code> in your config. The conformal guarantee and the served-failure bound hold whether or not elastic mode is on.</div>
+<div class="note info"><span class="nt">Under the hood</span> Elastic verification (ADR 0008) is implemented and config-gated but <strong>off by default</strong>. Enable it by supplying a calibrated λ under <code>escalation.elastic</code> in your config. The served-failure bound is computed for uniform verification; elastic mode has its own skip threshold, validated in simulation only.</div>
 <div class="recap">The shipped column is available today; the next column is gated on further validation — see <a href="benchmarks.html">Benchmarks</a> for the live data behind the guarantee.</div>
 
 <h2 id="next">Where to go next<a class="anchor" href="#next" aria-label="Link to this section">#</a></h2>
@@ -240,7 +241,7 @@ decision = { provider = &quot;typesafe&quot;, model = &quot;jev-latest&quot;, th
 <footer class="foot"><div class="wrap">
   <div class="cols">
     <div><a class="brand" href="../index.html" style="margin-bottom:14px"><svg class="fp-mark" width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7.5" fill="#19E3B1"/><path class="st" d="M6.5 25.2H14.4V17.2H22.2V9.2H26.4" fill="none" stroke="#041410" stroke-width="2.5" stroke-opacity=".38" stroke-linecap="round" stroke-linejoin="round"/><path class="lit" d="M6.5 25.2H14.4" stroke="#041410" stroke-width="4.6" stroke-linecap="round"/></svg>Firstpass</a>
-      <p class="about">An open-source adaptive LLM router. Proof over prediction — the cheapest model takes the first pass, and it proves the output before it serves it.</p></div>
+      <p class="about">An open-source adaptive LLM router. Proof over prediction — the cheapest model takes the first pass, and it checks the output before it serves it.</p></div>
     <div><h4>Product</h4><a href="index.html">Overview</a><a href="how-it-works.html">How it works</a><a href="guarantee.html">The guarantee</a><a href="benchmarks.html">Benchmarks</a></div>
     <div><h4>Reference</h4><a href="configuration.html">Configuration</a><a href="cli.html">CLI</a><a href="api.html">API & MCP</a><a href="providers.html">Providers</a></div>
     <div><h4>Project</h4><a href="https://github.com/dshakes/firstpass">GitHub</a><a href="https://github.com/dshakes/firstpass/releases">Releases</a><a href="https://github.com/dshakes/firstpass/blob/main/LICENSE">License</a></div>

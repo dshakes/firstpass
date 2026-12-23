@@ -29,6 +29,8 @@ pub struct Environment {
     pub has_api_key: bool,
     /// The `claude` CLI (Claude Code) is on PATH — we can offer MCP wiring.
     pub has_claude_cli: bool,
+    /// The `codex` CLI (OpenAI Codex CLI) is on PATH — same coding-agent trigger.
+    pub has_codex_cli: bool,
     /// Target bind, e.g. `127.0.0.1:8080`.
     pub bind: String,
 }
@@ -294,6 +296,34 @@ pub fn render_config(choice: &LadderChoice) -> String {
     out
 }
 
+/// Render a minimal observe config: one catch-all route with only the `non-empty` built-in gate.
+/// Used as the default when no coding agent is detected and no explicit shape flag was given, so
+/// a JSON-extraction example never silently becomes the config for a prose or tool workload.
+#[must_use]
+pub fn render_minimal_observe_config(provider: Provider) -> String {
+    let quoted = |xs: [&str; 2]| -> String { format!("\"{}\", \"{}\"", xs[0], xs[1]) };
+    let mut out =
+        "# firstpass.toml — written by `firstpass onboard`. Re-run onboard to regenerate.\n\
+         #   FIRSTPASS_CONFIG=./firstpass.toml firstpass up\n\
+         # Pass --shape json|code|prose|mixed to onboard to pick a gate for your output type.\n\n"
+            .to_string();
+    if let Some(block) = provider.provider_block() {
+        out.push_str(block);
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "[[route]]                   # routes match top to bottom; first match wins\n\
+         match  = {{}}                 # everything\n\
+         mode   = \"observe\"\n\
+         ladder = [{}]\n\
+         gates  = [\"non-empty\"]\n\n\
+         # observe: every request is forwarded unchanged and a receipt is written off\n\
+         # the hot path. Nothing routes differently until mode = \"enforce\".\n",
+        quoted(provider.ladder()),
+    ));
+    out
+}
+
 /// The `--preset` id for [`render_coding_agent`].
 pub const CODING_AGENT_PRESET: &str = "coding-agent";
 
@@ -334,8 +364,8 @@ struct AgentRoutes {
 }
 
 const ANTHROPIC_ROUTES: AgentRoutes = AgentRoutes {
-    scope: "# For Claude Code (Anthropic). Every ladder is Anthropic-only: a mixed-provider ladder\n\
-            # cannot gate tool turns.\n",
+    scope: "# For Claude Code (Anthropic). Every ladder is Anthropic-only, so your agent's\n\
+            # requests are forwarded as it built them.\n",
     base_url_var: "ANTHROPIC_BASE_URL",
     cheap_match: ", client_model = \"claude-haiku*\"",
     cheap_why: "# client_model: the body is forwarded as your agent built it. Haiku 4.5 rejects the\n\
@@ -351,7 +381,7 @@ const ANTHROPIC_ROUTES: AgentRoutes = AgentRoutes {
 
 const OPENAI_ROUTES: AgentRoutes = AgentRoutes {
     scope: "# For Codex and other OpenAI-compatible agents. Every ladder is OpenAI-only. Claude Code\n\
-            # tool turns sent here are NOT gated (they pass through), so do not point it at this file.\n",
+            # requests sent here are translated for these models; use its own preset to avoid that.\n",
     base_url_var: "OPENAI_BASE_URL",
     cheap_match: "",
     cheap_why: "# A /v1/responses call the cheap model cannot accept climbs to the next rung. On\n\
@@ -466,6 +496,109 @@ on_trip                  = "warn"
 # per_day_usd     = 100.0
 "#
     )
+}
+
+/// Render the plan as a stable JSON document for agent callers. Shape:
+///
+/// ```json
+/// {
+///   "dry_run": true,
+///   "environment": { "shell": "zsh", "proxy_running": false, "already_routed": false,
+///                    "has_api_key": false, "has_claude_cli": true, "bind": "127.0.0.1:8080" },
+///   "steps": [
+///     { "action": "write_config", "path": "firstpass.toml" },
+///     { "action": "start_proxy", "config": "firstpass.toml", "mode": "observe" },
+///     { "action": "wire_shell", "rc": "/home/u/.zshrc",
+///       "line": "export ANTHROPIC_BASE_URL=http://127.0.0.1:8080  # added by `firstpass onboard`" },
+///     { "action": "verify" },
+///     { "action": "already_done", "reason": "..." }
+///   ],
+///   "config_toml": "...",
+///   "activate": "FIRSTPASS_CONFIG=./firstpass.toml firstpass up",
+///   "route_env_var": "ANTHROPIC_BASE_URL",
+///   "route_env_value": "http://127.0.0.1:8080",
+///   "offboard": "unset ANTHROPIC_BASE_URL",
+///   "next_command": "firstpass onboard --apply"
+/// }
+/// ```
+///
+/// Key values are never included; the JSON only carries env var NAMES.
+#[must_use]
+pub fn render_json(env: &Environment, steps: &[Step], apply: bool) -> serde_json::Value {
+    let steps_json: Vec<serde_json::Value> = steps
+        .iter()
+        .map(|s| match s {
+            Step::WriteConfig { path, .. } => serde_json::json!({
+                "action": "write_config",
+                "path": path.display().to_string(),
+            }),
+            Step::StartProxy { config } => serde_json::json!({
+                "action": "start_proxy",
+                "config": config.as_ref().map(|c| c.display().to_string()),
+                "mode": if enforces(steps) { "enforce" } else { "observe" },
+            }),
+            Step::WireShell { rc, line } => serde_json::json!({
+                "action": "wire_shell",
+                "rc": rc.display().to_string(),
+                "line": line,
+            }),
+            Step::SuggestClaudeMcp => serde_json::json!({
+                "action": "suggest_claude_mcp",
+                "command": "claude mcp add firstpass -- firstpass mcp",
+            }),
+            Step::Verify => serde_json::json!({ "action": "verify" }),
+            Step::AlreadyDone(reason) => serde_json::json!({
+                "action": "already_done",
+                "reason": reason,
+            }),
+        })
+        .collect();
+
+    // The config toml — only included if a WriteConfig step is in the plan.
+    let config_toml = steps.iter().find_map(|s| {
+        if let Step::WriteConfig { toml, .. } = s {
+            Some(toml.clone())
+        } else {
+            None
+        }
+    });
+
+    // The activate command for the config: how to actually start the proxy with this file.
+    let activate = steps.iter().find_map(|s| {
+        if let Step::StartProxy { config: Some(c) } = s {
+            let mode = if enforces(steps) {
+                "enforce"
+            } else {
+                "observe"
+            };
+            Some(format!(
+                "FIRSTPASS_MODE={mode} FIRSTPASS_CONFIG={} firstpass up",
+                c.display()
+            ))
+        } else {
+            None
+        }
+    });
+
+    serde_json::json!({
+        "dry_run": !apply,
+        "environment": {
+            "shell": env.shell,
+            "proxy_running": env.proxy_running,
+            "already_routed": env.already_routed,
+            "has_api_key": env.has_api_key,
+            "has_claude_cli": env.has_claude_cli,
+            "has_codex_cli": env.has_codex_cli,
+            "bind": env.bind,
+        },
+        "steps": steps_json,
+        "config_toml": config_toml,
+        "activate": activate,
+        "route_env_var": "ANTHROPIC_BASE_URL",
+        "route_env_value": format!("http://{}", env.bind),
+        "offboard": "unset ANTHROPIC_BASE_URL",
+        "next_command": if apply { serde_json::Value::Null } else { serde_json::Value::String("firstpass onboard --apply".to_owned()) },
+    })
 }
 
 /// Whether any planned config enforces, so the plan never says "observe" about one that does.
@@ -584,6 +717,7 @@ pub fn detect(
         already_routed: env("ANTHROPIC_BASE_URL").is_some_and(|v| v == base_url),
         has_api_key: env("ANTHROPIC_API_KEY").is_some(),
         has_claude_cli: on_path("claude"),
+        has_codex_cli: on_path("codex"),
         bind,
     }
 }
@@ -624,6 +758,10 @@ pub struct ConfigPlan {
     pub choice: LadderChoice,
     /// Write [`render_coding_agent`] instead; `choice.shape` is then unused.
     pub coding_agent: bool,
+    /// Write a minimal observe config with only the `non-empty` built-in gate — used when the
+    /// environment was not recognised and no explicit flags were given, so a confusing
+    /// JSON-extraction example is never the silent default.
+    pub minimal: bool,
 }
 
 /// Build the ordered plan for this environment. `rc_already_wired` is whether the rc file already
@@ -643,6 +781,8 @@ pub fn plan(
             path: c.path.clone(),
             toml: if c.coding_agent {
                 render_coding_agent(c.choice.provider, c.choice.mode)
+            } else if c.minimal {
+                render_minimal_observe_config(c.choice.provider)
             } else {
                 render_config(&c.choice)
             },
@@ -673,43 +813,38 @@ pub fn plan(
 pub fn render(env: &Environment, steps: &[Step], apply: bool) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "detected: shell={} · proxy_running={} · routed={} · api_key={} · claude_cli={}\n\n",
-        env.shell, env.proxy_running, env.already_routed, env.has_api_key, env.has_claude_cli
+        "detected  shell={}  proxy_running={}  api_key={}  claude={}\n\n",
+        env.shell, env.proxy_running, env.has_api_key, env.has_claude_cli
     ));
     for (i, s) in steps.iter().enumerate() {
         let n = i + 1;
         match s {
             Step::WriteConfig { path, toml } => {
-                out.push_str(&format!("{n}. write {} —\n", path.display()));
+                out.push_str(&format!("{n}. write {}\n", path.display()));
                 for line in toml.lines() {
                     out.push_str(&format!("     {line}\n"));
                 }
             }
-            Step::StartProxy { config } => {
+            Step::StartProxy { .. } => {
                 let what = if enforces(steps) {
                     "enforce routes: the ladder answers, not the model you asked for"
                 } else {
                     "observe mode: watches, changes nothing"
                 };
                 out.push_str(&format!(
-                    "{n}. start the proxy — `firstpass up` ({what}), log → firstpass-proxy.log\n"
+                    "{n}. start proxy on {} ({what}) — log: firstpass-proxy.log\n",
+                    env.bind
                 ));
-                if let Some(c) = config {
-                    out.push_str(&format!(
-                        "     with FIRSTPASS_CONFIG={} — the proxy has no default config path\n",
-                        c.display()
-                    ));
-                }
             }
             Step::WireShell { rc, line } => out.push_str(&format!(
-                "{n}. route your agents — append to {}:\n     {line}\n",
+                "{n}. append to {}:\n     {line}\n",
                 rc.display()
             )),
             Step::SuggestClaudeMcp => out.push_str(&format!(
-                "{n}. (optional) let Claude Code query receipts as tools:\n     claude mcp add firstpass -- firstpass mcp\n"
+                "{n}. optional: wire receipts into Claude Code's tools:\n     claude mcp add firstpass -- firstpass mcp\n"
             )),
             Step::Verify => out.push_str(&format!(
-                "{n}. verify — probe /healthz and /v1/capabilities, report what's routed\n"
+                "{n}. self-check: probe /healthz to confirm proxy is Firstpass\n"
             )),
             Step::AlreadyDone(why) => out.push_str(&format!("{n}. ✓ {why}\n")),
         }
@@ -721,9 +856,7 @@ pub fn render(env: &Environment, steps: &[Step], apply: bool) -> String {
         );
     }
     if !apply {
-        out.push_str(
-            "\ndry run — nothing changed. Re-run with `firstpass onboard --apply` to execute.\n",
-        );
+        out.push_str("\ndry run — nothing changed. Run: firstpass onboard --apply\n");
     }
     out
 }
@@ -1039,6 +1172,7 @@ mod tests {
             already_routed: false,
             has_api_key: false,
             has_claude_cli: true,
+            has_codex_cli: false,
             bind: "127.0.0.1:8080".into(),
         };
         let steps = plan(&fresh, home, false, None);
@@ -1071,6 +1205,7 @@ mod tests {
             already_routed: false,
             has_api_key: false,
             has_claude_cli: false,
+            has_codex_cli: false,
             bind: "127.0.0.1:8080".into(),
         };
         let text = render(&e, &plan(&e, home, false, None), false);
@@ -1092,6 +1227,7 @@ mod tests {
             already_routed: false,
             has_api_key: true,
             has_claude_cli: false,
+            has_codex_cli: false,
             bind: "127.0.0.1:1".into(), // verify step will fail fast — that's fine, we assert wiring
         };
         let (rc_path, line) = shell_wiring("zsh", &dir, &e.bind);
@@ -1226,12 +1362,14 @@ mod tests {
             already_routed: false,
             has_api_key: true,
             has_claude_cli: false,
+            has_codex_cli: false,
             bind: "127.0.0.1:8080".into(),
         };
         let cfg = ConfigPlan {
             path: PathBuf::from("firstpass.toml"),
             choice: LadderChoice::default(),
             coding_agent: false,
+            minimal: false,
         };
         let steps = plan(&env, home, false, Some(&cfg));
         assert!(
@@ -1262,6 +1400,7 @@ mod tests {
             already_routed: true,
             has_api_key: true,
             has_claude_cli: false,
+            has_codex_cli: false,
             bind: "127.0.0.1:1".into(),
         };
         let steps = vec![Step::WriteConfig {
@@ -1289,6 +1428,7 @@ mod tests {
             already_routed: false,
             has_api_key: true,
             has_claude_cli: false,
+            has_codex_cli: false,
             bind: "127.0.0.1:8080".into(),
         };
         let cfg = ConfigPlan {
@@ -1299,6 +1439,7 @@ mod tests {
                 mode: firstpass_core::Mode::Enforce,
             },
             coding_agent: false,
+            minimal: false,
         };
         let text = render(&env, &plan(&env, home, false, Some(&cfg)), false);
         assert!(text.contains("write firstpass.toml"));
@@ -1405,7 +1546,7 @@ mod tests {
             assert!(
                 cfg.routes
                     .iter()
-                    .all(|r| r.shadow.is_none() && r.challenger.is_none() && r.rollout.is_none())
+                    .all(|r| r.shadow.is_none() && r.challenger.is_empty() && r.rollout.is_none())
             );
         }
         // An Anthropic effort change resets the prompt cache; OpenAI gets effort rungs.
@@ -1448,6 +1589,7 @@ mod tests {
                     ..LadderChoice::default()
                 },
                 coding_agent: true,
+                minimal: false,
             };
             let steps = plan(&env, std::path::Path::new("/home/u"), false, Some(&cfg));
             let text = render(&env, &steps, false);
@@ -1549,5 +1691,100 @@ mod tests {
         assert!(!healthz_is_firstpass(true, "not json at all"));
         // A bare ok-status body — the shape the old check accepted — is still not enough.
         assert!(!healthz_is_firstpass(true, r#"{"status":"ok"}"#));
+    }
+
+    // ---- render_json (onboarding UX) -------------------------------------------------------
+
+    fn fresh_env() -> Environment {
+        Environment {
+            shell: "zsh".into(),
+            proxy_running: false,
+            already_routed: false,
+            has_api_key: false,
+            has_claude_cli: false,
+            has_codex_cli: false,
+            bind: "127.0.0.1:8080".into(),
+        }
+    }
+
+    /// `render_json` produces valid JSON with the documented top-level keys.
+    #[test]
+    fn render_json_stable_shape() {
+        let home = std::path::Path::new("/home/u");
+        let env = fresh_env();
+        let cfg = ConfigPlan {
+            path: PathBuf::from("firstpass.toml"),
+            choice: LadderChoice::default(),
+            coding_agent: false,
+            minimal: false,
+        };
+        let steps = plan(&env, home, false, Some(&cfg));
+        let doc = render_json(&env, &steps, false);
+
+        // Top-level shape.
+        assert_eq!(doc["dry_run"], true);
+        assert!(doc.get("environment").is_some());
+        assert!(doc.get("steps").is_some());
+        assert!(doc.get("route_env_var").is_some());
+        assert!(doc.get("route_env_value").is_some());
+        assert!(doc.get("offboard").is_some());
+        assert_eq!(doc["next_command"], "firstpass onboard --apply");
+
+        // Environment fields.
+        let e = &doc["environment"];
+        assert_eq!(e["shell"], "zsh");
+        assert_eq!(e["proxy_running"], false);
+        assert_eq!(e["bind"], "127.0.0.1:8080");
+
+        // Steps must be an array; every element has an "action" string.
+        let steps_arr = doc["steps"].as_array().unwrap();
+        assert!(!steps_arr.is_empty());
+        for s in steps_arr {
+            assert!(s["action"].as_str().is_some(), "step missing action: {s}");
+        }
+    }
+
+    /// `render_json` never includes API key values — only env var names.
+    #[test]
+    fn render_json_never_includes_key_values() {
+        let home = std::path::Path::new("/home/u");
+        // Env has a key set; render_json should not include the value.
+        let env = Environment {
+            has_api_key: true,
+            ..fresh_env()
+        };
+        let steps = plan(&env, home, false, None);
+        let doc = render_json(&env, &steps, false);
+        let serialized = serde_json::to_string(&doc).unwrap();
+        // The env detection only knows presence, so the value can't be in render_json —
+        // but verify the shape never carries anything that looks like a key value.
+        assert!(!serialized.contains("sk-"), "must not contain key value");
+        assert!(
+            !serialized.contains("PLANTED"),
+            "must not contain planted value"
+        );
+    }
+
+    /// Non-TTY mode uses defaults without prompting; `render_json` reflects them.
+    #[test]
+    fn render_json_non_tty_uses_defaults() {
+        let home = std::path::Path::new("/home/u");
+        let env = fresh_env();
+        // No config plan — simulating --no-config in a pipe.
+        let steps = plan(&env, home, false, None);
+        let doc = render_json(&env, &steps, false);
+        // The route_env_var is always ANTHROPIC_BASE_URL for the Anthropic default.
+        assert_eq!(doc["route_env_var"], "ANTHROPIC_BASE_URL");
+        assert!(
+            doc["route_env_value"]
+                .as_str()
+                .unwrap()
+                .starts_with("http://"),
+            "route_env_value is a URL"
+        );
+        // apply=false means dry_run=true.
+        assert_eq!(doc["dry_run"], true);
+        // next_command points at --apply.
+        assert_eq!(doc["next_command"], "firstpass onboard --apply");
     }
 }

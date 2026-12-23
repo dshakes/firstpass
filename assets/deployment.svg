@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" role="img" aria-labelledby="t d">
+<title id="t">Deployment view</title>
+<desc id="d">Coding agents and SDK clients call the Firstpass proxy over their usual API. The proxy calls model providers with your keys, stores receipts in SQLite, and can export OpenTelemetry spans and Prometheus metrics. The Helm chart runs one replica.</desc>
+<style>text{font-family:system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;font-size:14px}.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}.t{font-size:16px;font-weight:600}.h{font-size:13px;font-weight:700;letter-spacing:.08em}rect,path.d{stroke-width:1.5}.ln,.lnA,.lnB{fill:none;stroke-width:1.5}.bg{fill:#ffffff;stroke:#d0d7de}.box{fill:#f6f8fa;stroke:#d0d7de}.good{fill:#e3f7f0;stroke:#0b7a5b}.bad{fill:#fdecec;stroke:#c4292f}.hold{fill:#fdf3da;stroke:#855800}text{fill:#1f2328}.mut{fill:#59636e}.acc{fill:#0b7a5b}.red{fill:#c4292f}.amb{fill:#855800}.ln{stroke:#59636e}.lnA{stroke:#0b7a5b}.lnB{stroke:#c4292f}.hd{fill:#59636e}.hdA{fill:#0b7a5b}.hdB{fill:#c4292f}@media (prefers-color-scheme: dark){.bg{fill:#0d1117;stroke:#3d444d}.box{fill:#161b22;stroke:#3d444d}.good{fill:#0f2a23;stroke:#3fe0b0}.bad{fill:#2d1517;stroke:#ff7b72}.hold{fill:#2a2111;stroke:#e3b341}text{fill:#e6edf3}.mut{fill:#9da7b3}.acc{fill:#3fe0b0}.red{fill:#ff7b72}.amb{fill:#e3b341}.ln{stroke:#9da7b3}.lnA{stroke:#3fe0b0}.lnB{stroke:#ff7b72}.hd{fill:#9da7b3}.hdA{fill:#3fe0b0}.hdB{fill:#ff7b72}}</style>
+<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L8 4L0 8Z" class="hd"/></marker><marker id="aA" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L8 4L0 8Z" class="hdA"/></marker><marker id="aB" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L8 4L0 8Z" class="hdB"/></marker></defs>
+<rect x="1" y="1" width="958" height="438" rx="16" class="bg"/>
+<text x="32" y="40" class="h mut">CLIENTS</text>
+<text x="360" y="40" class="h mut">YOUR INFRASTRUCTURE</text>
+<text x="704" y="40" class="h mut">PROVIDERS (YOUR KEYS)</text>
+<rect x="32" y="56" width="224" height="56" rx="10" class="box"/><text x="144.0" y="80.0" class="t" text-anchor="middle">Claude Code</text><text x="144.0" y="100.0" class="mut" text-anchor="middle">/v1/messages</text>
+<rect x="32" y="124" width="224" height="56" rx="10" class="box"/><text x="144.0" y="148.0" class="t" text-anchor="middle">Codex</text><text x="144.0" y="168.0" class="mut" text-anchor="middle">/v1/responses</text>
+<rect x="32" y="192" width="224" height="56" rx="10" class="box"/><text x="144.0" y="216.0" class="t" text-anchor="middle">Gemini CLI</text><text x="144.0" y="236.0" class="mut" text-anchor="middle">:generateContent</text>
+<rect x="32" y="260" width="224" height="56" rx="10" class="box"/><text x="144.0" y="284.0" class="t" text-anchor="middle">OpenAI SDKs, aider</text><text x="144.0" y="304.0" class="mut" text-anchor="middle">/v1/chat/completions</text>
+<rect x="360" y="56" width="256" height="260" rx="10" class="good"/><text x="488.0" y="155.0" class="t" text-anchor="middle">Firstpass proxy</text><text x="488.0" y="175.0" class="mut" text-anchor="middle">one Rust binary</text><text x="488.0" y="193.0" class="mut" text-anchor="middle">ladder, gates, receipts</text><text x="488.0" y="211.0" class="mut" text-anchor="middle"></text><text x="488.0" y="229.0" class="mut" text-anchor="middle">Helm chart: one replica</text>
+<path d="M256 84H358" class="ln" marker-end="url(#a)"/>
+<path d="M256 152H358" class="ln" marker-end="url(#a)"/>
+<path d="M256 220H358" class="ln" marker-end="url(#a)"/>
+<path d="M256 288H358" class="ln" marker-end="url(#a)"/>
+<rect x="704" y="56" width="224" height="56" rx="10" class="box"/><text x="816.0" y="80.0" class="t" text-anchor="middle">Anthropic</text><text x="816.0" y="100.0" class="mut" text-anchor="middle">built in</text>
+<rect x="704" y="124" width="224" height="56" rx="10" class="box"/><text x="816.0" y="148.0" class="t" text-anchor="middle">OpenAI</text><text x="816.0" y="168.0" class="mut" text-anchor="middle">built in</text>
+<rect x="704" y="192" width="224" height="56" rx="10" class="box"/><text x="816.0" y="216.0" class="t" text-anchor="middle">8 compatible hosts</text><text x="816.0" y="236.0" class="mut" text-anchor="middle">groq, openrouter, ...</text>
+<rect x="704" y="260" width="224" height="56" rx="10" class="box"/><text x="816.0" y="284.0" class="t" text-anchor="middle">Gemini, Bedrock, ...</text><text x="816.0" y="304.0" class="mut" text-anchor="middle">[[provider]] block</text>
+<path d="M616 84H702" class="ln" marker-end="url(#a)"/>
+<path d="M616 152H702" class="ln" marker-end="url(#a)"/>
+<path d="M616 220H702" class="ln" marker-end="url(#a)"/>
+<path d="M616 288H702" class="ln" marker-end="url(#a)"/>
+<path d="M488 316V342" class="ln" marker-end="url(#a)"/>
+<rect x="360" y="344" width="256" height="56" rx="10" class="box"/><text x="488.0" y="368.0" class="t" text-anchor="middle">Receipt store</text><text x="488.0" y="388.0" class="mut" text-anchor="middle">SQLite on a volume</text>
+<path d="M360 300H330V372H258" class="ln" marker-end="url(#a)"/>
+<rect x="32" y="344" width="224" height="56" rx="10" class="box"/><text x="144.0" y="368.0" class="t" text-anchor="middle">OTel collector</text><text x="144.0" y="388.0" class="mut" text-anchor="middle">opt-in OTLP/HTTP</text>
+<path d="M616 300H660V372H702" class="ln" marker-end="url(#a)"/>
+<rect x="704" y="344" width="224" height="56" rx="10" class="box"/><text x="816.0" y="368.0" class="t" text-anchor="middle">Prometheus</text><text x="816.0" y="388.0" class="mut" text-anchor="middle">scrapes /metrics</text>
+<text x="480" y="426" class="mut" text-anchor="middle">Offboard: unset the base URL variable and the agent talks to the provider directly.</text>
+</svg>

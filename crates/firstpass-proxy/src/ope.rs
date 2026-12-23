@@ -419,7 +419,7 @@ pub fn ope_from_store(
 ///
 /// ponytail: per-context greedy identification is not exploited here (uniform-weight IPS
 /// suffices for population-level estimates).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct IpsReport {
     /// Total traces in the store for this tenant.
     pub n_traces: usize,
@@ -427,14 +427,12 @@ pub struct IpsReport {
     pub n_with_propensity: usize,
     /// Candidate start rung being evaluated.
     pub candidate_start_rung: u32,
-    /// IPS (Horvitz-Thompson) estimate of mean cost under "always start at rung N".
-    pub ips_cost: f64,
-    /// SNIPS (self-normalised IPS) estimate — lower variance, slightly biased.
-    pub snips_cost: f64,
+    /// The cost estimates; `None` when no trace carries a propensity.
+    pub estimate: Option<IpsCost>,
+    /// Why `estimate` is `None`.
+    pub no_estimate_reason: Option<&'static str>,
     /// Effective sample size ESS = (Σwᵢ)² / Σwᵢ².
     pub ess: f64,
-    /// Bootstrap 95% CI (2.5/97.5 pct) for the IPS cost estimate.
-    pub ci_ips_cost: (f64, f64),
     /// IPS estimate of served-failure rate (traces with deferred feedback on logged rung N).
     pub ips_served_failure: Option<f64>,
     /// SNIPS estimate of served-failure rate.
@@ -443,6 +441,17 @@ pub struct IpsReport {
     pub n_correctness_known: usize,
     /// Bootstrap 95% CI for the IPS served-failure estimate.
     pub ci_ips_served_failure: Option<(f64, f64)>,
+}
+
+/// Estimated mean cost under "always start at rung N".
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct IpsCost {
+    /// IPS (Horvitz-Thompson) estimate.
+    pub ips_cost: f64,
+    /// SNIPS (self-normalised IPS) estimate — lower variance, slightly biased.
+    pub snips_cost: f64,
+    /// Bootstrap 95% CI (2.5/97.5 pct) for the IPS cost estimate.
+    pub ci_ips_cost: (f64, f64),
     /// Doubly-robust (DR) cost estimate: DM baseline + IPS residual correction.
     ///
     /// `DRᵢ = DM(xᵢ, N) + wᵢ · (rᵢ − DM(xᵢ, aᵢ))`, mean over all propensity traces.
@@ -452,33 +461,45 @@ pub struct IpsReport {
     pub ci_dr_cost: (f64, f64),
 }
 
+const NO_PROPENSITY: &str = "no receipt carries a start-rung propensity. One is logged only with \
+    [escalation.exploration] or the thompson bandit on, and only for a request that every rung of \
+    its ladder could run (an @batch rung without x-firstpass-latency, or a rung with no key, \
+    leaves it out).";
+
 impl IpsReport {
     /// Render the report as human-readable lines.
     #[must_use]
     pub fn render(&self) -> String {
         let mut out = format!(
-            "traces: {n}  n_with_propensity: {nwp}  candidate_start_rung: {sr}\n\
-             IPS cost/request:   ${ips:.6}\n\
+            "traces: {n}  n_with_propensity: {nwp}  candidate_start_rung: {sr}\n",
+            n = self.n_traces,
+            nwp = self.n_with_propensity,
+            sr = self.candidate_start_rung,
+        );
+        let Some(cost) = &self.estimate else {
+            let why = self.no_estimate_reason.unwrap_or(NO_PROPENSITY);
+            out.push_str(&format!("Nothing to estimate: {why}\n"));
+            return out;
+        };
+        out.push_str(&format!(
+            "IPS cost/request:   ${ips:.6}\n\
              SNIPS cost/request: ${snips:.6}\n\
              IPS cost CI [2.5%, 97.5%]: [${clo:.6}, ${chi:.6}]\n\
              effective sample size (ESS): {ess:.1}\n\
              n_correctness_known: {nck}\n",
-            n = self.n_traces,
-            nwp = self.n_with_propensity,
-            sr = self.candidate_start_rung,
-            ips = self.ips_cost,
-            snips = self.snips_cost,
-            clo = self.ci_ips_cost.0,
-            chi = self.ci_ips_cost.1,
+            ips = cost.ips_cost,
+            snips = cost.snips_cost,
+            clo = cost.ci_ips_cost.0,
+            chi = cost.ci_ips_cost.1,
             ess = self.ess,
             nck = self.n_correctness_known,
-        );
+        ));
         out.push_str(&format!(
             "DR cost/request:    ${dr:.6}\n\
              DR cost CI [2.5%, 97.5%]: [${drlo:.6}, ${drhi:.6}]\n",
-            dr = self.dr_cost,
-            drlo = self.ci_dr_cost.0,
-            drhi = self.ci_dr_cost.1,
+            dr = cost.dr_cost,
+            drlo = cost.ci_dr_cost.0,
+            drhi = cost.ci_dr_cost.1,
         ));
         match self.ips_served_failure {
             Some(f) => {
@@ -717,16 +738,19 @@ pub fn ips_from_store(
         n_traces,
         n_with_propensity,
         candidate_start_rung,
-        ips_cost,
-        snips_cost,
+        estimate: (n_with_propensity > 0).then_some(IpsCost {
+            ips_cost,
+            snips_cost,
+            ci_ips_cost,
+            dr_cost,
+            ci_dr_cost,
+        }),
+        no_estimate_reason: (n_with_propensity == 0).then_some(NO_PROPENSITY),
         ess,
-        ci_ips_cost,
         ips_served_failure,
         snips_served_failure,
         n_correctness_known,
         ci_ips_served_failure,
-        dr_cost,
-        ci_dr_cost,
     })
 }
 
@@ -759,6 +783,8 @@ mod tests {
             provider: "anthropic".to_owned(),
             in_tokens: 10,
             cache_write_tokens: 0,
+            cache_write_1h_tokens: 0,
+            stop_reason: None,
             cache_read_tokens: 0,
             out_tokens: 5,
             cost_usd,
@@ -826,6 +852,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            audit: None,
         };
         trace.recompute_savings();
         trace
@@ -842,6 +869,8 @@ mod tests {
             provider: "anthropic".to_owned(),
             in_tokens: 10,
             cache_write_tokens: 0,
+            cache_write_1h_tokens: 0,
+            stop_reason: None,
             cache_read_tokens: 0,
             out_tokens: 5,
             cost_usd: haiku_cost,
@@ -868,6 +897,8 @@ mod tests {
             provider: "anthropic".to_owned(),
             in_tokens: 10,
             cache_write_tokens: 0,
+            cache_write_1h_tokens: 0,
+            stop_reason: None,
             cache_read_tokens: 0,
             out_tokens: 5,
             cost_usd: sonnet_cost,
@@ -936,6 +967,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            audit: None,
         };
         trace.recompute_savings();
         trace
@@ -1287,7 +1319,7 @@ serve_threshold = 0.75
 
     #[test]
     fn from_toml_no_threshold_is_none() {
-        let toml = "[[price]]\nmodel = \"m\"\ninput_per_mtok = 1.0\noutput_per_mtok = 5.0\n[[route]]\nmatch = {}\nmode = \"enforce\"\nladder = [\"m\"]\n";
+        let toml = "[[price]]\nmodel = \"p/m\"\ninput_per_mtok = 1.0\noutput_per_mtok = 5.0\n[[route]]\nmatch = {}\nmode = \"enforce\"\nladder = [\"p/m\"]\n";
         let p = CandidatePolicy::from_toml(toml).unwrap();
         assert!(p.serve_threshold.is_none());
     }
@@ -1312,6 +1344,8 @@ serve_threshold = 0.75
             provider: "anthropic".to_owned(),
             in_tokens: 10,
             cache_write_tokens: 0,
+            cache_write_1h_tokens: 0,
+            stop_reason: None,
             cache_read_tokens: 0,
             out_tokens: 5,
             cost_usd,
@@ -1371,6 +1405,7 @@ serve_threshold = 0.75
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            audit: None,
         };
         trace.recompute_savings();
         trace
@@ -1415,16 +1450,17 @@ serve_threshold = 0.75
 
         assert_eq!(report.n_traces, 50);
         assert_eq!(report.n_with_propensity, 50);
+        let cost = report.estimate.as_ref().unwrap();
         // IPS = SNIPS = true mean cost of rung-1-start traces = $0.010.
         assert!(
-            (report.ips_cost - 0.010).abs() < 1e-9,
+            (cost.ips_cost - 0.010).abs() < 1e-9,
             "IPS cost={} expected 0.010",
-            report.ips_cost
+            cost.ips_cost
         );
         assert!(
-            (report.snips_cost - 0.010).abs() < 1e-9,
+            (cost.snips_cost - 0.010).abs() < 1e-9,
             "SNIPS cost={} expected 0.010",
-            report.snips_cost
+            cost.snips_cost
         );
         assert!(
             report.ess.is_finite() && report.ess > 0.0,
@@ -1468,13 +1504,14 @@ serve_threshold = 0.75
             report.n_with_propensity, 5,
             "only traces with propensity count"
         );
+        let cost = report.estimate.as_ref().unwrap();
         // All 5 propensity traces start at rung 0 (candidate rung 0): w = 1/0.9 each.
         // IPS = sum_wc / n = 5 * (1/0.9) * 0.001 / 5 ≈ 0.001/0.9 ≈ 0.001111
         let expected_ips = 0.001_f64 / 0.9;
         assert!(
-            (report.ips_cost - expected_ips).abs() < 1e-9,
+            (cost.ips_cost - expected_ips).abs() < 1e-9,
             "IPS={} expected {expected_ips}",
-            report.ips_cost
+            cost.ips_cost
         );
 
         let _ = std::fs::remove_file(&db);
@@ -1493,6 +1530,7 @@ serve_threshold = 0.75
                     percent: 50.0,
                     bucket: 0,
                     fingerprint: "0123456789abcdef".to_owned(),
+                    family: None,
                 });
             }
             tx.try_send(t).unwrap();
@@ -1504,6 +1542,7 @@ serve_threshold = 0.75
                 percent: 50.0,
                 bucket: 0,
                 fingerprint: "0123456789abcdef".to_owned(),
+                family: None,
             });
             tx.try_send(t).unwrap();
         }
@@ -1521,21 +1560,37 @@ serve_threshold = 0.75
         let _ = std::fs::remove_file(&db);
     }
 
-    // ── 12. Empty store / no propensity traces → zero report ─────────────────
+    // ── 12. Empty store / no propensity traces → no estimate, and why ────────
 
-    #[test]
-    fn ips_empty_store_returns_zero_report() {
-        let db = std::path::Path::new("/nonexistent/fp-ips-empty.db");
-        let report = ips_from_store(db, "t", 0).unwrap();
-        assert_eq!(report.n_traces, 0);
-        assert_eq!(report.n_with_propensity, 0);
-        assert_eq!(report.ips_cost, 0.0);
-        assert_eq!(report.snips_cost, 0.0);
-        assert_eq!(report.ess, 0.0);
-        assert!(report.ips_served_failure.is_none());
-        // DR zero-trace case.
-        assert_eq!(report.dr_cost, 0.0);
-        assert_eq!(report.ci_dr_cost, (0.0, 0.0));
+    #[tokio::test]
+    async fn ips_without_propensities_gives_no_estimate_and_says_why() {
+        let db = tmp_db();
+        let (tx, handle) = store::open(&db).unwrap();
+        for _ in 0..3 {
+            tx.try_send(make_propensity_trace("t", 0, 0.001, None))
+                .unwrap();
+        }
+        drop(tx);
+        handle.await.unwrap();
+
+        let missing = std::path::Path::new("/nonexistent/fp-ips-empty.db");
+        for (path, n) in [(db.as_path(), 3), (missing, 0)] {
+            let report = ips_from_store(path, "t", 0).unwrap();
+            let text = report.render();
+            assert!(!text.contains('$'), "{text}");
+            assert!(text.contains(&format!("traces: {n}  n_with_propensity: 0")));
+            assert!(text.contains("Nothing to estimate: no receipt"), "{text}");
+
+            let json = serde_json::to_value(&report).unwrap();
+            assert_eq!(json["n_traces"], n);
+            assert_eq!(json["n_with_propensity"], 0);
+            for key in ["estimate", "ips_served_failure"] {
+                assert_eq!(json.get(key), Some(&serde_json::Value::Null), "{key}");
+            }
+            let why = json["no_estimate_reason"].as_str().unwrap();
+            assert!(text.contains(why), "{text}");
+        }
+        let _ = std::fs::remove_file(&db);
     }
 
     // ── DR estimator tests ────────────────────────────────────────────────────
@@ -1566,7 +1621,7 @@ serve_threshold = 0.75
         drop(tx);
         handle.await.unwrap();
 
-        let r = ips_from_store(&db, "t", 1).unwrap();
+        let r = ips_from_store(&db, "t", 1).unwrap().estimate.unwrap();
 
         // All three estimators agree when the logging policy is degenerate-correct.
         assert!(
@@ -1619,7 +1674,7 @@ serve_threshold = 0.75
         drop(tx);
         handle.await.unwrap();
 
-        let r = ips_from_store(&db, "t", 1).unwrap();
+        let r = ips_from_store(&db, "t", 1).unwrap().estimate.unwrap();
 
         // Naive logged mean = 0.0019; both DR and IPS correctly recover 0.010.
         assert!(
@@ -1665,7 +1720,7 @@ serve_threshold = 0.75
         drop(tx);
         handle.await.unwrap();
 
-        let r = ips_from_store(&db, "t", 1).unwrap();
+        let r = ips_from_store(&db, "t", 1).unwrap().estimate.unwrap();
 
         assert!(
             r.dr_cost.is_finite(),
@@ -1697,8 +1752,8 @@ serve_threshold = 0.75
         drop(tx);
         handle.await.unwrap();
 
-        let r1 = ips_from_store(&db, "t", 1).unwrap();
-        let r2 = ips_from_store(&db, "t", 1).unwrap();
+        let r1 = ips_from_store(&db, "t", 1).unwrap().estimate.unwrap();
+        let r2 = ips_from_store(&db, "t", 1).unwrap().estimate.unwrap();
 
         // Deterministic.
         assert_eq!(r1.ci_dr_cost, r2.ci_dr_cost, "DR CI must be deterministic");

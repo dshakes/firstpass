@@ -262,7 +262,7 @@ async fn vk_auth(
     }
     if class == RouteClass::Unmetered {
         return ProxyError::BadRequest(
-            "this Gemini action is not available with virtual keys".to_owned(),
+            "this endpoint is not available with virtual keys".to_owned(),
         )
         .into_response();
     }
@@ -282,6 +282,7 @@ async fn vk_auth(
         return e.into_response();
     }
     crate::vk::filter_anthropic_beta(req.headers_mut());
+    crate::vk::strip_openai_scope(req.headers_mut());
     if let RouteClass::Model(_) = class {
         let Some(grant) = vk.meter().admit(&key, team_cap, now) else {
             metrics::counter!("firstpass_vk_over_budget_total").increment(1);
@@ -309,7 +310,7 @@ async fn vk_auth(
 /// `Authorization: Bearer sk-…` as their *provider* key are not mistaken for a tenant credential.
 /// When a client sends both, `x-firstpass-key` is the tenant credential and Authorization reaches
 /// the provider unchanged.
-fn extract_key(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn extract_key(headers: &HeaderMap) -> Option<String> {
     // Prefer the dedicated header — leaves Authorization for the upstream provider.
     if let Some(key) = headers
         .get(KEY_HEADER)

@@ -42,6 +42,14 @@ fn main() {
     let json = args.iter().any(|a| a == "--json");
     let live = args.iter().any(|a| a == "--live");
 
+    if args.iter().any(|a| a == "--suite") {
+        if let Err(e) = suite(&args, json) {
+            eprintln!("--suite: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     // Prove the multi-turn harness and its pre-registered bar are wired and can BOTH pass and fail
     // (ADR 0012). Runs on synthetic fixtures — no key, no sandbox, no spend — so it verifies the
     // apparatus, never the feature. A real number needs paid provider calls, which is the
@@ -111,6 +119,22 @@ fn main() {
         if let Err(e) = firstpass_bench::certificate_v2::gate(&reps) {
             eprintln!("GATE FAIL: {e}");
             std::process::exit(1);
+        }
+        let families = [(5, 0), (10, 5)].map(|(k, good)| {
+            firstpass_bench::certificate_v2::family_wise(k, good, n, 5_000, 0xFA31_11E5)
+        });
+        match families.into_iter().collect::<Result<Vec<_>, _>>() {
+            Ok(rates) => {
+                print!("{}", firstpass_bench::certificate_v2::render_family(&rates));
+                if let Some(r) = rates.iter().find(|r| r.holm > r.limit()) {
+                    eprintln!("GATE FAIL: family-wise error above alpha: {r:?}");
+                    std::process::exit(1);
+                }
+            }
+            Err(e) => {
+                eprintln!("GATE FAIL: {e}");
+                std::process::exit(1);
+            }
         }
         return;
     }
@@ -1568,5 +1592,51 @@ fn swe_agentic(json: bool) {
             result.cost_improvement * 100.0
         );
         println!("\n## Pre-registered verdict\n\n{}", result.verdict);
+    }
+}
+
+/// `--suite [--json] [--data DIR] [--check BASELINE.json]`: every offline scenario, one scorecard.
+/// With `--check`, print what got worse than the baseline instead, and fail if anything did.
+fn suite(args: &[String], json: bool) -> Result<(), String> {
+    use firstpass_bench::suite::{Scorecard, check, run};
+    let flag = |name: &str| -> Result<Option<&String>, String> {
+        match args.iter().position(|a| a == name) {
+            None => Ok(None),
+            Some(i) => match args.get(i + 1).filter(|v| !v.starts_with("--")) {
+                Some(v) => Ok(Some(v)),
+                None => Err(format!("{name} needs a path")),
+            },
+        }
+    };
+    let data = flag("--data")?.map_or_else(
+        || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/benchmarks"),
+        std::path::PathBuf::from,
+    );
+    let baseline = flag("--check")?;
+    let card = run(&data, true)?;
+    let Some(path) = baseline else {
+        if json {
+            println!("{}", card.to_json()?);
+        } else {
+            print!("{}", card.to_markdown());
+        }
+        return Ok(());
+    };
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let base: Scorecard =
+        serde_json::from_str(&text).map_err(|e| format!("{path} is not a scorecard: {e}"))?;
+    let found = check(&base, &card);
+    for r in &found {
+        println!("REGRESSION {} {}: {}", r.row, r.metric, r.detail);
+    }
+    if found.is_empty() {
+        println!(
+            "no regression against {path}: {} scenarios, {} bounds",
+            base.scenarios.len(),
+            base.bounds.len()
+        );
+        Ok(())
+    } else {
+        Err(format!("{} regression(s) against {path}", found.len()))
     }
 }

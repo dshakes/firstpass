@@ -45,6 +45,8 @@ pub(crate) struct Note {
     breaker: OnceLock<firstpass_core::BreakerTrip>,
     /// What inbound translation lost, for every rung sent the translated form.
     inbound_losses: std::sync::Mutex<Vec<firstpass_core::LossEntry>>,
+    /// Rungs skipped, or called and refused, before the request was relayed un-gated.
+    passed_over: std::sync::Mutex<Vec<firstpass_core::SkippedRung>>,
     /// The config this request is served with, for `x-firstpass-model-sunset`.
     config: Option<Arc<crate::ProxyConfig>>,
     /// Header signals, so observe traces carry what enforce traces carry.
@@ -196,6 +198,26 @@ pub(crate) fn inbound_losses() -> Vec<firstpass_core::LossEntry> {
     .unwrap_or_default()
 }
 
+/// Record, for the receipt of a relay, the rungs of the ladder that ran before it.
+pub(crate) fn passed_over(rungs: impl Iterator<Item = firstpass_core::SkippedRung>) {
+    with(|n| {
+        if let Ok(mut p) = n.passed_over.lock() {
+            *p = rungs.collect();
+            p.sort_by_key(|s| s.rung);
+        }
+    });
+}
+
+pub(crate) fn take_passed_over() -> Vec<firstpass_core::SkippedRung> {
+    NOTE.try_with(|n| {
+        n.passed_over
+            .lock()
+            .map(|mut p| std::mem::take(&mut *p))
+            .unwrap_or_default()
+    })
+    .unwrap_or_default()
+}
+
 /// The pinned rung index (into the matched route's configured ladder), if this request is pinned.
 pub(crate) fn pin() -> Option<u32> {
     NOTE.try_with(|n| n.pin.get().copied()).ok().flatten()
@@ -239,7 +261,7 @@ pub(crate) fn apply_pin(
         let _ = n.pin.set(u32::try_from(ix).unwrap_or(u32::MAX));
     });
     route.ladder = vec![rung];
-    route.challenger = None;
+    route.challenger.clear();
     Ok(route)
 }
 

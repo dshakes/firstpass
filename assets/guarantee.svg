@@ -1,56 +1,28 @@
-<svg viewBox="0 0 1000 340" xmlns="http://www.w3.org/2000/svg" role="img" preserveAspectRatio="xMidYMid meet" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif">
-  <title>The guarantee, earned on 974 real MBPP coding tasks with real test gates. Left: served-failure is 5.5 percent calibrated risk and 7.7 percent realized, both under the 10 percent distribution-free target line at 95 percent confidence. Right: 82 percent of requests are served from the cheap tier, only 18 percent escalate. Pre-registered alpha 0.10, delta 0.05.</title>
-  <rect x="1.5" y="1.5" width="997" height="337" rx="16" fill="#0B0E14" stroke="#243244"/>
-
-  <!-- LEFT: served-failure vs target -->
-  <text x="40" y="44" font-size="14" font-weight="700" fill="#E6EDF3">Served-failure vs the &#8804;10% target</text>
-
-  <!-- y axis + gridlines -->
-  <line x1="110" y1="86" x2="110" y2="272" stroke="#243244" stroke-width="1"/>
-  <line x1="110" y1="272" x2="470" y2="272" stroke="#243244" stroke-width="1"/>
-  <g font-size="10" fill="#616d7b" font-family="ui-monospace, Menlo, monospace">
-    <line x1="110" y1="272" x2="470" y2="272" stroke="#1b2430" stroke-dasharray="2 4"/><text x="104" y="276" text-anchor="end">0%</text>
-    <line x1="110" y1="235" x2="470" y2="235" stroke="#1b2430" stroke-dasharray="2 4"/><text x="104" y="239" text-anchor="end">2%</text>
-    <line x1="110" y1="198" x2="470" y2="198" stroke="#1b2430" stroke-dasharray="2 4"/><text x="104" y="202" text-anchor="end">4%</text>
-    <line x1="110" y1="161" x2="470" y2="161" stroke="#1b2430" stroke-dasharray="2 4"/><text x="104" y="165" text-anchor="end">6%</text>
-    <line x1="110" y1="124" x2="470" y2="124" stroke="#1b2430" stroke-dasharray="2 4"/><text x="104" y="128" text-anchor="end">8%</text>
-  </g>
-
-  <!-- 10% target line -->
-  <line x1="110" y1="90" x2="470" y2="90" stroke="#FF5C5C" stroke-width="1.6" stroke-dasharray="6 4"/>
-  <text x="470" y="82" text-anchor="end" fill="#FF5C5C" font-size="11" font-weight="700">10% target · 95% conf.</text>
-
-  <!-- bar: calibrated risk 5.5% -->
-  <rect x="168" y="170" width="92" height="102" rx="5" fill="#19E3B1" opacity="0.55"/>
-  <text x="214" y="162" text-anchor="middle" fill="#5EEACB" font-size="14" font-weight="800">5.5%</text>
-  <text x="214" y="290" text-anchor="middle" fill="#8A97A6" font-size="11">calibrated risk</text>
-  <!-- bar: realized 7.7% -->
-  <rect x="308" y="129" width="92" height="143" rx="5" fill="#19E3B1"/>
-  <text x="354" y="121" text-anchor="middle" fill="#19E3B1" font-size="14" font-weight="800">7.7%</text>
-  <text x="354" y="290" text-anchor="middle" fill="#8A97A6" font-size="11">realized served-fail</text>
-
-  <!-- divider -->
-  <line x1="512" y1="70" x2="512" y2="290" stroke="#1B2636"/>
-
-  <!-- RIGHT: cheap tier + task stats -->
-  <text x="548" y="44" font-size="14" font-weight="700" fill="#E6EDF3">Where requests are served</text>
-  <rect x="548" y="112" width="400" height="48" rx="9" fill="#20262e"/>
-  <rect x="548" y="112" width="328" height="48" rx="9" fill="#19E3B1"/>
-  <text x="712" y="142" text-anchor="middle" fill="#04140f" font-size="16" font-weight="800">82% cheap tier</text>
-  <text x="912" y="142" text-anchor="middle" fill="#8A97A6" font-size="13" font-weight="700">18%</text>
-  <text x="548" y="186" fill="#8A97A6" font-size="12.5">82% clear the gate on the cheapest rung — no escalation.</text>
-  <text x="548" y="206" fill="#8A97A6" font-size="12.5">The other 18% escalate on proof of need.</text>
-
-  <g>
-    <rect x="548" y="230" width="192" height="60" rx="10" fill="#10151d" stroke="#2a3a4d" stroke-width="1.2"/>
-    <text x="566" y="253" fill="#8A97A6" font-size="11">real tasks in the bound</text>
-    <text x="566" y="280" fill="#E6EDF3" font-size="21" font-weight="800">974</text>
-    <rect x="756" y="230" width="192" height="60" rx="10" fill="#10151d" stroke="#2a3a4d" stroke-width="1.2"/>
-    <text x="774" y="253" fill="#8A97A6" font-size="11">gate type</text>
-    <text x="774" y="280" fill="#E6EDF3" font-size="21" font-weight="800">real tests</text>
-  </g>
-
-  <!-- footer -->
-  <line x1="40" y1="308" x2="960" y2="308" stroke="#1B2636"/>
-  <text x="500" y="328" text-anchor="middle" fill="#8A97A6" font-size="11.5">Distribution-free (Hoeffding UCB) · pre-registered &#945;=0.10 &#948;=0.05 · docs/benchmarks/mbpp-live-base.txt · <tspan fill="#E6EDF3">not assumed — measured</tspan></text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 500" width="960" height="500" role="img" aria-labelledby="t d">
+<title id="t">Two separate checks: a served-failure bound and paired certification</title>
+<desc id="d">Check one: calibration on labelled outcomes picks a serve threshold with a bound on served failures. On one MBPP run of 974 tasks served failure was 7.7 percent against a 10 percent target, measured on the same set used to calibrate. Check two: a challenger model is compared with the current one on the same requests until it is certified, halted or undecided.</desc>
+<style>text{font-family:system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;font-size:14px}.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}.t{font-size:16px;font-weight:600}.h{font-size:13px;font-weight:700;letter-spacing:.08em}rect,path.d{stroke-width:1.5}.ln,.lnA,.lnB{fill:none;stroke-width:1.5}.bg{fill:#ffffff;stroke:#d0d7de}.box{fill:#f6f8fa;stroke:#d0d7de}.good{fill:#e3f7f0;stroke:#0b7a5b}.bad{fill:#fdecec;stroke:#c4292f}.hold{fill:#fdf3da;stroke:#855800}text{fill:#1f2328}.mut{fill:#59636e}.acc{fill:#0b7a5b}.red{fill:#c4292f}.amb{fill:#855800}.ln{stroke:#59636e}.lnA{stroke:#0b7a5b}.lnB{stroke:#c4292f}.hd{fill:#59636e}.hdA{fill:#0b7a5b}.hdB{fill:#c4292f}@media (prefers-color-scheme: dark){.bg{fill:#0d1117;stroke:#3d444d}.box{fill:#161b22;stroke:#3d444d}.good{fill:#0f2a23;stroke:#3fe0b0}.bad{fill:#2d1517;stroke:#ff7b72}.hold{fill:#2a2111;stroke:#e3b341}text{fill:#e6edf3}.mut{fill:#9da7b3}.acc{fill:#3fe0b0}.red{fill:#ff7b72}.amb{fill:#e3b341}.ln{stroke:#9da7b3}.lnA{stroke:#3fe0b0}.lnB{stroke:#ff7b72}.hd{fill:#9da7b3}.hdA{fill:#3fe0b0}.hdB{fill:#ff7b72}}</style>
+<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L8 4L0 8Z" class="hd"/></marker><marker id="aA" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L8 4L0 8Z" class="hdA"/></marker><marker id="aB" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L8 4L0 8Z" class="hdB"/></marker></defs>
+<rect x="1" y="1" width="958" height="498" rx="16" class="bg"/>
+<text x="32" y="40" class="h mut">HOW OFTEN DOES A WRONG ANSWER GET THROUGH?</text>
+<rect x="32" y="56" width="270" height="100" rx="10" class="box"/><text x="167.0" y="93.0" class="t" text-anchor="middle">Labelled outcomes</text><text x="167.0" y="113.0" class="mut" text-anchor="middle">gate score, right or wrong</text><text x="167.0" y="131.0" class="mut" text-anchor="middle">(your data)</text>
+<path d="M302 106H343" class="ln" marker-end="url(#a)"/>
+<rect x="345" y="56" width="270" height="100" rx="10" class="hold"/><text x="480.0" y="93.0" class="t" text-anchor="middle">Calibration</text><text x="480.0" y="113.0" class="mut" text-anchor="middle">target alpha = 10%,</text><text x="480.0" y="131.0" class="mut" text-anchor="middle">95% confidence</text>
+<path d="M615 106H656" class="ln" marker-end="url(#a)"/>
+<rect x="658" y="56" width="270" height="100" rx="10" class="good"/><text x="793.0" y="93.0" class="t" text-anchor="middle">Serve threshold</text><text x="793.0" y="113.0" class="mut" text-anchor="middle">with a stated bound on</text><text x="793.0" y="131.0" class="mut" text-anchor="middle">served failures</text>
+<rect x="32" y="172" width="896" height="72" rx="10" class="box"/>
+<text x="480" y="201" class="" text-anchor="middle">One MBPP run, 974 tasks: served failure 7.7%, about 83% served by the cheap model.</text>
+<text x="480" y="225" class="mut" text-anchor="middle">Measured on the calibration set. Gate false-accept rate on the run: 14.7%. One run, one dataset.</text>
+<text x="32" y="290" class="h mut">IS A CHEAPER SETUP GOOD ENOUGH? (CERTIFIED MODEL SELECTION)</text>
+<rect x="32" y="306" width="270" height="112" rx="10" class="box"/><text x="167.0" y="340.0" class="t" text-anchor="middle">Same request</text><text x="167.0" y="360.0" class="mut" text-anchor="middle">current model answers</text><text x="167.0" y="378.0" class="mut" text-anchor="middle">challenger runs off</text><text x="167.0" y="396.0" class="mut" text-anchor="middle">the hot path</text>
+<path d="M302 362H343" class="ln" marker-end="url(#a)"/>
+<rect x="345" y="306" width="270" height="112" rx="10" class="hold"/><text x="480.0" y="340.0" class="t" text-anchor="middle">Gate grades both</text><text x="480.0" y="360.0" class="mut" text-anchor="middle">one pair per session;</text><text x="480.0" y="378.0" class="mut" text-anchor="middle">sequential test, valid</text><text x="480.0" y="396.0" class="mut" text-anchor="middle">however often you look</text>
+<path d="M615 342L656 327" class="lnA" marker-end="url(#aA)"/>
+<path d="M615 362H656" class="lnB" marker-end="url(#aB)"/>
+<path d="M615 382L656 397" class="ln" marker-end="url(#a)"/>
+<rect x="658" y="306" width="270" height="36" rx="10" class="good"/><text x="793.0" y="329.0" class="t" text-anchor="middle">certified</text>
+<rect x="658" y="344" width="270" height="36" rx="10" class="bad"/><text x="793.0" y="367.0" class="t" text-anchor="middle">halted</text>
+<rect x="658" y="382" width="270" height="36" rx="10" class="box"/><text x="793.0" y="405.0" class="t" text-anchor="middle">undecided</text>
+<text x="480" y="456" class="mut" text-anchor="middle">Firstpass never switches models on its own. A certificate on gate verdicts is only as good as the gate.</text>
+<text x="480" y="478" class="mut" text-anchor="middle">Both checks cover the traffic they measured, not every workload.</text>
 </svg>

@@ -8,11 +8,20 @@
 //! **Overshoot bound.** Model spend cannot pass a cap unless a provider bills more than the worst
 //! case. Gate spend (judge, consistency) is not in the estimate, so a cap can be passed by the gate
 //! cost of the last attempt of each in-flight request. A rung with no price estimates to 0.
-//! With `speculation > 0`, a prefetch cancelled because an earlier rung passed is not charged:
-//! its cost is unknown and the provider may still bill part of it.
+//! With `speculation > 0`, a prefetch cancelled because an earlier rung passed is debited to the
+//! caps at its worst case: its real cost is unknown and the provider may still bill part of it.
+//! The receipt records only known cost, so capped spend can exceed the sum of receipts.
 //!
-//! State is per process and in memory: N replicas allow up to N times each cap, and a restart
-//! forgets session spend and today's spend.
+//! ## State across restarts (Row 4)
+//!
+//! | State                             | Survives restart? | Notes                                              |
+//! |-----------------------------------|-------------------|----------------------------------------------------|
+//! | Session per-USD spend             | Yes (re-seeded)   | Re-seeded from today's trace receipts at boot      |
+//! | Tenant per-day USD spend          | Yes (re-seeded)   | Re-seeded from today's trace receipts at boot      |
+//! | Per-caller-key day-cap spend      | No                | Caller key hash not in trace; resets on restart    |
+//! | Per-request and per-agent counts  | No                | In-flight counters; always zero at startup         |
+//! | Cache warmth / breaker pins       | No                | In-memory only; re-warm on new traffic             |
+//! | N replicas                        | —                 | N replicas allow up to N× each cap (per-process)   |
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -116,6 +125,29 @@ pub struct SessionMeter {
 }
 
 impl SessionMeter {
+    /// Boot re-seed: add `usd` already spent today on `(tenant, session)` without issuing a cap
+    /// gate or recording an event. Call before the trace writer starts so a restarted proxy starts
+    /// with the right session-spend total and the per-session cap still fires.
+    ///
+    /// Only positive amounts are accepted; zero or negative are ignored.
+    /// Sessions seeded here behave as "ledger-only" (no agent/request counters) until the first
+    /// live request arrives; they participate in TTL-eviction normally.
+    ///
+    /// **What does not survive restart**: agent/request counters, cache warmth, breaker pins, and
+    /// per-caller-key day-cap spend (see [`crate::budget`] module docs for the full state table).
+    pub fn seed(&self, tenant: &str, session: &str, usd: f64, now: Instant) {
+        if usd <= 0.0 {
+            return;
+        }
+        let Ok(mut all) = self.inner.lock() else {
+            return;
+        };
+        let key = session_key(tenant, session);
+        let g = all.entry(tenant.to_owned()).or_default();
+        let s = g.entry(key).or_insert_with(|| Session::new(now));
+        s.t.spent += usd;
+    }
+
     /// Move one request's reservation on `key` from `from` to `to`, if the cap allows it. A
     /// poisoned lock refuses.
     fn hold(&self, key: &str, from: f64, to: f64, cap: f64, now: Instant) -> bool {
@@ -368,6 +400,8 @@ struct Held {
     session: f64,
     day: Option<Admit>,
     settled: bool,
+    /// Worst case of speculative calls cancelled in flight (see [`Hold::cancelled`]).
+    cancelled: f64,
 }
 
 /// One request's claim on the session and day caps. Dropped unsettled (the caller went away
@@ -417,7 +451,9 @@ impl Hold {
                 .collect()
         });
         let held = Held {
-            day: day.as_ref().map(|(_, key)| Admit::new((*key).clone())),
+            day: day
+                .as_ref()
+                .map(|(_, key)| Admit::new(req.tenant, (*key).clone())),
             ..Held::default()
         };
         Some(Self {
@@ -474,6 +510,14 @@ impl Hold {
         Ok(())
     }
 
+    /// A speculative call to `model` was cancelled in flight. What the provider bills for it is
+    /// unknown, so the caps are debited its worst case; the receipt records only known cost.
+    pub(crate) fn cancelled(&self, model: &str) {
+        if let Ok(mut h) = self.held.lock() {
+            h.cancelled += self.estimate(model);
+        }
+    }
+
     /// Release the reservations and debit what the receipt records. Only the first call counts.
     pub(crate) fn settle(&self, trace: &Trace) {
         let Ok(mut h) = self.held.lock() else {
@@ -488,11 +532,12 @@ impl Hold {
             ..
         }) = &self.session
         {
-            let cost = billable(trace.final_.total_cost_usd);
+            let cost = billable(trace.final_.total_cost_usd) + h.cancelled;
             meter.settle(key, h.session, cost, Instant::now());
         }
         if let (Some(d), Some(admit)) = (&self.day, &h.day) {
             crate::byok::meter(&d.meter, admit, trace);
+            d.meter.charge(admit, h.cancelled);
         }
     }
 }

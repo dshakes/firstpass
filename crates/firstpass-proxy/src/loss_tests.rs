@@ -15,14 +15,14 @@ use crate::config::ProxyConfig;
 use crate::provider::{GeminiProvider, Provider, ProviderRegistry};
 use crate::proxy::{AppState, app};
 
-const HAIKU: &str = "anthropic/claude-haiku-4-5";
-const SONNET: &str = "anthropic/claude-sonnet-5";
-const GPT: &str = "openai/gpt-5.5";
-const GEM: &str = "google/gemini-2.5-pro";
+pub(crate) const HAIKU: &str = "anthropic/claude-haiku-4-5";
+pub(crate) const SONNET: &str = "anthropic/claude-sonnet-5";
+pub(crate) const GPT: &str = "openai/gpt-5.5";
+pub(crate) const GEM: &str = "google/gemini-2.5-pro";
 
-const MESSAGES: &str = "/v1/messages";
-const CHAT: &str = "/v1/chat/completions";
-const RESPONSES: &str = "/v1/responses";
+pub(crate) const MESSAGES: &str = "/v1/messages";
+pub(crate) const CHAT: &str = "/v1/chat/completions";
+pub(crate) const RESPONSES: &str = "/v1/responses";
 const GEMINI: &str = "/v1beta/models/gemini-2.5-pro:generateContent";
 
 /// Raw bodies the upstream received, in order.
@@ -56,7 +56,7 @@ async fn upstream(replies: Vec<Value>) -> (String, Seen) {
     (url, seen)
 }
 
-fn state(url: &str, ladder: &[&str], extra: &str) -> (AppState, mpsc::Receiver<Trace>) {
+pub(crate) fn state(url: &str, ladder: &[&str], extra: &str) -> (AppState, mpsc::Receiver<Trace>) {
     let ladder: Vec<String> = ladder.iter().map(|m| format!("\"{m}\"")).collect();
     let toml = format!(
         "[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [{}]\ngates = [\"non-empty\"]\n{extra}",
@@ -64,6 +64,10 @@ fn state(url: &str, ladder: &[&str], extra: &str) -> (AppState, mpsc::Receiver<T
     );
     let config = ProxyConfig::from_lookup(|k| match k {
         "FIRSTPASS_CONFIG_TOML" => Some(toml.clone()),
+        // A passthrough must reach the mock, never a real provider.
+        "FIRSTPASS_UPSTREAM_ANTHROPIC"
+        | "FIRSTPASS_UPSTREAM_OPENAI"
+        | "FIRSTPASS_UPSTREAM_GEMINI" => Some(url.to_owned()),
         _ => None,
     })
     .unwrap();
@@ -107,11 +111,11 @@ fn state(url: &str, ladder: &[&str], extra: &str) -> (AppState, mpsc::Receiver<T
     (state, rx)
 }
 
-struct Out {
-    header: Option<String>,
-    body: String,
-    trace: Trace,
-    sent: Vec<String>,
+pub(crate) struct Out {
+    pub(crate) header: Option<String>,
+    pub(crate) body: String,
+    pub(crate) trace: Trace,
+    pub(crate) sent: Vec<String>,
     metrics: String,
 }
 
@@ -125,13 +129,19 @@ impl Out {
             .collect()
     }
 
-    fn sent_json(&self, n: usize) -> Value {
+    pub(crate) fn sent_json(&self, n: usize) -> Value {
         serde_json::from_str(&self.sent[n]).unwrap()
     }
 }
 
 /// One request through the app, with a metrics recorder of its own.
-fn run_with(uri: &str, ladder: &[&str], extra: &str, body: &str, replies: Vec<Value>) -> Out {
+pub(crate) fn run_with(
+    uri: &str,
+    ladder: &[&str],
+    extra: &str,
+    body: &str,
+    replies: Vec<Value>,
+) -> Out {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -170,7 +180,7 @@ fn run_with(uri: &str, ladder: &[&str], extra: &str, body: &str, replies: Vec<Va
     })
 }
 
-fn run(uri: &str, ladder: &[&str], body: &Value, reply: Value) -> Out {
+pub(crate) fn run(uri: &str, ladder: &[&str], body: &Value, reply: Value) -> Out {
     run_with(uri, ladder, "", &body.to_string(), vec![reply])
 }
 
@@ -206,22 +216,22 @@ fn check(name: &str, out: &Out, direction: LossDirection, want: &[K]) {
     }
 }
 
-fn anthropic_ok() -> Value {
+pub(crate) fn anthropic_ok() -> Value {
     json!({"model":"m","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn",
            "usage":{"input_tokens":1,"output_tokens":1}})
 }
 
-fn openai_ok() -> Value {
+pub(crate) fn openai_ok() -> Value {
     json!({"model":"m","choices":[{"message":{"role":"assistant","content":"ok"},
            "finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}})
 }
 
-fn gemini_ok() -> Value {
+pub(crate) fn gemini_ok() -> Value {
     json!({"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],
            "usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1}})
 }
 
-fn count(out: &Out, kind: K, detail: Option<&str>) -> u32 {
+pub(crate) fn count(out: &Out, kind: K, detail: Option<&str>) -> u32 {
     out.trace
         .attempts
         .iter()
@@ -265,9 +275,8 @@ fn chat_to_anthropic_records_what_the_rebuild_drops() {
             {"role":"system","content":"a"},
             {"role":"system","content":[{"type":"text","text":"b","cache_control":{"type":"ephemeral"}},
                                         {"type":"image_url","image_url":{"url":"data:image/png;base64,AA"}}]},
-            {"role":"user","content":[{"type":"text","text":"hi"},
-                                      {"type":"input_audio","input_audio":{}}]},
-            {"role":"assistant","content":[{"type":"text","text":"x"}],
+            {"role":"user","content":[{"type":"text","text":"hi"}]},
+            {"role":"assistant","content":[{"type":"text","text":"x"},{"type":"refusal","refusal":"r"}],
              "reasoning_content":"SECRET-THOUGHT","refusal":"no",
              "name":"n",
              "tool_calls":[{"id":"call_1","type":"function","extra_content":{"google":{}},
@@ -283,10 +292,8 @@ fn chat_to_anthropic_records_what_the_rebuild_drops() {
         LossDirection::Request,
         &[
             K::SamplingDropped,
-            K::StopSequencesDropped,
             K::ResponseFormatDropped,
             K::MetadataDropped,
-            K::ToolChoiceDropped,
             K::FieldDropped,
             K::SystemRelocated,
             K::CacheControlDropped,
@@ -299,13 +306,16 @@ fn chat_to_anthropic_records_what_the_rebuild_drops() {
             K::MaxTokensSynthesized,
         ],
     );
-    assert_eq!(count(&out, K::SamplingDropped, Some("temperature")), 1);
+    let sent = out.sent_json(0);
+    assert_eq!(sent["temperature"], 0.2);
+    assert_eq!(sent["stop_sequences"], json!(["END"]));
+    assert_eq!(sent["tool_choice"], json!({"type":"any"}));
+    assert_eq!(sent["messages"][1]["content"][0]["text"], "x");
     assert_eq!(count(&out, K::SamplingDropped, Some("seed")), 1);
     assert_eq!(count(&out, K::FieldDropped, Some("strict")), 1);
     assert_eq!(count(&out, K::FieldDropped, Some("name")), 1);
     assert_eq!(count(&out, K::ContentPartDropped, Some("system")), 1);
     assert_eq!(count(&out, K::ContentPartDropped, Some("assistant")), 1);
-    assert_eq!(count(&out, K::ContentPartDropped, Some("audio")), 1);
     // A client-named field is never echoed: not its name, not its value, anywhere.
     assert_eq!(count(&out, K::FieldDropped, Some("other")), 1);
     let disclosed = format!(
@@ -323,22 +333,14 @@ fn chat_to_anthropic_records_what_the_rebuild_drops() {
 fn chat_parts_and_detail_are_recorded() {
     let body = json!({"model":"x","max_tokens":64,"messages":[{"role":"user","content":[
         {"type":"text","text":"hi","cache_control":{"type":"ephemeral"}},
-        {"type":"image_url","image_url":{"url":"data:image/png;base64,AA","detail":"high"}},
-        {"type":"file","file":{}},
-        {"type":"video","video":{}}]}]});
+        {"type":"image_url","image_url":{"url":"data:image/png;base64,AA","detail":"high"}}]}]});
     let out = run(CHAT, &[HAIKU], &body, anthropic_ok());
     check(
         "chat parts",
         &out,
         LossDirection::Request,
-        &[
-            K::CacheControlDropped,
-            K::FieldDropped,
-            K::ContentPartDropped,
-        ],
+        &[K::CacheControlDropped, K::FieldDropped],
     );
-    assert_eq!(count(&out, K::ContentPartDropped, Some("document")), 1);
-    assert_eq!(count(&out, K::ContentPartDropped, Some("other")), 1);
 }
 
 #[test]
@@ -402,7 +404,7 @@ fn anthropic_to_gemini_records_what_the_builder_has_no_room_for() {
     let body = json!({"model":"x","max_tokens":64,"top_k":4,"stop_sequences":["x"],
         "system":[{"type":"text","text":"SYS","cache_control":{"type":"ephemeral"}}],
         "messages":[
-            {"role":"user","content":[{"type":"document","source":{}},{"type":"text","text":"a"}]},
+            {"role":"user","content":[{"type":"text","text":"a"}]},
             {"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":"s"},
                                            {"type":"text","text":"b","cache_control":{}}]},
             {"role":"user","content":"c"}]});
@@ -411,15 +413,12 @@ fn anthropic_to_gemini_records_what_the_builder_has_no_room_for() {
         "anthropic->gemini",
         &out,
         LossDirection::Request,
-        &[
-            K::SamplingDropped,
-            K::StopSequencesDropped,
-            K::CacheControlDropped,
-            K::ContentPartDropped,
-            K::ThinkingDropped,
-        ],
+        &[K::CacheControlDropped, K::ThinkingDropped],
     );
     assert_eq!(count(&out, K::CacheControlDropped, None), 2);
+    let config = &out.sent_json(0)["generationConfig"];
+    assert_eq!(config["topK"], 4);
+    assert_eq!(config["stopSequences"], json!(["x"]));
     // The block-form system prompt still arrives.
     assert_eq!(
         out.sent_json(0)["systemInstruction"]["parts"][0]["text"],
@@ -434,7 +433,7 @@ fn anthropic_system_prompt_reaches_an_openai_rung_as_a_message() {
     let body = json!({"model":"x","max_tokens":64,"stop_sequences":["END"],
         "system":[{"type":"text","text":"SYS","cache_control":{"type":"ephemeral"}}],
         "messages":[{"role":"user","content":"hi"}]});
-    let out = run(MESSAGES, &[GPT], &body, openai_ok());
+    let out = run(MESSAGES, &["openai/gpt-4.1-mini"], &body, openai_ok());
     check(
         "anthropic->openai",
         &out,
@@ -627,18 +626,16 @@ fn an_openai_answer_to_a_chat_client() {
         &out,
         LossDirection::Response,
         &[
-            K::RefusalDropped,
             K::ThinkingDropped,
             K::CitationsDropped,
             K::ContentPartDropped,
             K::FieldDropped,
-            K::StopReasonMapped,
             K::UsageDetailDropped,
         ],
     );
 }
 
-fn openai_tool_reply(id: &str, args: &str) -> Value {
+pub(crate) fn openai_tool_reply(id: &str, args: &str) -> Value {
     json!({"model":"m","choices":[{"finish_reason":"tool_calls","message":{"role":"assistant",
         "content":"ok","tool_calls":[{"id":id,"type":"function","extra_content":{"google":{}},
         "function":{"name":"t","arguments":args}}]}}],
@@ -765,7 +762,7 @@ fn tool_ids_and_signatures_across_dialects() {
 
 #[test]
 fn the_speculative_engine_records_losses_too() {
-    let body = json!({"model":"x","max_tokens":64,"temperature":0.1,
+    let body = json!({"model":"x","max_tokens":64,"seed":1,
                       "messages":[{"role":"user","content":"hi"}]});
     let out = run_with(
         CHAT,
@@ -786,7 +783,7 @@ fn the_speculative_engine_records_losses_too() {
 
 #[test]
 fn a_stream_discloses_losses_in_the_sse_comment() {
-    let body = json!({"model":"x","stream":true,"temperature":0.1,"max_tokens":64,
+    let body = json!({"model":"x","stream":true,"seed":1,"max_tokens":64,
                       "messages":[{"role":"user","content":"hi"}]});
     let out = run(CHAT, &[HAIKU], &body, anthropic_ok());
     assert_eq!(out.header, None, "headers left before the outcome existed");
@@ -866,7 +863,7 @@ fn chat_turn(history: &[Value]) -> Value {
         "tools":[{"type":"function","function":{"name":"t","parameters":{"type":"object"}}}]})
 }
 
-fn pairs(sent: &Value) -> (Vec<String>, Vec<String>) {
+pub(crate) fn pairs(sent: &Value) -> (Vec<String>, Vec<String>) {
     let (mut uses, mut results) = (Vec::new(), Vec::new());
     for m in sent["messages"].as_array().unwrap() {
         for c in m["tool_calls"].as_array().into_iter().flatten() {
@@ -936,12 +933,12 @@ fn tool_call_ids_pair_across_providers() {
 
 #[test]
 fn explain_says_what_was_lost_in_plain_words() {
-    let body = json!({"model":"x","max_tokens":64,"temperature":0.1,
+    let body = json!({"model":"x","max_tokens":64,"seed":1,
                       "messages":[{"role":"user","content":"hi"}]});
     let out = run(CHAT, &[HAIKU], &body, anthropic_ok());
     let explained = crate::cli::explain_trace(&out.trace);
     assert_eq!(
         explained.attempts[0].losses,
-        ["request: sampling parameter removed (temperature), 1 time(s)"]
+        ["request: sampling parameter removed (seed), 1 time(s)"]
     );
 }

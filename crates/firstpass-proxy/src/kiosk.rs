@@ -244,6 +244,12 @@ pub fn handshake_static() -> Value {
         "ok": null,
         "reason": "not run here — `firstpass handshake` runs the keyless self-test",
     });
+    // The env var that routes the agent depends on the provider: Anthropic → ANTHROPIC_BASE_URL,
+    // OpenAI → OPENAI_BASE_URL, Gemini → GOOGLE_GEMINI_BASE_URL.
+    let base_url_var = base_url_env_for(pick.map(|p| p.provider));
+    let proxy_url = "http://127.0.0.1:8080";
+    let mut route_env = serde_json::Map::new();
+    route_env.insert(base_url_var.to_owned(), json!(proxy_url));
     json!({
         "product": "firstpass",
         "version": env!("CARGO_PKG_VERSION"),
@@ -260,8 +266,14 @@ pub fn handshake_static() -> Value {
             "toml": pick.map(kiosk_config),
         },
         "selftest": selftest,
-        "route_your_agent": { "env": { "ANTHROPIC_BASE_URL": "http://127.0.0.1:8080" } },
-        "offboard": { "unset": ["ANTHROPIC_BASE_URL"] },
+        "route_your_agent": {
+            "env": route_env,
+            "export_cmd": format!("export {base_url_var}={proxy_url}"),
+        },
+        "offboard": {
+            "unset": [base_url_var],
+            "cmd": format!("unset {base_url_var}"),
+        },
         "next": [
             "firstpass kiosk    — write the config and put one real request through it",
             "firstpass up       — run the proxy",
@@ -270,10 +282,22 @@ pub fn handshake_static() -> Value {
     })
 }
 
+/// Which env var routes an agent at a given provider. Anthropic is the default: a fresh install
+/// with no key detected should still name something, and Anthropic is what Claude Code uses.
+#[must_use]
+pub fn base_url_env_for(provider: Option<crate::onboard::Provider>) -> &'static str {
+    use crate::onboard::Provider;
+    match provider {
+        Some(Provider::OpenAi) => "OPENAI_BASE_URL",
+        Some(Provider::Google) => "GOOGLE_GEMINI_BASE_URL",
+        _ => "ANTHROPIC_BASE_URL",
+    }
+}
+
 /// Exercise the whole path — route, gate, escalate, serve, receipt, chain — against a local
 /// upstream. Keyless on purpose: an agent must be able to confirm the install is sound without
 /// spending the operator's money on a call nobody asked for.
-async fn selftest() -> Value {
+pub async fn selftest() -> Value {
     if let Ok(upstream) = crate::demo::spawn_upstream().await {
         let db =
             std::env::temp_dir().join(format!("firstpass-handshake-{}.db", uuid::Uuid::now_v7()));
@@ -317,7 +341,7 @@ async fn spawn(toml: &str, db: &Path) -> Result<(String, tokio::task::JoinHandle
         "FIRSTPASS_CONFIG_TOML" => Some(toml.clone()),
         "FIRSTPASS_MODE" => Some("enforce".to_owned()),
         "FIRSTPASS_DB" => Some(db_str.clone()),
-        _ => None,
+        k => crate::config::vendor_host(k),
     })?;
     let provider_defs = config
         .routing
@@ -423,9 +447,28 @@ mod tests {
         assert!(doc["version"].is_string());
         assert!(doc["provider"]["keys_present"].is_array());
         assert!(doc["config"]["exists"].is_boolean());
-        assert!(doc["route_your_agent"]["env"]["ANTHROPIC_BASE_URL"].is_string());
+        // route_your_agent.env has exactly one key (the env var name, provider-dependent).
+        let route_env = doc["route_your_agent"]["env"].as_object().unwrap();
+        assert_eq!(route_env.len(), 1, "route_your_agent.env has one key");
+        let (env_var, env_val) = route_env.iter().next().unwrap();
+        assert!(
+            env_val.is_string() && env_val.as_str().unwrap().starts_with("http://"),
+            "env value is an http URL"
+        );
+        // The export command names the same env var.
+        let export_cmd = doc["route_your_agent"]["export_cmd"].as_str().unwrap();
+        assert!(
+            export_cmd.contains(env_var.as_str()),
+            "export_cmd names {env_var}: {export_cmd}"
+        );
         // Offboarding stays one env var — the invariant the whole product rests on.
-        assert_eq!(doc["offboard"]["unset"][0], "ANTHROPIC_BASE_URL");
+        // The unset array and cmd both name the same var.
+        assert_eq!(doc["offboard"]["unset"][0], env_var.as_str());
+        let offboard_cmd = doc["offboard"]["cmd"].as_str().unwrap();
+        assert!(
+            offboard_cmd.contains(env_var.as_str()),
+            "offboard cmd names {env_var}: {offboard_cmd}"
+        );
         // The static form must not claim a self-test it did not run.
         assert!(doc["selftest"]["ok"].is_null());
 
@@ -433,6 +476,42 @@ mod tests {
             std::path::Path::new("firstpass.toml").exists(),
             before,
             "handshake must not create or remove config"
+        );
+    }
+
+    /// `base_url_env_for` picks the right env var for each provider.
+    #[test]
+    fn base_url_env_for_maps_providers_correctly() {
+        use crate::onboard::Provider;
+        assert_eq!(
+            base_url_env_for(Some(Provider::Anthropic)),
+            "ANTHROPIC_BASE_URL"
+        );
+        assert_eq!(base_url_env_for(Some(Provider::OpenAi)), "OPENAI_BASE_URL");
+        assert_eq!(
+            base_url_env_for(Some(Provider::Google)),
+            "GOOGLE_GEMINI_BASE_URL"
+        );
+        assert_eq!(
+            base_url_env_for(None),
+            "ANTHROPIC_BASE_URL",
+            "no-key default is Anthropic"
+        );
+    }
+
+    /// The handshake never prints key values — only env var names.
+    #[test]
+    fn handshake_never_prints_key_values() {
+        // Even if a key with a suspicious value is set, it must not leak into the JSON.
+        // We can't set env vars here safely, but we can check that the structure
+        // only carries env var NAMES, not values.
+        let doc = handshake_static();
+        let serialized = serde_json::to_string(&doc).unwrap();
+        // The key_env field holds the var NAME; the keys_present array holds var NAMES.
+        // Neither should hold a key value like "sk-…".
+        assert!(
+            !serialized.contains("sk-"),
+            "serialized handshake must not contain key values: {serialized}"
         );
     }
 

@@ -9,71 +9,73 @@ use firstpass_proxy::calibrate::{
 use firstpass_proxy::ope::{CandidatePolicy, ips_from_store, ope_from_store};
 use firstpass_proxy::{ProxyConfig, cli, run, store};
 
+/// One-line blurb shown when `firstpass` is run with no arguments.
+const START_HERE: &str = "\
+firstpass — route every LLM call to the cheapest model that provably passes, with a receipt.
+
+  firstpass demo             try it with no key: one gated request and its receipt
+  firstpass onboard          show the setup plan for this machine (changes nothing)
+  firstpass onboard --apply  write firstpass.toml, start the proxy, run a self-test
+  firstpass launch claude    start your agent through the proxy (also: codex, gemini, aider)
+  firstpass spend            what each session, agent and model cost
+  firstpass offboard         undo it: remove the shell line and stop the proxy
+
+Run `firstpass --help` for all commands.";
+
 const HELP: &str = "\
 firstpass — the cheapest model that provably passes, with a receipt for every call.
 
-USAGE:
-    firstpass upgrade             upgrade in place, or print the exact command for however
-                                  this copy was installed (brew / uv / npm / docker / cargo)
-    firstpass kiosk               one press, no questions: find your provider key, write a
-                                  config, route one REAL request, print the receipt. Falls
-                                  through to the keyless demo when no key is set.
-    firstpass handshake           agent-native setup report as JSON: provider keys found, the
-                                  config that would run, a KEYLESS self-test of the whole path,
-                                  and the exact env vars to route and to undo
-    firstpass demo                no keys, no config: run one real gated decision and print
-                                  its receipt (local mock upstream, real proxy)
-    firstpass onboard [--apply]   agentic setup: ask three questions, write firstpass.toml,
-                                  start the proxy, route your agent, verify
+START:
+    firstpass onboard [--apply]   detect your setup, write firstpass.toml, start the proxy.
         [--provider anthropic|openai|google|local] [--shape json|code|prose|mixed]
-        [--mode observe|enforce]  answer non-interactively (an agent piping input never blocks)
-        [--yes] [--no-config]     take the defaults / skip config generation entirely
-        [--preset coding-agent]   one config for Claude Code or Codex: class routes, session
-                                  pinning, breakers in dry run (anthropic or openai)
-    firstpass launch <agent> [-- args…]
-                                  start a coding agent already pointed here (claude, codex, gemini, or
-                                  openai -- <cmd>). Refuses if no proxy is listening, so a down
-                                  proxy does not surface as the agent looking broken. `claude` also
-                                  gets CLAUDE_CODE_GATEWAY_HINT_HEADERS=1 (request labels for routes).
-    firstpass offboard            undo it: strip the rc line, stop the proxy, print the unset
-    firstpass up                  start the proxy (serves until Ctrl-C)
+        [--mode observe|enforce]  set answers without prompting (safe for scripted / agent use)
+        [--yes] [--no-config]     skip confirmations / skip config generation
+        [--preset coding-agent]   coding-agent config (Claude Code or Codex; auto-detected)
+    firstpass provider list | add <preset> | test <name-or-url>
+                                  plug in a local or other host: print its config block, and
+                                  check that the host answers
+    firstpass offboard            undo: strip the rc line, stop the proxy, print the unset
     firstpass doctor              validate config, provider key, and gate binaries
-    firstpass trace [--limit N]   print recent audit traces as JSON lines (default 20)
-    firstpass savings [--json]    spend vs the always-top counterfactual, from your own receipts
-    firstpass spend [--by session|agent|subagent|class|agent-type|model|key] [--since 7d|<RFC3339>]
-                    [--session ID] [--top N] [--json] [--tenant ID]
+    firstpass upgrade             upgrade in place, or print the install command
+
+RUN:
+    firstpass up                  start the proxy (serves until Ctrl-C)
+    firstpass launch <agent> [-- args…]
+                                  start a coding agent already pointed here (claude, codex,
+                                  gemini, aider, or openai -- <cmd>); refuses if no proxy
+                                  is listening
+    firstpass kiosk               one keypress: write config, route one REAL request, receipt
+    firstpass demo                keyless: run one gated decision with a mock upstream
+    firstpass handshake           JSON: keys found, config, keyless self-test, env vars to set
+
+SEE:
+    firstpass trace [--limit N]   recent audit traces as JSON lines (default 20)
+    firstpass scorecard [--since 7d|<RFC3339>] [--route N] [--json] [--tenant ID]
+                                  is this working for me? savings, escalations, gates,
+                                  measured wrong answers, overhead, and a verdict
+    firstpass savings [--json]    spend vs always-top-model, from your receipts
+    firstpass spend [--by session|agent|subagent|class|agent-type|model|key]
+                    [--since 7d|<RFC3339>] [--session ID] [--top N] [--json]
                     [--drain-window N] [--drain-multiple X] [--drain-floor USD]
-                                  who burned the tokens: cost and cache read/write split per group
-                                  (--session alone prints that session's agent tree)
-    firstpass latency [--json]    time THIS proxy adds, plus per-route gate/TTFB/escalation split
-    firstpass evals [--json]      per-gate verdict rates + escalation + serve-by-rung, from receipts
-    firstpass predictor-eval [--json] [--lr L] [--l2 R]
-                                   prequential AUC/Brier of the per-query P(pass) predictor
-    firstpass explain <trace-id>  [--json]  why one routing decision went the way it did
-    firstpass export [--out F] [--format rl]
-                                  write the sealed receipt log as JSONL (hand to an auditor), or
-                                  with --format rl, flat training rows carrying the logged
-                                  propensity that offline RL needs
-    firstpass checkpoint [--json]  print each chain's head, to publish somewhere you do not control alone
+    firstpass latency [--json]    time this proxy adds, per-route gate/TTFB/escalation split
+    firstpass evals [--json]      per-gate verdict rates + escalation + serve-by-rung
+    firstpass explain <trace-id> [--json]  why one routing decision went the way it did
+    firstpass modes               routing-mode profiles, what each sets, and honest tradeoffs
+
+PROVE:
+    firstpass checkpoint [--json]  print each chain's head (publish somewhere you don't control alone)
     firstpass verify [--file F] [--json] [--checkpoint LINE|FILE]...
-                                   independently re-derive the receipt hash chain; exit 1 if broken,
-                                   2 bad input, 3 truncated or 4 rewritten since a checkpoint
-    firstpass calibrate [--alpha A] [--delta D] [--min-n N] [--method conformal|ltt|eprocess]
-                                   recalibrate the serving threshold from deferred feedback
-                                   (default method: conformal; ltt = Learn-then-Test / RCPS;
-                                    eprocess = anytime-valid, holds at every round under drift)
-    firstpass ope --config <candidate.toml> [--db <path>] [--tenant <id>]
-                                   evaluate a candidate policy against logged traffic before enforcing
-    firstpass ope --start-rung N [--db <path>] [--tenant <id>]
-                                   IPS/SNIPS/DR estimate for a fixed start-rung (requires propensity-logged traffic)
-    firstpass experiment [--json] [--tenant ID]
-                                   certified model selection: per route with a [route.challenger],
-                                   the live non-inferiority test (certified / halted / undecided),
-                                   each arm's success rate and $/request, and what to do next
-    firstpass modes               list routing-mode profiles, what each sets, and honest tradeoffs
-    firstpass key <subcommand>    virtual keys (operator-only; not yet served): team-budget,
-                                  create, revoke, list -- run `firstpass key` for usage
-    firstpass mcp                 serve MCP over stdio (agent reads traces + submits feedback)
+                                   re-derive the receipt hash chain; exit 1 broken, 2 bad input
+    firstpass export [--out F] [--format rl]  sealed receipt log as JSONL, or RL training rows
+    firstpass calibrate [--method ltt|conformal|eprocess] [--alpha A] [--delta D] [--min-n N]
+    firstpass predictor-eval [--json] [--lr L] [--l2 R]
+    firstpass ope --config <candidate.toml>  evaluate a candidate policy before enforcing
+    firstpass experiment [--json] [--tenant ID]  certified model selection live results
+
+ADVANCED:
+    firstpass key <subcommand>    virtual keys: create, revoke, list (run `firstpass key`)
+    firstpass store stats         row count, oldest/newest timestamp, chain head, DB size
+    firstpass mcp                 MCP over stdio (agent reads traces + submits feedback)
     firstpass --help | --version
 
 ENVIRONMENT (shared by every subcommand):
@@ -85,10 +87,172 @@ ENVIRONMENT (shared by every subcommand):
 Point your agent at it:  export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
 Offboard any time:       unset ANTHROPIC_BASE_URL";
 
+/// Every subcommand that recognises `--help` / `-h` returns its own brief usage.
+fn subcommand_help(cmd: &str) -> Option<&'static str> {
+    match cmd {
+        "onboard" => Some(
+            "firstpass onboard [--apply] [--json] [--yes] [--no-config]\n\
+             \x20   [--provider anthropic|openai|google|local]\n\
+             \x20   [--shape json|code|prose|mixed]\n\
+             \x20   [--mode observe|enforce]\n\
+             \x20   [--preset coding-agent]\n\
+             \n\
+             Detect your environment, write firstpass.toml, start the proxy, wire your shell.\n\
+             Default is a dry run — nothing is changed until --apply.\n\
+             Auto-detects the claude or codex CLI and chooses the coding-agent preset.\n\
+             All flags work non-interactively; safe to call from a script or another agent.",
+        ),
+        "offboard" => Some(
+            "firstpass offboard\n\
+             \n\
+             Remove the ANTHROPIC_BASE_URL line from your shell rc and stop the proxy\n\
+             that onboard started. Prints the manual unset command for the current shell.",
+        ),
+        "doctor" => Some(
+            "firstpass doctor [--json]\n\
+             \n\
+             Check config, provider key presence, gate binaries, and proxy reachability.\n\
+             Each failed check prints the exact command to fix it.\n\
+             Exits 0 when all checks pass, 1 when any check fails.",
+        ),
+        "up" => Some(
+            "firstpass up\n\
+             \n\
+             Start the proxy; serves until Ctrl-C.\n\
+             Reads FIRSTPASS_CONFIG (path or FIRSTPASS_CONFIG_TOML for inline TOML),\n\
+             FIRSTPASS_BIND (default 127.0.0.1:8080), and RUST_LOG.",
+        ),
+        "launch" => Some(
+            "firstpass launch <agent> [-- args…]\n\
+             \n\
+             Start a coding agent already pointed at this proxy.\n\
+             Agents: claude, codex, gemini, aider, openai.\n\
+             Refuses if no proxy is listening on FIRSTPASS_BIND.",
+        ),
+        "provider" => Some(firstpass_proxy::provider_cli::USAGE),
+        "kiosk" => Some(
+            "firstpass kiosk\n\
+             \n\
+             Interactive one-press setup: detect key, write config, route one real request,\n\
+             print the receipt. Falls through to the keyless demo when no key is set.",
+        ),
+        "handshake" => Some(
+            "firstpass handshake\n\
+             \n\
+             Print a JSON document: provider keys found (by name only, never value),\n\
+             the config that would run, a keyless self-test of the whole path,\n\
+             and the env vars to set and to unset.",
+        ),
+        "demo" => Some(
+            "firstpass demo\n\
+             \n\
+             No keys, no config: run one gated decision with a local mock upstream\n\
+             and print the receipt.",
+        ),
+        "trace" => Some(
+            "firstpass trace [--limit N]\n\
+             \n\
+             Print the N most recent audit traces as JSON lines. Default 20.",
+        ),
+        "savings" => Some(
+            "firstpass savings [--json]\n\
+             \n\
+             Spend vs the always-top-model counterfactual, computed from your own receipts.",
+        ),
+        "spend" => Some(
+            "firstpass spend [--by session|agent|subagent|class|agent-type|model|key]\n\
+             \x20              [--since 7d|<RFC3339>] [--session ID] [--top N] [--json]\n\
+             \x20              [--drain-window N] [--drain-multiple X] [--drain-floor USD]\n\
+             \n\
+             Who burned the tokens: cost and cache read/write split per group.\n\
+             --session alone prints that session's agent tree.",
+        ),
+        "verify" => Some(
+            "firstpass verify [--file F] [--json] [--checkpoint LINE|FILE]...\n\
+             \n\
+             Re-derive the receipt hash chain independently. Exit codes:\n\
+             0 OK · 1 chain broken · 2 bad input · 3 truncated · 4 rewritten since checkpoint",
+        ),
+        "checkpoint" => Some(
+            "firstpass checkpoint [--json]\n\
+             \n\
+             Print each chain's head hash. Publish this somewhere you do not control alone\n\
+             so a future `firstpass verify --checkpoint` can detect tampering.",
+        ),
+        "export" => Some(
+            "firstpass export [--out F] [--format rl]\n\
+             \n\
+             Write the sealed receipt log as JSONL (hand to an auditor), or with\n\
+             --format rl as flat training rows carrying the logged propensity.",
+        ),
+        "calibrate" => Some(
+            "firstpass calibrate [--method ltt|conformal|eprocess]\n\
+             \x20                 [--alpha A] [--delta D] [--min-n N]\n\
+             \n\
+             Recalibrate the serving threshold from deferred feedback.\n\
+             Default method: conformal. ltt = Learn-then-Test/RCPS.\n\
+             eprocess = anytime-valid, holds at every round under drift.",
+        ),
+        "latency" => Some(
+            "firstpass latency [--json]\n\nTime this proxy adds, per-route gate/TTFB/escalation split.",
+        ),
+        "evals" => Some(
+            "firstpass evals [--json]\n\nPer-gate verdict rates, escalation, and serve-by-rung from receipts.",
+        ),
+        "predictor-eval" => Some(
+            "firstpass predictor-eval [--json] [--lr L] [--l2 R]\n\nPrequential AUC/Brier of the per-query P(pass) predictor.",
+        ),
+        "explain" => Some(
+            "firstpass explain <trace-id> [--json]\n\nWhy one routing decision went the way it did.",
+        ),
+        "ope" => Some(
+            "firstpass ope --config <candidate.toml> [--db <path>] [--tenant <id>]\n\
+             firstpass ope --start-rung N [--json] [--db <path>] [--tenant <id>]\n\
+             \n\
+             Evaluate a candidate policy against logged traffic before enforcing it.",
+        ),
+        "experiment" => Some(
+            "firstpass experiment [--json] [--tenant ID]\n\
+             \n\
+             Certified model selection: per route with a [route.challenger],\n\
+             the live non-inferiority test (certified/halted/undecided),\n\
+             each arm's success rate and $/request, and what to do next.",
+        ),
+        "modes" => Some(
+            "firstpass modes\n\nList routing-mode profiles, what each sets, and honest tradeoffs.",
+        ),
+        "key" => Some(
+            "firstpass key create|revoke|list [flags]\n\
+             \n\
+             Virtual keys (operator-only). Run `firstpass key` for subcommand usage.",
+        ),
+        "mcp" => {
+            Some("firstpass mcp\n\nServe MCP over stdio. Agents read traces and submit feedback.")
+        }
+        "upgrade" => Some(
+            "firstpass upgrade\n\nUpgrade in place, or print the exact command for how this copy was installed.",
+        ),
+        _ => None,
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
-    match args.get(1).map(String::as_str).unwrap_or("--help") {
+    let cmd = args.get(1).map(String::as_str).unwrap_or("");
+    // No args → short "start here" rather than the wall of --help.
+    if cmd.is_empty() {
+        println!("{START_HERE}");
+        return Ok(());
+    }
+    // Subcommand --help / -h: answered without running anything.
+    let wants_help = args.get(2).map(String::as_str) == Some("--help")
+        || args.get(2).map(String::as_str) == Some("-h");
+    if wants_help && let Some(text) = subcommand_help(cmd) {
+        println!("{text}");
+        return Ok(());
+    }
+    match cmd {
         "up" => {
             run::init_tracing();
             run::serve(ProxyConfig::from_env()?).await
@@ -102,8 +266,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         "launch" => firstpass_proxy::launch::run(&args[2..]).await,
+        "provider" => cmd_provider(&args[2..]).await,
         "upgrade" => cmd_upgrade(),
-        "onboard" => cmd_onboard(args.iter().any(|a| a == "--apply")),
+        "onboard" => cmd_onboard(args.iter().any(|a| a == "--apply")).await,
         "offboard" => cmd_offboard(),
         "doctor" => cmd_doctor(),
         "trace" => cmd_trace(&args),
@@ -111,6 +276,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "spend" => cmd_spend(&args[2..]),
         "latency" => cmd_latency(&args),
         "evals" => cmd_evals(&args),
+        "scorecard" => cmd_scorecard(&args[2..]),
         "predictor-eval" => cmd_predictor_eval(&args),
         "explain" => cmd_explain(&args),
         "export" => cmd_export(&args),
@@ -121,6 +287,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "experiment" => cmd_experiment(&args),
         "modes" => cmd_modes(),
         "key" => cmd_key(&args[2..]),
+        "store" => cmd_store(&args[2..]),
         "mcp" => {
             // Synchronous stdio server; run it off the async runtime so nothing else contends.
             // Scoped to a single tenant (ADR 0004 §D3): `--tenant <id>` or the configured default.
@@ -140,7 +307,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         other => {
-            eprintln!("firstpass: unknown command `{other}`\n\n{HELP}");
+            eprintln!("firstpass: unknown command `{other}`\n\n{START_HERE}");
             std::process::exit(2);
         }
     }
@@ -181,6 +348,64 @@ fn cmd_key(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+/// `firstpass provider …`: exit codes are [`firstpass_proxy::provider_cli::Output::code`].
+async fn cmd_provider(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let load = || {
+        ProxyConfig::from_env()
+            .map(|c| c.routing)
+            .map_err(|e| e.to_string())
+    };
+    let out = firstpass_proxy::provider_cli::run(args, load).await;
+    print!("{}", out.stdout);
+    eprint!("{}", out.stderr);
+    if out.code != 0 {
+        std::process::exit(out.code);
+    }
+    Ok(())
+}
+
+/// `firstpass store stats …` — trace-store management.
+///
+/// Exit codes: 0 success, 1 store error, 2 usage error.
+fn cmd_store(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let db_path = std::env::var("FIRSTPASS_DB").unwrap_or_else(|_| "firstpass.db".to_owned());
+    let sub = args.first().map(String::as_str).unwrap_or("--help");
+    match sub {
+        "stats" => match store::store_stats(&db_path) {
+            Ok(s) => {
+                println!("schema_version:      {}", s.schema_version);
+                println!("traces:              {}", s.trace_count);
+                println!("tool_receipts:       {}", s.tool_receipt_count);
+                println!(
+                    "oldest:              {}",
+                    s.oldest_ts.as_deref().unwrap_or("(empty)")
+                );
+                println!(
+                    "newest:              {}",
+                    s.newest_ts.as_deref().unwrap_or("(empty)")
+                );
+                println!("chain_head:          {}", s.chain_head);
+                println!(
+                    "db_size:             {} bytes (~{:.1} MiB)",
+                    s.db_size_bytes,
+                    s.db_size_bytes as f64 / (1024.0 * 1024.0)
+                );
+            }
+            Err(e) => {
+                eprintln!("firstpass store stats: {e}");
+                std::process::exit(1);
+            }
+        },
+        _ => {
+            println!(
+                "firstpass store <subcommand>\n\
+                 \n  stats             row counts, timestamps, chain head, DB size"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// `firstpass modes` — print each routing-mode profile: what knobs it sets and its tradeoff.
 /// Pure: reads no config and touches no store. Useful as a quick reference before setting
 /// FIRSTPASS_MODE_PROFILE, route-level routing_mode, or x-firstpass-mode.
@@ -215,13 +440,28 @@ fn cmd_modes() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// `firstpass doctor` — a config error is itself a finding, so report it and exit non-zero rather
-/// than bubbling a raw error.
+/// `firstpass doctor [--json]` — a config error is itself a finding, so report it and exit
+/// non-zero rather than bubbling a raw error.
+///
+/// `--json` emits a stable document:
+/// ```json
+/// { "healthy": true, "checks": [
+///     { "name": "config", "status": "ok", "detail": "..." },
+///     { "name": "provider:openai", "status": "fail",
+///       "detail": "OPENAI_API_KEY not set ...",
+///       "fix_cmd": "export OPENAI_API_KEY=<your-key>" }
+/// ]}
+/// ```
 fn cmd_doctor() -> Result<(), Box<dyn std::error::Error>> {
+    let json = std::env::args().any(|a| a == "--json");
     match ProxyConfig::from_env() {
         Ok(config) => {
             let report = cli::doctor(&config, |k| std::env::var(k).ok());
-            print!("{}", report.render());
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", report.render());
+            }
             if report.healthy() {
                 Ok(())
             } else {
@@ -229,7 +469,20 @@ fn cmd_doctor() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Err(e) => {
-            println!("✗ config: {e}\n\nnot healthy — fix the config error above.");
+            if json {
+                let v = serde_json::json!({
+                    "healthy": false,
+                    "checks": [{
+                        "name": "config",
+                        "status": "fail",
+                        "detail": e.to_string(),
+                        "fix_cmd": "check FIRSTPASS_CONFIG points at a valid firstpass.toml",
+                    }]
+                });
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                println!("✗ config: {e}\n\nnot healthy — fix the config error above.");
+            }
             std::process::exit(1);
         }
     }
@@ -394,9 +647,19 @@ fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
-/// `--preset coding-agent`, or the answer to the preset question on a terminal. The question is
-/// skipped when any ladder flag already says what the caller wants. Usage errors exit 2.
-fn wants_coding_agent(args: &[String], interactive: bool) -> bool {
+/// True when the run should use the coding-agent preset.
+///
+/// Priority order:
+/// 1. `--preset coding-agent` flag (explicit)
+/// 2. `claude` or `codex` CLI detected on PATH (auto, non-interactive friendly)
+/// 3. Interactive prompt when none of the above and no other ladder flags were given
+///
+/// Usage errors exit 2.
+fn wants_coding_agent(
+    args: &[String],
+    interactive: bool,
+    env: &firstpass_proxy::onboard::Environment,
+) -> bool {
     use firstpass_proxy::onboard::CODING_AGENT_PRESET;
     if args.iter().any(|a| a == "--preset") {
         if flag_value(args, "--preset") != Some(CODING_AGENT_PRESET) {
@@ -405,9 +668,20 @@ fn wants_coding_agent(args: &[String], interactive: bool) -> bool {
         }
         return true;
     }
-    let answered = ["--provider", "--shape", "--mode", "--yes", "-y"];
+    // Explicit ladder flags (--provider/--shape/--mode) mean the user already chose a shape —
+    // don't override their intent with auto-detect. --yes just skips the interactive prompt;
+    // it does NOT disable coding-agent auto-detection.
+    let ladder_flags = ["--provider", "--shape", "--mode"];
+    if args.iter().any(|a| ladder_flags.contains(&a.as_str())) {
+        return false;
+    }
+    // Auto-detect: coding CLIs on PATH → coding-agent without asking, even with --yes.
+    if env.has_claude_cli || env.has_codex_cli {
+        return true;
+    }
+    let skip_prompt = args.iter().any(|a| a == "--yes" || a == "-y");
     interactive
-        && !args.iter().any(|a| answered.contains(&a.as_str()))
+        && !skip_prompt
         && ask(
             "Is this for a coding agent (Claude Code, Codex)?",
             &[
@@ -422,7 +696,7 @@ fn wants_coding_agent(args: &[String], interactive: bool) -> bool {
         )
 }
 
-/// The coding-agent preset. It enforces unless `--mode observe` says otherwise.
+/// The coding-agent preset: enforcing when asked for by name, observing when auto-detected.
 fn coding_agent_plan(
     args: &[String],
     path: std::path::PathBuf,
@@ -436,12 +710,16 @@ fn coding_agent_plan(
                 std::process::exit(2);
             }
         };
-    let mode = if flag_value(args, "--mode") == Some("observe") {
-        firstpass_core::Mode::Observe
-    } else {
-        firstpass_core::Mode::Enforce
+    // A preset the user asked for by name enforces, as documented. One picked because a CLI was
+    // found on PATH only observes: nothing routes differently until the user opts in.
+    let asked = args.iter().any(|a| a == "--preset");
+    let mode = match flag_value(args, "--mode") {
+        Some("enforce") => firstpass_core::Mode::Enforce,
+        Some("observe") => firstpass_core::Mode::Observe,
+        _ if asked => firstpass_core::Mode::Enforce,
+        _ => firstpass_core::Mode::Observe,
     };
-    println!("config: preset=coding-agent provider={}\n", provider.id());
+    // Detection/selection message is printed by the caller.
     ConfigPlan {
         path,
         choice: LadderChoice {
@@ -450,14 +728,39 @@ fn coding_agent_plan(
             ..LadderChoice::default()
         },
         coding_agent: true,
+        minimal: false,
     }
 }
 
-/// `firstpass onboard [--apply]` — agentic setup: detect the environment, ask the three questions
-/// that decide a starting ladder, plan the exact steps, execute them under `--apply` (dry run
-/// otherwise), and verify end-to-end.
-fn cmd_onboard(apply: bool) -> Result<(), Box<dyn std::error::Error>> {
+/// `firstpass onboard [--apply] [--json]` — agentic setup: detect the environment, ask the three
+/// questions that decide a starting ladder, plan the exact steps, execute them under `--apply`
+/// (dry run otherwise), and verify end-to-end.
+///
+/// `--json` emits a stable document (key values are NEVER included — only env var names):
+/// ```json
+/// { "dry_run": true,
+///   "environment": { "shell": "zsh", "proxy_running": false, "already_routed": false,
+///                    "has_api_key": false, "has_claude_cli": true, "bind": "127.0.0.1:8080" },
+///   "steps": [
+///     { "action": "write_config", "path": "firstpass.toml" },
+///     { "action": "start_proxy", "config": "firstpass.toml", "mode": "observe" },
+///     { "action": "wire_shell", "rc": "~/.zshrc",
+///       "line": "export ANTHROPIC_BASE_URL=http://127.0.0.1:8080  ..." },
+///     { "action": "verify" }
+///   ],
+///   "config_toml": "...",
+///   "activate": "FIRSTPASS_MODE=observe FIRSTPASS_CONFIG=./firstpass.toml firstpass up",
+///   "route_env_var": "ANTHROPIC_BASE_URL",
+///   "route_env_value": "http://127.0.0.1:8080",
+///   "offboard": "unset ANTHROPIC_BASE_URL",
+///   "next_command": "firstpass onboard --apply"
+/// }
+/// ```
+async fn cmd_onboard(apply: bool) -> Result<(), Box<dyn std::error::Error>> {
     use firstpass_proxy::onboard;
+    let args: Vec<String> = std::env::args().collect();
+    let json = args.iter().any(|a| a == "--json");
+
     let env = onboard::detect(
         |k| std::env::var(k).ok(),
         |bin| {
@@ -478,37 +781,77 @@ fn cmd_onboard(apply: bool) -> Result<(), Box<dyn std::error::Error>> {
     // Config generation. Skipped entirely with --no-config, and never when a firstpass.toml is
     // already there — onboarding must be safe to re-run, and clobbering an operator's routing
     // file is the one mistake there is no undo for.
-    let args: Vec<String> = std::env::args().collect();
     let cfg_path = std::path::PathBuf::from("firstpass.toml");
     let config = if args.iter().any(|a| a == "--no-config") {
         None
     } else if cfg_path.exists() {
-        println!("firstpass.toml already present — leaving it alone (--no-config to silence).\n");
+        if !json {
+            println!(
+                "firstpass.toml already present — leaving it alone (--no-config to silence).\n"
+            );
+        }
         None
     } else {
-        let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin());
-        if wants_coding_agent(&args, interactive) {
-            Some(coding_agent_plan(&args, cfg_path))
-        } else {
-            let (choice, asked) = resolve_choice(&args, interactive);
-            if !asked {
+        let interactive = !json && std::io::IsTerminal::is_terminal(&std::io::stdin());
+        if wants_coding_agent(&args, interactive, &env) {
+            let plan = coding_agent_plan(&args, cfg_path);
+            if !json {
+                let how = if args.iter().any(|a| a == "--preset") {
+                    "explicit --preset flag"
+                } else if env.has_claude_cli || env.has_codex_cli {
+                    "claude/codex CLI detected"
+                } else {
+                    "interactive"
+                };
                 println!(
-                    "config: provider={} shape={} mode={} \
-                 (set with --provider/--shape/--mode; asked interactively on a terminal)\n",
-                    choice.provider.id(),
-                    choice.shape.id(),
-                    if choice.mode == firstpass_core::Mode::Enforce {
-                        "enforce"
-                    } else {
-                        "observe"
-                    },
+                    "config: preset=coding-agent provider={} ({})\n",
+                    plan.choice.provider.id(),
+                    how
                 );
             }
-            Some(onboard::ConfigPlan {
-                path: cfg_path,
-                choice,
-                coding_agent: false,
-            })
+            Some(plan)
+        } else {
+            let ladder_flags = ["--provider", "--shape", "--mode"];
+            let has_flag = args.iter().any(|a| ladder_flags.contains(&a.as_str()));
+            if !interactive && !has_flag {
+                // Non-interactive, no flags, no coding agent: minimal observe config so the
+                // user is never silently opted into the JSON-extraction example schema.
+                let provider =
+                    onboard::coding_agent_provider(flag_value(&args, "--provider"), |k| {
+                        std::env::var(k).ok()
+                    })
+                    .unwrap_or(firstpass_proxy::onboard::Provider::Anthropic);
+                Some(onboard::ConfigPlan {
+                    path: cfg_path,
+                    choice: onboard::LadderChoice {
+                        provider,
+                        ..onboard::LadderChoice::default()
+                    },
+                    coding_agent: false,
+                    minimal: true,
+                })
+            } else {
+                let (choice, asked) = resolve_choice(&args, interactive);
+                if !json && !asked {
+                    println!(
+                        "config: provider={} shape={} mode={} \
+                     (set with --provider/--shape/--mode; asked interactively on a terminal)\n",
+                        choice.provider.id(),
+                        choice.shape.id(),
+                        if choice.mode == firstpass_core::Mode::Enforce {
+                            "enforce"
+                        } else {
+                            "observe"
+                        },
+                    );
+                }
+                Some(onboard::ConfigPlan {
+                    path: cfg_path,
+                    choice,
+                    coding_agent: false,
+                    minimal: false,
+                })
+            }
         }
     };
 
@@ -520,9 +863,54 @@ fn cmd_onboard(apply: bool) -> Result<(), Box<dyn std::error::Error>> {
         // The OpenAI file is not for Claude Code, so do not point it at the proxy.
         steps.retain(|s| !matches!(s, onboard::Step::WireShell { .. }));
     }
+
+    if json {
+        // In JSON mode: emit the plan document and execution report together.
+        // Key values are never printed: only env var names appear.
+        let plan_doc = onboard::render_json(&env, &steps, apply);
+        if apply {
+            let _exec_report = onboard::execute(&env, &steps)?;
+            // Run the keyless self-test so the JSON caller gets a machine-readable verdict.
+            let selftest = firstpass_proxy::kiosk::selftest().await;
+            let mut done_doc = onboard::render_json(&env, &steps, true);
+            if let Some(obj) = done_doc.as_object_mut() {
+                obj.insert("selftest".into(), selftest);
+            }
+            println!("{}", serde_json::to_string_pretty(&done_doc)?);
+        } else {
+            println!("{}", serde_json::to_string_pretty(&plan_doc)?);
+        }
+        return Ok(());
+    }
+
     print!("{}", onboard::render(&env, &steps, apply));
     if apply {
         print!("\n{}", onboard::execute(&env, &steps)?);
+        // Keyless self-test: spawn a demo upstream + proxy in-process, send one request,
+        // verify the receipt and hash chain. This is the same path `firstpass handshake` uses.
+        println!("\nrunning keyless self-test…");
+        let result = firstpass_proxy::kiosk::selftest().await;
+        let ok = result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        let chain_ok = result
+            .get("chain_verified")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if ok {
+            let receipt_ok = result
+                .get("receipt")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            println!("self-test passed  receipt={receipt_ok}  chain_verified={chain_ok}");
+        } else {
+            let reason = result
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            println!("self-test failed: {reason}");
+            println!("run `firstpass doctor` to diagnose");
+        }
+        // First-value moment: tell new users what just happened and where their numbers are.
+        print_first_value_summary(&env, &steps);
     }
     if agent.is_some() {
         if openai {
@@ -551,6 +939,35 @@ fn cmd_onboard(apply: bool) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     Ok(())
+}
+
+/// Print a brief summary after a successful `firstpass onboard --apply`, so a first-time user
+/// knows what just happened, what mode they are in, and where to find their numbers.
+fn print_first_value_summary(
+    env: &firstpass_proxy::onboard::Environment,
+    steps: &[firstpass_proxy::onboard::Step],
+) {
+    use firstpass_proxy::onboard::Step;
+    let enforcing = steps.iter().any(|s| matches!(s, Step::WriteConfig { toml, .. } if firstpass_core::Config::parse(toml).is_ok_and(|c| c.routes.iter().any(|r| r.mode == firstpass_core::Mode::Enforce))));
+    let mode_line = if enforcing {
+        "enforce mode: requests route through the ladder, receipts record every decision."
+    } else {
+        "observe mode: requests forward unchanged, receipts written off-path. Nothing changes yet."
+    };
+    println!("\n── what happens next ───────────────────────────────────────");
+    println!("  {mode_line}");
+    println!();
+    println!("  firstpass spend     — costs by session, model, and agent");
+    println!("  firstpass savings   — your numbers vs always using the top model");
+    println!("  firstpass doctor    — verify config, keys, and gates");
+    println!("  firstpass verify    — re-derive the receipt chain from scratch");
+    println!(
+        "  GET http://{}/panel — live receipts in your browser",
+        env.bind
+    );
+    println!();
+    println!("  To leave: unset ANTHROPIC_BASE_URL");
+    println!("────────────────────────────────────────────────────────────");
 }
 
 /// `firstpass offboard` — the mirror: strip the marked rc line(s), stop the proxy onboard started,
@@ -652,13 +1069,41 @@ fn cmd_spend(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 fn cmd_evals(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let config = ProxyConfig::from_env()?;
     let tenant = tenant_arg(args, &config);
-    let traces = store::load_tenant_traces(std::path::Path::new(&config.db_path), &tenant)
+    let traces = store::load_tenant_trace_views(std::path::Path::new(&config.db_path), &tenant)
         .unwrap_or_default();
     let summary = cli::summarize_evals(&traces);
     if args.iter().any(|a| a == "--json") {
         println!("{}", serde_json::to_string_pretty(&summary)?);
     } else {
         println!("{}", cli::format_evals(&summary));
+    }
+    Ok(())
+}
+
+/// `firstpass scorecard …`: one screen over the receipts and outcomes. Usage errors exit 2.
+fn cmd_scorecard(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use firstpass_proxy::scorecard::{Options, Scorecard};
+    let config = ProxyConfig::from_env()?;
+    let opts = match Options::parse(args, jiff::Timestamp::now()) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("firstpass scorecard: {e}");
+            std::process::exit(2);
+        }
+    };
+    let tenant = opts.tenant.as_deref().unwrap_or(&config.tenant_id);
+    let db = std::path::Path::new(&config.db_path);
+    // No store yet is the zero state; an unreadable one is an error, not "nothing to report".
+    let traces = if db.exists() {
+        store::load_tenant_trace_views(db, tenant)?
+    } else {
+        Vec::new()
+    };
+    let card = Scorecard::from_traces(traces, &opts);
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&card)?);
+    } else {
+        println!("{}", card.render());
     }
     Ok(())
 }
@@ -1004,6 +1449,12 @@ fn cmd_verify(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 /// recalibrate the serving threshold from real deferred feedback recorded in the trace store.
 /// An empty or not-yet-created store reports 0 pairs (feasible: false) and exits 0, like
 /// `trace`; only a genuine store read error exits non-zero.
+/// `--method`, defaulting to `ltt`: on held-out replays it certifies a threshold where the
+/// Hoeffding-based `conformal` bound certifies none (docs/benchmarks/scorecard.md, Bounds).
+fn calibrate_method(args: &[String]) -> &str {
+    flag_value(args, "--method").unwrap_or("ltt")
+}
+
 fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let flag = |name: &str, default: f64| -> f64 {
         args.iter()
@@ -1025,12 +1476,7 @@ fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         }
     }
-    let method = args
-        .iter()
-        .position(|a| a == "--method")
-        .and_then(|i| args.get(i + 1))
-        .map(String::as_str)
-        .unwrap_or("conformal");
+    let method = calibrate_method(args);
 
     let config = ProxyConfig::from_env()?;
     let tenant = tenant_arg(args, &config);
@@ -1104,7 +1550,7 @@ fn cmd_experiment(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let has_shared_log = routing
         .routes
         .iter()
-        .any(|r| r.challenger.as_ref().is_some_and(|c| c.redis_url.is_some()));
+        .any(|r| r.challenger.iter().any(|c| c.redis_url.is_some()));
     if has_shared_log {
         pairs.retain(|r| r.in_log != store::InLogStatus::Unknown);
     }
@@ -1137,7 +1583,7 @@ fn cmd_experiment(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 ///
 /// - `--config <candidate.toml>`: direct-method replay (ladder / threshold changes).
 /// - `--start-rung N`: IPS/SNIPS estimate for a fixed start rung (requires propensity-logged
-///   traffic from `[escalation.exploration]`). Mutually exclusive with `--config`.
+///   traffic from `[escalation.exploration]`), as text or `--json`. Mutually exclusive with `--config`.
 ///
 /// Empty/missing store is treated as zero traces and exits 0, matching `calibrate`.
 fn cmd_ope(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -1161,7 +1607,11 @@ fn cmd_ope(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             format!("firstpass ope: --start-rung must be a non-negative integer: {e}")
         })?;
         let report = ips_from_store(&db_path, &tenant, start_rung)?;
-        print!("{}", report.render());
+        if args.iter().any(|a| a == "--json") {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print!("{}", report.render());
+        }
         return Ok(());
     }
 
@@ -1188,4 +1638,269 @@ fn cmd_ope(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let report = ope_from_store(&db_path, &tenant, &policy)?;
     print!("{}", report.render());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use firstpass_proxy::onboard::{Environment, LadderChoice, Provider};
+
+    fn bare_env(has_claude: bool, has_codex: bool) -> Environment {
+        Environment {
+            shell: "zsh".into(),
+            proxy_running: false,
+            already_routed: false,
+            has_api_key: false,
+            has_claude_cli: has_claude,
+            has_codex_cli: has_codex,
+            bind: "127.0.0.1:8080".into(),
+        }
+    }
+
+    // --- subcommand_help ---
+
+    /// Every named subcommand must have a help entry — a missing one means `--help` is silently
+    /// ignored and the subcommand runs instead, which is the bug we're preventing.
+    #[test]
+    fn subcommand_help_covers_all_subcommands() {
+        let cmds = [
+            "onboard",
+            "offboard",
+            "doctor",
+            "up",
+            "launch",
+            "kiosk",
+            "handshake",
+            "demo",
+            "trace",
+            "savings",
+            "spend",
+            "verify",
+            "checkpoint",
+            "export",
+            "calibrate",
+            "latency",
+            "evals",
+            "predictor-eval",
+            "explain",
+            "ope",
+            "experiment",
+            "modes",
+            "key",
+            "mcp",
+            "upgrade",
+        ];
+        for cmd in cmds {
+            assert!(
+                subcommand_help(cmd).is_some(),
+                "subcommand `{cmd}` has no --help text"
+            );
+        }
+    }
+
+    /// The help text for each subcommand must start with "firstpass <cmd>" so the caller
+    /// immediately sees what they ran.
+    #[test]
+    fn subcommand_help_starts_with_firstpass_cmd() {
+        let cmds = [
+            "onboard",
+            "offboard",
+            "doctor",
+            "up",
+            "launch",
+            "kiosk",
+            "handshake",
+            "demo",
+            "trace",
+            "savings",
+            "spend",
+            "verify",
+            "checkpoint",
+            "export",
+            "calibrate",
+            "latency",
+            "evals",
+            "predictor-eval",
+            "explain",
+            "ope",
+            "experiment",
+            "modes",
+            "key",
+            "mcp",
+            "upgrade",
+        ];
+        for cmd in cmds {
+            let text = subcommand_help(cmd).unwrap_or_default();
+            assert!(
+                text.starts_with("firstpass"),
+                "`{cmd}` help text does not start with `firstpass`: {text:.60}"
+            );
+        }
+    }
+
+    /// An unknown command returns None, not a panic.
+    #[test]
+    fn subcommand_help_returns_none_for_unknown() {
+        assert!(subcommand_help("does-not-exist").is_none());
+    }
+
+    // --- wants_coding_agent ---
+
+    /// Finding a CLI on PATH must not change how requests are routed.
+    #[test]
+    fn calibrate_defaults_to_ltt() {
+        let args = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(calibrate_method(&args(&["firstpass", "calibrate"])), "ltt");
+        let explicit = args(&["firstpass", "calibrate", "--method", "conformal"]);
+        assert_eq!(calibrate_method(&explicit), "conformal");
+    }
+
+    #[test]
+    fn an_auto_detected_preset_only_observes() {
+        use firstpass_core::Mode;
+        let plan = |line: &str| {
+            let args: Vec<String> = line.split_whitespace().map(String::from).collect();
+            coding_agent_plan(&args, "firstpass.toml".into())
+                .choice
+                .mode
+        };
+        assert_eq!(
+            plan("firstpass onboard --provider anthropic"),
+            Mode::Observe
+        );
+        assert_eq!(
+            plan("firstpass onboard --provider anthropic --preset coding-agent"),
+            Mode::Enforce
+        );
+        assert_eq!(
+            plan("firstpass onboard --provider anthropic --mode enforce"),
+            Mode::Enforce
+        );
+    }
+
+    /// --preset coding-agent flag overrides everything.
+    #[test]
+    fn preset_flag_selects_coding_agent() {
+        let args: Vec<String> = "firstpass onboard --preset coding-agent"
+            .split_whitespace()
+            .map(String::from)
+            .collect();
+        let env = bare_env(false, false);
+        assert!(wants_coding_agent(&args, false, &env));
+    }
+
+    /// claude CLI on PATH → coding-agent, even non-interactive and no flags.
+    #[test]
+    fn claude_cli_auto_selects_coding_agent() {
+        let args: Vec<String> = "firstpass onboard"
+            .split_whitespace()
+            .map(String::from)
+            .collect();
+        let env = bare_env(true, false);
+        assert!(wants_coding_agent(&args, false, &env));
+    }
+
+    /// codex CLI on PATH → coding-agent, even non-interactive and no flags.
+    #[test]
+    fn codex_cli_auto_selects_coding_agent() {
+        let args: Vec<String> = "firstpass onboard"
+            .split_whitespace()
+            .map(String::from)
+            .collect();
+        let env = bare_env(false, true);
+        assert!(wants_coding_agent(&args, false, &env));
+    }
+
+    /// Neither CLI, non-interactive, no flags → NOT coding-agent (gets minimal observe config).
+    #[test]
+    fn no_cli_no_flags_non_interactive_not_coding_agent() {
+        let args: Vec<String> = "firstpass onboard"
+            .split_whitespace()
+            .map(String::from)
+            .collect();
+        let env = bare_env(false, false);
+        assert!(!wants_coding_agent(&args, false, &env));
+    }
+
+    /// Any ladder flag short-circuits coding-agent detection regardless of CLI.
+    #[test]
+    fn ladder_flag_disables_auto_coding_agent() {
+        let args: Vec<String> = "firstpass onboard --provider anthropic --shape prose"
+            .split_whitespace()
+            .map(String::from)
+            .collect();
+        // Even if claude is on PATH, explicit flags win.
+        let env = bare_env(true, false);
+        assert!(!wants_coding_agent(&args, false, &env));
+    }
+
+    /// --yes skips the interactive prompt but does NOT block auto-detect when a coding CLI
+    /// is on PATH. Auto-detect + --yes = coding agent (non-interactively confirmed).
+    #[test]
+    fn yes_flag_does_not_block_auto_coding_agent() {
+        let args: Vec<String> = "firstpass onboard --yes"
+            .split_whitespace()
+            .map(String::from)
+            .collect();
+        let env = bare_env(true, false);
+        assert!(wants_coding_agent(&args, false, &env));
+    }
+
+    // --- minimal config selection ---
+
+    /// Non-interactive, no CLI, no flags → plan uses minimal observe config.
+    #[test]
+    fn minimal_config_on_non_interactive_non_detected() {
+        use firstpass_proxy::onboard::{ConfigPlan, render_minimal_observe_config};
+        let cfg = ConfigPlan {
+            path: std::path::PathBuf::from("firstpass.toml"),
+            choice: LadderChoice {
+                provider: Provider::Anthropic,
+                ..LadderChoice::default()
+            },
+            coding_agent: false,
+            minimal: true,
+        };
+        let toml = render_minimal_observe_config(cfg.choice.provider);
+        assert!(
+            toml.contains("non-empty"),
+            "minimal config uses non-empty gate"
+        );
+        assert!(
+            !toml.contains("extract-shape"),
+            "minimal config has no schema gate"
+        );
+        // mode = "observe" (not enforce) — the route must not set enforce mode
+        assert!(
+            !toml.contains("mode   = \"enforce\""),
+            "minimal config must not be enforce mode"
+        );
+        assert!(
+            toml.contains("mode   = \"observe\""),
+            "minimal config must set observe mode"
+        );
+    }
+
+    // --- START_HERE / HELP shape ---
+
+    /// The short blurb is short — at most 10 lines, so it doesn't overwhelm a first-time user.
+    #[test]
+    fn start_here_is_short() {
+        let lines = START_HERE.lines().count();
+        assert!(
+            lines <= 10,
+            "START_HERE is {lines} lines — keep it ≤10 so it fits a standard terminal"
+        );
+    }
+
+    /// The long --help output has the headings that group commands.
+    #[test]
+    fn help_has_section_headings() {
+        for heading in &["START:", "RUN:", "SEE:", "PROVE:", "ADVANCED:"] {
+            assert!(
+                HELP.contains(heading),
+                "HELP missing section heading `{heading}`"
+            );
+        }
+    }
 }

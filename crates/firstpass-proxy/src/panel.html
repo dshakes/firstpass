@@ -360,13 +360,17 @@
     const r = v.report;
     const status = conf && conf.unavailable ? 'unavailable' : r.status;
     const target = 1 / (r.alpha || 0.05);
+    // Several challengers: Holm sets a higher bar, compared with the best evidence so far.
+    const fam = r.family && r.family.k > 1 ? r.family : null;
+    const name = v.route_ix + (fam ? ', challenger ' + (v.challenger_ix + 1) + ' of ' + fam.k : '');
+    const id = v.route_ix + '-' + (v.challenger_ix || 0);
     const ci = cpr(r.incumbent), cc = cpr(r.challenger);
     const delta = ci && cc !== null ? Math.round((cc - ci) / ci * 100) : null;
     let h_rec = '';
     if (status === 'certified' && v.recommendation === 'adopt') {
       h_rec = `<div class="note adopt"><b>Adopt it.</b> Certified non-inferior and cheaper${h_delta(delta)}. Replace this route's ladder with the challenger's, then remove <code>[route.challenger]</code>:
-        <pre id="toml-${esc(v.route_ix)}">${esc(adoptToml(v))}</pre>
-        <button class="btn" type="button" data-copy="toml-${esc(v.route_ix)}">Copy</button></div>`;
+        <pre id="toml-${esc(id)}">${esc(adoptToml(v))}</pre>
+        <button class="btn" type="button" data-copy="toml-${esc(id)}">Copy</button></div>`;
     } else if (status === 'certified') {
       h_rec = '<div class="note">Certified, but not measurably cheaper per request, so there is nothing to gain. Keep your current ladder.</div>';
     }
@@ -378,15 +382,15 @@
       .map(([name, a]) => name + ': ' + num(a.errors) + ' errors, ' + num(a.truncated) + ' answers cut off at max_tokens');
     const h_health = h_lines.length
       ? `<div class="note"><b>Check before trusting the rates.</b> ${esc(h_lines.join('; '))}. Errors and cut-off answers cluster on long, hard requests, so neither is random. A current-model error drops its pair, a challenger error counts as a failure, and a cut-off answer is graded as it is.</div>` : '';
-    return `<article class="box card" aria-label="Experiment, route ${esc(v.route_ix)}">
-      <div class="hd"><h3>Route ${esc(v.route_ix)}</h3><span class="pill ${esc(status)}">${esc(status)}</span></div>
+    return `<article class="box card" aria-label="Experiment, route ${esc(name)}">
+      <div class="hd"><h3>Route ${esc(name)}</h3><span class="pill ${esc(status)}">${esc(status)}</span></div>
       <div class="ladder">current: ${esc((conf ? conf.incumbent_ladder : []).join(' > ') || 'your ladder')} &nbsp;|&nbsp; challenger: ${esc((v.challenger_ladder || []).join(' > '))}</div>
       ${h_mode(conf)}
       <p style="margin:0 0 8px">${esc(explain(status, conf))}</p>
       <div class="wrap"><table><caption class="lede" style="text-align:left;margin:0">${esc(num(r.pairs))} matched pairs. Margin ${esc(r.margin)}, alpha ${esc(r.alpha)}.${esc(isPaired(conf) ? ' Success is gate pass on the same request.' : '')}</caption>
         <thead><tr><th>arm</th><th>${esc(isPaired(conf) ? 'requests compared' : 'sessions with outcome')}</th><th>success</th><th>requests</th><th>$/request</th></tr></thead>
         <tbody>${h_arm('current', r.incumbent)}${h_arm('challenger', r.challenger)}</tbody></table></div>
-      ${h_evbar('Evidence the challenger is good enough', r.e_certify, target, 'cert')}
+      ${h_evbar('Evidence the challenger is good enough', fam ? fam.e_max : r.e_certify, fam ? fam.threshold : target, 'cert')}
       ${h_evbar('Evidence the challenger is too weak', r.e_halt, target, 'halt')}
       <details><summary>What is evidence?</summary><div class="lede">${esc(EVIDENCE)}</div></details>
       ${h_rec}${h_health}${h_stale}
@@ -419,9 +423,10 @@
   function h_experiments() {
     const x = state.experiments;
     const views = (x && x.experiments) || [], conf = (x && x.configured) || [];
-    const byIx = new Map(conf.map(c => [c.route_ix, c]));
-    const seen = new Set(views.map(v => v.route_ix));
-    const cards = views.map(v => h_card(v, byIx.get(v.route_ix))).concat(conf.filter(c => !seen.has(c.route_ix)).map(h_waiting));
+    const key = e => e.route_ix + '/' + (e.challenger_ix || 0);
+    const byIx = new Map(conf.map(c => [key(c), c]));
+    const seen = new Set(views.map(key));
+    const cards = views.map(v => h_card(v, byIx.get(key(v)))).concat(conf.filter(c => !seen.has(key(c))).map(h_waiting));
     if (!cards.length) {
       return `<div class="empty"><h3>No experiments yet</h3>
         Find out if a cheaper model is good enough on <i>your</i> traffic. Add four lines to a route in <code>firstpass.toml</code>:

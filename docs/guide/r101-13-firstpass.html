@@ -59,10 +59,10 @@
 </div>
 <h1>Where Firstpass fits</h1>
 <h2 id="bridge">The same wire seat, a different number<a class="anchor" href="r101-13-firstpass.html" aria-label="Link to this section">#</a></h2>
-<div class="tldr">Firstpass sits in the <b>same wire seat</b> as the provider — same dialects, same request, byte-identical unless configured otherwise. It changes only <b>which model answers</b>: every call opens on the cheapest rung, its real output is <b>proved against a gate</b>, and only calls that fail escalate one rung. Cheap-and-proven for the easy majority, strong only where earned — the bill drops, the wire contract doesn't move.</div>
+<div class="tldr">Firstpass sits in the <b>same wire seat</b> as the provider — same dialects, same request, byte-identical unless configured otherwise. It changes only <b>which model answers</b>: every call opens on the cheapest rung, its real output is <b>proved against a gate</b>, and only calls that fail escalate one rung. Cheap-and-checked for the easy majority, strong only where earned — the bill drops, the wire contract doesn't move.</div>
 <p>Everything in Part A happens whether or not Firstpass exists — it's just how agents and models work. Firstpass sits in the <strong>same wire seat</strong>: you point your agent's base URL at it instead of the provider, and it speaks the identical dialects (<code>/v1/messages</code>, <code>/v1/chat/completions</code>). Nothing about your request changes. What changes is what happens to each call <em>behind</em> that seat — and it maps one-to-one onto the modules you just read.</p>
 <div class="figure"><svg class="fp-svg" viewBox="0 0 1000 250" role="img" aria-labelledby="bgBridgeT">
-<title id="bgBridgeT">Before and after diagram showing how Firstpass changes which model answers agent calls. Before: every call routes directly to the strong model at top price every time — no gate, output unverified. After, with Firstpass in the same wire seat: each call opens on the cheapest rung, its real output is proved against a gate, and only calls that fail the gate escalate one rung. The easy majority is served cheap and proved at low cost; the strong tier is paid only when earned. The request in and response out are identical — only the bill changes.</title>
+<title id="bgBridgeT">Before and after diagram showing how Firstpass changes which model answers agent calls. Before: every call routes directly to the strong model at top price every time — no gate, output unverified. After, with Firstpass in the same wire seat: each call opens on the cheapest rung, its real output is checked by a gate, and only calls that fail the gate escalate one rung. The easy majority is served cheap and proved at low cost; the strong tier is paid only when earned. The request in and response out are identical — only the bill changes.</title>
 <defs>
   <marker id="bgBrA" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="var(--d-stroke)"/></marker>
   <marker id="bgBrP" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="var(--d-pass)"/></marker>
@@ -182,7 +182,7 @@
 <line x1="400" y1="266" x2="894" y2="266" class="flow w s d4" stroke-width="2"/>
 <line x1="400" y1="392" x2="136" y2="392" class="flow p s d5" stroke-width="2"/>
 </svg>
-  <figcaption>The cheap attempt (②③) and the gate (④⑦) are the only overhead Firstpass adds; the strong tier (⑤⑥) is paid <em>once</em>, and only because the gate proved it necessary. On the easy majority of calls, the gate passes at step ④ and the strong rung is never touched at all — the call is served cheap and proven, and step ⑧ still leaves a receipt.</figcaption>
+  <figcaption>The cheap attempt (②③) and the gate (④⑦) are the only overhead Firstpass adds; the strong tier (⑤⑥) is paid <em>once</em>, and only because the gate failed the cheap draft. On the easy majority of calls, the gate passes at step ④ and the strong rung is never touched at all — the call is served cheap, after passing the gate, and step ⑧ still leaves a receipt.</figcaption>
 </div>
 <p class="subh">On the wire: the request you send, the receipt you get</p>
 <p>Concretely, for one call of our <code>/orders</code> task. The request is <strong>byte-identical</strong> to a provider call — you changed one thing, the base URL:</p>
@@ -206,11 +206,11 @@ curl https://firstpass.internal/v1/messages \   <span class="tk-c"># was api.ant
     &quot;served_rung&quot;: 0, &quot;served_from&quot;: &quot;anthropic/claude-haiku-4-5&quot;,
     &quot;total_cost_usd&quot;: 0.0062, &quot;escalations&quot;: 0,
     &quot;counterfactual_baseline_usd&quot;: 0.0185,   <span class="tk-c">// same call, always on sonnet</span>
-    &quot;savings_usd&quot;: 0.0123                     <span class="tk-c">// ← proven, not guessed</span>
+    &quot;savings_usd&quot;: 0.0123                     <span class="tk-c">// ← estimate against that baseline</span>
   },
   &quot;prev_hash&quot;: &quot;sha256:9c1a…&quot;
 }</code></pre></div>
-<div class="note info"><span class="nt">Under the hood</span> Every number in that receipt is measured on the real call, not modeled: the tokens are what the provider reported, the <code>pytest</code> verdict is the actual gate result, and <code>savings_usd</code> is this call's cost against an always-strong baseline. The full anatomy — the hash chain, every field — is <a href="receipts.html">Receipts &amp; audit</a>. <em>(One honest limit: the baseline prices cached input at the full rate, so on heavily-cached traffic the stated savings can run slightly high.)</em></div>
+<div class="note info"><span class="nt">Under the hood</span> Every number in that receipt is measured on the real call, not modeled: the tokens are what the provider reported, the <code>pytest</code> verdict is the actual gate result, and <code>savings_usd</code> is this call's cost against an always-strong baseline. The full anatomy — the hash chain, every field — is <a href="receipts.html">Receipts &amp; audit</a>. <em>(One limit: the baseline assumes the strong model's prompt cache would have been as warm.)</em></div>
 
 <h2 id="correlate">Module by module: what Firstpass does, and what it doesn't<a class="anchor" href="r101-13-firstpass.html" aria-label="Link to this section">#</a></h2>
 <p>Each fundamental from Part A creates a cost. Here is the honest mapping of what Firstpass does about it — and, where there's a limit, exactly what it is. No over-claims:</p>
@@ -222,7 +222,7 @@ curl https://firstpass.internal/v1/messages \   <span class="tk-c"># was api.ant
 <tr><td><b>Multi-turn</b> (M3)</td><td>The whole transcript is re-read every turn; input cost compounds.</td><td>Re-proves <strong>each turn independently</strong>, cheapest-first — so a long session doesn't pin every turn to a strong model. Caps total spend with a per-session budget. <em>It does not summarize history — that stays the client's job.</em></td></tr>
 <tr><td><b>Tool loops</b> (M4)</td><td>One task = many calls, each re-billing transcript + tools.</td><td>Routes and proves <strong>every call</strong> in the loop on its own. Tool presence is a routing/fidelity signal (kept verbatim), <em>not</em> something Firstpass verifies or re-prices.</td></tr>
 <tr><td><b>MCP</b> (M5)</td><td>More connected tools = fatter <code>tools</code> array on every call.</td><td>Forwards the tools array <strong>byte-for-byte</strong>; it's MCP-agnostic on the data plane. <em>(Firstpass's own <code>firstpass mcp</code> is a separate audit surface — it exposes your receipts to an agent, not the routed traffic.)</em></td></tr>
-<tr><td><b>Prompt cache</b> (M6)</td><td>Repeated prefix re-read at full price unless cached.</td><td>Forwards your <code>cache_control</code> <strong>untouched</strong>, so provider caching keeps working. <em>Honest limit: its own savings math reads only input/output totals — cache-read tokens are counted at full input price in the counterfactual baseline, a known modeling gap.</em></td></tr>
+<tr><td><b>Prompt cache</b> (M6)</td><td>Repeated prefix re-read at full price unless cached.</td><td>Forwards your <code>cache_control</code> <strong>untouched</strong>, so provider caching keeps working. <em>Honest limit: the savings baseline assumes the strong model's cache would have been exactly as warm.</em></td></tr>
 <tr><td><b>Cost is invisible</b> (all)</td><td>You rarely see per-call cost until the monthly bill.</td><td>Writes a hash-chained <strong>receipt</strong> per call: cost, the rung served, and the savings vs an always-strong baseline. → <a href="receipts.html">Receipts</a></td></tr>
 </tbody>
 </table></div>
@@ -247,7 +247,7 @@ curl https://firstpass.internal/v1/messages \   <span class="tk-c"># was api.ant
     </ul>
   </div>
 </div>
-<div class="note"><span class="nt">Where the measured numbers live</span> The dollar figures above are illustrative teaching numbers — your savings depend entirely on your models and workload. What <em>is</em> measured: on a live run of 974 real coding tasks scored by their unit tests, 82% of cheap-rung outputs cleared the serve gate at a 7.7% served-failure rate, under the 10% target at 95% confidence. The full run is in <a href="benchmarks.html#live">Benchmarks</a>; the guarantee behind it is <a href="guarantee.html">The guarantee</a>.</div>
+<div class="note"><span class="nt">Where the measured numbers live</span> The dollar figures above are illustrative teaching numbers — your savings depend entirely on your models and workload. What <em>is</em> measured: on a live run of 974 real coding tasks scored by their unit tests, about 83% of cheap-rung outputs cleared the serve gate at a 7.7% served-failure rate, under the 10% target at 95% confidence (exact-binomial test, measured on the calibration tasks). The full run is in <a href="benchmarks.html#live">Benchmarks</a>; the guarantee behind it is <a href="guarantee.html">The guarantee</a>.</div>
 
 <h2 id="next">Where to go next<a class="anchor" href="r101-13-firstpass.html" aria-label="Link to this section">#</a></h2>
 <div class="cards g3">
@@ -261,7 +261,7 @@ curl https://firstpass.internal/v1/messages \   <span class="tk-c"># was api.ant
 <footer class="foot"><div class="wrap">
   <div class="cols">
     <div><a class="brand" href="../index.html" style="margin-bottom:14px"><svg class="fp-mark" width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7.5" fill="#19E3B1"/><path class="st" d="M6.5 25.2H14.4V17.2H22.2V9.2H26.4" fill="none" stroke="#041410" stroke-width="2.5" stroke-opacity=".38" stroke-linecap="round" stroke-linejoin="round"/><path class="lit" d="M6.5 25.2H14.4" stroke="#041410" stroke-width="4.6" stroke-linecap="round"/></svg>Firstpass</a>
-      <p class="about">An open-source adaptive LLM router. Proof over prediction — the cheapest model takes the first pass, and it proves the output before it serves it.</p></div>
+      <p class="about">An open-source adaptive LLM router. Proof over prediction — the cheapest model takes the first pass, and it checks the output before it serves it.</p></div>
     <div><h4>Product</h4><a href="index.html">Overview</a><a href="how-it-works.html">How it works</a><a href="guarantee.html">The guarantee</a><a href="benchmarks.html">Benchmarks</a></div>
     <div><h4>Reference</h4><a href="configuration.html">Configuration</a><a href="cli.html">CLI</a><a href="api.html">API & MCP</a><a href="providers.html">Providers</a></div>
     <div><h4>Project</h4><a href="https://github.com/dshakes/firstpass">GitHub</a><a href="https://github.com/dshakes/firstpass/releases">Releases</a><a href="https://github.com/dshakes/firstpass/blob/main/LICENSE">License</a></div>

@@ -52,6 +52,7 @@
 <a href="benchmarks.html"><span class="num">15</span>Benchmarks</a>
 <a href="experiments.html"><span class="num">16</span>Choose by proof</a>
 <a href="agents.html"><span class="num">17</span>Coding agents</a>
+<a href="evaluation.html"><span class="num">18</span>Evaluation</a>
 </div>
 </nav></aside>
 <main class="content" id="main">
@@ -60,7 +61,7 @@
 <h1>Providers</h1>
 <p class="page-sub">A rung is <code>provider/model</code>. Firstpass ships built-in Anthropic and OpenAI providers and lets you add any OpenAI-compatible endpoint with a dialect and auth mode. Bring your own keys; Firstpass adds zero markup.</p>
 
-<div class="tldr">A rung is <b><code>provider/model</code></b>. Firstpass resolves the prefix at call time, calls the vendor API with <b>your own key</b>, and adds zero markup. <b>Anthropic and OpenAI are built in</b> — just set the env var and name the rung. Any other endpoint (Gemini, Bedrock, Vertex, self-hosted) becomes a rung with <b>four config lines</b> — a name, a base URL, a dialect, and an auth mode. Adding a new model is naming a new rung; <b>no classifier to retrain</b>.</div>
+<div class="tldr">A rung is <b><code>provider/model</code></b>. Firstpass resolves the prefix at call time, calls the vendor API with <b>your own key</b>, and adds zero markup. <b>Anthropic, OpenAI and eight OpenAI-compatible hosts are built in</b> — just set the env var and name the rung. Any other endpoint (Gemini, Bedrock, Vertex, Azure, self-hosted) becomes a rung with <b>four config lines</b> — a name, a base URL, a dialect, and an auth mode. Adding a new model is naming a new rung; <b>no classifier to retrain</b>.</div>
 
 <h2 id="model">The provider model<a class="anchor" href="#model" aria-label="Link to this section">#</a></h2>
 <div class="tldr">Every rung has the form <b><code>provider/model</code></b>. The <code>provider</code> prefix is a routing namespace Firstpass resolves at call time to an HTTP endpoint and an auth scheme. The <code>model</code> part is forwarded in the outbound request body. <b>No retraining, no classifier</b> — onboarding a new model is a config line.</div>
@@ -127,6 +128,7 @@
   <tbody>
     <tr><td>Anthropic</td><td><code>anthropic/*</code></td><td>Built in. Live-verified end to end.</td></tr>
     <tr><td>OpenAI</td><td><code>openai/*</code></td><td>Built in.</td></tr>
+    <tr><td>Groq, DeepSeek, Together, Fireworks, Mistral, OpenRouter, xAI, Cerebras</td><td><code>groq/*</code>, <code>deepseek/*</code>, <code>together/*</code>, <code>fireworks/*</code>, <code>mistral/*</code>, <code>openrouter/*</code>, <code>xai/*</code>, <code>cerebras/*</code></td><td>Base URL built in; set the host's own key (<code>GROQ_API_KEY</code> and so on). The model is everything after the first <code>/</code>: <code>openrouter/anthropic/claude-sonnet-5</code>, <code>fireworks/accounts/fireworks/models/&lt;name&gt;</code>.</td></tr>
   </tbody>
 </table></div>
 <p>Keys come from your environment; Firstpass never proxies through a billing account of its own. <strong>BYOK, zero markup</strong> — you pay the provider exactly what you would without Firstpass in the path.</p>
@@ -139,12 +141,68 @@
 <p class="subh">The required fields</p>
 <div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[[provider]]
 id       = &quot;myllm&quot;
-base_url = &quot;https://api.internal.example.com/v1&quot;
+base_url = &quot;https://api.internal.example.com&quot;   # no /v1
 dialect  = &quot;openai&quot;        # openai | anthropic | gemini
 auth     = &quot;api_key&quot;       # api_key (default) | aws_sigv4 | gcp_oauth</code></pre></div>
-<p>Then use it in a ladder like any other: <code>myllm/mixtral-8x22b</code>.</p>
+<p>Leave <code>/v1</code> off: Firstpass appends <code>/v1/chat/completions</code> itself, so a base URL ending in <code>/v1</code> sends every call to <code>/v1/v1/…</code>.</p>
+<p>Then use it in a ladder like any other: <code>myllm/mixtral-8x22b</code>. The provider is the text before the first <code>/</code>; the model is the rest, slashes included, and is sent as it is.</p>
+<p id="model-names">A rung may not hold spaces or an empty, <code>.</code> or <code>..</code> part. Four kinds of provider build their URL from the model, so there it is letters, digits, <code>.</code>, <code>_</code> and <code>-</code>, starting with a letter or digit: Gemini, Azure, Bedrock (also <code>:</code>) and Vertex (also <code>@</code>). Bedrock also takes an ARN, for example of an application inference profile, raw or with its <code>:</code> and <code>/</code> percent-encoded; this has not been tried against AWS. Any other name is refused when the config is read, and the message names the rung or gate. A judge or consistency model may also be a bare provider id, which is then the model name too.</p>
+<p>If two <code>[[provider]]</code> blocks have the same <code>id</code>, the last one is used.</p>
 <div class="note warn"><span class="nt">Common mistake</span> Setting <code>dialect</code> based on the model <em>brand</em> rather than what the <em>endpoint</em> actually speaks. <code>dialect</code> controls how Firstpass serializes the outbound request body — it's an endpoint property, not a model property. A Bedrock endpoint that hosts a Claude model but exposes the Anthropic Messages wire format needs <code>dialect = "anthropic"</code>; an OpenAI-compatible gateway fronting any model needs <code>dialect = "openai"</code>. Wrong dialect = serialization mismatch at the provider, not a Firstpass error.</div>
 <div class="recap">A handful of fields — <code>id</code>, <code>base_url</code>, <code>dialect</code>, <code>auth</code> — is all it takes to onboard <b>any endpoint</b> as a rung.</div>
+<p>Add <code>api_key_env</code> if the endpoint needs a key. Without it the endpoint gets no credential: your callers' keys are not sent to it (<a href="#keys">keys</a>).</p>
+
+<h2 id="presets">Local servers: <code>firstpass provider</code><a class="anchor" href="#presets" aria-label="Link to this section">#</a></h2>
+<p><code>firstpass provider add</code> prints the blocks for a common server, ready to paste. It writes no file and asks for no key. Presets: <code>ollama</code>, <code>lmstudio</code>, <code>vllm</code>, <code>llamacpp</code> and <code>azure</code>; <code>firstpass provider list</code> shows them with the built-in providers.</p>
+<div class="codeblock"><div class="cb-head"><span>bash</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>firstpass provider add ollama --model qwen2.5-coder:7b
+firstpass provider test ollama     # asks the server for its model list; exits 1 if it does not answer</code></pre></div>
+<p>The first command prints a comment and:</p>
+<div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[[provider]]
+id = &quot;ollama&quot;
+dialect = &quot;openai&quot;
+base_url = &quot;http://localhost:11434&quot;
+
+[[price]]
+model = &quot;ollama/qwen2.5-coder:7b&quot;
+input_per_mtok = 0.0
+output_per_mtok = 0.0</code></pre></div>
+<ul>
+  <li><b>The price is <code>0.0</code> because you host the model.</b> It is written out so that you can see it; Firstpass does not assume it.</li>
+  <li><b><code>provider test</code></b> takes the <code>id</code> of a <code>[[provider]]</code> in the config named by <code>FIRSTPASS_CONFIG</code>, a preset name, or a URL. Only a provider from your config is sent a key, and only its own.</li>
+  <li><b>vLLM:</b> give the name the server serves; a <code>/</code> in it is fine. <b>llama.cpp:</b> start it with <code>--port 8081</code>, since Firstpass itself listens on 8080.</li>
+</ul>
+
+<h2 id="azure">Azure OpenAI<a class="anchor" href="#azure" aria-label="Link to this section">#</a></h2>
+<p>A rung names your <b>deployment</b>: <code>azure/&lt;deployment&gt;</code>. Requests go to <code>{base_url}/openai/deployments/{deployment}/chat/completions?api-version=…</code>.</p>
+<div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[[provider]]
+id           = &quot;azure&quot;
+dialect      = &quot;openai&quot;
+auth         = &quot;azure_api_key&quot;
+base_url     = &quot;https://my-resource.openai.azure.com&quot;
+api_version  = &quot;2024-10-21&quot;
+api_key_env  = &quot;AZURE_OPENAI_API_KEY&quot;</code></pre></div>
+<ul>
+  <li><b>Prices are yours to fill in.</b> <code>firstpass provider add azure</code> prints them commented out, and a ladder with an unpriced Azure rung does not load.</li>
+  <li><b>Name the deployment after its model</b> (<code>gpt-4.1-mini</code>). Firstpass picks the parameters a reasoning model needs by name, and a deployment called <code>prod</code> tells it nothing.</li>
+  <li><b>Characters.</b> A deployment or <code>api_version</code> may hold only letters, digits, <code>.</code>, <code>_</code> and <code>-</code>, and must start with a letter or digit. Anything else is refused when the config is read.</li>
+  <li><b>No key set:</b> the rung is skipped as <code>no_credential</code>. The caller's key is never used instead.</li>
+  <li>Responses requests are translated to Chat Completions on an Azure rung.</li>
+</ul>
+
+<h2 id="pool">Several keys for one host<a class="anchor" href="#pool" aria-label="Link to this section">#</a></h2>
+<p><code>api_key_envs</code> names more than one key for an OpenAI-dialect or Azure provider:</p>
+<div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[[provider]]
+id           = &quot;gateway&quot;
+dialect      = &quot;openai&quot;
+base_url     = &quot;https://llm.internal.example.com&quot;
+api_key_envs = [&quot;GATEWAY_KEY_1&quot;, &quot;GATEWAY_KEY_2&quot;]   # 2 to 8, instead of api_key_env</code></pre></div>
+<ul>
+  <li>Every request starts with the first key and moves to the next <b>only on a 429</b>. Any other failure is final for that rung.</li>
+  <li>One request makes <b>at most one call per key that is set</b>. The usual wait-and-retry on a 429 does not run for such a provider; when the last key is limited too, the ladder moves on.</li>
+  <li>A variable that is not set is passed over; if none is set, the rung is skipped as <code>no_credential</code>. The caller's key is never part of the pool.</li>
+  <li>The receipt does not say which key answered. A log line at <code>info</code> gives the position of a limited key, never its value.</li>
+</ul>
+<p>Whether using several keys to get past a rate limit is allowed is between you and the provider.</p>
 
 <h2 id="dialects">Wire dialects<a class="anchor" href="#dialects" aria-label="Link to this section">#</a></h2>
 <div class="tldr">A dialect is the HTTP wire format a provider endpoint speaks. <b>Outbound</b>: set <code>dialect</code> to match the provider's expected format. <b>Inbound</b>: Firstpass accepts both Anthropic and OpenAI dialects from your client and translates — your client keeps whichever it already uses.</div>
@@ -164,8 +222,48 @@ auth     = &quot;api_key&quot;       # api_key (default) | aws_sigv4 | gcp_oauth
   <div class="row"><div class="k">POST /v1/messages</div><div class="v">Anthropic-style inbound. Live-verified.</div></div>
   <div class="row"><div class="k">POST /v1/chat/completions</div><div class="v">OpenAI-style inbound. Live-verified.</div></div>
 </div>
-<div class="note info"><span class="nt">Under the hood</span> Firstpass forwards the request body verbatim to same-dialect endpoints, swapping <em>only</em> the <code>model</code> field. Cross-dialect translation — for example, an Anthropic-style inbound request routed to an OpenAI-compatible outbound provider — happens at the proxy layer. The model always receives the format it expects; your client never needs to change.</div>
+<div class="note info"><span class="nt">Under the hood</span> A rung that speaks your API is sent your own body with <code>model</code> set to that rung and a <a href="#verbatim">few repairs</a>. A rung that speaks another dialect gets a translation built for it, tool turns and images included, and the answer comes back in your client's dialect, streamed if you asked for a stream. See the <a href="#matrix">matrix</a>.</div>
 <div class="recap">Set <code>dialect</code> to match the <b>endpoint's wire format</b>; Firstpass handles inbound translation so your client doesn't need to change.</div>
+
+<h2 id="matrix">Which requests are gated on which rung<a class="anchor" href="#matrix" aria-label="Link to this section">#</a></h2>
+<div class="tldr">A ladder can mix vendors and local models. Each rung gets the request in its own dialect. A rung that cannot carry the request is <b>skipped</b>, with the reason in the receipt's <code>skipped_rungs</code>; only when no rung can carry it is the request relayed un-gated.</div>
+<div class="tblwrap"><table>
+  <thead><tr><th>Client sends</th><th>Rung speaks</th><th>Text</th><th>Tools</th><th>Images</th><th>Streaming client</th></tr></thead>
+  <tbody>
+    <tr><td>Anthropic Messages</td><td>Anthropic (also Bedrock, Vertex)</td><td>gated, verbatim</td><td>gated, verbatim</td><td>gated, verbatim</td><td>gated, buffered</td></tr>
+    <tr><td>Anthropic Messages</td><td>OpenAI-compatible, local included</td><td>gated, with losses</td><td>gated, with losses</td><td>gated, with losses; Files API images: rung skipped</td><td>gated, buffered</td></tr>
+    <tr><td>Anthropic Messages</td><td>Gemini</td><td>gated, with losses</td><td>gated, with losses</td><td>gated, with losses for base64; URL images and images inside a tool result: rung skipped</td><td>gated, buffered</td></tr>
+    <tr><td>OpenAI Chat</td><td>OpenAI-compatible, local included</td><td>gated, verbatim</td><td>gated, verbatim</td><td>gated, verbatim</td><td>gated, buffered</td></tr>
+    <tr><td>OpenAI Chat</td><td>Anthropic or Gemini</td><td>gated, with losses</td><td>gated, with losses</td><td>gated, with losses for <code>data:</code> URLs; <code>http(s)</code> URLs: rung skipped</td><td>gated, buffered</td></tr>
+    <tr><td>OpenAI Responses</td><td>every rung <code>openai</code>, with <code>store: false</code></td><td>gated, verbatim</td><td>gated, verbatim, hosted tools included</td><td>gated, verbatim</td><td>gated, buffered</td></tr>
+    <tr><td>OpenAI Responses</td><td>any other ladder</td><td>gated, with losses</td><td>gated, with losses; hosted tools: passthrough</td><td>gated, with losses for <code>data:</code> URLs; <code>http(s)</code> URLs: Anthropic and Gemini rungs skipped</td><td>gated, buffered</td></tr>
+    <tr><td>Gemini</td><td>any</td><td>gated, with losses</td><td>gated, with losses</td><td>passthrough</td><td>gated, buffered</td></tr>
+  </tbody>
+</table></div>
+<p id="verbatim"><b>Verbatim</b>: your own body, not a translation of it. Firstpass still sets <code>model</code>, removes <code>stream</code>, and changes what the provider would refuse: tool call ids it does not allow or that repeat, a Gemini signature left on a tool call, and a thinking budget it cannot continue (all on the receipt, <a href="#loss">below</a>). It also applies what your config asks for: a rung's <code>@effort</code>, and <code>prompt_cache</code> markers. <b>With losses</b>: translated, and anything dropped or rewritten is on the receipt (<a href="#loss">below</a>). <b>Buffered</b>: the gate needs the whole answer, so the stream is written from the verified answer, not token by token.</p>
+<p>These cells are covered by tests against local mock servers. Which of them have run against a real provider is a separate question: see <a href="#verify">verification status</a>.</p>
+<p class="subh">What skips a rung</p>
+<div class="tblwrap"><table>
+  <thead><tr><th>In the request</th><th>Toward</th><th>Reason token</th></tr></thead>
+  <tbody>
+    <tr><td>Server tools: any Anthropic tool with a <code>type</code> other than <code>custom</code> (web search, bash, text editor, computer use); Chat <code>custom</code> tools</td><td>any other dialect</td><td><code>untranslatable_server_tool</code></td></tr>
+    <tr><td>Documents and files, also inside a tool result</td><td>any other dialect</td><td><code>untranslatable_document</code></td></tr>
+    <tr><td>Server-tool, search-result, MCP and other block types; audio</td><td>any other dialect</td><td><code>untranslatable_block</code></td></tr>
+    <tr><td>Anthropic <code>container</code>, <code>mcp_servers</code>, <code>inference_geo</code>; Chat <code>web_search_options</code></td><td>any other dialect</td><td><code>untranslatable_field</code></td></tr>
+    <tr><td>Images the rung has no place for</td><td>OpenAI-compatible, Gemini</td><td><code>untranslatable_image</code></td></tr>
+    <tr><td>Chat <code>http(s)</code> image URLs</td><td>Anthropic, Gemini</td><td><code>image_url_untranslatable</code></td></tr>
+    <tr><td>No key for the rung's provider</td><td>the default <code>api.openai.com</code> and <code>api.anthropic.com</code>, or a provider whose <code>api_key_env</code> is unset</td><td><code>no_credential</code></td></tr>
+    <tr><td>Larger than the rung's <code>context_window</code></td><td>any</td><td><code>context_overflow</code></td></tr>
+  </tbody>
+</table></div>
+<p>If every rung lacks a key, the calls are made anyway and the provider's own 401 is reported; a request pinned to such a rung is a 400 instead. An <code>@batch</code> rung counts for nothing here unless the request declares <code>x-firstpass-latency</code>. The same tokens appear in <code>ungated_reason</code> when no rung could carry the request.</p>
+<p id="rejected"><b>When a rung rejects a translation.</b> A 400 or 422 answer to a body Firstpass translated (a local model without tools, an unknown parameter) may be the translation's fault, so the ladder climbs. The same answer to your own body stops the ladder and is <a href="api.html#errors">returned to you</a>, and so is a 401, 402, 403, 404 or 413 on either: no translation causes those.</p>
+<p>If every rung of an Anthropic client's ladder was translated and every rung called answered 400 or 422, the request is relayed to <code>FIRSTPASS_UPSTREAM_ANTHROPIC</code>. The receipt has <code>ungated_reason = "translation_rejected"</code> and lists each rung under <code>skipped_rungs</code> with the status it answered (<code>rejected_400</code>, <code>rejected_422</code>). There is no relay, and the client gets the error, when any rung failed another way, when the request is pinned, when the client speaks Chat Completions or Gemini, or when a gate of the route is in <code>[guard] block_on_fail</code>, because a relayed answer is served unchecked. A Responses request sent to its rungs unchanged follows the same rule for 400, 404 and 422, with <code>ungated_reason = "native_shape_unsupported"</code>.</p>
+<div class="note warn"><span class="nt">A local ladder can still reach your vendor</span> This relay, like every un-gated one, sends the request to the client's own vendor with the client's own key, <b>even when every rung is a local model</b>. If prompts must not leave your machine, put a gate of the route in <code>[guard] block_on_fail</code> to stop this relay, and block the proxy's network access to that vendor to stop all of them. To have tool and image requests relayed as they are, without trying the ladder, set <code>enforce_structured = false</code>.</div>
+<p id="keys"><b>Keys.</b> Translating a request does not move your key. The caller's key goes to the built-in provider of the vendor it belongs to (<code>anthropic</code> or <code>openai</code>, wherever <code>FIRSTPASS_UPSTREAM_*</code> points them) and nowhere else. A <code>[[provider]]</code> is sent its own <code>api_key_env</code>, or no credential header at all when it has none. To pass the caller's key on to one, because the host is that vendor or your own gateway in front of it, set <code>forward_caller_key = true</code> on it. Gemini has no built-in provider, so a Gemini rung needs one of the two.</p>
+<p>A relay follows the same rule: it carries the credential and version headers of the vendor it goes to and drops the others, so a client can send several vendors' keys at once. On <code>/v1/messages</code> the credential is <code>x-api-key</code>; an <code>Authorization</code> header beside it is dropped. A client that sends <em>only</em> <code>Authorization: Bearer</code> there, as Claude Code does when signed in with a subscription, has it relayed to Anthropic. Firstpass cannot tell such a token from another vendor's key, so do not send one there alone.</p>
+<p id="openai-scope"><b>OpenAI organization, project and beta headers.</b> A caller's <code>OpenAI-Organization</code>, <code>OpenAI-Project</code> and <code>OpenAI-Beta</code> go to the built-in <code>openai</code> provider beside that caller's own OpenAI key, and to the OpenAI relays. No other provider gets them, not even a <code>[[provider]]</code> with <code>forward_caller_key</code>, and they are removed from a request made with a virtual key.</p>
+<p><b>Sizing local models.</b> Coding agents ask for large outputs (32,000 tokens and up). Firstpass forwards that number, and a server whose window is smaller answers 400. Set <code>context_window</code> on the rung's <code>[[price]]</code> to skip it up front.</p>
 
 <h2 id="loss">What translation loses<a class="anchor" href="#loss" aria-label="Link to this section">#</a></h2>
 <div class="tldr">Translation never loses silently. Every element dropped, rewritten or added is counted on the receipt attempt (<code>losses</code>), shown by <code>firstpass explain</code>, sent as <code>x-firstpass-losses</code> for the served answer and counted in <code>firstpass_translation_losses_total{kind,direction}</code>. Only kinds, counts and fixed field names are recorded, never content.</div>
@@ -181,25 +279,48 @@ auth     = &quot;api_key&quot;       # api_key (default) | aws_sigv4 | gcp_oauth
     <tr><td>Gemini → Chat</td><td>function calls</td><td>given a positional id <code>call_{turn}_{index}</code>, replacing Gemini's own id if it sent one</td><td><code>tool_id_synthesized</code>, <code>tool_id_rewritten</code></td></tr>
     <tr><td>Gemini → Chat</td><td><code>thinkingBudget</code></td><td>bucketed into an effort word</td><td><code>effort_rewritten</code></td></tr>
     <tr><td>Gemini → Chat</td><td>extra <code>functionDeclarations</code> fields (<code>response</code>, ...)</td><td>removed</td><td><code>field_dropped</code></td></tr>
-    <tr><td>Chat → rebuilt body (Anthropic or Gemini rung, or a mixed ladder)</td><td>several or late <code>system</code>/<code>developer</code> messages</td><td>merged into the system prompt</td><td><code>system_relocated</code></td></tr>
-    <tr><td>Chat → rebuilt body</td><td><code>tool_choice</code> other than <code>auto</code></td><td>removed</td><td><code>tool_choice_dropped</code></td></tr>
-    <tr><td>Chat → rebuilt body</td><td><code>temperature</code>, <code>top_p</code>, <code>seed</code>, penalties; <code>stop</code>; <code>response_format</code>; <code>metadata</code>/<code>user</code>; every other top-level field</td><td>removed</td><td><code>sampling_dropped</code>, <code>stop_sequences_dropped</code>, <code>response_format_dropped</code>, <code>metadata_dropped</code>, <code>field_dropped</code></td></tr>
+    <tr><td>Chat → rebuilt body (Anthropic or Gemini rung)</td><td>several or late <code>system</code>/<code>developer</code> messages</td><td>merged into the system prompt</td><td><code>system_relocated</code></td></tr>
+    <tr><td>Chat → rebuilt body</td><td><code>tool_choice</code> naming an allowed-tools set, or set with no tools</td><td>removed; other values, <code>parallel_tool_calls</code>, <code>stop</code> are carried</td><td><code>tool_choice_dropped</code></td></tr>
+    <tr><td>Chat → rebuilt body</td><td><code>temperature</code>, <code>top_p</code></td><td>carried where the model takes them; removed for Claude 4.7 and later, capped at 1 for Anthropic, and only the first of the two is sent</td><td><code>sampling_dropped</code></td></tr>
+    <tr><td>Chat → rebuilt body</td><td><code>seed</code>, penalties; <code>response_format</code>; <code>metadata</code>/<code>user</code>; every other top-level field</td><td>removed</td><td><code>sampling_dropped</code>, <code>response_format_dropped</code>, <code>metadata_dropped</code>, <code>field_dropped</code></td></tr>
+    <tr><td>Chat → Anthropic</td><td>whitespace-only <code>stop</code> strings; a reasoning request beside a forced tool call</td><td>removed: Anthropic rejects both</td><td><code>stop_sequences_dropped</code>, <code>effort_dropped</code></td></tr>
     <tr><td>Chat → rebuilt body</td><td>no <code>max_tokens</code></td><td>4096 is used</td><td><code>max_tokens_synthesized</code></td></tr>
-    <tr><td>Chat → rebuilt body</td><td>audio, file and other parts; non-text system parts; content parts beside <code>tool_calls</code></td><td>removed</td><td><code>content_part_dropped</code></td></tr>
+    <tr><td>Chat → rebuilt body</td><td>non-text system parts; non-text parts beside <code>tool_calls</code></td><td>removed</td><td><code>content_part_dropped</code></td></tr>
     <tr><td>Chat → rebuilt body</td><td><code>cache_control</code> on parts</td><td>removed</td><td><code>cache_control_dropped</code></td></tr>
     <tr><td>Chat → rebuilt body</td><td>image <code>detail</code>, <code>strict</code> tools, assistant <code>name</code>/<code>audio</code>/<code>function_call</code></td><td>removed</td><td><code>field_dropped</code></td></tr>
     <tr><td>Chat → rebuilt body</td><td>assistant <code>reasoning_content</code>, <code>refusal</code></td><td>removed</td><td><code>thinking_dropped</code>, <code>refusal_dropped</code></td></tr>
     <tr><td>Chat → rebuilt body</td><td>unparseable tool arguments; unknown roles (legacy <code>function</code>)</td><td><code>{}</code>; message removed</td><td><code>tool_arguments_rewritten</code>, <code>message_dropped</code></td></tr>
     <tr><td>Any → Gemini rung</td><td>tool call ids</td><td>removed: calls and results pair by name and order</td><td><code>tool_id_dropped</code></td></tr>
     <tr><td>Any → Gemini rung</td><td>a model turn's first call with no signature</td><td>Google's placeholder signature added</td><td><code>signature_synthesized</code></td></tr>
-    <tr><td>Any → Gemini rung</td><td><code>thinking</code> blocks; non-base64 images; documents and other blocks; <code>cache_control</code>; Anthropic <code>top_k</code>, <code>stop_sequences</code>, ...</td><td>removed</td><td><code>thinking_dropped</code>, <code>image_dropped</code>, <code>content_part_dropped</code>, <code>cache_control_dropped</code></td></tr>
-    <tr><td>Anthropic → OpenAI rung (mixed ladder, text only)</td><td><code>system</code></td><td>becomes a leading system message; <code>stop_sequences</code> is renamed <code>stop</code></td><td><code>system_relocated</code>, <code>cache_control_dropped</code></td></tr>
+    <tr><td>Any → Gemini rung</td><td><code>thinking</code> blocks; images in a Chat tool result; <code>cache_control</code>; <code>parallel_tool_calls: false</code></td><td>removed</td><td><code>thinking_dropped</code>, <code>image_dropped</code>, <code>cache_control_dropped</code>, <code>field_dropped</code></td></tr>
+    <tr><td>Anthropic → OpenAI rung</td><td><code>system</code></td><td>becomes a leading system message</td><td><code>system_relocated</code></td></tr>
+    <tr><td>Anthropic → OpenAI rung</td><td><code>cache_control</code> anywhere</td><td>removed: these hosts cache prefixes on their own</td><td><code>cache_control_dropped</code></td></tr>
+    <tr><td>Anthropic → OpenAI rung</td><td><code>thinking</code> and <code>redacted_thinking</code> blocks</td><td>removed: only the issuing vendor can read the signature</td><td><code>thinking_dropped</code></td></tr>
+    <tr><td>Anthropic → OpenAI rung</td><td>failed tool result (<code>is_error</code>)</td><td>the text is prefixed <code>Error:</code> because Chat has no flag</td><td><code>field_dropped</code></td></tr>
+    <tr><td>Anthropic → OpenAI rung</td><td>image in a tool result</td><td>moved to a user message after the results, with a note in the result</td><td><code>image_relocated</code></td></tr>
+    <tr><td>Anthropic → OpenAI rung</td><td>citations on text; <code>strict</code> and other extra tool fields; <code>top_k</code>, <code>metadata</code>, <code>context_management</code> and other top-level fields</td><td>removed</td><td><code>citations_dropped</code>, <code>field_dropped</code>, <code>sampling_dropped</code>, <code>metadata_dropped</code></td></tr>
+    <tr><td>Anthropic → OpenAI reasoning model (GPT-5 and later, o-series)</td><td><code>temperature</code>, <code>top_p</code>, <code>stop_sequences</code></td><td>removed: these models reject them. <code>max_tokens</code> becomes <code>max_completion_tokens</code></td><td><code>sampling_dropped</code>, <code>stop_sequences_dropped</code></td></tr>
+    <tr><td>Anthropic → OpenAI rung</td><td>a fifth and later stop sequence</td><td>removed: Chat takes four</td><td><code>stop_sequences_dropped</code></td></tr>
+    <tr><td>Any → rung</td><td>tool call ids the rung's vendor rejects: Anthropic allows letters, digits, <code>_</code> and <code>-</code> and no repeats, Chat 40 characters, Mistral models exactly nine</td><td>replaced in the call and its result by a hash of the original, so the mapping is one-to-one and the same on every turn</td><td><code>tool_id_rewritten</code></td></tr>
+    <tr><td>Any → Anthropic rung with a thinking budget (Haiku 4.5 and older)</td><td>a thinking budget, when the tool call being answered came from another vendor</td><td>removed for that call: Anthropic requires that turn to open with its own signed thinking</td><td><code>effort_dropped</code></td></tr>
+    <tr><td>Any → any</td><td>input the provider says it edited (Anthropic <code>input_transformations</code>, context-management <code>applied_edits</code>)</td><td>counted</td><td><code>upstream_transformed</code></td></tr>
     <tr><td>Any → non-Gemini rung</td><td><code>extra_content</code> thought signatures</td><td>removed</td><td><code>thinking_signature_dropped</code></td></tr>
     <tr><td>Any → rung</td><td>reasoning effort spelled for another API, or a rung's pinned <code>@effort</code></td><td>re-spelled, or removed when it cannot fit <code>max_tokens</code>; enabling Anthropic thinking removes <code>temperature</code>/<code>top_p</code></td><td><code>effort_rewritten</code>, <code>effort_dropped</code>, <code>sampling_dropped</code></td></tr>
     <tr><td>Any → Anthropic rung with <code>prompt_cache</code></td><td>cache breakpoints</td><td>added</td><td><code>cache_control_synthesized</code></td></tr>
     <tr><td>Condensed retry</td><td>the middle of the history, plus everything the rebuild drops</td><td>removed</td><td><code>history_condensed</code></td></tr>
   </tbody>
 </table></div>
+<p class="subh">Reasoning effort across dialects</p>
+<div class="tblwrap"><table>
+  <thead><tr><th>Asked</th><th>OpenAI GPT-5.2 and later</th><th>Other OpenAI reasoning models, <code>gpt-oss</code></th><th>Claude 4.7 and later</th><th>Claude 4.6</th><th>Haiku 4.5 and older, Gemini (token budget)</th></tr></thead>
+  <tbody>
+    <tr><td><code>minimal</code></td><td><code>low</code>*</td><td><code>low</code>*</td><td><code>low</code>*</td><td><code>low</code>*</td><td>1024*</td></tr>
+    <tr><td><code>low</code>, <code>medium</code>, <code>high</code></td><td>same</td><td>same</td><td>same</td><td>same</td><td>1024, 4096, 16384</td></tr>
+    <tr><td><code>xhigh</code></td><td><code>xhigh</code></td><td><code>high</code>*</td><td><code>xhigh</code></td><td><code>high</code>*</td><td>16384*</td></tr>
+    <tr><td><code>max</code></td><td><code>xhigh</code>*</td><td><code>high</code>*</td><td><code>max</code></td><td><code>max</code></td><td>16384*</td></tr>
+  </tbody>
+</table></div>
+<p>* recorded as <code>effort_rewritten</code> with detail <code>clamped</code>. A same-dialect rung keeps your own spelling untouched. Toward an OpenAI-dialect rung a translated effort is sent only to OpenAI's reasoning models and <code>gpt-oss</code>; for any other model it is removed (<code>effort_dropped</code>), because many hosts reject the field. It is also removed for GPT-5.4 and later when the request has tools, which is not checked against the live API. To send one anyway, pin it on the rung: <code>groq/some-model@low</code>.</p>
 <p class="subh">Response</p>
 <div class="tblwrap"><table>
   <thead><tr><th>Direction</th><th>Element</th><th>What happens</th><th>Loss token</th></tr></thead>
@@ -207,13 +328,13 @@ auth     = &quot;api_key&quot;       # api_key (default) | aws_sigv4 | gcp_oauth
     <tr><td>Anthropic answer → any client</td><td>envelope: <code>id</code> is always new</td><td><code>container</code>, <code>context_management</code>, server-tool and 1-hour cache usage are not copied</td><td><code>field_dropped</code>, <code>usage_detail_dropped</code></td></tr>
     <tr><td>Anthropic answer → OpenAI or Gemini client</td><td>thinking blocks, citations, server-tool blocks, <code>refusal</code>/<code>pause_turn</code> stop reasons, cache usage detail</td><td>removed or collapsed</td><td><code>thinking_dropped</code>, <code>citations_dropped</code>, <code>content_part_dropped</code>, <code>stop_reason_mapped</code>, <code>usage_detail_dropped</code></td></tr>
     <tr><td>OpenAI answer → any client</td><td><code>refusal</code>, <code>reasoning_content</code>, annotations, audio, logprobs, extra choices, <code>content_filter</code>, reasoning token detail</td><td>removed or collapsed</td><td><code>refusal_dropped</code>, <code>thinking_dropped</code>, <code>citations_dropped</code>, <code>content_part_dropped</code>, <code>field_dropped</code>, <code>stop_reason_mapped</code>, <code>usage_detail_dropped</code></td></tr>
-    <tr><td>OpenAI answer → Anthropic client</td><td>tool calls with no id, unparseable arguments, signatures</td><td>id made up, arguments become <code>{}</code>, signature removed</td><td><code>tool_id_synthesized</code>, <code>tool_arguments_rewritten</code>, <code>thinking_signature_dropped</code></td></tr>
+    <tr><td>OpenAI answer → Anthropic client</td><td>tool calls with no id or one Anthropic would reject, unparseable arguments, signatures</td><td>id made up or replaced, arguments become <code>{}</code>, signature removed</td><td><code>tool_id_synthesized</code>, <code>tool_id_rewritten</code>, <code>tool_arguments_rewritten</code>, <code>thinking_signature_dropped</code></td></tr>
     <tr><td>Gemini answer → any client</td><td>safety ratings, citations and grounding, media parts, extra candidates, thought tokens, call ids</td><td>removed, or made up when Gemini sent none</td><td><code>safety_ratings_dropped</code>, <code>citations_dropped</code>, <code>content_part_dropped</code>, <code>field_dropped</code>, <code>usage_detail_dropped</code>, <code>tool_id_synthesized</code>, <code>stop_reason_mapped</code>, <code>thinking_signature_dropped</code></td></tr>
     <tr><td>Any answer → Gemini client</td><td>tool call ids</td><td>removed</td><td><code>tool_id_dropped</code></td></tr>
   </tbody>
 </table></div>
 <p class="subh">Not translated at all</p>
-<p>These are relayed to your own provider without gating, and the receipt says why in <code>ungated_reason</code>: hosted tools, <code>previous_response_id</code>, structured <code>text.format</code>, Gemini inline data, <code>safetySettings</code> or <code>toolConfig</code> (<code>untranslatable_content</code>); <code>http(s)</code> image URLs toward a rebuilt body (<code>image_url_untranslatable</code>); tool or image traffic on a ladder that cannot carry it (<code>ladder_dialect_mismatch</code>, <code>structured_disabled</code>).</p>
+<p>These are relayed to your own provider without gating, and the receipt says why in <code>ungated_reason</code>: on a Responses or Gemini request, hosted tools, <code>previous_response_id</code>, structured <code>text.format</code>, Gemini inline data, <code>safetySettings</code> or <code>toolConfig</code> (<code>untranslatable_content</code>); any request <a href="#matrix">no rung of the ladder can carry</a> (the reason tokens above); a translation every rung rejected (<code>translation_rejected</code>); tool or image traffic with <code>enforce_structured = false</code> (<code>structured_disabled</code>).</p>
 
 <h2 id="auth">Auth modes<a class="anchor" href="#auth" aria-label="Link to this section">#</a></h2>
 <div class="tldr"><code>auth</code> tells Firstpass how to sign the outbound request. <b><code>api_key</code></b> covers standard bearer-token endpoints. <b><code>aws_sigv4</code></b> covers Bedrock. <b><code>gcp_oauth</code></b> covers Vertex. The mode is a property of the endpoint, not the model.</div>
@@ -224,15 +345,17 @@ auth     = &quot;api_key&quot;       # api_key (default) | aws_sigv4 | gcp_oauth
     <tr><td><code>api_key</code></td><td>Standard bearer-token endpoints.</td></tr>
     <tr><td><code>aws_sigv4</code></td><td>AWS SigV4-signed endpoints (e.g. Bedrock).</td></tr>
     <tr><td><code>gcp_oauth</code></td><td>GCP OAuth endpoints (e.g. Vertex).</td></tr>
+    <tr><td><code>azure_api_key</code></td><td>Azure OpenAI: the key goes in an <code>api-key</code> header and the deployment in the URL (<a href="#azure">below</a>).</td></tr>
   </tbody>
 </table></div>
 <p>Provider auth extensibility is specified in ADR 0006.</p>
+<p id="beta"><b><code>anthropic-beta</code> on clouds.</b> The caller's <code>anthropic-beta</code> header is sent to Anthropic and to Vertex. It is <b>not</b> passed to Bedrock, which Anthropic's SDK sends a body field instead: a feature that needs a beta flag is not available on a Bedrock rung.</p>
 <div class="note"><span class="nt">Key idea</span> Auth mode is a property of the <em>endpoint</em>, not the model. Two endpoints serving the same model can require different auth: a direct Anthropic API call uses <code>api_key</code>, the same Claude model accessed via Bedrock requires <code>aws_sigv4</code>. Match the mode to where the request is going, not to what model answers it.</div>
-<div class="recap">Pick the auth mode that matches the <b>endpoint</b> — Bedrock needs SigV4, Vertex needs GCP OAuth, everything else is <code>api_key</code>.</div>
+<div class="recap">Pick the auth mode that matches the <b>endpoint</b> — Bedrock needs SigV4, Vertex needs GCP OAuth, Azure needs <code>azure_api_key</code>, everything else is <code>api_key</code>.</div>
 
 <h2 id="verify">Verification status<a class="anchor" href="#verify" aria-label="Link to this section">#</a></h2>
-<div class="tldr">Anthropic end-to-end and both inbound dialects are <b>live-verified</b> — tested on real traffic against real provider APIs. Other outbound dialects are <b>implemented</b> and exercised by nightly CI, but have not yet been proven on live production traffic.</div>
-<p>Firstpass is precise about what has been proven on live wires versus what is implemented and pending verification:</p>
+<div class="tldr">Anthropic end-to-end and both inbound dialects were <b>live-verified</b> in earlier work. Other outbound dialects are <b>implemented</b> and tested against local mocks. Nothing unreleased has been run against a live provider.</div>
+<p>What has been run against live provider APIs, and what has not:</p>
 <div class="tblwrap"><table>
   <thead><tr><th>Path</th><th>Status</th></tr></thead>
   <tbody>
@@ -241,18 +364,32 @@ auth     = &quot;api_key&quot;       # api_key (default) | aws_sigv4 | gcp_oauth
     <tr><td>Other outbound dialects</td><td><span class="badge warn">awaiting live wire verification</span></td></tr>
   </tbody>
 </table></div>
-<p>A nightly per-provider smoke CI exercises each dialect so regressions surface before they reach you.</p>
-<div class="note"><span class="nt">Key idea</span> "Live-verified" means tested on real traffic against the actual provider API, not just unit tests. "Awaiting live wire verification" means the code ships and nightly CI runs the dialect's serialization, but it hasn't been stress-proven on production traffic yet. Anthropic is the proven path today; other dialects gain live-verified status as nightly CI accumulates signal.</div>
-<div class="recap">Anthropic is the <b>proven path</b>; other dialects are implemented and CI-exercised, gaining live-verified status as signal accumulates.</div>
+<p class="subh" id="support">How each provider is set up, and what has checked it</p>
+<div class="tblwrap"><table>
+  <thead><tr><th>Provider</th><th>Set up with</th><th>Checked by</th></tr></thead>
+  <tbody>
+    <tr><td>Anthropic</td><td>built in</td><td>run live in earlier work; tests here against a mock</td></tr>
+    <tr><td>OpenAI</td><td>built in</td><td>tests here against a mock</td></tr>
+    <tr><td>Groq, DeepSeek, Together, Fireworks, Mistral, OpenRouter, xAI, Cerebras</td><td>built in</td><td>the shared OpenAI-dialect code is tested here against a mock; the hosts themselves not verified</td></tr>
+    <tr><td>Ollama, LM Studio, vLLM, llama.cpp</td><td>preset</td><td>the printed block is tested here against a mock; the servers themselves not verified</td></tr>
+    <tr><td>Azure OpenAI</td><td>preset</td><td>tests here against a mock; not verified against Azure</td></tr>
+    <tr><td>Gemini</td><td>custom block</td><td>tests here against a mock</td></tr>
+    <tr><td>AWS Bedrock, Google Vertex</td><td>custom block</td><td>request building is tested here; no call has been made to either</td></tr>
+    <tr><td>Any other OpenAI-compatible host</td><td>custom block</td><td>not verified</td></tr>
+  </tbody>
+</table></div>
+<p>A nightly smoke workflow covers a subset of providers and skips any without a key. A skipped job still shows green, so read the run summary.</p>
+<div class="note"><span class="nt">Key idea</span> "Live-verified" means tested against the actual provider API, not just unit tests. "Awaiting live wire verification" means the code ships but has not been run that way.</div>
+<div class="recap">Anthropic has been run live in earlier work; treat the other dialects as unverified until you have run them.</div>
 
 <nav class="pager" aria-label="Pagination"><a class="prev" href="receipts.html"><span class="dir">← Previous</span><span class="t">Receipts & audit</span></a><a class="next" href="configuration.html"><span class="dir">Next →</span><span class="t">Configuration</span></a></nav>
 </main>
-<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#model" class="">The provider model</a><a href="#builtin" class="">Built-in providers</a><a href="#custom" class="">Custom providers</a><a href="#dialects" class="">Wire dialects</a><a href="#loss" class="">What translation loses</a><a href="#auth" class="">Auth modes</a><a href="#verify" class="">Verification status</a></nav>
+<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#model" class="">The provider model</a><a href="#builtin" class="">Built-in providers</a><a href="#custom" class="">Custom providers</a><a href="#presets" class="">Local servers</a><a href="#azure" class="">Azure OpenAI</a><a href="#pool" class="">Several keys</a><a href="#dialects" class="">Wire dialects</a><a href="#loss" class="">What translation loses</a><a href="#auth" class="">Auth modes</a><a href="#verify" class="">Verification status</a></nav>
 </div>
 <footer class="foot"><div class="wrap">
   <div class="cols">
     <div><a class="brand" href="../index.html" style="margin-bottom:14px"><svg class="fp-mark" width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7.5" fill="#19E3B1"/><path class="st" d="M6.5 25.2H14.4V17.2H22.2V9.2H26.4" fill="none" stroke="#041410" stroke-width="2.5" stroke-opacity=".38" stroke-linecap="round" stroke-linejoin="round"/><path class="lit" d="M6.5 25.2H14.4" stroke="#041410" stroke-width="4.6" stroke-linecap="round"/></svg>Firstpass</a>
-      <p class="about">An open-source adaptive LLM router. Proof over prediction — the cheapest model takes the first pass, and it proves the output before it serves it.</p></div>
+      <p class="about">An open-source adaptive LLM router. Proof over prediction — the cheapest model takes the first pass, and it checks the output before it serves it.</p></div>
     <div><h4>Product</h4><a href="index.html">Overview</a><a href="how-it-works.html">How it works</a><a href="guarantee.html">The guarantee</a><a href="benchmarks.html">Benchmarks</a></div>
     <div><h4>Reference</h4><a href="configuration.html">Configuration</a><a href="cli.html">CLI</a><a href="api.html">API & MCP</a><a href="providers.html">Providers</a></div>
     <div><h4>Project</h4><a href="https://github.com/dshakes/firstpass">GitHub</a><a href="https://github.com/dshakes/firstpass/releases">Releases</a><a href="https://github.com/dshakes/firstpass/blob/main/LICENSE">License</a></div>

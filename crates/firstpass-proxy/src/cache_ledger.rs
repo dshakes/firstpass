@@ -80,6 +80,8 @@ pub struct WarmState {
     pub age: Duration,
     /// Assumed lifetime left.
     pub expires_in: Duration,
+    /// The client asked for Anthropic's one-hour lifetime, whose writes bill at a higher rate.
+    pub hourly: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -87,6 +89,7 @@ struct Entry {
     cached: Option<u64>,
     touched: Instant,
     ttl: Duration,
+    hourly: bool,
 }
 
 impl Entry {
@@ -97,6 +100,7 @@ impl Entry {
             cached_tokens: self.cached,
             age,
             expires_in,
+            hourly: self.hourly,
         })
     }
 }
@@ -107,6 +111,7 @@ pub(crate) struct Touch {
     pub(crate) id: CacheIdentity,
     pub(crate) cached: Option<u64>,
     pub(crate) ttl: Duration,
+    pub(crate) hourly: bool,
 }
 
 /// The cache half of one session's state.
@@ -119,6 +124,7 @@ impl SessionCache {
             cached: t.cached,
             touched: now,
             ttl: t.ttl,
+            hourly: t.hourly,
         };
         if let Some((_, e)) = self.0.iter_mut().find(|(id, _)| *id == t.id) {
             // A call that neither read nor wrote left the cache alone: it must not erase (or
@@ -195,7 +201,8 @@ pub(crate) fn record_trace(
         .map(|a| {
             let anthropic = reports_zero_cache(&a.provider);
             let size = a.cache_read_tokens.saturating_add(a.cache_write_tokens);
-            let ttl = if anthropic && size > 0 && *long.get_or_insert_with(|| asks_for_1h(body)) {
+            let hourly = anthropic && size > 0 && *long.get_or_insert_with(|| asks_for_1h(body));
+            let ttl = if hourly {
                 LONG_CACHE_TTL
             } else {
                 ttls.and_then(|t| t.get(&a.provider))
@@ -206,6 +213,7 @@ pub(crate) fn record_trace(
                 // The receipt cannot tell "0" from "not reported", except by provider.
                 cached: (size > 0 || anthropic).then_some(size),
                 ttl,
+                hourly,
             }
         })
         .collect();
@@ -279,6 +287,7 @@ mod tests {
             id: id(model),
             cached,
             ttl: DEFAULT_CACHE_TTL,
+            hourly: false,
         }
     }
 
@@ -288,6 +297,9 @@ mod tests {
         assert_eq!(a, id("claude-haiku-4-5-20251001"));
         assert_eq!(a.model, "claude-haiku-4-5");
         assert_eq!(id("gpt-4.1-2025-04-14").model, "gpt-4.1");
+        // Only the provider's own prefix goes, so a vendor inside the name stays part of it.
+        let or = |m: &str| CacheIdentity::new("openrouter", m, None).model;
+        assert_eq!(or("openrouter/openai/gpt-5@low"), "openai/gpt-5");
         assert_eq!(id("claude-sonnet-5@low").effort, Some("low"));
         assert_ne!(id("claude-sonnet-5@low"), id("claude-sonnet-5@high"));
         assert_ne!(

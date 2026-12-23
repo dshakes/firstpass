@@ -52,6 +52,7 @@
 <a href="benchmarks.html"><span class="num">15</span>Benchmarks</a>
 <a href="experiments.html"><span class="num">16</span>Choose by proof</a>
 <a href="agents.html" aria-current="page"><span class="num">17</span>Coding agents</a>
+<a href="evaluation.html"><span class="num">18</span>Evaluation</a>
 </div>
 </nav></aside>
 <main class="content" id="main">
@@ -69,13 +70,13 @@
     <tr><td>Claude Code</td><td><code>export ANTHROPIC_BASE_URL=&quot;http://127.0.0.1:8080&quot;</code> or <code>firstpass launch claude</code></td><td><code>POST /v1/messages</code></td></tr>
     <tr><td>Codex</td><td><code>firstpass launch codex</code> (sets <code>OPENAI_BASE_URL</code>)</td><td><code>POST /v1/responses</code></td></tr>
     <tr><td>Gemini CLI</td><td><code>firstpass launch gemini</code> (sets <code>GOOGLE_GEMINI_BASE_URL</code>)</td><td><code>POST /v1beta/models/{m}:generateContent</code></td></tr>
-    <tr><td>aider</td><td><code>aider --openai-api-base=http://127.0.0.1:8080/v1 …</code></td><td><code>POST /v1/chat/completions</code></td></tr>
+    <tr><td>aider</td><td><code>firstpass launch aider</code> (sets <code>ANTHROPIC_BASE_URL</code> and <code>OPENAI_BASE_URL</code>), or <code>aider --openai-api-base=http://127.0.0.1:8080/v1 …</code></td><td><code>POST /v1/messages</code> or <code>POST /v1/chat/completions</code>, by model</td></tr>
     <tr><td>Cursor IDE</td><td>Override OpenAI Base URL to a <b>public, authenticated</b> tunnel; <a href="#cursor">steps and limits</a></td><td><code>POST /v1/chat/completions</code></td></tr>
   </tbody>
 </table></div>
 <p>Leaving is unsetting the variable. <code>firstpass launch</code> refuses to start the agent if no proxy is listening.</p>
 <p><b>Observe</b> forwards byte-identical and writes receipts. It also relays the upstream's <code>retry-after</code>, <code>request-id</code>, <code>x-request-id</code>, <code>anthropic-ratelimit-*</code> and <code>x-ratelimit-*</code> response headers, so an agent backs off correctly on a 429. <code>POST /v1/messages/count_tokens</code> and <code>POST /v1beta/models/{m}:countTokens</code> are passed through and write no receipt: they carry no routing decision, so no ladder runs.</p>
-<p><b>Gemini credentials</b> — the <code>x-goog-api-key</code> header is relayed to the Gemini upstream only. It is never sent to Anthropic or OpenAI rungs. An escalation ladder mixing Gemini and OpenAI rungs uses the two keys independently.</p>
+<p><b>Gemini credentials</b> — the <code>x-goog-api-key</code> header is relayed to the Gemini upstream only. It is never sent to Anthropic or OpenAI rungs. A Gemini rung is a <code>[[provider]]</code>, so it uses its own <code>api_key_env</code>; to use the caller's key instead, set <a href="providers.html#keys"><code>forward_caller_key</code></a>. An escalation ladder mixing Gemini and OpenAI rungs uses the two keys independently.</p>
 
 <h2 id="signals">What the agent already tells the proxy<a class="anchor" href="#signals" aria-label="Link to this section">#</a></h2>
 <div class="tldr">Claude Code and Codex label calls in headers. Firstpass turns those into <code>request_class</code> and <code>agent_type</code> for <a href="routing.html#classes">class routes</a>, spend grouping and receipts.</div>
@@ -128,7 +129,7 @@ firstpass launch claude</code></pre></div>
 
 <h2 id="config">4. A route for an agent<a class="anchor" href="#config" aria-label="Link to this section">#</a></h2>
 <div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[[route]]
-match  = {}                                    # every request; agent = &quot;claude-code&quot;/&quot;codex&quot;/&quot;gemini-cli&quot; is detected from User-Agent, others send x-firstpass-agent
+match  = {}                                    # every request; agent = &quot;claude-code&quot;/&quot;codex&quot;/&quot;gemini-cli&quot; is detected from User-Agent, others need x-firstpass-agent
 mode   = &quot;enforce&quot;
 ladder = [&quot;anthropic/claude-haiku-4-5&quot;, &quot;anthropic/claude-sonnet-5&quot;]
 gates  = [&quot;non-empty&quot;, &quot;json-valid&quot;, &quot;tool-args-valid&quot;]
@@ -162,7 +163,7 @@ FIRSTPASS_MODE=enforce FIRSTPASS_CONFIG=./firstpass.toml firstpass-proxy</code><
   <li><b>Exploratory, not a result:</b> a per-repo pool selection arm resolved 382/500 at $0.122 per instance. It was added after the pre-registration and is labelled exploratory here. It needs per-repo history and was not tested on unseen repos.</li>
 </ul>
 <div class="note"><span class="nt">Practice this implies</span> Route per workload or route with <a href="experiments.html">certified selection</a>, keep a session sticky (that is what session promotion does), and do not switch models mid-session.</div>
-<p>Limits stated by the source: one scaffold (mini-SWE-agent, bash only), one benchmark (SWE-bench Verified, 500 instances), one run per model per instance, and a context model calibrated on 20 cheap-model trajectories, so the overhead figures are estimates. Certified selection also works across replicas: with a shared Redis log, paired mode's spend cap is cluster-wide and log errors fail closed (<a href="experiments.html#limits">details</a>).</p>
+<p>Limits stated by the source: one scaffold (mini-SWE-agent, bash only), one benchmark (SWE-bench Verified, 500 instances), one run per model per instance, and a context model calibrated on 20 cheap-model trajectories, so the overhead figures are estimates. Multiple replicas are not a supported deployment (one writer per receipt store). A shared Redis experiment log exists, making paired mode's spend cap cluster-wide and failing closed on log errors (<a href="experiments.html#limits">details</a>).</p>
 
 <h2 id="compat">6. What has been tested<a class="anchor" href="#compat" aria-label="Link to this section">#</a></h2>
 <p>Generated by <code>scripts/agent-compat/run_compat.sh</code> against firstpass 0.9.2 in <b>observe</b> mode, with a fake local upstream and no real API keys. Source: <a href="https://github.com/dshakes/firstpass/blob/main/docs/benchmarks/agent-compat.md">agent-compat.md</a>.</p>
@@ -170,13 +171,16 @@ FIRSTPASS_MODE=enforce FIRSTPASS_CONFIG=./firstpass.toml firstpass-proxy</code><
   <thead><tr><th>CLI</th><th>Result</th><th>Notes</th></tr></thead>
   <tbody>
     <tr><td>Claude Code 2.1.x</td><td>pass</td><td>Turn completed through <code>/v1/messages</code>.</td></tr>
-    <tr><td>aider</td><td>pass</td><td>Turn completed through <code>/v1/chat/completions</code>.</td></tr>
+    <tr><td>aider</td><td>pass</td><td>Turn completed through <code>/v1/chat/completions</code>, pointed there by flag. <code>firstpass launch aider</code> is tested only for the variables it sets.</td></tr>
     <tr><td>Codex</td><td>pass, fixture only</td><td>A <code>/v1/responses</code> request returned 200. The run had a shell alias, not the Codex binary.</td></tr>
     <tr><td>Gemini CLI 0.26.0</td><td>pass, fixture only</td><td><code>POST /v1beta/models/{m}:generateContent</code> returned 200. Tested via <code>firstpass launch gemini</code> against a fake local upstream. The Gemini binary was not available in CI.</td></tr>
     <tr><td>cline</td><td>skip</td><td>Needs interactive auth setup. Its <code>/v1/chat/completions</code> protocol is served.</td></tr>
     <tr><td>cursor-agent</td><td>skip</td><td>Bound to Cursor cloud OAuth. No base-URL override; see <a href="#cursor">Cursor</a>.</td></tr>
   </tbody>
 </table></div>
+
+<p><b>Any other client.</b> Any client that lets you set an Anthropic- or OpenAI-compatible base URL can point at Firstpass; not verified here (Cline, Continue, Zed, OpenCode and others).</p>
+<p>Other calls an SDK may make to the same base URL are relayed ungated: embeddings, stored Responses and Anthropic message batches (<a href="api.html#relays">what is and is not metered</a>).</p>
 
 <h2 id="cursor">7. Cursor<a class="anchor" href="#cursor" aria-label="Link to this section">#</a></h2>
 <p><b>cursor-agent (CLI)</b> has no base-URL override and is bound to Cursor's cloud login, so it cannot be pointed at Firstpass. <b>Cursor IDE</b> has one supported path: <i>Settings &rarr; Models &rarr; OpenAI API Key</i> plus <i>Override OpenAI Base URL</i>. Cursor does not call that URL from your machine. Your prompt goes to Cursor's servers (<code>api2.cursor.sh</code>), and they call the URL, so <code>127.0.0.1</code> and LAN addresses never see a request. The proxy must be reachable from the public internet (sources: <a href="https://ngrok.com/docs/gateway/examples/cursor-local-llm">ngrok</a>, <a href="https://dev.to/orchidfiles/why-localhost-doesnt-work-as-openai-base-url-in-cursor-and-how-to-fix-it-589e">community write-up</a>; third-party, not Cursor-documented).</p>
@@ -213,18 +217,18 @@ cloudflared tunnel --config cloudflared.yml run</code></pre></div>
   <li><b>Gemini <code>thinkingConfig</code> is gated only as a lone positive integer <code>thinkingBudget</code>.</b> That is carried as reasoning effort and re-emitted as a budget on a Gemini rung. <code>thinkingLevel</code>, <code>thinkingBudget</code> and <code>thinkingLevel</code> together, <code>0</code>, <code>-1</code>, a non-integer budget, or any other <code>thinkingConfig</code> key take observe passthrough.</li>
   <li><b>Gemini inbound content that cannot be translated exactly falls through to observe passthrough.</b> That means binary parts (<code>inlineData</code>), <code>executableCode</code> / <code>codeExecutionResult</code>, <code>fileData</code>, <code>videoMetadata</code>, <code>thought: true</code> parts, any part key outside the allow-list, <code>cachedContent</code>, <code>toolConfig</code>, <code>safetySettings</code>, tools other than <code>functionDeclarations</code> (e.g. <code>googleSearch</code>), function calls and responses that do not pair exactly, and <code>generationConfig</code> keys other than <code>maxOutputTokens</code>, <code>temperature</code>, <code>topP</code> and a lone positive integer <code>thinkingBudget</code>. They are relayed byte-identical without running the ladder. <code>:countTokens</code> is always relayed.</li>
   <li><b>Gemini 2.5+/3 <code>thoughtSignature</code> is carried, with two limits.</b> A signature on a <code>functionCall</code> part is carried through enforce and replayed to Gemini rungs, so those tool turns are gated. A call with no signature, produced by a non-Gemini rung, gets gemini-cli's placeholder signature (<code>skip_thought_signature_validator</code>) on a Gemini rung. Signatures on text parts are dropped (the model's prior reasoning context on that turn is lost), and a signature on a part with neither <code>text</code> nor <code>functionCall</code>, or one that is not a string, takes observe passthrough. Rungs that are not Gemini never receive the signature.</li>
-  <li><b>Tool turns need a ladder the translation can carry.</b> A ladder made only of Anthropic-dialect and Gemini rungs is enforced on tool turns, as is an all-OpenAI-provider ladder on OpenAI-dialect requests (and <code>escalation.enforce_structured</code>, default <code>true</code>, must stay on). A ladder that mixes OpenAI-provider rungs with Gemini rungs is not covered by either path, so its tool turns take observe passthrough. Text-only requests are enforced normally.</li>
+  <li><b>Tool turns are gated on any mix of rungs, with translation where the dialects differ.</b> <code>escalation.enforce_structured</code> (default <code>true</code>) must stay on. A rung that cannot carry the request (a server tool or a document on a rung from another vendor, say) is skipped, and only if no rung can carry it does the turn take observe passthrough: see the <a href="providers.html#matrix">matrix</a>.</li>
 </ul>
 <div class="recap">Point the agent at the proxy, gate tool turns with <b><code>tool-args-valid</code></b>, let sessions group themselves, and route per workload rather than per step. Claude Code, aider, and the Gemini CLI inbound protocol are supported; Codex and Gemini CLI have not been run as binaries through the harness. On Gemini, tool turns are gated when the translation is exact; content outside the allow-list, <code>:countTokens</code> and mixed OpenAI and Gemini ladders on tool turns are relayed ungated.</div>
 
-<nav class="pager" aria-label="Pagination"><a class="prev" href="experiments.html"><span class="dir">← Previous</span><span class="t">Choose by proof</span></a></nav>
+<nav class="pager" aria-label="Pagination"><a class="prev" href="experiments.html"><span class="dir">← Previous</span><span class="t">Choose by proof</span></a><a class="next" href="evaluation.html"><span class="dir">Next →</span><span class="t">Evaluation</span></a></nav>
 </main>
 <nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#setup" class="">1. Setup</a><a href="#signals" class="">Agent signals</a><a href="#sessions" class="">2. Sessions</a><a href="#tools" class="">3. Tool turns</a><a href="#config" class="">4. Route config</a><a href="#granularity" class="">5. Granularity</a><a href="#compat" class="">6. Tested</a><a href="#cursor" class="">7. Cursor</a><a href="#limits" class="">Limits</a></nav>
 </div>
 <footer class="foot"><div class="wrap">
   <div class="cols">
     <div><a class="brand" href="../index.html" style="margin-bottom:14px"><svg class="fp-mark" width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7.5" fill="#19E3B1"/><path class="st" d="M6.5 25.2H14.4V17.2H22.2V9.2H26.4" fill="none" stroke="#041410" stroke-width="2.5" stroke-opacity=".38" stroke-linecap="round" stroke-linejoin="round"/><path class="lit" d="M6.5 25.2H14.4" stroke="#041410" stroke-width="4.6" stroke-linecap="round"/></svg>Firstpass</a>
-      <p class="about">An open-source adaptive LLM router. Proof over prediction — the cheapest model takes the first pass, and it proves the output before it serves it.</p></div>
+      <p class="about">An open-source adaptive LLM router. Proof over prediction — the cheapest model takes the first pass, and it checks the output before it serves it.</p></div>
     <div><h4>Product</h4><a href="index.html">Overview</a><a href="how-it-works.html">How it works</a><a href="guarantee.html">The guarantee</a><a href="benchmarks.html">Benchmarks</a></div>
     <div><h4>Reference</h4><a href="configuration.html">Configuration</a><a href="cli.html">CLI</a><a href="api.html">API & MCP</a><a href="providers.html">Providers</a></div>
     <div><h4>Project</h4><a href="https://github.com/dshakes/firstpass">GitHub</a><a href="https://github.com/dshakes/firstpass/releases">Releases</a><a href="https://github.com/dshakes/firstpass/blob/main/LICENSE">License</a></div>

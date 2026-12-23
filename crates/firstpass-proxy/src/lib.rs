@@ -27,6 +27,8 @@
 
 pub mod affinity;
 pub mod bandit;
+#[cfg(test)]
+mod breadth_tests;
 mod breaker;
 pub mod budget;
 pub mod byok;
@@ -60,11 +62,14 @@ pub mod output_guard;
 pub(crate) mod patch_grammar;
 pub mod prior;
 pub mod provider;
+pub mod provider_cli;
 pub mod proxy;
+mod relay;
 pub mod reload;
 pub mod responses;
 pub mod router;
 pub mod run;
+pub mod scorecard;
 pub mod session_pinner;
 pub mod shadow;
 pub mod spend;
@@ -72,6 +77,7 @@ pub mod store;
 pub mod subprocess;
 pub mod sunset;
 pub mod tenant_auth;
+pub(crate) mod translate;
 pub mod upstream;
 pub mod verified_cache;
 pub mod vk;

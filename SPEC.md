@@ -191,7 +191,14 @@ Feedback API is what no predictive router has.
 - **Anthropic-compatible** `/v1/messages` and **OpenAI-compatible** `/v1/chat/completions`
   endpoints, plus `/v1/responses` (OpenAI Responses) and
   `/v1beta/models/{model}:generateContent` (Gemini). An experimental, default-off `POST /mcp/{server_id}`
-  (§6.5) forwards MCP tool calls; it is not a model endpoint. A harness adopts Firstpass by changing one base URL
+  (§6.5) forwards MCP tool calls; it is not a model endpoint. `/v1/embeddings`,
+  `/v1/responses/{id}` (with `/cancel` and `/input_items`) and `/v1/messages/batches` are relayed to
+  their vendor without a ladder or a gate. An `{id}` outside `[A-Za-z0-9_-]{1,128}` is a 400. Embeddings
+  are held to the session and day caps; a model with no price is a 400 and nothing is sent. Creating a
+  batch, or a Responses request with `background: true`, is refused while a `[budget]` cap is set;
+  otherwise its receipt has `ungated_reason = "batch_cost_unknown"` or `"background_cost_unknown"`, and
+  spend reports count it apart instead of as $0. An embeddings answer whose usage cannot be read is
+  charged the pre-call estimate (`"embeddings_cost_estimated"`). A harness adopts Firstpass by changing one base URL
   (`ANTHROPIC_BASE_URL=https://localhost:4130` or the hosted equivalent) — the same
   insertion pattern proven by compression/caching proxies.
 - Transparent pass-through of everything the policy doesn't touch: tool definitions,
@@ -322,10 +329,12 @@ every caller credential (`authorization`, `x-api-key`, `x-goog-api-key`, `x-firs
 model routes every query parameter except `alt`); inject the operator key for the inbound path
 (`ANTHROPIC_API_KEY` for `/v1/messages*`, `OPENAI_API_KEY` for `/v1/chat/completions` and
 `/v1/responses`, `GEMINI_API_KEY` for `/v1beta/models/*`); filter `anthropic-beta` to the allow-list;
+remove `openai-organization`, `openai-project` and `openai-beta`;
 admit against the key and team budgets. The tenant comes only from the key's stored row. With VKs on,
 model routes accept only VKs: a legacy tenant key gets 401 there and keeps working on the other
 routes. `/v1/messages/count_tokens` and Gemini `:countTokens` accept a VK and are not budgeted. A
-virtual key on `/mcp/*` gets the same opaque 401, before verification.
+virtual key on `/mcp/*` gets the same opaque 401, before verification. Any path not listed as one of
+these is refused for a VK (400), so a route added later is closed until it is listed.
 
 **Budgets and settlement.** Every key has a `daily_usd` cap, and its team (tenant) has a mandatory
 team cap set with `key team-budget`; a team with no budget row cannot get keys and its keys are
@@ -392,7 +401,7 @@ see the schema in section 9.1. It is not added to the `/v1/receipts` projection.
 
 **Startup rules (fail closed).** `FIRSTPASS_REQUIRE_AUTH` on; `FIRSTPASS_RECEIPTS=durable`; no
 `FIRSTPASS_TENANT_KEYS` tenant id starting with `vk_`; no store team sharing a name with a
-`FIRSTPASS_TENANT_KEYS` tenant; every `[[provider]]` with `auth = api_key` sets `api_key_env`; every
+`FIRSTPASS_TENANT_KEYS` tenant; every `[[provider]]` with `auth = api_key` sets `api_key_env` or `api_key_envs`; every
 rung of every route resolves to a present credential. At boot, today's spend is re-seeded from
 receipts. A warning states that budgets are per process.
 
@@ -513,6 +522,18 @@ A common and fair worry. The precise answer:
 - **Provider outage on rung r** → treat as `abstain` with reason `provider_error`,
   escalate (an outage must never take the customer down — the ladder doubles as
   failover, which is a sellable feature by itself).
+- **Which provider errors fail over, and which are returned.** Transport errors, 429 (after its
+  retries) and 5xx fail over. A 400 or 413 that names the context window climbs, since a taller rung
+  may fit it. A 400, 404 or 422 on a native Responses request climbs, and is
+  relayed only as §9.4 allows.
+  A 400 or 422 on a body Firstpass translated for the rung climbs too (§9.4).
+  Any other 400, 401, 402, 403, 404, 413 or 422 stops the ladder and is returned to the caller with
+  that status: a taller rung would hide a broken key, model id or request behind a bigger bill. If no
+  rung fits the prompt the caller gets a 400 starting `prompt is too long` (OpenAI code
+  `context_length_exceeded`). Other 4xx (408, 409) and unreadable answers stay a retryable 502. An
+  earlier attempt that produced output is still served as the best attempt. The error names the class
+  only, never the provider's body or host, and uses the inbound API's envelope; on a stream, whose
+  200 is already sent, it is the final event.
 - **Gate crash/timeout** → `abstain` + configured fail-open/closed. Gate errors are
   metered; a gate exceeding an error budget is auto-disabled with an alert (a broken
   gate silently failing closed would burn money; silently failing open would burn trust
@@ -623,7 +644,7 @@ fallback, and never reaches the verified cache. If no rung is free of blocking f
 ends as HTTP 502 `engine_error`. A blocking gate that is not in the route's `gates` never runs. An
 id that is neither built in nor defined, or that is in `escalation.elastic.expensive_gates`, is
 rejected at parse. Nothing is redacted or rewritten. Only model output on the enforce path is scanned: observe
-passthrough, and any enforce-to-passthrough fallback, is not, and there is no input-side check.
+passthrough, and any enforce-to-passthrough fallback (§9.4 says which a blocking gate stops), is not, and there is no input-side check.
 Verified-cache replays are not re-scanned. `firstpass_guard_blocked_total{gate}` counts withheld
 attempts. These are precision-first patterns, not a classifier; for broader detection supply a
 subprocess `[[gate]]` and list it in `block_on_fail`.
@@ -709,7 +730,7 @@ cmd = ["scripts/gates/lint-diff"]
 ```
 
 `match` keys are ANDed and the first matching route wins: `agent`, `subagent`, `task_kind`,
-`language`, `request_class`, `agent_type`, `client_model`.
+`request_class`, `agent_type`, `client_model`.
 
 - `request_class`: `main` | `subagent` | `workflow` | `compaction` | `auxiliary` | `unknown`.
 - `agent_type`: `explore` | `plan` | `general-purpose` | `custom` | `teammate` | `fork` | `review`.
@@ -720,7 +741,17 @@ These come from request headers, with no model call and no prompt inspection, in
 `x-claude-code-agent-type` (sent when the client runs with `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1`,
 which `firstpass launch claude` sets); Codex's `x-openai-subagent`; else `x-claude-code-agent-id`
 implies `subagent`; else `unknown`. `task_kind` is set only for agent type `explore` and `review`;
-nothing infers `code_edit`, `test_gen`, `extract` or `chat`, and `language` is not yet set.
+nothing infers `code_edit`, `test_gen`, `extract` or `chat`. `match.language` is rejected at parse:
+nothing detects a request's language, so the route could never fire.
+
+**Stop reasons.** `[[route]] on_refusal = "serve"` (default) ends the ladder on a refusal and serves
+it as the best attempt with verdict `abstain`: it is not cached and is not a gate pass or failure (a
+paired experiment, which counts only gate passes as success, scores it 0 on either arm).
+`"escalate"` makes it a failed attempt. A `pause_turn` answer is served if its gates pass; otherwise
+it is served without climbing, because only the client can continue that turn. An answer cut off by
+the model's context window is `truncated` and fails `non-empty`; one cut off by the caller's own
+`max_tokens` is `truncated` and does not. Each dialect receives its own refusal value (`refusal`,
+`content_filter`, `SAFETY`).
 
 The headers are client claims. They choose among the routes the operator configured and nothing
 else: virtual-key allow-lists and budgets are checked against the route they select. A client can
@@ -736,7 +767,7 @@ switches that would rewrite more cache than the remaining session would ever sav
 policy                   = "pin"
 safety_margin            = 0.5     # authorise switch only when break_even × 1.5 ≤ remaining
 expected_remaining_calls = 30.0    # optional override; default: 3 × mean calls per turn (min 10), else 20
-upgrade_on               = ["gate_fail"]          # default
+upgrade_on               = ["gate_fail"]          # default, and the only signal implemented
 downgrade                = "at_turn_boundary"     # default; or "never"
 ```
 
@@ -773,7 +804,8 @@ only the Anthropic provider has a batch path.
 A `[[price]]` block may set `context_window` (tokens, input plus output; no built-in values). A rung
 whose window the request cannot fit, by a lower bound of text bytes / 8 plus the output cap, is not
 called: it is listed in the receipt's `skipped_rungs` (not an attempt) and counted in
-`firstpass_preflight_skips_total{reason}`. Unknown windows are never skipped.
+`firstpass_preflight_skips_total{reason}`. Unknown windows are never skipped. Rungs the request cannot
+be translated for, or whose provider has no credential, are skipped and recorded the same way (§9.4).
 
 ```toml
 # Replay an answer that already passed the route's gates. Absent = no cache.
@@ -825,7 +857,7 @@ The observe `per_day_usd` check can overshoot by more. All state is in memory, p
 
 On observe passthrough, `per_day_usd` is also applied per caller key (identified by a SHA-256 of
 the credential that path forwards): a key whose spend for the UTC day reaches the cap gets
-HTTP 402 with `{"error":{"type":"budget_exceeded", ...}}`. With a cap set, a new key beyond 10,000
+HTTP 402 with `{"error":{"type":"budget_exceeded", ...}}`. With a cap set, a new key beyond 10,000 for its tenant
 distinct keys in a day is refused the same way. The meter is in memory and resets on restart.
 
 **Circuit breakers (`[breaker]`).** Deterministic, non-monetary limits that stop a runaway agent
@@ -927,9 +959,14 @@ provider drift from workload change, **never changes routing**, and is per proce
       // `in_tokens` is the UNCACHED remainder. With prompt caching the bulk of the prompt is in
       // the two fields below, billed at 1.25x (write) and 0.1x (read) — both omitted when zero,
       // so pre-cache receipts hash identically. True prompt size = the sum of all three.
+      // `cache_write_1h_tokens` (omitted when zero) is the part of `cache_write_tokens` written
+      // with a one-hour lifetime, billed at 2x (`[[price]] cache_write_1h_multiplier`).
       "in_tokens": 8123, "cache_write_tokens": 0, "cache_read_tokens": 0, "out_tokens": 512,
       "cost_usd": 0.0031, "latency_ms": 1740,
-      // `truncated`: present (true) only when the model stopped at the output-token limit.
+      // `truncated`: present (true) only when the answer was cut off, at the output-token limit or
+      // the model's context window.
+      // `stop_reason`: present only for `refusal`, `pause_turn` or `model_context_window_exceeded`
+      // (Anthropic's names, used for every provider's equivalent). See "Stop reasons" in §8.4.
       // `reported_model`: the model id the provider's response said it served (Anthropic/OpenAI
       // `model`, Gemini `modelVersion`); omitted when absent. Provider self-report: it pins the
       // snapshot and flags declared substitution, it does not detect a provider that misreports.
@@ -950,7 +987,8 @@ provider drift from workload change, **never changes routing**, and is per proce
     "served_rung": 1, "served_from": "attempt",
     "total_cost_usd": 0.0192, "gate_cost_usd": 0.008,
     "total_latency_ms": 6400, "escalations": 1,
-    "counterfactual_baseline_usd": 0.0410,  // what always-top-rung would have cost → savings math
+    "counterfactual_baseline_usd": 0.0410,  // what always-top-rung would have cost for the served
+                                            // call's tokens, assuming equal output and an equally warm cache
     // `cache_similarity`: present only on a verified-cache hit served through the `similar` lookup
     // (Jaccard score, 0-1); omitted for exact and canonical hits and non-cache decisions.
     "cache_similarity": 0.93
@@ -960,6 +998,11 @@ provider drift from workload change, **never changes routing**, and is per proce
   // when empty, so older receipts hash identically.
 }
 ```
+
+`risk` (omitted when no serve threshold is in force) records the threshold and the claim behind it. An
+`eprocess` certificate carries `calibration_n` and `calibration_digest`, a commitment to the outcomes
+and parameters its e-value was computed from, so the bound can be recomputed by replaying them
+(construction and limits: ADR 0011, addendum 2026-12-22).
 
 ### 9.2 Feature vector (the bandit's context; privacy-safe by construction)
 
@@ -990,7 +1033,7 @@ All are optional and omitted when absent, so older receipts re-derive the same h
 | Field | Meaning |
 |---|---|
 | `ungated_reason` | why an answer on an enforce route was not gated, or `no_gate_ran` |
-| `skipped_rungs[]` | `{rung, model, reason}` for rungs not called because the request could not fit |
+| `skipped_rungs[]` | `{rung, model, reason}` for rungs not called: the request could not fit, could not be translated for the rung, or its provider had no credential; on a `translation_rejected` or `native_shape_unsupported` relay also rungs called and refused, `rejected_<status>` |
 | `session_pin` | `{rule, pinned_before, pinned_after, switch}` (§8.4) |
 | `attempts[].losses[]` | loss ledger: `{kind, direction, count, detail?}`; fixed vocabulary, never content |
 | `attempts[].gate_ms`, `final.ttfb_ms` | latency split (§7.1a) |
@@ -1001,9 +1044,40 @@ All are optional and omitted when absent, so older receipts re-derive the same h
 disclosed in `x-firstpass-losses`, counted in `firstpass_translation_losses_total{kind,direction}`
 and shown by `firstpass explain`. Kind tokens are a contract: add, never rename.
 
+**Mixed-dialect ladders.** A rung that speaks the client's dialect gets the client's own body with
+`model` set and `stream` removed. Tool-call ids and thinking settings its vendor would reject are
+repaired in it, on the record, and configured `@effort` and `prompt_cache` are applied. Any other
+rung gets a translation built for it from that same body, never from another translation. Content whose loss would change the question (documents, server tools, unsupported
+images, `inference_geo`) skips the rung; when no rung can carry the request it is relayed un-gated
+with the reason. A 400 or 422 on a translated body climbs the ladder, because the fault may be the
+translation's (one on the client's own body stops it, §7.2). When every rung of an
+Anthropic-inbound ladder is translated and every rung called answered 400 or 422, the request is
+relayed (`translation_rejected`), unless it is pinned or a gate of the route is in
+`[guard] block_on_fail`. The same rule relays a native Responses request that every rung called
+answered 400, 404 or 422 (`native_shape_unsupported`). In every other case the client gets the
+error; the order in which the rungs failed does not change this. So a blocking guard stops every
+relay that follows a called rung. It does not stop a request relayed before any call because no rung
+can carry it: that answer is unchecked, and the response (`gated=false`) and receipt
+(`ungated_reason`) say so. Tool-call ids a vendor would reject are replaced by a one-to-one,
+deterministic mapping. The work is linear in the request, and a request with a non-string id, more
+than 65,536 ids to replace, or more than 64 collisions with ids it already uses is a 400 before any
+upstream call. A caller's credential, on a rung or on a relay, reaches only the built-in
+provider of its own vendor, or a `[[provider]]` with `forward_caller_key = true`; a `[[provider]]` with
+no key of its own is sent no credential. A rung is `provider/model`, split at the first `/`; a model that
+is put in a URL (Gemini, Azure, Bedrock, Vertex) may hold no `/`, `?`, `#` or `%`, except in a Bedrock ARN,
+and a config with one is refused at parse. A provider with `api_key_envs` (2 to 8 keys, OpenAI dialect or
+Azure) is called at most once per key that is set, moving to the next only on a 429. The matrix and the full
+loss table are in `docs/guide/providers.html`.
+
 **Response headers.** `x-firstpass-served-model`, `-rung`, `-route`, `-reason`, `-gated`,
 `-ungated-reason`, `-losses`, `-model-sunset`, `-stream-mode`. A request's `x-firstpass-model` pins it
-to one exact rung of its route's ladder; anything else is a 400.
+to one exact rung of its route's ladder; anything else is a 400. So is a pinned rung that cannot run,
+whatever the reason, and no other rung is called.
+
+**Start-rung propensity.** `policy.propensity` is the probability that the policy chose the start
+rung. When some rung of the ladder could not run for this request, drawing it would have run another,
+so the field is omitted and off-policy estimates leave the receipt out. With no such field on any
+receipt, `firstpass ope --start-rung` gives no estimate (`null` with `--json`) and says why.
 
 ### 9.5 Chain checkpoints
 
@@ -1021,6 +1095,19 @@ An experiment report states margin, outcome source (gate verdicts or deferred fe
 says nothing about independently labelled task quality. `firstpass evals` reports served,
 gate-passed answers that later failed downstream with an exact 95% interval, or `unmeasured`; the
 labelled set is not a random sample.
+
+**Several challengers.** `[[route.challenger]]` may repeat (paired mode, one shared `alpha`, distinct
+ladders). Certification then uses Holm's step-down over the running maxima of the `K` e-processes:
+the `i`-th largest needs `(K − i + 1)/alpha`, and the walk stops where one falls short. The chance of
+certifying any challenger that is worse by the margin or more is at most `alpha`, at any reading time;
+halting is per challenger at `1/alpha`. Receipts carry `experiment.family = {k, alpha,
+fingerprints}`; the report's `family = {k, rank, threshold, e_max}` is enough to recompute the
+decision. Changing any member starts every experiment in the family over.
+
+**Audit slice.** `[escalation.audit] rate` (default off) marks a random share of sessions, by salted
+hash of the session id, with `audit = {propensity, bucket}` on each enforce receipt. Serving is
+unchanged. `firstpass evals` reports the false-accept rate over marked sessions separately, one
+labelled answer per session, as a random-sample estimate, with the number still unlabelled.
 
 ## 10. The tier-clearance benchmark (Milestone 0 — before any product code beyond a harness)
 

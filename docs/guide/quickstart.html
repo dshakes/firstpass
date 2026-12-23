@@ -52,6 +52,7 @@
 <a href="benchmarks.html"><span class="num">15</span>Benchmarks</a>
 <a href="experiments.html"><span class="num">16</span>Choose by proof</a>
 <a href="agents.html"><span class="num">17</span>Coding agents</a>
+<a href="evaluation.html"><span class="num">18</span>Evaluation</a>
 </div>
 </nav></aside>
 <main class="content" id="main">
@@ -86,21 +87,21 @@
 
 <h2 id="receipt">2 · Read the receipt<a class="anchor" href="#receipt" aria-label="Link to this section">#</a></h2>
 <div class="tldr">The receipt is Firstpass's proof artifact — a <b>hash-chained record</b> of every rung tried, each gate verdict, cost, and counterfactual. Not a log line: the complete, auditable account of one decision. Read it top to bottom and you've read the architecture.</div>
-<p>The demo prints a receipt like the one below. It is the whole decision, in one record: which rungs were tried, how each gate voted, what it cost against the always-expensive counterfactual, and the hash link that makes the log tamper-evident. This artifact — not a prediction, not a log line — is what Firstpass produces for <em>every</em> request.</p>
-<div class="codeblock"><div class="cb-head"><span>json · one receipt</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>{
-  "seq": 1,
-  "mode": "balanced",
-  "attempts": [
-    { "rung": 0, "model": "mock/cheap",  "gate": "json-valid", "verdict": "fail" },
-    { "rung": 1, "model": "mock/strong", "gate": "json-valid", "verdict": "pass", "served": true }
+<p>The demo prints a summary of the decision. The stored record (see <code>firstpass export</code>) is JSON. The sample below is from a run against a local mock model with the gate <code>json-valid</code>, with fields trimmed.</p>
+<div class="codeblock"><div class="cb-head"><span>json · one receipt, trimmed</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>{
+  &quot;prev_hash&quot;: &quot;0000000000000000000000000000000000000000000000000000000000000000&quot;,
+  &quot;mode&quot;: &quot;enforce&quot;,
+  &quot;attempts&quot;: [
+    { &quot;rung&quot;: 0, &quot;model&quot;: &quot;anthropic/claude-haiku-4-5&quot;, &quot;cost_usd&quot;: 0.000732,
+      &quot;gates&quot;: [{ &quot;gate_id&quot;: &quot;json-valid&quot;, &quot;verdict&quot;: &quot;fail&quot; }], &quot;verdict&quot;: &quot;fail&quot; },
+    { &quot;rung&quot;: 1, &quot;model&quot;: &quot;anthropic/claude-sonnet-5&quot;, &quot;cost_usd&quot;: 0.002196,
+      &quot;gates&quot;: [{ &quot;gate_id&quot;: &quot;json-valid&quot;, &quot;verdict&quot;: &quot;pass&quot; }], &quot;verdict&quot;: &quot;pass&quot; }
   ],
-  "served_rung": 1,
-  "cost_usd": 0.0004,
-  "counterfactual_usd": 0.0011,
-  "prev_hash": "genesis",
-  "hash": "b9c4…b1a7"
+  &quot;final&quot;: { &quot;served_rung&quot;: 1, &quot;served_from&quot;: &quot;attempt&quot;, &quot;escalations&quot;: 1,
+             &quot;total_cost_usd&quot;: 0.002928,
+             &quot;counterfactual_baseline_usd&quot;: 0.002196, &quot;savings_usd&quot;: -0.000732 }
 }</code></pre></div>
-<p>Read it top to bottom and you've read the product: rung&nbsp;0 answered, the gate rejected it, so Firstpass escalated to rung&nbsp;1, which passed and was served. <code>seq&nbsp;1</code> and <code>prev_hash&nbsp;"genesis"</code> mark this as the first link in the chain; the next receipt will carry this <code>hash</code> as its <code>prev_hash</code>, and so on — which is what lets <a href="cli.html#audit"><code>firstpass verify</code></a> re-derive the entire history from scratch and catch any edit. <a href="receipts.html">Receipts &amp; audit</a> takes the record apart field by field.</p>
+<p>Rung&nbsp;0 answered, the gate rejected it, so Firstpass escalated to rung&nbsp;1, which passed and was served. The all-zero <code>prev_hash</code> marks the first link in the chain, which <a href="cli.html#audit"><code>firstpass verify</code></a> re-derives. The saving is negative because this request paid for both rungs. <a href="receipts.html">Receipts &amp; audit</a> takes the record apart.</p>
 <div class="recap">Every request produces one receipt: <b>attempts, verdicts, cost vs counterfactual</b>, and a hash link that lets <code>firstpass verify</code> re-derive the full chain from scratch and catch any edit.</div>
 
 <h2 id="what-happened">3 · What just happened<a class="anchor" href="#what-happened" aria-label="Link to this section">#</a></h2>
@@ -109,8 +110,8 @@
 <div class="defs">
   <div class="row"><div class="k">Route</div><div class="v">Open the cheapest rung in your ladder. No classifier guesses from the prompt — the cheap model simply takes the first pass. <a href="routing.html">Routing &amp; escalation →</a></div></div>
   <div class="row"><div class="k">Prove</div><div class="v">Gate the <em>real</em> output. In the demo that's <code>json-valid</code>; in production it's your schema, your test suite, an LLM judge, or self-consistency. <a href="gates.html">Gates →</a></div></div>
-  <div class="row"><div class="k">Escalate</div><div class="v">One rung up on gate failure — budget-capped, with cross-provider failover on transport or 5xx errors. The strong model is spent only when the cheap one provably isn't enough. <a href="routing.html#escalation">How escalation is bounded →</a></div></div>
-  <div class="row"><div class="k">Learn</div><div class="v">Outcomes feed back through <code>/v1/feedback</code> and move the serve threshold, so the served-failure rate stays bounded even as traffic drifts. <a href="guarantee.html">The guarantee →</a></div></div>
+  <div class="row"><div class="k">Escalate</div><div class="v">One rung up on gate failure — budget-capped, with cross-provider failover on transport or 5xx errors. The strong model is spent when the cheap one's answer fails the gate or its call fails. <a href="routing.html#ladder">How escalation is bounded →</a></div></div>
+  <div class="row"><div class="k">Learn</div><div class="v">Outcomes feed back through <code>/v1/feedback</code> and, with adaptive conformal configured, move the serve threshold toward the target served-failure rate. <a href="guarantee.html">The guarantee →</a></div></div>
 </div>
 <p><a href="how-it-works.html">How it works</a> follows a single request through all four in detail, and <a href="request-flow.html">Every scenario, end to end</a> traces a real one hop by hop.</p>
 <div class="recap"><b>Route → Prove → Escalate → Learn</b>, every request, sealed in one tamper-evident receipt — that's the whole system.</div>
@@ -146,7 +147,7 @@ pip install firstpass    # or install it</code></pre></div></div>
 <div class="codeblock"><div class="cb-head"><span>bash</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>firstpass onboard          # dry run — shows every change
 firstpass onboard --apply  # wire it in
 firstpass doctor           # confirm config, keys, connectivity</code></pre></div>
-<div class="note"><span class="nt">Safe by default</span> Fresh installs start in <strong>observe</strong> mode: every request is forwarded to your provider <em>unchanged</em> and a receipt is written off the hot path. Zero behavior change — you get the audit trail and the savings estimate before you let Firstpass route a single request. When the shadow numbers convince you, switch to <strong>enforce</strong> and it starts serving from the cheap rung. <a href="how-it-works.html#modes">Observe vs enforce →</a></div>
+<div class="note"><span class="nt">Safe by default</span> Fresh installs start in <strong>observe</strong> mode: every request is forwarded to your provider <em>unchanged</em> and a receipt is written off the hot path. Zero behavior change — you get the audit trail and the savings estimate before you let Firstpass route a single request. When the shadow numbers convince you, switch to <strong>enforce</strong> and it starts serving from the cheap rung. <a href="how-it-works.html#observe">Observe vs enforce →</a></div>
 <div class="note"><span class="nt">Key idea</span> Observe mode is a <b>byte-identical passthrough on the wire</b> — Firstpass forwards your request body verbatim, swapping nothing, and writes the receipt asynchronously. Your agent sees the same response it would have gotten from the provider directly. There is no behavior difference until you explicitly switch to enforce.</div>
 <div class="note warn"><span class="nt">Common mistake</span> Jumping straight to <code>enforce</code> before reading the observe-mode receipts. Spend a session or two in observe first — the shadow data shows exactly how often the cheap rung would have cleared the gate on its own, so you know what to expect before any real traffic routes differently.</div>
 <p class="subh">Configure your ladder</p>
@@ -167,19 +168,79 @@ firstpass doctor           # confirm config, keys, connectivity</code></pre></di
 <div class="codeblock"><div class="cb-head"><span>bash</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>firstpass offboard   # or just: unset ANTHROPIC_BASE_URL</code></pre></div>
 <div class="recap">Install → onboard → <b>observe first</b> (byte-identical, receipts off the hot path) → enforce when ready. One env var to leave, ever.</div>
 
+<h2 id="agent-interface">Driving setup from an agent<a class="anchor" href="#agent-interface" aria-label="Link to this section">#</a></h2>
+<div class="tldr">Every onboarding command has a stable <code>--json</code> flag and meaningful exit codes. An agent can complete the full setup — detect, plan, apply, verify — without scraping prose. <code>onboard --apply</code> now runs a keyless self-test after each apply and reports the trace id and chain status.</div>
+<p>All three setup commands emit structured output your agent can parse, and every failed check names the fix command:</p>
+<div class="codeblock"><div class="cb-head"><span>bash</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>firstpass handshake          # JSON snapshot: provider, config state, route command, offboard
+firstpass onboard --json     # JSON plan: steps, config TOML, activate, offboard, next_command
+firstpass onboard --apply --json  # JSON: same as above but dry_run:false and selftest result
+firstpass doctor  --json     # JSON health: healthy bool, checks[].fix_cmd on every failure</code></pre></div>
+<p>Exit codes: <code>0</code> healthy / plan printed; <code>1</code> failed or config error. No interactive prompts when stdin is not a TTY or <code>--yes</code> is set — defaults are used instead.</p>
+<p>Every subcommand answers <code>--help</code> / <code>-h</code> without running (e.g. <code>firstpass onboard --help</code>) and exits 0.</p>
+
+<p class="subh"><code>firstpass handshake --json</code></p>
+<p>A one-shot report: which keys are detected, whether a config exists, and the exact commands to route your agent and to undo that routing. Nothing is written.</p>
+<div class="codeblock"><div class="cb-head"><span>json · firstpass handshake --json (shape)</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>{
+  "product": "firstpass",
+  "version": "0.11.0",
+  "provider": { "picked": "anthropic", "key_env": "ANTHROPIC_API_KEY", "keys_present": ["ANTHROPIC_API_KEY"] },
+  "config": { "exists": false },
+  "route_your_agent": {
+    "env": { "ANTHROPIC_BASE_URL": "http://127.0.0.1:8080" },
+    "export_cmd": "export ANTHROPIC_BASE_URL=http://127.0.0.1:8080"
+  },
+  "offboard": { "unset": ["ANTHROPIC_BASE_URL"], "cmd": "unset ANTHROPIC_BASE_URL" },
+  "selftest": { "ok": null }
+}</code></pre></div>
+<p>Key values never appear — only env var <em>names</em>. The <code>env</code> key inside <code>route_your_agent</code> and the <code>unset</code> array both adapt to the detected provider: OpenAI installs show <code>OPENAI_BASE_URL</code> instead.</p>
+
+<p class="subh"><code>firstpass onboard --json</code></p>
+<p>The plan in one object: every step the proxy would take, the config TOML it would write, the shell command to activate, and the undo command. <code>dry_run: true</code> means nothing has been applied yet — pass <code>--apply</code> to execute and get <code>dry_run: false</code>.</p>
+<div class="codeblock"><div class="cb-head"><span>json · firstpass onboard --json (shape)</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>{
+  "dry_run": true,
+  "environment": { "shell": "zsh", "proxy_running": false, "has_claude_cli": false, "has_codex_cli": false, "bind": "127.0.0.1:8080" },
+  "steps": [
+    { "action": "write_config", "path": "firstpass.toml" },
+    { "action": "start_proxy", "config": "firstpass.toml", "mode": "observe" },
+    { "action": "wire_shell", "rc": "~/.zshrc", "line": "export ANTHROPIC_BASE_URL=http://127.0.0.1:8080" }
+  ],
+  "config_toml": "# firstpass.toml ...",
+  "activate": "FIRSTPASS_MODE=observe FIRSTPASS_CONFIG=./firstpass.toml firstpass up",
+  "route_env_var": "ANTHROPIC_BASE_URL",
+  "route_env_value": "http://127.0.0.1:8080",
+  "offboard": "unset ANTHROPIC_BASE_URL",
+  "next_command": "firstpass onboard --apply"
+}</code></pre></div>
+
+<p class="subh"><code>firstpass doctor --json</code></p>
+<p>Structured health report. <code>healthy</code> is false if any check has <code>"status": "fail"</code>. Every failed check includes <code>fix_cmd</code> — the exact shell command to fix it, ready to run.</p>
+<div class="codeblock"><div class="cb-head"><span>json · firstpass doctor --json (shape)</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>{
+  "healthy": false,
+  "checks": [
+    { "name": "anthropic-key", "status": "warn",   "detail": "ANTHROPIC_API_KEY not set", "fix_cmd": "export ANTHROPIC_API_KEY=&lt;your-key&gt;" },
+    { "name": "provider:groq",  "status": "fail",   "detail": "GROQ_API_KEY not set",      "fix_cmd": "export GROQ_API_KEY=&lt;your-key&gt;" },
+    { "name": "gate:schema",    "status": "ok",     "detail": "found" }
+  ]
+}</code></pre></div>
+<p>Key values never appear in the output. Status values are always one of <code>"ok"</code>, <code>"warn"</code>, or <code>"fail"</code>. <code>fix_cmd</code> is omitted on passing checks. Exit code is <code>1</code> if any check is <code>"fail"</code>.</p>
+<div class="recap">Every setup command speaks JSON and exits <code>1</code> on failure. <code>fix_cmd</code> on each failed check means your agent always knows what to run next — no prose scraping required.</div>
+
 <h2 id="coding-agent">Coding agents in one command<a class="anchor" href="#coding-agent" aria-label="Link to this section">#</a></h2>
-<div class="tldr">One preset for Claude Code or Codex: routes on the agent's own request labels, pins the main loop to one model per session, runs the breakers in dry run, and leaves everything experimental off.</div>
-<div class="codeblock"><div class="cb-head"><span>bash</span></div><pre><code>firstpass onboard --preset coding-agent          # dry run: prints the file and the plan
-firstpass onboard --preset coding-agent --apply  # write it, start the proxy
-firstpass launch claude                          # or: firstpass launch codex</code></pre></div>
+<div class="tldr">One preset for Claude Code or Codex: routes on the agent's own request labels, pins the main loop to one model per session, runs the breakers in dry run, and leaves everything experimental off. <code>onboard</code> detects the <code>claude</code> or <code>codex</code> CLI on PATH and chooses this preset automatically — no flag needed.</div>
+<div class="codeblock"><div class="cb-head"><span>bash</span></div><pre><code>firstpass onboard          # finds the claude/codex CLI and plans the coding-agent routes, observe only
+firstpass onboard --apply  # apply the plan (writes firstpass.toml, starts proxy, runs self-test)
+firstpass launch claude    # or: firstpass launch codex
+
+# To enforce (the ladder's model answers), ask for the preset by name:
+firstpass onboard --preset coding-agent --apply</code></pre></div>
 <p><code>--provider anthropic|openai</code> picks the ladders; without it the preset uses whichever of <code>ANTHROPIC_API_KEY</code> / <code>OPENAI_API_KEY</code> is set (Anthropic if both or neither). <code>--mode observe</code> writes the same routes without enforcing. An existing <code>firstpass.toml</code> is never overwritten.</p>
-<div class="note warn"><span class="nt">Read before you apply</span> This preset <b>enforces</b>: the ladder's model answers, not the one you picked in your agent. Savings are not guaranteed, and the ladders are a starting hypothesis, not a measured recommendation. Request-class routes match only when Claude Code is started with <code>firstpass launch claude</code> or with <code>CLAUDE_CODE_GATEWAY_HINT_HEADERS=1</code>; <code>firstpass doctor</code> reports the unlabelled share. On Anthropic, a call built for a larger model is never sent to Haiku, because Haiku rejects some of its fields and a 400 does not escalate.</div>
+<div class="note warn"><span class="nt">Read before you apply</span> Asked for by name (<code>--preset coding-agent</code>) or with <code>--mode enforce</code>, this preset <b>enforces</b>: the ladder's model answers, not the one you picked in your agent. Savings are not guaranteed, and the ladders are a starting hypothesis, not a measured recommendation. Request-class routes match only when Claude Code is started with <code>firstpass launch claude</code> or with <code>CLAUDE_CODE_GATEWAY_HINT_HEADERS=1</code>; <code>firstpass doctor</code> reports the unlabelled share. On Anthropic, a call built for a larger model is never sent to Haiku, because Haiku rejects some of its fields and a 400 does not escalate.</div>
 <p>The Anthropic file:</p>
 <div class="codeblock"><div class="cb-head"><span>toml · firstpass.toml</span></div><pre><code># firstpass.toml: coding-agent preset, written by `firstpass onboard --preset coding-agent`.
 #   FIRSTPASS_CONFIG=./firstpass.toml firstpass up     (inert unless FIRSTPASS_CONFIG names it)
 #
-# For Claude Code (Anthropic). Every ladder is Anthropic-only: a mixed-provider ladder
-# cannot gate tool turns.
+# For Claude Code (Anthropic). Every ladder is Anthropic-only, so your agent's
+# requests are forwarded as it built them.
 #
 # ON:  routing by request class, session pinning on the main loop, gates on every routed call,
 #      circuit breakers in dry-run.
@@ -259,6 +320,7 @@ on_trip                  = "warn"
 <p>Measure with <code>firstpass spend</code> and <code>firstpass savings</code>; certify a change with <a href="experiments.html">a challenger</a>. Undo with <code>unset ANTHROPIC_BASE_URL</code> (<code>OPENAI_BASE_URL</code> for Codex) or <code>firstpass offboard</code>.</p>
 
 <h2 id="kubernetes">Deploying on Kubernetes<a class="anchor" href="#kubernetes" aria-label="Link to this section">#</a></h2>
+<div class="figure"><img src="../assets/diagrams/deployment.svg" alt="Clients call the Firstpass proxy, which calls providers, stores receipts and exports telemetry." style="width:100%;height:auto" loading="lazy"><figcaption>Deployment view. The chart runs one replica.</figcaption></div>
 <p>A Helm chart lives in <a href="https://github.com/dshakes/firstpass/tree/main/deploy/helm/firstpass" rel="noopener"><code>deploy/helm/firstpass</code></a> (install it from a checkout). With no values it runs in observe mode and keeps receipts on a 5&nbsp;Gi volume. Create the Secret yourself; the chart only references it by name.</p>
 <div class="codeblock"><div class="cb-head"><span>bash</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>kubectl create secret generic firstpass-keys \
   --from-literal=ANTHROPIC_API_KEY=... --from-literal=FIRSTPASS_PROMPT_SALT=...
@@ -269,7 +331,7 @@ helm install fp deploy/helm/firstpass \
 <ul>
   <li><strong>One replica.</strong> The receipt store is SQLite and each replica would keep its own hash chain. Updates recreate the pod, so expect a short outage.</li>
   <li><strong>Who can spend your key.</strong> A provider key in the Secret is used for requests that bring none. Keep the Service cluster-internal, restrict it with a NetworkPolicy, or turn on tenant auth.</li>
-  <li><strong>Termination.</strong> SIGTERM starts a graceful shutdown. A stream still open when the grace period ends is cut off.</li>
+  <li><strong>Termination.</strong> SIGTERM starts a graceful shutdown. A stream still open when the grace period ends is cut off. Once requests finish, the proxy waits up to 5 seconds for queued receipts to reach the store and logs a warning if they have not.</li>
   <li><strong>Uninstall keeps the receipts.</strong> The volume claim is not deleted by <code>helm uninstall</code>.</li>
   <li><strong>Metrics and traces.</strong> <code>serviceMonitor.enabled=true</code> for the Prometheus Operator; set <code>OTEL_EXPORTER_OTLP_ENDPOINT</code> under <code>env</code> for <a href="https://github.com/dshakes/firstpass/blob/main/docs/observability/opentelemetry.md" rel="noopener">trace export</a>.</li>
 </ul>
@@ -286,12 +348,12 @@ helm install fp deploy/helm/firstpass \
 
 <nav class="pager" aria-label="Pagination"><a class="prev" href="index.html"><span class="dir">← Previous</span><span class="t">Overview</span></a><a class="next" href="requests-101.html"><span class="dir">Next →</span><span class="t">Requests 101</span></a></nav>
 </main>
-<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#demo" class="">See it prove one decision</a><a href="#receipt" class="">Read the receipt</a><a href="#what-happened" class="">What just happened</a><a href="#your-agent" class="">Point your own agent at it</a><a href="#kubernetes" class="">Deploying on Kubernetes</a><a href="#next" class="">Where to go next</a></nav>
+<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#demo" class="">See it prove one decision</a><a href="#receipt" class="">Read the receipt</a><a href="#what-happened" class="">What just happened</a><a href="#your-agent" class="">Point your own agent at it</a><a href="#agent-interface" class="">Driving setup from an agent</a><a href="#coding-agent" class="">Coding agents in one command</a><a href="#kubernetes" class="">Deploying on Kubernetes</a><a href="#next" class="">Where to go next</a></nav>
 </div>
 <footer class="foot"><div class="wrap">
   <div class="cols">
     <div><a class="brand" href="../index.html" style="margin-bottom:14px"><svg class="fp-mark" width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7.5" fill="#19E3B1"/><path class="st" d="M6.5 25.2H14.4V17.2H22.2V9.2H26.4" fill="none" stroke="#041410" stroke-width="2.5" stroke-opacity=".38" stroke-linecap="round" stroke-linejoin="round"/><path class="lit" d="M6.5 25.2H14.4" stroke="#041410" stroke-width="4.6" stroke-linecap="round"/></svg>Firstpass</a>
-      <p class="about">An open-source adaptive LLM router. Proof over prediction — the cheapest model takes the first pass, and it proves the output before it serves it.</p></div>
+      <p class="about">An open-source adaptive LLM router. Proof over prediction — the cheapest model takes the first pass, and it checks the output before it serves it.</p></div>
     <div><h4>Product</h4><a href="index.html">Overview</a><a href="how-it-works.html">How it works</a><a href="guarantee.html">The guarantee</a><a href="benchmarks.html">Benchmarks</a></div>
     <div><h4>Reference</h4><a href="configuration.html">Configuration</a><a href="cli.html">CLI</a><a href="api.html">API & MCP</a><a href="providers.html">Providers</a></div>
     <div><h4>Project</h4><a href="https://github.com/dshakes/firstpass">GitHub</a><a href="https://github.com/dshakes/firstpass/releases">Releases</a><a href="https://github.com/dshakes/firstpass/blob/main/LICENSE">License</a></div>

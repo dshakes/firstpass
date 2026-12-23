@@ -10,7 +10,7 @@
 use crate::consistency::ConsistencyGate;
 use crate::decision::DecisionGate;
 use crate::judge::JudgeGate;
-use crate::provider::{Auth, ModelRequest, ModelResponse, ProviderRegistry};
+use crate::provider::{Auth, ModelRequest, ModelResponse, ProviderRegistry, StopReason};
 use crate::subprocess::SubprocessGate;
 use async_trait::async_trait;
 use firstpass_core::{AbstainPolicy, GateDef, GateResult, Verdict, cost::PriceTable};
@@ -96,6 +96,9 @@ fn request_has_declared_tools(req: &ModelRequest) -> bool {
 /// Fails an empty (whitespace-only) completion with no tool calls.
 /// Passes when the text is non-empty **or** the response contains at least one tool call AND
 /// the request declared tools — an undeclared tool call with empty text is a Fail.
+///
+/// An answer cut off by the model's context window always fails. One cut off by the request's own
+/// `max_tokens` does not: the caller chose that cap, and every rung would hit it.
 #[derive(Debug, Clone, Copy)]
 pub struct NonEmptyGate;
 
@@ -105,7 +108,10 @@ impl Gate for NonEmptyGate {
         "non-empty"
     }
     async fn evaluate(&self, req: &ModelRequest, resp: &ModelResponse) -> GateResult {
-        let verdict = if !resp.text.trim().is_empty() {
+        let verdict = if resp.stop_reason() == Some(StopReason::ContextWindow) {
+            // Cut off by the model's own window: a rung with a larger one can finish it.
+            Verdict::Fail
+        } else if !resp.text.trim().is_empty() {
             Verdict::Pass
         } else if resp.has_tool_calls() && request_has_declared_tools(req) {
             // Tool-call-only turn with declared tools: the tool call IS the non-empty output.
@@ -580,6 +586,8 @@ impl GateHealth {
                     error_rate = rate,
                     "gate exceeded its error budget — auto-disabled (ALARM)"
                 );
+                metrics::counter!("firstpass_gate_auto_disabled_total", "gate_id" => gate_id.to_owned())
+                    .increment(1);
             }
         }
     }
@@ -927,6 +935,7 @@ mod tests {
             max_tokens: 16,
             tools: Value::Null,
             raw: Value::Null,
+            raw_chat: false,
             cache_prefix: false,
             reasoning_effort: None,
         }
@@ -1434,6 +1443,7 @@ mod tests {
                 }
             }]),
             raw: serde_json::Value::Null,
+            raw_chat: false,
             cache_prefix: false,
             reasoning_effort: None,
         }

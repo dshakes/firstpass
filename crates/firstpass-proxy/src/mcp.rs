@@ -184,7 +184,7 @@ fn tool_get_savings(db_path: &str, tenant: &str) -> Result<String, String> {
 }
 
 fn tool_get_evals(db_path: &str, tenant: &str) -> Result<String, String> {
-    let traces = store::load_tenant_traces(db_path, tenant).unwrap_or_default();
+    let traces = store::load_tenant_trace_views(db_path, tenant).unwrap_or_default();
     serde_json::to_string(&crate::cli::summarize_evals(&traces))
         .map_err(|e| format!("encode error: {e}"))
 }

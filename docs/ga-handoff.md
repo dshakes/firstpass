@@ -1,7 +1,7 @@
 # GA handoff — what only a human can close
 
-Everything in Phases 0–3 that is **code** has shipped and is on `main`, gate-green (653 tests
-across the workspace, clippy `-D warnings`, fmt clean). What remains between here and a GA stamp
+Everything in Phases 0–3 that is **code** has shipped and is on `main`, gate-green (workspace tests,
+clippy `-D warnings`, fmt clean). What remains between here and a GA stamp
 is, by [ADR 0003](adr/0003-production-ga-readiness.md), mostly **not** a code task — it needs a
 person, a clock, a credential, or an external party. This is that list.
 
@@ -13,7 +13,7 @@ person, a clock, a credential, or an external party. This is that list.
 
 | Item | What's built | What you do |
 |---|---|---|
-| Provider live badges | `provider-smoke.yml` runs a real request through the proxy per provider and asserts served + receipt. Anthropic is proven. | Add `OPENAI_API_KEY`, `GROQ_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY` as repo secrets. Each green run flips that provider from "implemented" to "wire-verified". |
+| Provider live badges | `provider-smoke.yml` runs a real request through the proxy per provider and asserts served + receipt. Anthropic has passed it in earlier work. | Add `OPENAI_API_KEY`, `GROQ_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY` as repo secrets. Each green run flips that provider from "implemented" to "wire-verified". |
 | ~~crates.io publish~~ | **Done** — published since v0.4.0; `cargo install firstpass-proxy` resolves from the registry. | Nothing. |
 | npm publish | `npm-publish.yml` exists. | Add `NPM_TOKEN` if you want the npm channel; otherwise leave the row off. |
 | Homebrew tap | Formula name is `firstpass-proxy`. | Create/point the `dshakes/homebrew-tap` repo so `brew install dshakes/tap/firstpass-proxy` resolves. |
@@ -23,7 +23,7 @@ person, a clock, a credential, or an external party. This is that list.
 - **30-day self-host soak** (SPEC §M3, [runbook](runbooks/soak.md)): run the proxy on real
   agent traffic for 30 continuous days with the false-pass SLO alarm armed. This is the GA
   gate that no amount of code replaces. The observability for it is committed
-  ([Grafana dashboard](observability/grafana-firstpass.json)); durable receipts
+  ([Grafana dashboard](../deploy/observability/grafana-firstpass.json)); durable receipts
   (`FIRSTPASS_RECEIPTS=durable`) mean the audit chain survives the whole window.
 - **Live bandit A/B**: promote `algorithm = "thompson"` to default only after a real
   thompson-vs-ucb1 run on your workload shows the win (ADR 0007). Same for flipping the
@@ -47,9 +47,9 @@ person, a clock, a credential, or an external party. This is that list.
 
 ## Explicitly out of scope for this cut (named, not forgotten)
 
-- Postgres store backend (durable spill closed the data-loss gap; multi-node is a separate
+- Postgres store backend (durable spill covers backpressure loss; multi-node is a separate
   effort behind the same `store` trait seam).
-- Cross-dialect *structured* translation beyond Anthropic↔OpenAI (Gemini tool/image shapes).
+- Gemini inline images and Responses hosted tools on translated ladders (both are relayed un-gated).
 - The hosted control plane itself (ADR 0004) — gated on the external audit above.
 
 The one-line status for a reader: **the product is code-complete for self-host through

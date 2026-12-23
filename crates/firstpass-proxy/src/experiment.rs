@@ -42,8 +42,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use firstpass_core::{
-    Arm, Config, Experiment, ExperimentReport, ExperimentStatus, GuaranteeDescriptor,
-    OutcomeSource, Trace, Verdict, select,
+    Arm, Challenger, Config, Experiment, ExperimentReport, ExperimentStatus, FamilyCertificate,
+    GuaranteeDescriptor, OutcomeSource, Trace, Verdict, holm_step_down, select,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -540,15 +540,26 @@ struct Params {
     /// Whether this challenger runs in paired mode (gate verdicts) or live mode (task outcomes).
     /// Used to populate `OutcomeSource` and `GuaranteeDescriptor` in the report (ADR 0019 §C).
     is_paired: bool,
+    /// The route this experiment runs on, and its position among that route's challengers.
+    route_ix: usize,
+    challenger_ix: usize,
+    /// Slots of every challenger registered on the route, this one included (ADR 0019 §A).
+    family: Vec<usize>,
 }
 
 /// Type alias to keep the `sync_gates` field type below clippy's complexity threshold.
 type SyncGates = Mutex<HashMap<(String, usize), Arc<tokio::sync::Mutex<()>>>>;
 
-/// Per-`(tenant, route)` certified-selection state. Cheap to share behind an `Arc`.
+/// Per-`(tenant, experiment)` certified-selection state. Cheap to share behind an `Arc`.
+///
+/// Methods take a `route_ix`, which is the experiment's **slot**: a route's first (usually only)
+/// challenger has the route's own index, and further challengers get indices past the last route.
+/// [`Self::slot`] maps a receipt's route and fingerprint to it. Durable records (the shared log's
+/// keys, `experiment_pairs` rows) always carry the real route index, so adding a route cannot
+/// detach a challenger from its evidence.
 #[derive(Debug)]
 pub struct ExperimentMonitor {
-    /// `(margin, alpha)` per route index that has a challenger.
+    /// Experiment parameters per slot.
     params: HashMap<usize, Params>,
     /// Set when the trace store could not be read at startup: the history needed to know whether a
     /// challenger was already halted is missing, so no challenger is served (fail closed).
@@ -596,24 +607,33 @@ impl ExperimentMonitor {
     /// by every method, so a deployment with no experiments pays nothing.
     #[must_use]
     pub fn from_config(config: &Config) -> Self {
-        let params = config
-            .routes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, r)| {
-                r.challenger.as_ref().map(|c| {
-                    (
-                        i,
-                        Params {
-                            margin: c.margin,
-                            alpha: c.alpha,
-                            fingerprint: c.fingerprint(&r.ladder),
-                            is_paired: c.is_paired(),
-                        },
-                    )
-                })
-            })
-            .collect();
+        let mut params = HashMap::new();
+        let mut next_extra = config.routes.len();
+        for (route_ix, r) in config.routes.iter().enumerate() {
+            let family: Vec<usize> = (0..r.challenger.len())
+                .map(|c| if c == 0 { route_ix } else { next_extra + c - 1 })
+                .collect();
+            next_extra += family.len().saturating_sub(1);
+            for (challenger_ix, (c, slot)) in r.challenger.iter().zip(&family).enumerate() {
+                params.insert(
+                    *slot,
+                    Params {
+                        margin: c.margin,
+                        alpha: c.alpha,
+                        fingerprint: Challenger::family_fingerprint(
+                            &r.challenger,
+                            challenger_ix,
+                            &r.ladder,
+                        )
+                        .unwrap_or_default(),
+                        is_paired: c.is_paired(),
+                        route_ix,
+                        challenger_ix,
+                        family: family.clone(),
+                    },
+                );
+            }
+        }
         Self {
             params,
             unavailable: false,
@@ -803,6 +823,92 @@ impl ExperimentMonitor {
         }
     }
 
+    /// The slot of the experiment on route `route_ix` whose configuration is `fingerprint`. When
+    /// none matches (a receipt from an older configuration) this is `route_ix` itself, where such
+    /// receipts are counted as stale.
+    #[must_use]
+    pub fn slot(&self, route_ix: usize, fingerprint: &str) -> usize {
+        self.params
+            .get(&route_ix)
+            .into_iter()
+            .flat_map(|p| &p.family)
+            .copied()
+            .find(|s| self.fingerprint(*s) == Some(fingerprint))
+            .unwrap_or(route_ix)
+    }
+
+    /// The real route index behind a slot, for keys that must survive a config edit.
+    fn route_of(&self, slot: usize) -> usize {
+        self.params.get(&slot).map_or(slot, |p| p.route_ix)
+    }
+
+    /// The Holm step-down for the experiment in `slot`, over every challenger registered on its
+    /// route. One with no evidence for this tenant counts at its starting value, so `K` never
+    /// shrinks to the ones that have reported.
+    fn family_certificate(
+        &self,
+        routes: &HashMap<usize, Entry>,
+        slot: usize,
+    ) -> Option<(FamilyCertificate, bool)> {
+        let p = self.params.get(&slot)?;
+        let peaks: Vec<f64> = p
+            .family
+            .iter()
+            .map(|s| routes.get(s).map_or(1.0, |e| e.experiment.peak_certify()))
+            .collect();
+        let step = *holm_step_down(&peaks, p.alpha).get(p.challenger_ix)?;
+        Some((
+            FamilyCertificate {
+                k: u32::try_from(p.family.len()).unwrap_or(u32::MAX),
+                rank: step.rank,
+                threshold: step.threshold,
+                e_max: *peaks.get(p.challenger_ix)?,
+            },
+            step.certified,
+        ))
+    }
+
+    /// The decision for `slot`, taking the rest of its family into account.
+    ///
+    /// A pure function of each challenger's own evidence, so replicas and replays agree whatever
+    /// order the challengers' pairs interleave in. A challenger whose own test halted is never
+    /// certified, even if it once cleared a Holm threshold: that only removes certifications, so
+    /// the family-wise bound still holds.
+    fn resolved_status(&self, routes: &HashMap<usize, Entry>, slot: usize) -> ExperimentStatus {
+        let own = routes
+            .get(&slot)
+            .map_or(ExperimentStatus::Undecided, |e| e.experiment.status());
+        let alone = self.params.get(&slot).is_none_or(|p| p.family.len() < 2);
+        if alone || own != ExperimentStatus::Undecided {
+            return own;
+        }
+        match self.family_certificate(routes, slot) {
+            Some((_, true)) => ExperimentStatus::Certified,
+            _ => own,
+        }
+    }
+
+    /// Record one request served by `rec.arm`: its cost and any error or truncation, for every
+    /// challenger it is evidence for. A stale receipt is counted as ignored once.
+    pub fn observe_served(
+        &self,
+        tenant: &str,
+        route_ix: usize,
+        rec: &firstpass_core::ExperimentRecord,
+        usd: f64,
+        errored: bool,
+        truncated: u64,
+    ) {
+        for fp in rec.fingerprints() {
+            let slot = self.slot(route_ix, fp);
+            self.observe_cost(tenant, slot, fp, rec.arm, usd);
+            self.observe_health(tenant, slot, fp, rec.arm, errored, truncated);
+            if self.fingerprint(slot) != Some(fp) {
+                break;
+            }
+        }
+    }
+
     /// The fingerprint receipts for `route_ix` must carry to count, if it has a challenger.
     #[must_use]
     pub fn fingerprint(&self, route_ix: usize) -> Option<&str> {
@@ -813,7 +919,12 @@ impl ExperimentMonitor {
     /// experiment is halted, or its history was unreadable at startup.
     #[must_use]
     pub fn challenger_blocked(&self, tenant: &str, route_ix: usize) -> bool {
-        self.unavailable || self.status(tenant, route_ix) == ExperimentStatus::Halted
+        self.unavailable
+            || self
+                .lock()
+                .get(tenant)
+                .and_then(|r| r.get(&route_ix))
+                .is_some_and(|e| e.experiment.status() == ExperimentStatus::Halted)
     }
 
     /// Whether any route runs an experiment.
@@ -836,12 +947,13 @@ impl ExperimentMonitor {
     ) -> Option<&'a mut Entry> {
         let p = self.params.get(&route_ix)?;
         let (margin, alpha) = (p.margin, p.alpha);
+        let family = u32::try_from(p.family.len()).unwrap_or(u32::MAX);
         if !map.contains_key(tenant) {
             map.insert(tenant.to_owned(), HashMap::new());
         }
         let routes = map.get_mut(tenant)?;
         if let std::collections::hash_map::Entry::Vacant(v) = routes.entry(route_ix) {
-            match Experiment::new(margin, alpha) {
+            match Experiment::in_family(margin, alpha, family) {
                 Ok(experiment) => {
                     v.insert(Entry {
                         experiment,
@@ -906,8 +1018,9 @@ impl ExperimentMonitor {
     pub fn status(&self, tenant: &str, route_ix: usize) -> ExperimentStatus {
         self.lock()
             .get(tenant)
-            .and_then(|r| r.get(&route_ix))
-            .map_or(ExperimentStatus::Undecided, |e| e.experiment.status())
+            .map_or(ExperimentStatus::Undecided, |r| {
+                self.resolved_status(r, route_ix)
+            })
     }
 
     /// Record the cost of one served request of `arm`. Call with `trace.final_.total_cost_usd`.
@@ -1026,7 +1139,7 @@ impl ExperimentMonitor {
                 ),
                 ExperimentStatus::Undecided => {}
             }
-            Self::publish(&map, route_ix);
+            self.publish(&map, route_ix);
         }
         true
     }
@@ -1034,12 +1147,16 @@ impl ExperimentMonitor {
     /// Export the route's status as `firstpass_experiment_status{route}` (0 undecided, 1 certified,
     /// 2 halted). The label is the route index — bounded by the config, never by traffic — and
     /// tenants are deliberately not a label (unbounded in a hosted deployment), so the value is the
-    /// worst status across tenants: a halt anywhere is visible.
-    fn publish(map: &HashMap<String, HashMap<usize, Entry>>, route_ix: usize) {
+    /// worst status across tenants (and across the route's challengers): a halt anywhere is visible.
+    fn publish(&self, map: &HashMap<String, HashMap<usize, Entry>>, slot: usize) {
+        let Some(p) = self.params.get(&slot) else {
+            return;
+        };
+        let route_ix = p.route_ix;
         let worst = map
             .values()
-            .filter_map(|r| r.get(&route_ix))
-            .map(|e| status_code(e.experiment.status()))
+            .flat_map(|r| p.family.iter().map(|s| self.resolved_status(r, *s)))
+            .map(status_code)
             .fold(0.0, f64::max);
         metrics::gauge!("firstpass_experiment_status", "route" => route_ix.to_string()).set(worst);
     }
@@ -1054,6 +1171,8 @@ impl ExperimentMonitor {
                 routes.iter().map(|(ix, e)| {
                     let params = self.params.get(ix);
                     let mut report = e.experiment.report();
+                    report.status = self.resolved_status(routes, *ix);
+                    report.family = self.family_certificate(routes, *ix).map(|(f, _)| f);
                     // Populate ADR 0019 §C fields: outcome_source and guarantee descriptor.
                     let (source, unit) = match params {
                         Some(p) if p.is_paired => (
@@ -1063,7 +1182,7 @@ impl ExperimentMonitor {
                         _ => (OutcomeSource::DeferredFeedback, "session".to_owned()),
                     };
                     if let Some(p) = params {
-                        let statement = format!(
+                        let mut statement = format!(
                             "non-inferior within {:.1}pp on {}, {} as unit, \
                              anytime-valid at α={:.2}",
                             p.margin * 100.0,
@@ -1076,6 +1195,12 @@ impl ExperimentMonitor {
                             unit,
                             p.alpha,
                         );
+                        if p.family.len() > 1 {
+                            statement.push_str(&format!(
+                                " family-wise across {} challengers (Holm)",
+                                p.family.len()
+                            ));
+                        }
                         report.outcome_source = Some(source);
                         report.guarantee = Some(GuaranteeDescriptor {
                             statement,
@@ -1088,7 +1213,8 @@ impl ExperimentMonitor {
                     }
                     Snapshot {
                         tenant: t.clone(),
-                        route_ix: *ix,
+                        route_ix: params.map_or(*ix, |p| p.route_ix),
+                        challenger_ix: params.map_or(0, |p| p.challenger_ix),
                         report,
                         ignored_stale: e.ignored_stale,
                         health: e.health,
@@ -1096,7 +1222,9 @@ impl ExperimentMonitor {
                 })
             })
             .collect();
-        out.sort_by(|a, b| (&a.tenant, a.route_ix).cmp(&(&b.tenant, b.route_ix)));
+        out.sort_by(|a, b| {
+            (&a.tenant, a.route_ix, a.challenger_ix).cmp(&(&b.tenant, b.route_ix, b.challenger_ix))
+        });
         out
     }
 
@@ -1105,8 +1233,7 @@ impl ExperimentMonitor {
     /// Apply a single [`LogRecord`] from the shared backend to local in-memory state.
     ///
     /// All records arriving through `sync_from_backend` already carry the correct fingerprint
-    /// (they were keyed by it). This check is defense-in-depth. Returns `true` if the experiment
-    /// status changed so the caller can call `Self::publish`.
+    /// (they were keyed by it). This check is defense-in-depth.
     fn apply_log_record(
         &self,
         map: &mut HashMap<String, HashMap<usize, Entry>>,
@@ -1114,12 +1241,12 @@ impl ExperimentMonitor {
         route_ix: usize,
         fingerprint: &str,
         record: &LogRecord,
-    ) -> bool {
+    ) {
         if self.fingerprint(route_ix) != Some(fingerprint) {
             if let Some(e) = self.entry(map, tenant, route_ix) {
                 e.ignored_stale += 1;
             }
-            return false;
+            return;
         }
         match record {
             LogRecord::Outcome {
@@ -1129,20 +1256,17 @@ impl ExperimentMonitor {
                 ..
             } => {
                 let Some(e) = self.entry(map, tenant, route_ix) else {
-                    return false;
+                    return;
                 };
                 if e.sessions.contains(hash) {
-                    return false; // idempotent re-apply on overlapping LRANGE
+                    return; // idempotent re-apply on overlapping LRANGE
                 }
                 if e.sessions.len() >= MAX_TRACKED_SESSIONS {
-                    return false;
+                    return;
                 }
-                let before = e.experiment.status();
-                if !e.experiment.observe_outcome(*arm, *outcome) {
-                    return false;
+                if e.experiment.observe_outcome(*arm, *outcome) {
+                    e.sessions.insert(*hash);
                 }
-                e.sessions.insert(*hash);
-                before != e.experiment.status()
             }
             LogRecord::Pair {
                 x_inc,
@@ -1158,7 +1282,7 @@ impl ExperimentMonitor {
                 session_hash: pair_session_hash,
             } => {
                 let Some(e) = self.entry(map, tenant, route_ix) else {
-                    return false;
+                    return;
                 };
                 // Dedup by trace_id: a pair whose append timed out after Redis applied it
                 // may have already been counted locally (in record_pair's failure path or
@@ -1171,7 +1295,6 @@ impl ExperimentMonitor {
                 // always accept for backward compatibility.
                 let session_accepted =
                     !already_applied && Self::accept_paired_session(e, *pair_session_hash);
-                let before = e.experiment.status();
                 if !already_applied {
                     if e.applied_pair_ids.len() >= MAX_TRACKED_SESSIONS {
                         // Saturated: skip evidence rather than evicting (evicting lets a pair
@@ -1236,7 +1359,6 @@ impl ExperimentMonitor {
                         ledger.seed(tenant, route_ix, *challenger_cost_usd, pair_ts, now);
                     }
                 }
-                before != e.experiment.status()
             }
         }
     }
@@ -1277,7 +1399,7 @@ impl ExperimentMonitor {
         };
         // Lock is dropped here. Another sync may advance `remote_log_offset` while we await.
         let records = log
-            .load_since(tenant, route_ix, fingerprint, offset)
+            .load_since(tenant, self.route_of(route_ix), fingerprint, offset)
             .await?;
         if records.is_empty() {
             // Successful read (log reachable), just nothing new. Mark synced so a background
@@ -1303,36 +1425,37 @@ impl ExperimentMonitor {
                 continue;
             }
             // Malformed entries (None): advance the offset but apply nothing.
-            let changed = if let Some(rec) = opt_rec {
-                self.apply_log_record(&mut map, tenant, route_ix, fingerprint, rec)
-            } else {
-                false
+            let status = |map: &HashMap<String, HashMap<usize, Entry>>| {
+                map.get(tenant).map_or(ExperimentStatus::Undecided, |r| {
+                    self.resolved_status(r, route_ix)
+                })
             };
+            let before = status(&map);
+            if let Some(rec) = opt_rec {
+                self.apply_log_record(&mut map, tenant, route_ix, fingerprint, rec);
+            }
+            let after = status(&map);
             // Monotonic advance: never rewind the offset even if a concurrent call loaded
             // a shorter prefix.  Update regardless of whether the record was applied (a
             // stale-fingerprint record still must not be re-read on the next sync).
             if let Some(e) = map.get_mut(tenant).and_then(|r| r.get_mut(&route_ix)) {
                 e.remote_log_offset = e.remote_log_offset.max(abs_ix + 1);
             }
-            if changed {
-                let after = map
-                    .get(tenant)
-                    .and_then(|r| r.get(&route_ix))
-                    .map(|e| e.experiment.status());
+            if before != after {
                 match after {
-                    Some(ExperimentStatus::Halted) => tracing::error!(
+                    ExperimentStatus::Halted => tracing::error!(
                         tenant,
                         route = route_ix,
                         "EXPERIMENT HALTED (shared log): challenger worse than incumbent"
                     ),
-                    Some(ExperimentStatus::Certified) => tracing::info!(
+                    ExperimentStatus::Certified => tracing::info!(
                         tenant,
                         route = route_ix,
                         "experiment certified (shared log)"
                     ),
-                    _ => {}
+                    ExperimentStatus::Undecided => {}
                 }
-                Self::publish(&map, route_ix);
+                self.publish(&map, route_ix);
             }
         }
         // Mark synced: a successful background sync spares the first explicit request from
@@ -1442,6 +1565,9 @@ impl ExperimentMonitor {
             return false;
         }
         let mut map = self.lock();
+        let before = map.get(tenant).map_or(ExperimentStatus::Undecided, |r| {
+            self.resolved_status(r, route_ix)
+        });
         let Some(e) = self.entry(&mut map, tenant, route_ix) else {
             return false;
         };
@@ -1473,7 +1599,6 @@ impl ExperimentMonitor {
             // e-process not updated.
             return false;
         }
-        let before = e.experiment.status();
         let ok = e.experiment.observe_pair(x_inc, x_ch);
         if ok {
             // Without this the challenger's $/request reads n/a, so a certified cheaper
@@ -1481,8 +1606,11 @@ impl ExperimentMonitor {
             e.experiment
                 .observe_cost(Arm::Challenger, challenger_cost_usd);
         }
-        if ok && before != e.experiment.status() {
-            match e.experiment.status() {
+        let after = map
+            .get(tenant)
+            .map_or(before, |r| self.resolved_status(r, route_ix));
+        if ok && before != after {
+            match after {
                 ExperimentStatus::Halted => tracing::error!(
                     tenant,
                     route = route_ix,
@@ -1495,7 +1623,7 @@ impl ExperimentMonitor {
                 ),
                 ExperimentStatus::Undecided => {}
             }
-            Self::publish(&map, route_ix);
+            self.publish(&map, route_ix);
         }
         ok
     }
@@ -1565,7 +1693,7 @@ impl ExperimentMonitor {
         // a decision — it does not affect local accounting.
         if let Err(e) = bounded(log.append(
             tenant,
-            route_ix,
+            self.route_of(route_ix),
             fingerprint,
             LogRecord::Pair {
                 x_inc,
@@ -1678,6 +1806,8 @@ pub struct Snapshot {
     pub tenant: String,
     /// Index of the route in the config.
     pub route_ix: usize,
+    /// Position among the route's challengers (`0` when it has one).
+    pub challenger_ix: usize,
     /// The test's state and arm totals.
     pub report: ExperimentReport,
     /// Receipts from a previous experiment configuration that were ignored.
@@ -1754,27 +1884,22 @@ pub fn monitor_from_traces(
         let Some(rec) = &t.experiment else { continue };
         // Matches the feedback path, which attributes a trace with no recorded route to route 0.
         let route_ix = t.route_ix.map_or(0, |r| r as usize);
-        monitor.observe_cost(
+        monitor.observe_served(
             &t.tenant_id,
             route_ix,
-            &rec.fingerprint,
-            rec.arm,
+            rec,
             t.final_.total_cost_usd,
-        );
-        monitor.observe_health(
-            &t.tenant_id,
-            route_ix,
-            &rec.fingerprint,
-            rec.arm,
             t.final_.served_from == firstpass_core::ServedFrom::Error,
             truncated_attempts(t),
         );
         if rec.arm == Arm::Incumbent {
             let mut map = monitor.lock();
-            if let Some(e) = monitor.entry(&mut map, &t.tenant_id, route_ix)
-                && e.locally_costed.len() < MAX_TRACKED_SESSIONS
-            {
-                e.locally_costed.insert(t.trace_id);
+            for fp in rec.fingerprints() {
+                if let Some(e) = monitor.entry(&mut map, &t.tenant_id, monitor.slot(route_ix, fp))
+                    && e.locally_costed.len() < MAX_TRACKED_SESSIONS
+                {
+                    e.locally_costed.insert(t.trace_id);
+                }
             }
         }
         by_id.insert(t.trace_id, t);
@@ -1800,14 +1925,18 @@ pub fn monitor_from_traces(
     // same pair later arrives from the shared log (e.g. an append that timed out but Redis
     // applied it) sync_from_backend skips it and does not double-count.
     for row in pairs {
+        let slot = monitor.slot(row.route_ix, &row.fingerprint);
         let mut map = monitor.lock();
-        if let Some(e) = monitor.entry(&mut map, &row.tenant, row.route_ix) {
-            if monitor.fingerprint(row.route_ix) == Some(row.fingerprint.as_str()) {
+        if let Some(e) = monitor.entry(&mut map, &row.tenant, slot) {
+            if monitor.fingerprint(slot) == Some(row.fingerprint.as_str()) {
                 // The same pair stored twice (the table has no unique trace_id) counts once.
                 if !row.trace_id.is_nil() && e.applied_pair_ids.contains(&row.trace_id) {
                     continue;
                 }
-                if e.experiment.observe_pair(row.x_inc, row.x_ch) {
+                // Same rule as the live path (ADR 0019 §B): one pair per session, per challenger.
+                if ExperimentMonitor::accept_paired_session(e, row.session_hash)
+                    && e.experiment.observe_pair(row.x_inc, row.x_ch)
+                {
                     e.experiment
                         .observe_cost(Arm::Challenger, row.challenger_cost_usd);
                 }
@@ -1879,19 +2008,21 @@ pub fn build_monitor_with(db_path: &str, config: &Config, shared_log: bool) -> E
             if shared_log {
                 let mut map = m.lock();
                 for row in &pairs {
-                    let _ = m.entry(&mut map, &row.tenant, row.route_ix);
+                    let slot = m.slot(row.route_ix, &row.fingerprint);
+                    let _ = m.entry(&mut map, &row.tenant, slot);
                 }
             }
             for s in m.reports() {
                 tracing::info!(
                     tenant = %s.tenant,
                     route = s.route_ix,
+                    challenger = s.challenger_ix,
                     status = ?s.report.status,
                     pairs = s.report.pairs,
                     ignored_stale = s.ignored_stale,
                     "experiment restored from receipts"
                 );
-                ExperimentMonitor::publish(&m.lock(), s.route_ix);
+                m.publish(&m.lock(), s.route_ix);
             }
             m
         }
@@ -1959,6 +2090,8 @@ pub struct ExperimentView {
     pub tenant: String,
     /// Index of the route in the config.
     pub route_ix: usize,
+    /// Position among the route's challengers (`0` when it has one).
+    pub challenger_ix: usize,
     /// The test's state and arm totals.
     pub report: ExperimentReport,
     /// Receipts from a previous experiment configuration that were ignored.
@@ -1983,11 +2116,12 @@ pub fn views(reports: Vec<Snapshot>, config: &Config) -> Vec<ExperimentView> {
             challenger_ladder: config
                 .routes
                 .get(s.route_ix)
-                .and_then(|r| r.challenger.as_ref())
+                .and_then(|r| r.challenger.get(s.challenger_ix))
                 .map(|c| c.ladder.clone())
                 .unwrap_or_default(),
             tenant: s.tenant,
             route_ix: s.route_ix,
+            challenger_ix: s.challenger_ix,
             report: s.report,
         })
         .collect()
@@ -2011,8 +2145,13 @@ pub fn render(views: &[ExperimentView]) -> String {
         let r = &v.report;
         let _ = writeln!(
             out,
-            "tenant {} · route {} · status: {:?}",
-            v.tenant, v.route_ix, r.status
+            "tenant {} · route {}{} · status: {:?}",
+            v.tenant,
+            v.route_ix,
+            r.family.filter(|f| f.k > 1).map_or_else(String::new, |f| {
+                format!(" · challenger {} of {}", v.challenger_ix + 1, f.k)
+            }),
+            r.status
         );
         let _ = writeln!(
             out,
@@ -2036,6 +2175,23 @@ pub fn render(views: &[ExperimentView]) -> String {
             r.e_halt,
             1.0 / r.alpha
         );
+        // K and the threshold, so the certification can be recomputed from this output alone.
+        if let Some(f) = &r.family {
+            let _ = writeln!(
+                out,
+                "  certify rule: Holm over K = {} · rank {} by largest e-value so far {:.3} · needs \
+                 (K - rank + 1)/alpha = {:.1}{}",
+                f.k,
+                f.rank,
+                f.e_max,
+                f.threshold,
+                if f.k > 1 {
+                    ", and every higher rank to pass"
+                } else {
+                    ""
+                }
+            );
+        }
         // ADR 0019 §C: print the guarantee statement so an operator knows exactly what was
         // certified and under what assumptions.
         if let Some(g) = &r.guarantee {
@@ -2110,7 +2266,7 @@ mod tests {
         let c = config();
         c.routes[0]
             .challenger
-            .as_ref()
+            .first()
             .expect("challenger")
             .fingerprint(&c.routes[0].ladder)
     }
@@ -2165,12 +2321,14 @@ mod tests {
                 percent: 50.0,
                 bucket: 0,
                 fingerprint: fp(),
+                family: None,
             }),
             upstream_provider: String::new(),
             key_id: None,
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            audit: None,
         }
     }
 
@@ -2187,6 +2345,8 @@ mod tests {
             provider: "anthropic".to_owned(),
             in_tokens: 1,
             cache_write_tokens: 0,
+            cache_write_1h_tokens: 0,
+            stop_reason: None,
             cache_read_tokens: 0,
             out_tokens: 1,
             cost_usd: 0.0,
@@ -2390,6 +2550,7 @@ mod tests {
         report.status = status;
         ExperimentView {
             tenant: "t".to_owned(),
+            challenger_ix: 0,
             route_ix: 0,
             recommendation: recommend(&report),
             ignored_stale: 0,
@@ -2520,6 +2681,222 @@ mod tests {
         assert!(!build_monitor(&dir.to_string_lossy(), &bare).challenger_blocked("t", 0));
     }
 
+    // ── Several challengers on one route (ADR 0019 §A) ───────────────────────
+
+    /// Two routes; `ladders` are the paired challengers of the first one.
+    fn family_config(ladders: &[&str]) -> Config {
+        let mut toml = "[[route]]\nmatch = { task_kind = \"code_edit\" }\nmode = \"enforce\"\n\
+                        ladder = [\"anthropic/claude-sonnet-5\"]\ngates = [\"json-valid\"]\n"
+            .to_owned();
+        for l in ladders {
+            toml.push_str(&format!(
+                "[[route.challenger]]\nladder = [\"{l}\"]\nmode = \"paired\"\n\
+                 max_usd_per_day = 5.0\n"
+            ));
+        }
+        toml.push_str(
+            "[[route]]\nmatch = {}\nmode = \"enforce\"\n\
+             ladder = [\"anthropic/claude-sonnet-5\"]\ngates = [\"json-valid\"]\n",
+        );
+        Config::parse(&toml).expect("family config parses")
+    }
+
+    const HAIKU: &str = "anthropic/claude-haiku-4-5";
+    const GPT: &str = "openai/gpt-4.1-mini";
+
+    fn fps(c: &Config) -> Vec<String> {
+        let r = &c.routes[0];
+        (0..r.challenger.len())
+            .map(|i| Challenger::family_fingerprint(&r.challenger, i, &r.ladder).expect("in range"))
+            .collect()
+    }
+
+    /// Feed `n` pairs to one challenger, each from its own session.
+    fn feed(m: &ExperimentMonitor, fp: &str, n: usize, x_ch: f64) {
+        for _ in 0..n {
+            let id = Uuid::now_v7();
+            let s = session_hash(&id.to_string());
+            m.apply_pair_locally("t", m.slot(0, fp), fp, 1.0, x_ch, 0.001, id, s);
+        }
+    }
+
+    /// Pairs an always-passing challenger needs for its e-value to reach `level`.
+    fn pairs_to(level: f64) -> usize {
+        let mut e = Experiment::in_family(0.05, 0.05, 1_000).expect("valid");
+        let mut n = 0;
+        while e.peak_certify() < level {
+            e.observe_pair(1.0, 1.0);
+            n += 1;
+        }
+        n
+    }
+
+    /// With K = 2 the best challenger needs 2/alpha = 40; once it has it, the other needs 20. The
+    /// report carries what an auditor needs to redo that.
+    #[test]
+    fn holm_decides_across_a_routes_challengers() {
+        let cfg = family_config(&[HAIKU, GPT]);
+        let fp = fps(&cfg);
+        let m = ExperimentMonitor::from_config(&cfg);
+        let status = |fp: &str| m.status("t", m.slot(0, fp));
+
+        // 1/alpha is enough for a lone challenger and must not be here, evidence or not elsewhere.
+        feed(&m, &fp[1], pairs_to(20.0), 1.0);
+        assert_eq!(status(&fp[1]), ExperimentStatus::Undecided);
+        let f = m.reports()[0].report.family.expect("family stated");
+        assert_eq!((f.k, f.rank), (2, 1), "K counts the silent challenger");
+        assert!(
+            (f.threshold - 40.0).abs() < 1e-9 && f.e_max >= 20.0,
+            "{f:?}"
+        );
+
+        feed(&m, &fp[0], pairs_to(40.0), 1.0);
+        assert_eq!(status(&fp[0]), ExperimentStatus::Certified);
+        assert_eq!(
+            status(&fp[1]),
+            ExperimentStatus::Certified,
+            "rank 2 needs 20"
+        );
+        let r = m.reports();
+        assert_eq!((r[0].route_ix, r[0].challenger_ix), (0, 0));
+        assert_eq!((r[1].route_ix, r[1].challenger_ix), (0, 1));
+        let f = r[1].report.family.expect("family stated");
+        assert_eq!((f.k, f.rank), (2, 2));
+        assert!((f.threshold - 20.0).abs() < 1e-9, "{f:?}");
+
+        let v = views(r, &cfg);
+        assert_eq!(v[1].challenger_ladder, [GPT]);
+        let text = render(&v);
+        for want in [
+            "route 0 · challenger 2 of 2 · status: Certified",
+            "Holm over K = 2 · rank 1",
+            "(K - rank + 1)/alpha = 40.0",
+            "(K - rank + 1)/alpha = 20.0",
+            "family-wise across 2 challengers",
+        ] {
+            assert!(text.contains(want), "missing {want:?} in\n{text}");
+        }
+    }
+
+    /// A challenger proven worse stays halted even when it once cleared its Holm threshold, and
+    /// halting one does not stop another.
+    #[test]
+    fn a_halted_challenger_is_never_certified_by_the_family() {
+        let cfg = family_config(&[HAIKU, GPT]);
+        let fp = fps(&cfg);
+        let m = ExperimentMonitor::from_config(&cfg);
+        feed(&m, &fp[1], pairs_to(20.0), 1.0);
+        feed(&m, &fp[1], 2_000, 0.0);
+        assert!(m.challenger_blocked("t", m.slot(0, &fp[1])));
+        assert!(!m.challenger_blocked("t", m.slot(0, &fp[0])));
+        feed(&m, &fp[0], pairs_to(40.0), 1.0);
+        let r = m.reports();
+        assert_eq!(r[0].report.status, ExperimentStatus::Certified);
+        assert_eq!(r[1].report.status, ExperimentStatus::Halted);
+        assert!(r[1].report.family.expect("family").e_max >= 20.0);
+    }
+
+    /// One pair per session, per challenger; and the store replays it the same way, from rows that
+    /// name the real route.
+    #[test]
+    fn session_dedup_is_per_challenger_live_and_on_replay() {
+        let cfg = family_config(&[HAIKU, GPT]);
+        let fp = fps(&cfg);
+        let m = ExperimentMonitor::from_config(&cfg);
+        let mut rows = Vec::new();
+        for turn in 0..3 {
+            for f in &fp {
+                let row = crate::store::ExperimentPairRow {
+                    tenant: "t".to_owned(),
+                    route_ix: 0,
+                    fingerprint: f.clone(),
+                    trace_id: Uuid::now_v7(),
+                    x_inc: 1.0,
+                    x_ch: if turn == 0 { 1.0 } else { 0.0 },
+                    challenger_cost_usd: 0.001,
+                    ch_error: false,
+                    ch_truncated: 0,
+                    ts: jiff::Timestamp::now(),
+                    in_log: crate::store::InLogStatus::NotInLog,
+                    session_hash: session_hash("one-agent-run"),
+                };
+                let counted = m.apply_pair_locally(
+                    "t",
+                    m.slot(0, f),
+                    f,
+                    row.x_inc,
+                    row.x_ch,
+                    row.challenger_cost_usd,
+                    row.trace_id,
+                    row.session_hash,
+                );
+                assert_eq!(counted, turn == 0, "turn {turn}");
+                rows.push(row);
+            }
+        }
+        let live = m.reports();
+        assert_eq!(live.len(), 2);
+        assert!(live.iter().all(|s| s.report.pairs == 1), "{live:?}");
+        assert_eq!(experiments_from_traces(&[], &[], &rows, &cfg), live);
+    }
+
+    /// The shared log is keyed by the real route, so evidence survives a config edit that moves
+    /// the extra challengers' slots.
+    #[tokio::test]
+    async fn shared_log_evidence_follows_each_challenger() {
+        let cfg = family_config(&[HAIKU, GPT]);
+        let fp = fps(&cfg);
+        let log = Arc::new(InMemoryExperimentLog::new());
+        let with_log = |c: &Config| {
+            ExperimentMonitor::from_config(c)
+                .with_log(Arc::clone(&log) as Arc<dyn ExperimentLogBackend>)
+        };
+        let a = with_log(&cfg);
+        let slot = a.slot(0, &fp[1]);
+        let id = Uuid::now_v7();
+        assert!(
+            a.record_pair(
+                "t", slot, &fp[1], 1.0, 1.0, 0.1, 0.01, false, 0, 0, id, id, 9
+            )
+            .await
+        );
+
+        let mut grown = cfg.clone();
+        grown.routes.push(cfg.routes[1].clone());
+        let b = with_log(&grown);
+        assert_ne!(b.slot(0, &fp[1]), slot);
+        b.sync_from_backend("t", b.slot(0, &fp[1]), &fp[1])
+            .await
+            .expect("in-memory log");
+        let r = b.reports();
+        assert_eq!((r.len(), r[0].challenger_ix, r[0].report.pairs), (1, 1, 1));
+    }
+
+    /// A served request is the control for every challenger; a stale one is ignored once.
+    #[test]
+    fn served_requests_count_for_every_challenger() {
+        let cfg = family_config(&[HAIKU, GPT]);
+        let family = |fingerprints: Vec<String>| {
+            let mut t = trace("t", "s", Arm::Incumbent, 0.5);
+            let rec = t.experiment.as_mut().expect("experiment");
+            rec.fingerprint = fingerprints[0].clone();
+            rec.family = Some(firstpass_core::FamilyRecord {
+                k: 2,
+                alpha: 0.05,
+                fingerprints,
+            });
+            t
+        };
+        let stale = family(vec!["x".to_owned(), "y".to_owned()]);
+        let r = experiments_from_traces(&[family(fps(&cfg)), stale], &[], &[], &cfg);
+        assert_eq!(r.len(), 2);
+        for s in &r {
+            assert_eq!(s.report.incumbent.requests, 1);
+            assert!((s.report.incumbent.cost_usd - 0.5).abs() < 1e-12);
+        }
+        assert_eq!((r[0].ignored_stale, r[1].ignored_stale), (1, 0));
+    }
+
     /// A paired evaluation's challenger spend must reach the report on every path that applies a
     /// pair: direct (single replica), synced from the shared log, and rebuilt from the store at
     /// startup. Without it the challenger's $/request is n/a and a certified, cheaper paired
@@ -2615,6 +2992,7 @@ mod tests {
                     ch_truncated: 0,
                     ts: jiff::Timestamp::now(),
                     in_log: crate::store::InLogStatus::InLog,
+                    session_hash: 0,
                 },
             )
             .unwrap();
@@ -3324,6 +3702,7 @@ mod tests {
                 ch_truncated: 2,
                 ts: jiff::Timestamp::now(),
                 in_log: crate::store::InLogStatus::InLog,
+                session_hash: 0,
             },
         )
         .unwrap();
@@ -4008,6 +4387,7 @@ mod tests {
                 ch_truncated: 0,
                 ts: now_ts,
                 in_log: crate::store::InLogStatus::NotInLog,
+                session_hash: 0,
             },
         )
         .unwrap();
@@ -4027,6 +4407,7 @@ mod tests {
                 ch_truncated: 0,
                 ts: now_ts,
                 in_log: crate::store::InLogStatus::InLog,
+                session_hash: 0,
             },
         )
         .unwrap();
@@ -4298,6 +4679,7 @@ mod tests {
                     ch_truncated: 0,
                     ts: now_ts,
                     in_log,
+                    session_hash: 0,
                 },
             )
             .unwrap();
@@ -4680,6 +5062,7 @@ mod tests {
                 ch_truncated: 1,
                 ts: now,
                 in_log: crate::store::InLogStatus::NotInLog,
+                session_hash: 0,
             },
         )
         .unwrap();
@@ -4924,6 +5307,7 @@ mod tests {
             ch_truncated: 0,
             ts: jiff::Timestamp::now(),
             in_log: crate::store::InLogStatus::NotInLog,
+            session_hash: 0,
         };
         let m = monitor_from_traces(&[], &[], &[row.clone(), row], &config());
         let r = &m.reports()[0];

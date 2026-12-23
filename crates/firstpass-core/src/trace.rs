@@ -161,6 +161,42 @@ pub struct ExperimentRecord {
     /// Identity of the experiment configuration this request ran under (ladders, margin, alpha;
     /// see `Challenger::fingerprint`). Evidence is only pooled across receipts that share it.
     pub fingerprint: String,
+    /// The family of challengers this request is evidence for, when the route has more than one
+    /// (ADR 0019 §A); `fingerprint` is then the first of them. Absent for a single challenger, so
+    /// those receipts serialize byte-identically to before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<FamilyRecord>,
+}
+
+/// The challengers registered together on a route, and the family-wise error they share. The Holm
+/// certify threshold at rank `i` is `(k − i + 1) / alpha`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FamilyRecord {
+    /// Number of challengers registered (`K`).
+    pub k: u32,
+    /// Family-wise error rate of certification.
+    pub alpha: f64,
+    /// Each challenger's fingerprint, in config order (see `Challenger::family_fingerprint`).
+    pub fingerprints: Vec<String>,
+}
+
+impl ExperimentRecord {
+    /// The fingerprint of every experiment this request is evidence for.
+    pub fn fingerprints(&self) -> impl Iterator<Item = &str> {
+        let one = self.family.is_none().then_some(self.fingerprint.as_str());
+        let many = self.family.iter().flat_map(|f| &f.fingerprints);
+        one.into_iter().chain(many.map(String::as_str))
+    }
+}
+
+/// The randomized audit mark on a request (ADR 0019 §D).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AuditRecord {
+    /// Probability with which this session was drawn into the slice.
+    pub propensity: f64,
+    /// The session's bucket within `0..10_000` (domain-tagged `audit`); drawn when below
+    /// `propensity × 10_000`.
+    pub bucket: u32,
 }
 
 /// A single routing decision, start to finish.
@@ -240,6 +276,10 @@ pub struct Trace {
     /// a `[route.challenger]` — byte-identical to earlier traces and hash-chain compatible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub experiment: Option<ExperimentRecord>,
+    /// Present when this request's session is in the randomized audit slice (ADR 0019 §D). Absent
+    /// otherwise — byte-identical to earlier traces and hash-chain compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<AuditRecord>,
     /// The upstream provider that was contacted when the request ended in an error and there
     /// are no attempts to read the provider from. Absent (empty) on successful traces — the
     /// provider is then authoritative on the attempt. `skip_serializing_if` keeps old hashes
@@ -253,12 +293,15 @@ pub struct Trace {
     pub key_id: Option<String>,
     /// Why this request was served WITHOUT gating although an `enforce` route matched it (e.g.
     /// `ladder_dialect_mismatch`, `mode_observe`), or `no_gate_ran` when no gate reached a verdict
-    /// on the served answer. Absent otherwise, and skipped when absent, so a receipt written
-    /// before this field existed still deserializes and re-derives the same hash.
+    /// on the served answer. `batch_cost_unknown` and `background_cost_unknown` mark a message
+    /// batch and a background response, whose `total_cost_usd` is 0 without being the cost;
+    /// `embeddings_cost_estimated` marks one that is an estimate. Absent otherwise, and skipped when absent, so
+    /// a receipt written before this field existed still deserializes and re-derives the same hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ungated_reason: Option<String>,
-    /// Rungs passed over without an upstream call because the request could not fit them. Not
-    /// attempts: nothing was sent or billed. Absent when empty, so earlier receipts re-derive the
+    /// Rungs passed over without an upstream call because the request could not run on them. Not
+    /// attempts: nothing was billed. On a relay that followed rejected translations, also the rungs
+    /// that were called and refused (`rejected_<status>`). Absent when empty, so earlier receipts re-derive the
     /// same hash.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_rungs: Vec<SkippedRung>,
@@ -269,7 +312,7 @@ pub struct Trace {
     pub session_pin: Option<SessionPinDecision>,
 }
 
-/// A rung the router did not call (see [`Trace::skipped_rungs`]).
+/// A rung the request did not run on (see [`Trace::skipped_rungs`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SkippedRung {
     /// Ladder rung (0 = cheapest).
@@ -379,6 +422,14 @@ pub struct RiskCertificate {
     /// Round at which the threshold was first certified (e-process only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certified_at_round: Option<u64>,
+    /// Outcomes the e-value was computed from (e-process only). Absent on receipts written before
+    /// the field existed, which re-derive the same hash; so is `calibration_digest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_n: Option<u64>,
+    /// Commitment to those outcomes, in order, and the controller's parameters (e-process only).
+    /// See [`crate::eprocess::EProcessRiskControl::digest`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_digest: Option<String>,
 }
 
 /// Reference to the policy that produced a decision.
@@ -444,6 +495,11 @@ pub struct Attempt {
     /// re-derives the same hash — the field is skipped when zero.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cache_write_tokens: u64,
+    /// The part of `cache_write_tokens` written with a one-hour lifetime, billed at a higher
+    /// premium (Anthropic: 2x base input). Skipped when zero, so a receipt written before this
+    /// field existed still re-derives the same hash and the same cost.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_write_1h_tokens: u64,
     /// Prompt tokens served from the provider's cache, billed at a **discount** (Anthropic: 0.1×
     /// base input). Same zero-default reasoning as `cache_write_tokens`.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -468,6 +524,12 @@ pub struct Attempt {
     /// written before this field existed still re-derives the same hash.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// Why the model stopped, when it neither finished nor hit the caller's own output cap:
+    /// `refusal`, `pause_turn` or `model_context_window_exceeded` (Anthropic's names, used for
+    /// every provider's equivalent). Skipped otherwise, so a receipt written before this field
+    /// existed still re-derives the same hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
     /// The model id the provider's response body *said* it served (Anthropic/OpenAI `model`,
     /// Gemini `modelVersion`), as opposed to [`Attempt::model`], the id Firstpass asked for.
     ///
@@ -549,6 +611,7 @@ loss_kinds! {
     MessageDropped => "message_dropped", "message removed";
     ContentPartDropped => "content_part_dropped", "content part removed";
     ImageDropped => "image_dropped", "image removed";
+    ImageRelocated => "image_relocated", "tool-result image moved to the next user message";
     CacheControlDropped => "cache_control_dropped", "cache marker removed";
     CacheControlSynthesized => "cache_control_synthesized", "cache marker added";
     EffortRewritten => "effort_rewritten", "reasoning effort re-spelled";
@@ -565,6 +628,7 @@ loss_kinds! {
     SafetyRatingsDropped => "safety_ratings_dropped", "safety ratings removed";
     RefusalDropped => "refusal_dropped", "refusal text removed";
     UsageDetailDropped => "usage_detail_dropped", "token usage detail removed";
+    UpstreamTransformed => "upstream_transformed", "input edited by the provider, as it reported";
 }
 
 /// One kind of loss, how often it happened, and at most a short fixed token naming the field.
@@ -653,6 +717,9 @@ impl Attempt {
         };
         let (base, _, _) = crate::cost::split_rung(&self.model);
         let requested = base.split_once('/').map_or(base, |(_, m)| m);
+        if reported == requested {
+            return false;
+        }
         let reported = reported.strip_prefix("models/").unwrap_or(reported);
         if reported == requested {
             return false;
@@ -934,6 +1001,8 @@ mod tests {
                     provider: "anthropic".into(),
                     in_tokens: 2000,
                     cache_write_tokens: 0,
+                    cache_write_1h_tokens: 0,
+                    stop_reason: None,
                     cache_read_tokens: 0,
                     out_tokens: 700,
                     cost_usd: 0.0007,
@@ -952,6 +1021,8 @@ mod tests {
                     provider: "anthropic".into(),
                     in_tokens: 2000,
                     cache_write_tokens: 0,
+                    cache_write_1h_tokens: 0,
+                    stop_reason: None,
                     cache_read_tokens: 0,
                     out_tokens: 800,
                     cost_usd: 0.0121,
@@ -993,6 +1064,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            audit: None,
         };
         t.recompute_savings();
         t
@@ -1094,6 +1166,24 @@ mod tests {
         assert_eq!(rt.hash().unwrap(), lossy.hash().unwrap());
     }
 
+    /// The one-hour share and the stop reason are absent when unset and hash-neutral, so receipts
+    /// written before them still verify.
+    #[test]
+    fn one_hour_writes_and_stop_reason_are_absent_and_hash_neutral() {
+        let t = sample_trace(GENESIS_HASH, 1);
+        let j = serde_json::to_string(&t).unwrap();
+        assert!(!j.contains("cache_write_1h"), "{j}");
+        assert!(!j.contains("stop_reason"), "{j}");
+        let back: Trace = serde_json::from_str(&j).unwrap();
+        assert_eq!(back.hash().unwrap(), t.hash().unwrap());
+        let mut set = t.clone();
+        set.attempts[0].cache_write_1h_tokens = 1;
+        assert_ne!(set.hash().unwrap(), t.hash().unwrap());
+        let mut set = t.clone();
+        set.attempts[0].stop_reason = Some("refusal".to_owned());
+        assert_ne!(set.hash().unwrap(), t.hash().unwrap());
+    }
+
     /// An attempt that was not cut off serializes without `truncated` and hashes exactly as a
     /// receipt written before the field existed; a cut-off one carries it inside the chain.
     #[test]
@@ -1117,7 +1207,14 @@ mod tests {
     /// Provider-reported model vs the requested rung, table-driven.
     #[test]
     fn model_mismatch_table() {
-        let cases: [(&str, Option<&str>, bool); 22] = [
+        let cases: [(&str, Option<&str>, bool); 25] = [
+            (
+                "openrouter/openai/gpt-5@low",
+                Some("openai/gpt-5-2026-01-01"),
+                false,
+            ),
+            ("openrouter/openai/gpt-5", Some("anthropic/gpt-5"), true),
+            ("host/models/m", Some("models/m"), false),
             ("anthropic/claude-haiku-4-5", None, false),
             (
                 "anthropic/claude-haiku-4-5",
@@ -1264,6 +1361,7 @@ mod tests {
             percent: 10.0,
             bucket: 42,
             fingerprint: "0123456789abcdef".to_owned(),
+            family: None,
         });
         assert_ne!(with.hash().unwrap(), t.hash().unwrap());
         let jw = serde_json::to_string(&with).unwrap();
@@ -1274,6 +1372,48 @@ mod tests {
         }
         let rt: Trace = serde_json::from_str(&jw).unwrap();
         assert_eq!(rt, with);
+    }
+
+    /// The ADR 0019 additions are omitted when absent, so receipts without them hash as before,
+    /// and are inside the chain when present.
+    #[test]
+    fn family_and_audit_are_absent_unless_set() {
+        let mut t = sample_trace(GENESIS_HASH, 1);
+        t.experiment = Some(ExperimentRecord {
+            arm: Arm::Incumbent,
+            percent: 0.0,
+            bucket: 42,
+            fingerprint: "aa".to_owned(),
+            family: None,
+        });
+        let j = serde_json::to_string(&t).unwrap();
+        assert!(!j.contains("family") && !j.contains("audit"), "{j}");
+        let one: Vec<&str> = t.experiment.as_ref().unwrap().fingerprints().collect();
+        assert_eq!(one, ["aa"]);
+
+        let mut with = t.clone();
+        with.audit = Some(AuditRecord {
+            propensity: 0.01,
+            bucket: 7,
+        });
+        with.experiment.as_mut().unwrap().family = Some(FamilyRecord {
+            k: 2,
+            alpha: 0.05,
+            fingerprints: vec!["aa".to_owned(), "bb".to_owned()],
+        });
+        assert_ne!(with.hash().unwrap(), t.hash().unwrap());
+        let j = serde_json::to_string(&with).unwrap();
+        assert!(
+            j.contains(r#""family":{"k":2,"alpha":0.05,"fingerprints":["aa","bb"]}"#),
+            "{j}"
+        );
+        assert!(
+            j.contains(r#""audit":{"propensity":0.01,"bucket":7}"#),
+            "{j}"
+        );
+        assert_eq!(serde_json::from_str::<Trace>(&j).unwrap(), with);
+        let all: Vec<&str> = with.experiment.as_ref().unwrap().fingerprints().collect();
+        assert_eq!(all, ["aa", "bb"], "each fingerprint once");
     }
 
     // ── key_id backward-compat ───────────────────────────────────────────────
@@ -1579,8 +1719,11 @@ mod tests {
             delta: Some(0.05),
             e_value: Some(25.0),
             certified_at_round: Some(312),
+            calibration_n: None,
+            calibration_digest: None,
         });
         let j = serde_json::to_string(&t0).unwrap();
+        assert!(!j.contains("calibration_"), "absent when None: {j}");
         assert!(j.contains("\"source\":\"eprocess\""), "{j}");
         let back: Trace = serde_json::from_str(&j).unwrap();
         assert_eq!(back.risk, t0.risk);

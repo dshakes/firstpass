@@ -134,7 +134,7 @@ jobs:
           claude_args: |
             --model sonnet
             --max-turns 35
-            --max-budget-usd 6.00
+            --max-budget-usd 15.00
             --allowedTools "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*)"
             --json-schema '{"type":"object","properties":{"verdict":{"type":"string","enum":["BLOCKING","CLEAN"]},"summary":{"type":"string"}},"required":["verdict"]}'
       - name: Label the PR and gate on the verdict

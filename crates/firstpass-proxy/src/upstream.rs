@@ -4,34 +4,99 @@
 //! byte-for-byte, and the response comes back byte-for-byte. Firstpass never inspects,
 //! injects, or logs the API key.
 
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use bytes::Bytes;
 
 use crate::error::ProxyError;
 
-/// Request headers forwarded verbatim to the upstream provider. Anything not in this list
-/// (in particular hop-by-hop headers) is dropped rather than relayed.
-const FORWARDED_REQUEST_HEADERS: &[&str] = &[
+/// Request headers relayed verbatim to each vendor: its own credential and version headers. A
+/// client may send several vendors' keys at once (a mixed ladder needs them), and each must reach
+/// only the vendor it belongs to. Anything else, hop-by-hop headers included, is dropped.
+const ANTHROPIC_REQUEST_HEADERS: &[&str] = &[
     "x-api-key",
     "authorization",
     "anthropic-version",
     "anthropic-beta",
     "content-type",
 ];
+const OPENAI_REQUEST_HEADERS: &[&str] = &[
+    "authorization",
+    "content-type",
+    OPENAI_SCOPE_HEADERS[0],
+    OPENAI_SCOPE_HEADERS[1],
+    OPENAI_SCOPE_HEADERS[2],
+];
+/// Which organization and project an OpenAI key bills, and which betas it uses. They mean nothing
+/// to another vendor, and with a key that is not the caller's they are not the caller's to choose.
+pub const OPENAI_SCOPE_HEADERS: [&str; 3] =
+    ["openai-organization", "openai-project", "openai-beta"];
 
-/// Build an upstream POST request to `{base}{path}`, forwarding the allow-listed headers and the
-/// caller's body byte-for-byte. Shared by the buffered and streaming paths, and by both the
-/// Anthropic (`/v1/messages`) and OpenAI (`/v1/chat/completions`) observe-passthrough paths.
+/// The vendor a relayed path belongs to, and so whose credential headers it may carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Vendor {
+    Anthropic,
+    Openai,
+}
+
+/// Relay one request to `{base}{path}` with only `vendor`'s own headers, returning the response
+/// unread. The caller validates anything from the client that `path` holds.
+///
+/// # Errors
+/// [`ProxyError::Upstream`] on a transport-level failure (see [`forward_anthropic`]).
+pub(crate) async fn relay(
+    client: &reqwest::Client,
+    vendor: Vendor,
+    base: &str,
+    method: Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, HeaderMap, reqwest::Response), ProxyError> {
+    let allowed = match vendor {
+        Vendor::Anthropic => ANTHROPIC_REQUEST_HEADERS,
+        Vendor::Openai => OPENAI_REQUEST_HEADERS,
+    };
+    let response = with_method(client, method, base, path, allowed, headers, body)
+        .send()
+        .await?;
+    let status = response.status();
+    let out_headers = passthrough_headers(&response);
+    Ok((status, out_headers, response))
+}
+
+/// Build an upstream POST request to `{base}{path}`, forwarding the headers in `allowed` and the
+/// caller's body byte-for-byte. Shared by the buffered and streaming paths of both vendors.
 fn build_request(
     client: &reqwest::Client,
     base: &str,
     path: &str,
+    allowed: &[&str],
+    headers: &HeaderMap,
+    body: Bytes,
+) -> reqwest::RequestBuilder {
+    with_method(client, Method::POST, base, path, allowed, headers, body)
+}
+
+fn with_method(
+    client: &reqwest::Client,
+    method: Method,
+    base: &str,
+    path: &str,
+    allowed: &[&str],
     headers: &HeaderMap,
     body: Bytes,
 ) -> reqwest::RequestBuilder {
     let url = format!("{}{path}", base.trim_end_matches('/'));
-    let mut req = client.post(url);
-    for name in FORWARDED_REQUEST_HEADERS {
+    let mut req = client.request(method, url);
+    // An Anthropic client authenticates with `x-api-key` or, signed in by OAuth, with a bearer.
+    // Sent beside an `x-api-key` the bearer is another vendor's. Alone it cannot be told apart
+    // from one, so it is relayed as the Anthropic credential the path says it is.
+    let keyed =
+        allowed.contains(&"x-api-key") && headers.get("x-api-key").is_some_and(|v| !v.is_empty());
+    for name in allowed {
+        if keyed && *name == "authorization" {
+            continue;
+        }
         if let Some(value) = headers.get(*name) {
             req = req.header(*name, value.clone());
         }
@@ -98,9 +163,16 @@ pub async fn forward_anthropic_streaming(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, HeaderMap, reqwest::Response), ProxyError> {
-    let response = build_request(client, base, "/v1/messages", headers, body)
-        .send()
-        .await?;
+    let response = build_request(
+        client,
+        base,
+        "/v1/messages",
+        ANTHROPIC_REQUEST_HEADERS,
+        headers,
+        body,
+    )
+    .send()
+    .await?;
     let status = response.status();
     let out_headers = passthrough_headers(&response);
     Ok((status, out_headers, response))
@@ -120,7 +192,7 @@ pub async fn forward_anthropic_path(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, HeaderMap, Bytes), ProxyError> {
-    let response = build_request(client, base, path, headers, body)
+    let response = build_request(client, base, path, ANTHROPIC_REQUEST_HEADERS, headers, body)
         .send()
         .await?;
     let status = response.status();
@@ -245,9 +317,52 @@ pub async fn forward_gemini_streaming_path(
 /// would carry `x-api-key` / `x-goog-api-key` (which the client does not strip, unlike
 /// `Authorization`) to whatever host the redirect names.
 pub fn client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none());
+    #[cfg(test)]
+    let builder = builder
+        .dns_resolver(std::sync::Arc::new(NoNetwork))
+        .no_proxy();
+    builder
+}
+
+/// A response body of at most `max` bytes. A larger one is an error: reading it whole would let an
+/// upstream choose how much memory this process uses.
+///
+/// # Errors
+/// [`ProxyError::Upstream`] on a transport failure, [`ProxyError::UpstreamTooLarge`] past `max`.
+pub(crate) async fn read_bounded(
+    mut response: reqwest::Response,
+    max: usize,
+) -> Result<Bytes, ProxyError> {
+    let mut body = bytes::BytesMut::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > max {
+            return Err(ProxyError::UpstreamTooLarge(max));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body.freeze())
+}
+
+/// Resolves nothing but `localhost`, so a unit test that ladders a built-in host (`groq/…`) fails
+/// instead of calling it.
+#[cfg(test)]
+struct NoNetwork;
+
+#[cfg(test)]
+impl reqwest::dns::Resolve for NoNetwork {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            if name.as_str() == "localhost" {
+                let local: reqwest::dns::Addrs =
+                    Box::new(std::iter::once(([127, 0, 0, 1], 0).into()));
+                return Ok(local);
+            }
+            Err(format!("no network in tests: {}", name.as_str()).into())
+        })
+    }
 }
 
 /// The OpenAI-compatible inbound paths this proxy relays for.
@@ -271,7 +386,7 @@ pub async fn forward_openai_path(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, HeaderMap, Bytes), ProxyError> {
-    let response = build_request(client, base, path, headers, body)
+    let response = build_request(client, base, path, OPENAI_REQUEST_HEADERS, headers, body)
         .send()
         .await?;
     let status = response.status();
@@ -292,7 +407,7 @@ pub async fn forward_openai_streaming_path(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, HeaderMap, reqwest::Response), ProxyError> {
-    let response = build_request(client, base, path, headers, body)
+    let response = build_request(client, base, path, OPENAI_REQUEST_HEADERS, headers, body)
         .send()
         .await?;
     let status = response.status();
@@ -303,6 +418,16 @@ pub async fn forward_openai_streaming_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_test_client_resolves_no_real_host() {
+        let client = client_builder().build().unwrap();
+        for host in ["api.anthropic.com", "api.groq.com"] {
+            let e = client.get(format!("https://{host}/")).send().await;
+            let e = format!("{:?}", e.unwrap_err());
+            assert!(e.contains("no network in tests"), "{host}: {e}");
+        }
+    }
 
     #[test]
     fn passthrough_relays_backoff_and_correlation_headers_only() {

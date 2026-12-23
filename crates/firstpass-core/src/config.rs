@@ -262,6 +262,9 @@ pub enum AuthScheme {
     /// GCP OAuth2 bearer token (Vertex AI) — minted and cached by `gcp_auth` from
     /// `GOOGLE_APPLICATION_CREDENTIALS` or the ambient environment.
     GcpOauth,
+    /// Azure OpenAI: the key in an `api-key` header, the rung's model as the deployment in the
+    /// path, and [`ProviderDef::api_version`] in the query.
+    AzureApiKey,
 }
 
 /// OpenAI-compatible providers registered out of the box: `(id, base_url, api_key_env)`.
@@ -314,12 +317,23 @@ pub struct ProviderDef {
     #[serde(default)]
     pub base_url: String,
     /// Env var the API key is read from at call time, e.g. `"GROQ_API_KEY"`. Omit for a keyless
-    /// endpoint (local Ollama / vLLM). Per-request BYOK headers still apply to the built-in
-    /// `anthropic` / `openai` providers.
+    /// endpoint (local Ollama / vLLM): it is then sent no credential at all. The caller's own key
+    /// goes to the built-in `anthropic` / `openai` providers only (see `forward_caller_key`).
     #[serde(default)]
     pub api_key_env: Option<String>,
+    /// Env vars holding several keys for this host, instead of `api_key_env`. Each call starts
+    /// with the first and moves to the next when the host answers 429. An unset one is passed
+    /// over. OpenAI-dialect and Azure providers only.
+    #[serde(default)]
+    pub api_key_envs: Vec<String>,
+    /// Send this host the caller's own credential for its dialect (else the server's ambient
+    /// `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`). Default `false`: a key never leaves its vendor
+    /// unless the operator says this host is that vendor, or is trusted with its keys.
+    #[serde(default)]
+    pub forward_caller_key: bool,
     /// How this provider's requests are credentialed. `api_key` (default) is byte-identical to
-    /// today; `aws_sigv4` / `gcp_oauth` are the Bedrock/Vertex auth schemes (ADR 0006).
+    /// today; `aws_sigv4` / `gcp_oauth` are the Bedrock/Vertex auth schemes (ADR 0006);
+    /// `azure_api_key` is Azure OpenAI.
     #[serde(default)]
     pub auth: AuthScheme,
     /// Cloud region, e.g. `"us-east-1"` — required for `aws_sigv4` (Bedrock) and `gcp_oauth`
@@ -329,6 +343,47 @@ pub struct ProviderDef {
     /// GCP project id — required for `gcp_oauth` (Vertex).
     #[serde(default)]
     pub project: Option<String>,
+    /// Azure OpenAI's `api-version`, e.g. `"2024-10-21"`. Required for `azure_api_key`, refused
+    /// with any other auth.
+    #[serde(default)]
+    pub api_version: Option<String>,
+}
+
+/// Most keys in one [`ProviderDef::api_key_envs`]: each is one more upstream call a rate-limited
+/// request may make.
+pub const MAX_KEY_POOL: usize = 8;
+
+impl ProviderDef {
+    /// The variables this provider's own key or keys are read from, in the order they are tried.
+    pub fn key_envs(&self) -> impl Iterator<Item = &str> {
+        self.api_key_env
+            .iter()
+            .chain(&self.api_key_envs)
+            .map(String::as_str)
+    }
+}
+
+/// Whether `s` can be one path segment or query value of a URL as it is: letters, digits, `.`,
+/// `_`, `-` and `extra`, starting with a letter or digit (so never `.` or `..`), at most `max`
+/// bytes. No `/`, `?`, `#` or `%`, which is what keeps it one segment.
+fn is_url_safe_name(s: &str, max: usize, extra: &[u8]) -> bool {
+    s.len() <= max
+        && s.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b) || extra.contains(&b))
+}
+
+/// Whether `s` is a Bedrock ARN, written raw or with its `:` and `/` percent-encoded. An
+/// application inference profile has no other name. No other escape is allowed, and no part
+/// between slashes is empty, `.` or `..`, so once its `/` are encoded it is one path segment.
+fn is_bedrock_arn(s: &str) -> bool {
+    let mut arn = s.to_owned();
+    for (escape, c) in [("%3A", ":"), ("%3a", ":"), ("%2F", "/"), ("%2f", "/")] {
+        arn = arn.replace(escape, c);
+    }
+    arn.starts_with("arn:")
+        && is_url_safe_name(&arn, 2048, b":/")
+        && !arn.split('/').any(|part| matches!(part, "" | "." | ".."))
 }
 
 /// What to do when an upstream MCP tool's definition changes after first being seen (ADR 0018 D3).
@@ -630,9 +685,9 @@ fn classify_v4(
 pub struct PriceDef {
     /// The ladder id this price applies to, e.g. `"anthropic/claude-haiku-4-5"`.
     pub model: String,
-    /// USD per 1M input (prompt) tokens.
+    /// USD per 1M input (prompt) tokens, for requests at or below the long-context threshold.
     pub input_per_mtok: f64,
-    /// USD per 1M output (completion) tokens.
+    /// USD per 1M output (completion) tokens, for requests at or below the long-context threshold.
     pub output_per_mtok: f64,
     /// Fraction of the input rate billed for prompt-cache reads. Omit to keep the model's
     /// built-in value (0.1, or 0.25 for Gemini 2.5).
@@ -642,6 +697,9 @@ pub struct PriceDef {
     /// built-in value (1.25); set 1.0 for a provider that charges no write premium.
     #[serde(default)]
     pub cache_write_multiplier: Option<f64>,
+    /// The same for writes with a one-hour lifetime. Omit to keep the built-in value (2.0).
+    #[serde(default)]
+    pub cache_write_1h_multiplier: Option<f64>,
     /// Context window in tokens (input plus output). A rung whose window the request cannot fit
     /// is skipped before it is called. Omit when unsure: unknown is never skipped.
     #[serde(default)]
@@ -650,6 +708,17 @@ pub struct PriceDef {
     /// built in: an invented retirement date is worse than none.
     #[serde(default)]
     pub sunset: Option<jiff::civil::Date>,
+    /// Total input-token count (prompt + cache_write + cache_read) above which the long-context
+    /// rates apply. Required to activate tiered pricing; omit for flat pricing. Example: `200000`
+    /// for Gemini Pro's 200k threshold.
+    #[serde(default)]
+    pub long_context_threshold: Option<u64>,
+    /// USD per 1M input tokens above the threshold. Defaults to `input_per_mtok` when absent.
+    #[serde(default)]
+    pub long_context_input_per_mtok: Option<f64>,
+    /// USD per 1M output tokens above the threshold. Defaults to `output_per_mtok` when absent.
+    #[serde(default)]
+    pub long_context_output_per_mtok: Option<f64>,
 }
 
 /// `[[model_alias]]`: a stable name for a model.
@@ -906,8 +975,11 @@ pub struct Route {
     /// challenger ladder, collect task outcomes through the feedback API, and let a sequential
     /// non-inferiority test decide certified / halted / undecided. Requires `mode = "enforce"`.
     /// Absent (the default) leaves the route exactly as it was.
-    #[serde(default)]
-    pub challenger: Option<crate::rollout::Challenger>,
+    ///
+    /// One `[route.challenger]` table, or several `[[route.challenger]]` tables (paired mode only),
+    /// certified together with Holm's family-wise correction (ADR 0019 §A).
+    #[serde(default, deserialize_with = "one_or_many_challengers")]
+    pub challenger: Vec<crate::rollout::Challenger>,
     /// Cache-aware session pinning (ADR 0020). `None` (default) = today's per-request routing,
     /// byte-identical receipts for existing configs.
     #[serde(default)]
@@ -915,6 +987,20 @@ pub struct Route {
     /// How an enforced answer reaches a streaming client. Absent = `buffer`.
     #[serde(default)]
     pub stream: StreamMode,
+    /// What a refusal does to the ladder. Absent = `serve`.
+    #[serde(default)]
+    pub on_refusal: OnRefusal,
+}
+
+/// A route's `on_refusal` key: what happens when a rung declines to answer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnRefusal {
+    /// Stop and hand the client the refusal, with its reason on the receipt.
+    #[default]
+    Serve,
+    /// Treat it as a failed attempt and climb.
+    Escalate,
 }
 
 /// A route's `stream` key: how an enforced answer reaches a streaming client.
@@ -944,7 +1030,8 @@ pub struct Match {
     /// Require a specific task kind.
     #[serde(default)]
     pub task_kind: Option<TaskKind>,
-    /// Require the language to be one of these (or this one, if a bare string).
+    /// Reserved: rejected by [`Config::parse`], because nothing sets [`Features::language`] on a
+    /// request and a route that names one could never fire.
     #[serde(default)]
     pub language: Option<StringOrVec>,
     /// Require what the agent says this request is: `main`, `subagent`, `workflow`,
@@ -1081,7 +1168,7 @@ pub enum UpgradeSignal {
     /// A gate failure on the pinned rung triggers an escalation; the session re-pins to the rung
     /// that passed.
     GateFail,
-    /// (future) Repeated tool-call errors trigger an upgrade.
+    /// Reserved: rejected by [`Config::parse`], because nothing acts on it.
     RepeatToolErrors,
 }
 
@@ -1334,6 +1421,9 @@ pub struct Escalation {
     /// deterministic policy — byte-identical to today. See [`ExplorationConfig`].
     #[serde(default)]
     pub exploration: Option<ExplorationConfig>,
+    /// Randomized session-level audit slice (ADR 0019 §D). Absent (the default) marks nothing.
+    #[serde(default)]
+    pub audit: Option<crate::rollout::AuditConfig>,
     /// Shadow probe (ADR 0008 Phase 1): measure the k-sample gate-pass-count signal on a
     /// sampled fraction of enforce requests without changing serving or the served cost.
     /// `None` (default) = off = zero extra provider calls = byte-identical to today.
@@ -1492,6 +1582,70 @@ fn default_adaptive_gamma() -> f64 {
     0.02
 }
 
+/// `challenger` as one table or an array of tables. A visitor rather than an untagged enum, so an
+/// unknown or missing key still names itself in the error.
+fn one_or_many_challengers<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Vec<crate::rollout::Challenger>, D::Error> {
+    use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
+    struct OneOrMany;
+    impl<'de> serde::de::Visitor<'de> for OneOrMany {
+        type Value = Vec<crate::rollout::Challenger>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a [route.challenger] table or [[route.challenger]] tables")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            Deserialize::deserialize(MapAccessDeserializer::new(map)).map(|c| vec![c])
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            Deserialize::deserialize(SeqAccessDeserializer::new(seq))
+        }
+    }
+    d.deserialize_any(OneOrMany)
+}
+
+/// Rules for several challengers on one route. A single challenger always passes.
+fn validate_challenger_family(
+    family: &[crate::rollout::Challenger],
+) -> std::result::Result<(), String> {
+    let [head, rest @ ..] = family else {
+        return Ok(());
+    };
+    if rest.is_empty() {
+        return Ok(());
+    }
+    if family.iter().any(|c| !c.is_paired()) {
+        return Err(
+            "several challengers on one route all need mode = \"paired\": live mode splits \
+             sessions between two arms"
+                .to_owned(),
+        );
+    }
+    #[expect(clippy::float_cmp, reason = "the operator must write the same number")]
+    if rest.iter().any(|c| c.alpha != head.alpha) {
+        return Err(
+            "every [[route.challenger]] on a route must set the same alpha: it is the \
+                    family-wise error rate they share"
+                .to_owned(),
+        );
+    }
+    for (i, c) in family.iter().enumerate() {
+        if family[..i].iter().any(|o| o.ladder == c.ladder) {
+            return Err(format!(
+                "two [[route.challenger]] tables have the same ladder {:?}",
+                c.ladder
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Epsilon-greedy start-rung exploration: a fraction `epsilon` of requests start at a
 /// uniformly-random rung so that propensities are logged and IPS/SNIPS off-policy estimates
 /// are valid (Horvitz-Thompson 1952; SNIPS: Swaminathan & Joachims 2015). The bandit still
@@ -1499,7 +1653,8 @@ fn default_adaptive_gamma() -> f64 {
 ///
 /// Every request under this policy records `policy.propensity` in the trace: the probability the
 /// logging policy had of choosing the start rung it actually chose. Old traces (before this field
-/// was added) serialize byte-identically (propensity is omitted when `None`).
+/// was added) serialize byte-identically (propensity is omitted when `None`). It is also omitted
+/// when some rung could not run for the request, since the rung drawn may not be the one that ran.
 ///
 /// Absent (default) → deterministic policy — no exploration, no propensity recorded,
 /// byte-identical to today.
@@ -1771,6 +1926,7 @@ impl Default for Escalation {
             prompt_cache: false,
             verified_cache: None,
             exploration: None,
+            audit: None,
             probe: None,
             predictor: None,
             prior: None,
@@ -1856,7 +2012,8 @@ pub fn parse_window(s: &str) -> Result<Duration> {
     Ok(Duration::from_secs(secs))
 }
 
-/// A parsed `provider/model` reference.
+/// A parsed `provider/model` reference. The provider is the text before the first `/`; the model is
+/// all of the rest, so it may hold more (`openrouter/anthropic/claude-sonnet-5`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelRef {
     /// Provider segment, e.g. `anthropic`.
@@ -1869,10 +2026,14 @@ impl ModelRef {
     /// Parse a `provider/model` string.
     ///
     /// # Errors
-    /// Returns [`Error::BadModelRef`] if the input is not exactly one `provider/model` pair.
+    /// Returns [`Error::BadModelRef`] if there is no `/`, a part between slashes is empty, `.` or
+    /// `..`, or it holds whitespace or a control character. A provider that puts the model in a
+    /// URL allows less: see [`Config::parse`].
     pub fn parse(s: &str) -> Result<Self> {
+        let clean = !s.chars().any(|c| c.is_whitespace() || c.is_control())
+            && s.split('/').all(|part| !matches!(part, "" | "." | ".."));
         match s.split_once('/') {
-            Some((p, m)) if !p.is_empty() && !m.is_empty() && !m.contains('/') => Ok(Self {
+            Some((p, m)) if clean => Ok(Self {
                 provider: p.to_owned(),
                 model: m.to_owned(),
             }),
@@ -1896,6 +2057,7 @@ impl Config {
         let mut config: Self = toml::from_str(toml_str)?;
         // First, so every check below sees concrete models.
         config.resolve_aliases()?;
+        config.validate_models()?;
         // A nonsensical rollout percent must fail loudly at parse: silently clamping it would
         // ramp a different amount of traffic than the operator asked for, and they would only
         // notice via a savings figure that never moved.
@@ -1918,6 +2080,24 @@ impl Config {
                 return Err(Error::InvalidConfig(format!(
                     "route[{i}]: stream = \"window\" is not yet supported (enforce mode has no \
                      streaming upstream call); remove the key or set \"buffer\""
+                )));
+            }
+            // Both parsed for a while and did nothing. The keys stay known so the message can say
+            // why, where `unknown field` could not.
+            if route.match_.language.is_some() {
+                return Err(Error::InvalidConfig(format!(
+                    "route[{i}]: match.language can never match: nothing detects a request's \
+                     language, so this route would silently never fire; remove the key (match on \
+                     agent, subagent, request_class, agent_type or client_model instead)"
+                )));
+            }
+            if let Some(s) = &route.session
+                && s.upgrade_on.contains(&UpgradeSignal::RepeatToolErrors)
+            {
+                return Err(Error::InvalidConfig(format!(
+                    "route[{i}]: session.upgrade_on = \"repeat_tool_errors\" is not implemented \
+                     and would never upgrade a session; use \"gate_fail\" ([breaker] \
+                     max_repeat_tool_calls stops repeated failing calls)"
                 )));
             }
             // A `*` anywhere else would be compared literally, so the route would never match.
@@ -1952,7 +2132,9 @@ impl Config {
                 sh.validate()
                     .map_err(|e| Error::InvalidConfig(format!("route[{i}]: {e}")))?;
             }
-            if let Some(ch) = &route.challenger {
+            validate_challenger_family(&route.challenger)
+                .map_err(|e| Error::InvalidConfig(format!("route[{i}]: {e}")))?;
+            for ch in &route.challenger {
                 ch.validate()
                     .map_err(|e| Error::InvalidConfig(format!("route[{i}]: {e}")))?;
                 if route.mode != Mode::Enforce {
@@ -2194,6 +2376,7 @@ impl Config {
                 || !ok(price.output_per_mtok)
                 || !price.cache_read_multiplier.is_none_or(ok)
                 || !price.cache_write_multiplier.is_none_or(ok)
+                || !price.cache_write_1h_multiplier.is_none_or(ok)
             {
                 return Err(Error::InvalidConfig(format!(
                     "price for {:?} must be finite and >= 0",
@@ -2212,6 +2395,9 @@ impl Config {
             )));
         }
         config.validate_ladders_are_priced()?;
+        config.validate_forward_caller_key()?;
+        config.validate_key_pools()?;
+        config.validate_azure()?;
         config.validate_challenger_ladders()?;
         if let Some(b) = &config.escalation.bandit {
             if !b.exploration.is_finite() || b.exploration < 0.0 {
@@ -2281,6 +2467,9 @@ impl Config {
                     "escalation.eprocess.grid values must be finite and in [0, 1], got {bad}"
                 )));
             }
+        }
+        if let Some(audit) = &config.escalation.audit {
+            audit.validate().map_err(Error::InvalidConfig)?;
         }
         if let Some(exp) = &config.escalation.exploration
             && (!exp.epsilon.is_finite() || exp.epsilon <= 0.0 || exp.epsilon > 0.5)
@@ -2439,7 +2628,7 @@ impl Config {
         };
         for route in &mut self.routes {
             route.ladder.iter_mut().for_each(swap);
-            if let Some(ch) = &mut route.challenger {
+            for ch in &mut route.challenger {
                 ch.ladder.iter_mut().for_each(swap);
             }
         }
@@ -2508,8 +2697,18 @@ impl Config {
                         p.output_per_mtok,
                         p.cache_read_multiplier,
                     )
-                    .with_cache_write_multiplier(&p.model, p.cache_write_multiplier)
+                    .with_cache_write_multipliers(
+                        &p.model,
+                        p.cache_write_multiplier,
+                        p.cache_write_1h_multiplier,
+                    )
                     .with_context_window(&p.model, p.context_window)
+                    .with_long_context_tier(
+                        &p.model,
+                        p.long_context_threshold,
+                        p.long_context_input_per_mtok,
+                        p.long_context_output_per_mtok,
+                    )
             })
     }
 
@@ -2521,10 +2720,7 @@ impl Config {
     fn validate_challenger_ladders(&self) -> Result<()> {
         let prices = self.price_table();
         for (i, route) in self.routes.iter().enumerate() {
-            let Some(ch) = &route.challenger else {
-                continue;
-            };
-            for rung in &ch.ladder {
+            for rung in route.challenger.iter().flat_map(|ch| &ch.ladder) {
                 let m = ModelRef::parse(rung).map_err(|_| {
                     Error::InvalidConfig(format!(
                         "route[{i}] challenger rung {rung:?} is not a `provider/model` string"
@@ -2544,10 +2740,162 @@ impl Config {
                 if prices.get(rung).is_none() {
                     return Err(Error::InvalidConfig(format!(
                         "route[{i}] challenger rung {rung:?} has no price. Declare it:\n\n\
-                         [[price]]\nmodel = {rung:?}\ninput_per_mtok = 0.0\noutput_per_mtok = 0.0\n\n\
+                         [[price]]\n\
+                         model = {rung:?}\n\
+                         input_per_mtok  = 0.0\n\
+                         output_per_mtok = 0.0\n\
+                         # Optional: long-context tiering (e.g. Gemini Pro > 200k tokens)\n\
+                         # long_context_threshold        = 200000\n\
+                         # long_context_input_per_mtok   = 0.0\n\
+                         # long_context_output_per_mtok  = 0.0\n\n\
                          (0.0 is correct only for a model you host yourself)"
                     )));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// `forward_caller_key` names a credential source, so it cannot sit beside another one.
+    fn validate_forward_caller_key(&self) -> Result<()> {
+        let clash = |p: &&ProviderDef| {
+            p.forward_caller_key && (p.key_envs().next().is_some() || p.auth != AuthScheme::ApiKey)
+        };
+        self.providers.iter().find(clash).map_or(Ok(()), |p| {
+            Err(Error::InvalidConfig(format!(
+                "[[provider]] {:?}: forward_caller_key cannot be combined with api_key_env or a \
+                 cloud auth scheme",
+                p.id
+            )))
+        })
+    }
+
+    /// A key pool that some setting would make inert, or that names a key twice, is a mistake the
+    /// operator should hear about now.
+    fn validate_key_pools(&self) -> Result<()> {
+        for p in self.providers.iter().filter(|p| !p.api_key_envs.is_empty()) {
+            let envs = &p.api_key_envs;
+            let rotates = p.auth == AuthScheme::AzureApiKey
+                || (p.auth == AuthScheme::ApiKey && p.dialect == Dialect::Openai);
+            let distinct: std::collections::HashSet<_> = envs.iter().collect();
+            let why = if !rotates {
+                "works with dialect = \"openai\" and api_key or azure_api_key auth only"
+            } else if p.api_key_env.is_some() {
+                "replaces api_key_env: set one of them"
+            } else if !(2..=MAX_KEY_POOL).contains(&envs.len()) {
+                "takes 2 to 8 variables (use api_key_env for one)"
+            } else if distinct.len() != envs.len() || envs.iter().any(|e| e.trim().is_empty()) {
+                "has an empty or repeated name"
+            } else {
+                continue;
+            };
+            return Err(Error::InvalidConfig(format!(
+                "[[provider]] {:?}: api_key_envs {why}",
+                p.id
+            )));
+        }
+        Ok(())
+    }
+
+    /// Every rung is a `provider/model`, so none is refused for its form on the first request
+    /// instead. A judge or consistency model may be a bare name: it is looked up as a provider and
+    /// is also the model. Most providers take the model in the request body. Four build their URL
+    /// from it, and there it may hold nothing that could add to the path or query.
+    fn validate_models(&self) -> Result<()> {
+        // (where it was written, whether it is a rung, the model)
+        let mut models: Vec<(String, bool, &String)> = Vec::new();
+        for (i, r) in self.routes.iter().enumerate() {
+            let ladder = r.ladder.iter();
+            models.extend(ladder.map(|m| (format!("route[{i}] ladder rung"), true, m)));
+            let challengers = r.challenger.iter().flat_map(|c| &c.ladder);
+            models.extend(challengers.map(|m| (format!("route[{i}] challenger rung"), true, m)));
+        }
+        for g in &self.gate_defs {
+            let judge = g.judge.as_ref().map(|j| &j.model);
+            let used = judge
+                .into_iter()
+                .chain(g.consistency.as_ref().map(|c| &c.model));
+            models.extend(used.map(|m| (format!("gate {:?} model", g.id), false, m)));
+        }
+        for (what, is_rung, name) in models {
+            // `@low` and `@batch` are the rung's, not the model's.
+            let base = crate::cost::split_rung(name).0;
+            if is_rung && ModelRef::parse(base).is_err() {
+                return Err(Error::InvalidConfig(format!(
+                    "{what} {name:?} is not a `provider/model` string (no spaces, no empty, `.` or \
+                     `..` part)"
+                )));
+            }
+            if base.contains(char::is_control) {
+                return Err(Error::InvalidConfig(format!(
+                    "{what} {name:?} holds a control character"
+                )));
+            }
+            let (provider, model) = base.split_once('/').unwrap_or((base, base));
+            let Some(p) = self.providers.iter().rev().find(|p| p.id == provider) else {
+                continue;
+            };
+            let (max, extra, kind) = match (p.auth, p.dialect) {
+                (AuthScheme::AzureApiKey, _) => (64, "", "an Azure deployment"),
+                (AuthScheme::AwsSigv4, _) if is_bedrock_arn(model) => continue,
+                // Model ids like `anthropic.claude-3-5-haiku-20241022-v1:0`.
+                (AuthScheme::AwsSigv4, _) => (256, ":", "a Bedrock model"),
+                // Model ids like `claude-haiku-4-5@20251001`.
+                (AuthScheme::GcpOauth, _) => (256, "@", "a Vertex model"),
+                // No `:`: what follows one is the method to call.
+                (AuthScheme::ApiKey, Dialect::Gemini) => (256, "", "a Gemini model"),
+                (AuthScheme::ApiKey, Dialect::Openai | Dialect::Anthropic) => continue,
+            };
+            if !is_url_safe_name(model, max, extra.as_bytes()) {
+                return Err(Error::InvalidConfig(format!(
+                    "{what} {name:?}: {model:?} is not {kind} name. It becomes part of the URL, so \
+                     it may hold letters, digits and `._-{extra}` only, start with a letter or \
+                     digit, and be at most {max} long"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Settings an Azure provider needs, and `api_version`, which goes into its URL.
+    fn validate_azure(&self) -> Result<()> {
+        for p in &self.providers {
+            let bad = |why: String| {
+                Err(Error::InvalidConfig(format!(
+                    "[[provider]] {:?}: {why}",
+                    p.id
+                )))
+            };
+            if p.auth != AuthScheme::AzureApiKey {
+                if p.api_version.is_some() {
+                    return bad("api_version is only used with auth = \"azure_api_key\"".to_owned());
+                }
+                continue;
+            }
+            if p.dialect != Dialect::Openai {
+                return bad("auth = \"azure_api_key\" needs dialect = \"openai\"".to_owned());
+            }
+            if p.key_envs().next().is_none() {
+                return bad("auth = \"azure_api_key\" needs api_key_env or api_key_envs".to_owned());
+            }
+            if !p
+                .api_version
+                .as_deref()
+                .is_some_and(|v| is_url_safe_name(v, 64, b""))
+            {
+                return bad(
+                    "auth = \"azure_api_key\" needs api_version, e.g. \"2024-10-21\"".to_owned(),
+                );
+            }
+            let base = p.base_url.trim_end_matches('/');
+            let is_http = base.starts_with("https://") || base.starts_with("http://");
+            if !is_http || base.contains(['?', '#']) || base.ends_with("/openai") {
+                // Not quoted: it may hold a password.
+                return bad(
+                    "base_url must be the resource address, https://<resource>.openai.azure.com, \
+                     with no /openai, query or fragment: the rest of the path is added per request"
+                        .to_owned(),
+                );
             }
         }
         Ok(())
@@ -2571,7 +2919,14 @@ impl Config {
                     return Err(Error::InvalidConfig(format!(
                         "route[{i}] ladder rung {rung:?} has no price, so its cost would be \
                          recorded as $0.00 and any [budget] cap would never trip. Declare it:\n\n\
-                         [[price]]\nmodel = {rung:?}\ninput_per_mtok = 0.0\noutput_per_mtok = 0.0\n\n\
+                         [[price]]\n\
+                         model = {rung:?}\n\
+                         input_per_mtok  = 0.0\n\
+                         output_per_mtok = 0.0\n\
+                         # Optional: long-context tiering (e.g. Gemini Pro > 200k tokens)\n\
+                         # long_context_threshold        = 200000\n\
+                         # long_context_input_per_mtok   = 0.0\n\
+                         # long_context_output_per_mtok  = 0.0\n\n\
                          (use the real per-1M-token prices; 0.0 is correct only for a model you \
                          host yourself)"
                     )));
@@ -2874,6 +3229,113 @@ consistency = { model = "anthropic/claude-haiku-4-5", k = 5, threshold = 0.6 }
         assert!((a.gamma - 0.02).abs() < 1e-9, "gamma defaults to 0.02");
         // Absent => None (fixed-threshold serving, default byte-identical behavior).
         assert!(Config::parse("").unwrap().escalation.adaptive.is_none());
+    }
+
+    #[test]
+    fn forward_caller_key_is_off_by_default_and_excludes_other_credentials() {
+        let parse = |extra: &str| {
+            Config::parse(&format!(
+                "[[provider]]\nid = \"p\"\ndialect = \"openai\"\n{extra}"
+            ))
+        };
+        assert!(!parse("").unwrap().providers[0].forward_caller_key);
+        let on = parse("forward_caller_key = true\n").unwrap();
+        assert!(on.providers[0].forward_caller_key);
+        for other in [
+            "api_key_env = \"K\"\n",
+            "auth = \"aws_sigv4\"\nregion = \"r\"\n",
+        ] {
+            let e = parse(&format!("forward_caller_key = true\n{other}")).unwrap_err();
+            assert!(e.to_string().contains("forward_caller_key"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_key_pool_that_would_be_ignored_or_unbounded_is_rejected() {
+        let parse = |dialect: &str, lines: &str| {
+            Config::parse(&format!(
+                "[[provider]]\nid = \"p\"\ndialect = \"{dialect}\"\nbase_url = \"http://h\"\n{lines}"
+            ))
+        };
+        let two = "api_key_envs = [\"A\", \"B\"]\n";
+        let ok = parse("openai", two).unwrap();
+        assert_eq!(ok.providers[0].key_envs().collect::<Vec<_>>(), ["A", "B"]);
+        let azure = format!("{two}auth = \"azure_api_key\"\napi_version = \"v1\"");
+        assert!(parse("openai", &azure).is_ok());
+
+        let nine: Vec<String> = (0..9).map(|i| format!("\"K{i}\"")).collect();
+        let nine = format!("api_key_envs = [{}]", nine.join(","));
+        let caller = format!("{two}forward_caller_key = true");
+        let both = format!("{two}api_key_env = \"C\"");
+        let cloud = format!("{two}auth = \"aws_sigv4\"");
+        for (dialect, lines, want) in [
+            ("anthropic", two, "works with"),
+            ("gemini", two, "works with"),
+            ("openai", cloud.as_str(), "works with"),
+            ("openai", both.as_str(), "replaces api_key_env"),
+            ("openai", caller.as_str(), "forward_caller_key"),
+            ("openai", "api_key_envs = [\"A\"]", "2 to 8"),
+            ("openai", nine.as_str(), "2 to 8"),
+            ("openai", "api_key_envs = [\"A\", \"A\"]", "repeated"),
+            ("openai", "api_key_envs = [\"A\", \" \"]", "empty"),
+        ] {
+            let e = parse(dialect, lines).unwrap_err().to_string();
+            assert!(e.contains(want), "{dialect} {lines}: {e}");
+        }
+    }
+
+    #[test]
+    fn azure_names_that_could_change_the_url_are_rejected_at_parse() {
+        let parse = |lines: &str, rung: &str, extra: &str| {
+            Config::parse(&format!(
+                "[[provider]]\nid = \"azure\"\nauth = \"azure_api_key\"\n{lines}\n\
+                 [[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"{rung}\"]\n\
+                 [[price]]\nmodel = \"{rung}\"\ninput_per_mtok = 1.0\noutput_per_mtok = 1.0\n{extra}"
+            ))
+        };
+        let good = "dialect = \"openai\"\napi_key_env = \"K\"\napi_version = \"2024-10-21\"\n\
+                    base_url = \"https://r.openai.azure.com\"";
+        let ok = parse(good, "azure/gpt-4.1_mini", "").unwrap();
+        assert_eq!(ok.providers[0].auth, AuthScheme::AzureApiKey);
+        // `@high` is the rung's effort, not part of the deployment.
+        assert!(parse(good, "azure/m@high", "").is_ok());
+
+        let long = format!("azure/{}", "a".repeat(65));
+        for rung in [
+            "azure/a/b",
+            "azure/../../../evil",
+            "azure/..",
+            "azure/.",
+            "azure/x?y=1#z",
+            "azure/x%2Fy",
+            "azure/a b",
+            "azure/",
+            long.as_str(),
+        ] {
+            let e = parse(good, rung, "").unwrap_err().to_string();
+            assert!(e.contains(&format!("{rung:?}")), "{rung}: {e}");
+        }
+        let judge = "[[gate]]\nid = \"j\"\njudge = { model = \"azure/../x\", threshold = 0.5, rubric = \"r\" }\n";
+        let e = parse(good, "azure/m", judge).unwrap_err().to_string();
+        assert!(e.contains("azure/../x"), "judge: {e}");
+
+        for (from, to, want) in [
+            ("2024-10-21", "2024&x=1", "needs api_version"),
+            ("2024-10-21", "", "needs api_version"),
+            ("api_version = \"2024-10-21\"\n", "", "needs api_version"),
+            ("api_key_env = \"K\"\n", "", "needs api_key_env"),
+            ("\"openai\"", "\"anthropic\"", "needs dialect"),
+            (".com", ".com/openai/", "with no /openai"),
+            (".com", ".com?x=1", "with no /openai"),
+            ("https://r", "r", "with no /openai"),
+        ] {
+            let e = parse(&good.replacen(from, to, 1), "azure/m", "").unwrap_err();
+            assert!(e.to_string().contains(want), "{from} -> {to}: {e}");
+        }
+        let stray = "[[provider]]\nid = \"x\"\ndialect = \"openai\"\nbase_url = \"http://h\"\n\
+                     api_version = \"v\"";
+        let e = Config::parse(stray).unwrap_err().to_string();
+        assert!(e.contains("only used with"), "{e}");
     }
 
     #[test]
@@ -3191,7 +3653,251 @@ project = "my-gcp-project"
         assert_eq!(m.model, "claude-haiku-4-5");
         assert!(ModelRef::parse("no-slash").is_err());
         assert!(ModelRef::parse("/model").is_err());
-        assert!(ModelRef::parse("a/b/c").is_err());
+        for (rung, provider, model) in [
+            (
+                "openrouter/anthropic/claude-sonnet-5",
+                "openrouter",
+                "anthropic/claude-sonnet-5",
+            ),
+            (
+                "fireworks/accounts/fireworks/models/x",
+                "fireworks",
+                "accounts/fireworks/models/x",
+            ),
+            ("ollama/qwen2.5-coder:7b", "ollama", "qwen2.5-coder:7b"),
+            (
+                "vertex/claude-haiku-4-5@20251001",
+                "vertex",
+                "claude-haiku-4-5@20251001",
+            ),
+        ] {
+            let m = ModelRef::parse(rung).unwrap();
+            assert_eq!((m.provider.as_str(), m.model.as_str()), (provider, model));
+            assert_eq!(format!("{}/{}", m.provider, m.model), rung);
+        }
+        for bad in [
+            "",
+            "/",
+            "a/",
+            "a//b",
+            "a/b/",
+            "a/b//c",
+            "a/..",
+            "a/../b",
+            "a/b/..",
+            "a/./b",
+            "../b",
+            "a/b c",
+            " a/b",
+            "a/b\n",
+            "a/b\u{0}c",
+            "a/b\u{a0}c",
+        ] {
+            assert!(ModelRef::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    const PRICED: &str = "input_per_mtok = 2.0\noutput_per_mtok = 4.0\n";
+
+    /// One provider and every place a model can be named, each a `provider/model`.
+    fn with_models(
+        provider: &str,
+        ladder: &str,
+        challenger: &str,
+        judge: &str,
+        cons: &str,
+    ) -> String {
+        let mut toml = format!(
+            "{provider}\n[[route]]\nmatch = {{}}\nmode = \"enforce\"\n\
+             ladder = [{ladder:?}, \"anthropic/claude-haiku-4-5\"]\n[route.challenger]\nladder = [{challenger:?}]\npercent = 10\n\
+             [[gate]]\nid = \"j\"\njudge = {{ model = {judge:?}, threshold = 0.5 }}\n\
+             [[gate]]\nid = \"c\"\nconsistency = {{ model = {cons:?}, threshold = 0.5 }}\n"
+        );
+        for m in std::collections::BTreeSet::from([ladder, challenger]) {
+            let base = crate::cost::split_rung(m).0;
+            toml += &format!("[[price]]\nmodel = {base:?}\n{PRICED}");
+        }
+        toml
+    }
+
+    /// A model with slashes loads wherever a model is named, prices, and keeps its suffixes.
+    #[test]
+    fn a_model_name_with_slashes_loads_and_is_priced() {
+        const M: &str = "openrouter/anthropic/claude-sonnet-5";
+        for rung in [M.to_owned(), format!("{M}@low"), format!("{M}@high@batch")] {
+            let c = Config::parse(&with_models("", &rung, M, M, M)).unwrap();
+            let price = c.price_table().get(&rung).unwrap();
+            let want = if rung.ends_with("@batch") { 1.0 } else { 2.0 };
+            assert_eq!(price.input_per_mtok, want, "{rung}");
+            assert_eq!(crate::cost::split_rung(&rung).0, M);
+        }
+        let alias = format!(
+            "[[model_alias]]\nalias = \"best\"\ntarget = {M:?}\n[[price]]\nmodel = {M:?}\n{PRICED}\
+             [[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"best\"]\n"
+        );
+        let c = Config::parse(&alias);
+        assert_eq!(c.unwrap().routes[0].ladder, [M]);
+    }
+
+    /// A rung no request could be served by is refused here, with the place it was written.
+    #[test]
+    fn a_rung_that_is_no_reference_is_refused_at_parse() {
+        const OK: &str = "openai/gpt-4.1-mini";
+        for bad in [
+            "no-slash",
+            "openai/",
+            "/m",
+            "openai//m",
+            "openai/a/../b",
+            "openai/..",
+            "openai/a b",
+            "openai/a\tb",
+            "openai/@low",
+            "openai/..@low",
+        ] {
+            for (m, want) in [
+                ([bad, OK], "route[0] ladder rung"),
+                ([OK, bad], "route[0] challenger rung"),
+            ] {
+                let e = Config::parse(&with_models("", m[0], m[1], OK, OK))
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    e.contains(want) && e.contains(&format!("{bad:?}")),
+                    "{bad:?}: {e}"
+                );
+            }
+        }
+    }
+
+    /// A judge or consistency model needs no `provider/`: a bare provider id is called with that
+    /// name as its model, and one naming no provider is skipped with a warning. Neither ever
+    /// stopped the config from loading. A control character does.
+    #[test]
+    fn a_gate_model_needs_no_provider_prefix() {
+        const OK: &str = "openai/gpt-4.1-mini";
+        let qwen = "[[provider]]\nid = \"qwen\"\ndialect = \"openai\"\nbase_url = \"http://h\"\n";
+        for m in [
+            "qwen",
+            "claude-haiku-4-5",
+            "qwen/",
+            "qwen//m",
+            "qwen/a b",
+            "qwen/../m",
+        ] {
+            let c = Config::parse(&with_models(qwen, OK, "qwen/m", m, m)).unwrap();
+            assert_eq!(c.gate_defs[0].judge.as_ref().unwrap().model, m);
+        }
+        for bad in ["qwen\n", "qwen/a\tb", "a\r"] {
+            for m in [[bad, OK], [OK, bad]] {
+                let e = Config::parse(&with_models("", OK, "qwen/m", m[0], m[1])).unwrap_err();
+                assert!(e.to_string().contains("control character"), "{bad:?}: {e}");
+            }
+        }
+    }
+
+    /// A Bedrock ARN loads as written or percent-encoded, since an application inference profile
+    /// has no other name. It is the one name with a `/` or `%` that a URL-path provider takes.
+    #[test]
+    fn a_bedrock_arn_loads_raw_or_encoded_and_nothing_else_with_a_percent() {
+        let bedrock = "[[provider]]\nid = \"p\"\ndialect = \"anthropic\"\nauth = \"aws_sigv4\"\nregion = \"us-east-1\"\n";
+        for arn in [
+            "p/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a1b2c3",
+            "p/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Aapplication-inference-profile%2Fa1b2c3",
+            "p/arn%3aaws%3abedrock%3aus-east-1%3a123456789012%3ainference-profile%2fa1b2c3",
+        ] {
+            Config::parse(&with_models(bedrock, arn, "openai/m", arn, arn)).unwrap();
+        }
+        const OK: &str = "openai/gpt-4.1-mini";
+        for bad in [
+            "p/arn:aws:x/../y",
+            "p/arn%3Aaws%3Ax%2F..%2Fy",
+            "p/arn%3Aaws%3Ax%2F%2e%2e%2Fy",
+            "p/arn:aws:x%252Fy",
+            "p/arn:aws:x//y",
+            "p/arn:aws:x/",
+            "p/arn:aws:x?y",
+            "p/arn:aws:x#y",
+            "p/arn:aws:x%3Fy",
+            "p/x%2Fy",
+            "p/x/y",
+        ] {
+            for m in [[bad, OK], [OK, bad]] {
+                let e = Config::parse(&with_models(bedrock, m[0], "openai/m", m[1], OK));
+                let e = e.unwrap_err().to_string();
+                assert!(e.contains(&format!("{bad:?}")), "{bad}: {e}");
+            }
+        }
+        // A bare id is checked too: it is the model name that goes in the URL.
+        Config::parse(&with_models(bedrock, OK, "openai/m", "p", "p")).unwrap();
+        let odd = bedrock.replace("\"p\"", "\"p?x\"");
+        assert!(Config::parse(&with_models(&odd, OK, "openai/m", "p?x", OK)).is_err());
+    }
+
+    /// On the providers that build a URL from the model, nothing that could add a path segment, a
+    /// query, a fragment or another method gets past the parser, wherever the model is named.
+    #[test]
+    fn a_model_that_could_change_a_url_is_refused_at_parse() {
+        let block = |lines: &str| format!("[[provider]]\nid = \"p\"\n{lines}\n");
+        let gemini = block("dialect = \"gemini\"\nbase_url = \"http://h\"");
+        let bedrock =
+            block("dialect = \"anthropic\"\nauth = \"aws_sigv4\"\nregion = \"us-east-1\"");
+        let vertex =
+            block("dialect = \"anthropic\"\nauth = \"gcp_oauth\"\nregion = \"r\"\nproject = \"p\"");
+        let azure = block(
+            "dialect = \"openai\"\nauth = \"azure_api_key\"\nbase_url = \"https://r.openai.azure.com\"\n\
+             api_version = \"2024-10-21\"\napi_key_env = \"K\"",
+        );
+        let body = block("dialect = \"openai\"\nbase_url = \"http://h\"");
+        let anthropic = block("dialect = \"anthropic\"\nbase_url = \"http://h\"");
+        let long = "a".repeat(257);
+        for (provider, good, bad) in [
+            (&gemini, "gemini-2.5-pro", "m:streamGenerateContent"),
+            (
+                &bedrock,
+                "us.anthropic.claude-3-5-haiku-20241022-v1:0",
+                "m@1",
+            ),
+            (&vertex, "claude-haiku-4-5@20251001", "m:streamRawPredict"),
+            (&azure, "gpt-4.1_mini", "m:x"),
+        ] {
+            let good = format!("p/{good}");
+            let parse =
+                |m: [&str; 4]| Config::parse(&with_models(provider, m[0], m[1], m[2], m[3]));
+            parse([&good; 4]).unwrap();
+            for bad in [
+                bad,
+                "a/b",
+                "../../evil",
+                "a/../../evil",
+                "..",
+                ".",
+                ".a",
+                "x?y=1",
+                "x#z",
+                "x%2Fy",
+                "x%2e%2e",
+                "x\\y",
+                "a b",
+                "\u{e9}",
+                "",
+                &long,
+            ] {
+                let bad = format!("p/{bad}");
+                for at in 0..4 {
+                    let mut m = [good.as_str(); 4];
+                    m[at] = &bad;
+                    let e = parse(m).unwrap_err().to_string();
+                    assert!(e.contains(&format!("{bad:?}")), "{provider}{bad}: {e}");
+                }
+            }
+        }
+        // These send the model in the body, where its punctuation means nothing.
+        for provider in [&body, &anthropic] {
+            for m in ["p/a/b:free", "p/a?b#c%2F"] {
+                Config::parse(&with_models(provider, m, m, m, m)).unwrap();
+            }
+        }
     }
 
     #[test]
@@ -3490,15 +4196,38 @@ decision = { provider = "typesafe", timeout_ms = 0 }
     }
 
     #[test]
+    fn keys_that_could_never_act_are_rejected_with_the_reason() {
+        let route = |m: &str, extra: &str| {
+            format!(
+                "[[route]]\nmatch = {{ {m} }}\nmode = \"enforce\"\n\
+                 ladder = [\"anthropic/claude-haiku-4-5\"]\n{extra}"
+            )
+        };
+        let err = |toml: String| Config::parse(&toml).unwrap_err().to_string();
+        for lang in ["\"rust\"", "[\"rust\", \"go\"]"] {
+            let e = err(route(&format!("language = {lang}"), ""));
+            assert!(e.contains("can never match"), "{e}");
+        }
+        let session =
+            |on: &str| format!("[route.session]\npolicy = \"pin\"\nupgrade_on = [{on}]\n");
+        let e = err(route("", &session("\"gate_fail\", \"repeat_tool_errors\"")));
+        assert!(e.contains("not implemented"), "{e}");
+        assert!(Config::parse(&route("", &session("\"gate_fail\""))).is_ok());
+    }
+
+    #[test]
     fn cache_ttl_and_write_multiplier_parse_and_are_validated() {
         let price = "[[price]]\nmodel = \"x/y\"\ninput_per_mtok = 1.0\noutput_per_mtok = 1.0\n";
         let c = Config::parse(&format!(
-            "{price}cache_write_multiplier = 1.0\n[cache_ttl_secs]\nopenai = 600\n"
+            "{price}cache_write_multiplier = 1.0\ncache_write_1h_multiplier = 1.5\n\
+             [cache_ttl_secs]\nopenai = 600\n"
         ))
         .expect("valid");
         assert_eq!(c.cache_ttl_secs.get("openai"), Some(&600));
         let p = c.price_table().get("x/y").expect("priced");
         assert!((p.cache_write_multiplier - 1.0).abs() < 1e-12);
+        assert!((p.cache_write_1h_multiplier - 1.5).abs() < 1e-12);
+        assert!(Config::parse(&format!("{price}cache_write_1h_multiplier = -1.0\n")).is_err());
         assert!(Config::parse(&format!("{price}cache_write_multiplier = -1.0\n")).is_err());
         assert!(Config::parse("[cache_ttl_secs]\nopenai = 0\n").is_err());
         assert!(Config::parse("[cache_ttl_secs]\nopenai = 86401\n").is_err());
@@ -3943,6 +4672,127 @@ discount = 0.98
         assert!(Config::parse(&format!("{base}[route.rollout]\npercent = 140.0\n")).is_err());
     }
 
+    /// Several `[[route.challenger]]` tables (ADR 0019 §A).
+    #[test]
+    fn several_challengers_parse_and_incoherent_families_are_rejected() {
+        let route = "[[route]]\nmatch = {}\nmode = \"enforce\"\n\
+                     ladder = [\"anthropic/claude-sonnet-5\"]\ngates = [\"json-valid\"]\n";
+        let ch = |ladder: &str, rest: &str| {
+            format!("[[route.challenger]]\nladder = [\"{ladder}\"]\n{rest}\n")
+        };
+        let paired = "mode = \"paired\"\nmax_usd_per_day = 1.0";
+        let (haiku, gpt) = ("anthropic/claude-haiku-4-5", "openai/gpt-4.1-mini");
+        let ok = Config::parse(&format!("{route}{}{}", ch(haiku, paired), ch(gpt, paired)));
+        let ok = ok.expect("two paired challengers");
+        assert_eq!(ok.routes[0].challenger.len(), 2);
+        assert_eq!(ok.routes[0].challenger[1].ladder, [gpt]);
+
+        // One table and a one-element array are the same config, with the original fingerprint.
+        let table = format!(
+            "{route}{}",
+            ch(haiku, paired).replace("[[", "[").replace("]]", "]")
+        );
+        let one = Config::parse(&table).expect("table");
+        let arr = Config::parse(&format!("{route}{}", ch(haiku, paired))).expect("array of one");
+        assert_eq!(one.routes[0].challenger, arr.routes[0].challenger);
+        let r = &one.routes[0];
+        let fp = crate::rollout::Challenger::family_fingerprint(&r.challenger, 0, &r.ladder);
+        assert_eq!(fp, Some(r.challenger[0].fingerprint(&r.ladder)));
+
+        let err = |body: String| {
+            Config::parse(&format!("{route}{body}"))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(err(ch(haiku, "percent = 5.0") + &ch(gpt, "percent = 5.0")).contains("paired"));
+        assert!(
+            err(ch(haiku, paired) + &ch(gpt, &format!("{paired}\nalpha = 0.1")))
+                .contains("same alpha")
+        );
+        assert!(err(ch(haiku, paired) + &ch(haiku, paired)).contains("same ladder"));
+        // The second table gets every check the first one does.
+        assert!(err(ch(haiku, paired) + &ch("groq/unpriced", paired)).contains("no price"));
+        assert!(err(ch(haiku, paired) + &ch(gpt, "mode = \"paired\"")).contains("max_usd_per_day"));
+        for shape in ["[route.challenger]", "[[route.challenger]]"] {
+            let e = err(format!("{shape}\nladder = [\"{haiku}\"]\nbogus = 1\n"));
+            assert!(e.contains("bogus"), "{shape}: {e}");
+        }
+    }
+
+    /// Evidence belongs to a fixed family: membership changes start over, order does not matter.
+    #[test]
+    fn family_fingerprints_cover_every_member() {
+        use crate::rollout::Challenger;
+        let parse = |ladders: &[&str]| -> Vec<Challenger> {
+            ladders
+                .iter()
+                .map(|l| {
+                    toml::from_str(&format!(
+                        "ladder = [\"{l}\"]\nmode = \"paired\"\nmax_usd_per_day = 1.0"
+                    ))
+                    .unwrap()
+                })
+                .collect()
+        };
+        let inc = ["p/top".to_owned()];
+        let fp = |f: &[Challenger], ix| Challenger::family_fingerprint(f, ix, &inc).unwrap();
+        let ab = parse(&["p/a", "p/b"]);
+        let ba = parse(&["p/b", "p/a"]);
+        assert_ne!(fp(&ab, 0), fp(&ab, 1));
+        assert_eq!(fp(&ab, 0), fp(&ba, 1));
+        assert_ne!(fp(&ab, 0), fp(&parse(&["p/a"]), 0));
+        assert_ne!(fp(&ab, 0), fp(&parse(&["p/a", "p/b", "p/c"]), 0));
+        assert_eq!(Challenger::family_fingerprint(&ab, 2, &inc), None);
+    }
+
+    #[test]
+    fn audit_slice_is_off_by_default_and_validated() {
+        assert!(Config::parse("").unwrap().escalation.audit.is_none());
+        let audit = |rate: &str| Config::parse(&format!("[escalation.audit]\nrate = {rate}\n"));
+        assert!(audit("0.01").unwrap().escalation.audit.is_some());
+        for bad in ["-0.1", "1.1", "nan", "0.00001"] {
+            assert!(
+                audit(bad).unwrap_err().to_string().contains("rate"),
+                "{bad}"
+            );
+        }
+        assert!(Config::parse("[escalation.audit]\nrate = 0.1\narm = \"top\"\n").is_err());
+    }
+
+    /// The TOML in ADR 0019, and the guide pages that repeat it, parses.
+    #[test]
+    fn adr_0019_examples_parse() {
+        let doc = include_str!("../../../docs/adr/0019-certificate-v2.md");
+        let blocks: Vec<&str> = doc
+            .split("```toml\n")
+            .skip(1)
+            .filter_map(|b| b.split("```").next())
+            .collect();
+        assert!(!blocks.is_empty());
+        for b in blocks {
+            Config::parse(b).unwrap_or_else(|e| panic!("{e}\n{b}"));
+        }
+        // The guide's copies: one continues a route, the other stands alone.
+        let html = |doc: &'static str, start: &str| {
+            let at = doc.find(start).unwrap_or_else(|| panic!("{start} is gone"));
+            doc[at..].split("</code>").next().unwrap_or_default()
+        };
+        let guide = html(
+            include_str!("../../../docs/guide/experiments.html"),
+            "[[route.challenger]]\nladder",
+        );
+        let route = "[[route]]\nmode = \"enforce\"\nladder = [\"anthropic/claude-sonnet-5\"]\n\
+                     gates = [\"json-valid\"]\n";
+        let c = Config::parse(&format!("{route}{guide}")).expect("experiments.html");
+        assert_eq!(c.routes[0].challenger.len(), 2);
+        let guide = html(
+            include_str!("../../../docs/guide/guarantee.html"),
+            "[escalation.audit]\n",
+        );
+        let c = Config::parse(guide).expect("guarantee.html");
+        assert!(c.escalation.audit.is_some());
+    }
+
     /// `[route.challenger]` (ADR 0014): one accept and every rejection the brief names.
     #[test]
     fn challenger_config_parses_and_rejects_incoherent_setups() {
@@ -3952,12 +4802,16 @@ discount = 0.98
             "[[route]]\nmatch = {}\nmode = \"observe\"\nladder = [\"anthropic/claude-sonnet-5\"]\n";
         let ch = |body: &str| format!("{route}[route.challenger]\n{body}\n");
 
-        assert!(Config::parse(route).unwrap().routes[0].challenger.is_none());
+        assert!(
+            Config::parse(route).unwrap().routes[0]
+                .challenger
+                .is_empty()
+        );
         let ok = Config::parse(&ch(
             "ladder = [\"anthropic/claude-haiku-4-5\"]\npercent = 10.0",
         ))
         .unwrap();
-        let c = ok.routes[0].challenger.as_ref().expect("parsed");
+        let c = ok.routes[0].challenger.first().expect("parsed");
         assert!((c.margin - crate::select::DEFAULT_MARGIN).abs() < f64::EPSILON);
         assert!((c.alpha - crate::select::DEFAULT_ALPHA).abs() < f64::EPSILON);
 

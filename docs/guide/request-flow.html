@@ -52,6 +52,7 @@
 <a href="benchmarks.html"><span class="num">15</span>Benchmarks</a>
 <a href="experiments.html"><span class="num">16</span>Choose by proof</a>
 <a href="agents.html"><span class="num">17</span>Coding agents</a>
+<a href="evaluation.html"><span class="num">18</span>Evaluation</a>
 </div>
 </nav></aside>
 <main class="content" id="main">
@@ -63,16 +64,16 @@
 
 <h2 id="why">Why routing, and why proof<a class="anchor" href="#why" aria-label="Link to this section">#</a></h2>
 <div class="tldr"><a href="how-it-works.html">How it works</a> showed the four moves on <em>one</em> abstract request. Real agent traffic is never one request — it's <b>hundreds, in a dozen shapes</b>: tool-loop steps, subagent calls, agent teams, turn 17 of a conversation, a provider mid-outage. This page's job is to prove the same four moves hold for <b>every</b> one of them — each as a real payload, escalation, and receipt.</div>
-<p>You've seen the idea: run the cheapest rung first, <strong>prove the actual output</strong> against a gate, escalate one rung only when the proof fails — cheap-and-proven for the easy majority, strong exactly when strength is earned. The reason that's worth a whole page of scenarios is that agent traffic is <em>messy</em>. Point Claude Code, the Agent SDK, or anything speaking the Anthropic or OpenAI wire at Firstpass, and it emits completion requests <strong>by the hundred</strong> — every reasoning step, every tool-result read, every subagent its own <code>POST</code>, the whole growing transcript riding along on each. A clean idea is easy to state on one request; the test is whether it stays clean when the shapes get real. It does — and the rest of this page is that idea holding its shape, in one picture first:</p>
+<p>You've seen the idea: run the cheapest rung first, <strong>prove the actual output</strong> against a gate, escalate one rung only when the proof fails — cheap-and-checked for the easy majority, strong exactly when strength is earned. The reason that's worth a whole page of scenarios is that agent traffic is <em>messy</em>. Point Claude Code, the Agent SDK, or anything speaking the Anthropic or OpenAI wire at Firstpass, and it emits completion requests <strong>by the hundred</strong> — every reasoning step, every tool-result read, every subagent its own <code>POST</code>, the whole growing transcript riding along on each. A clean idea is easy to state on one request; the test is whether it stays clean when the shapes get real. It does — and the rest of this page is that idea holding its shape, in one picture first:</p>
 <div class="figure"><svg class="fp-svg" viewBox="0 0 1000 400" role="img" aria-labelledby="heroT">
-<title id="heroT">One request opens on the cheapest rung; its real output is proved against a gate. When the gate passes — measured at 82 percent of requests on a live coding run — the cheap answer is served and no strong model is ever called. When it fails, the cascade escalates one rung and proves again, serving only a proven answer. The routing decision is proof of the output, never a prediction from the prompt.</title>
+<title id="heroT">One request opens on the cheapest rung; its real output is checked by a gate. When the gate passes — measured at about 83 percent of requests on one live coding run — the cheap answer is served and no strong model is ever called. When it fails, the cascade escalates one rung and proves again, and checks again. The routing decision comes from checking the output, not from the prompt.</title>
 <defs>
   <marker id="hrA" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="var(--d-stroke)"/></marker>
   <marker id="hrP" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="var(--d-pass)"/></marker>
   <marker id="hrW" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="var(--d-warn)"/></marker>
 </defs>
 <text x="40" y="34" class="ink" font-size="14" font-weight="700">Cheapest first · prove the real output · escalate only on failure</text>
-<text x="40" y="55" class="ink-mut" font-size="11.5">the routing decision is proof of the answer, never a guess from the prompt</text>
+<text x="40" y="55" class="ink-mut" font-size="11.5">the routing decision comes from checking the answer, not from the prompt</text>
 <!-- one request -->
 <rect x="30" y="182" width="126" height="60" rx="12" class="n-fill n-stroke" stroke-width="1.6"/>
 <text x="93" y="208" text-anchor="middle" class="ink m" font-size="12" font-weight="640">one request</text>
@@ -87,18 +88,18 @@
 <text x="488" y="216" text-anchor="middle" class="ink-mut m" font-size="10.5">test · schema · judge</text>
 <text x="488" y="234" text-anchor="middle" class="ink-mut m" font-size="10">on the real output</text>
 <!-- PASS path -->
-<text x="612" y="120" class="pass m" font-size="12.5" font-weight="700">82% · gate passes</text>
+<text x="612" y="120" class="pass m" font-size="12.5" font-weight="700">83% · gate passes</text>
 <rect x="700" y="130" width="268" height="72" rx="13" class="n-fill pass-s glow-p" stroke-width="1.8"/>
-<text x="834" y="160" text-anchor="middle" class="ink" font-size="13" font-weight="700">serve — cheap &amp; proven</text>
+<text x="834" y="160" text-anchor="middle" class="ink" font-size="13" font-weight="700">serve — cheap &amp; gated</text>
 <text x="834" y="181" text-anchor="middle" class="pass m" font-size="10.5" font-weight="600">the common case · no strong-model bill</text>
 <!-- FAIL path -->
-<text x="612" y="302" class="warn m" font-size="12.5" font-weight="700">18% · gate fails</text>
+<text x="612" y="302" class="warn m" font-size="12.5" font-weight="700">17% · gate fails</text>
 <rect x="700" y="288" width="150" height="62" rx="12" class="n-fill warn-s glow-w" stroke-width="1.6"/>
 <text x="775" y="314" text-anchor="middle" class="warn m" font-size="11.5" font-weight="640">escalate +1 rung</text>
 <text x="775" y="332" text-anchor="middle" class="ink-mut m" font-size="9.5">budget-capped</text>
 <rect x="866" y="288" width="108" height="62" rx="12" class="n-fill accent-s glow" stroke-width="1.7"/>
 <text x="920" y="314" text-anchor="middle" class="ink m" font-size="11" font-weight="640">strong rung</text>
-<text x="920" y="332" text-anchor="middle" class="accent-ink m" font-size="10" font-weight="600">serve proven</text>
+<text x="920" y="332" text-anchor="middle" class="accent-ink m" font-size="10" font-weight="600">serve gated</text>
 <!-- connectors -->
 <line x1="156" y1="212" x2="194" y2="212" class="n-stroke" stroke-width="1.6" marker-end="url(#hrA)"/>
 <line x1="346" y1="212" x2="402" y2="212" class="n-stroke" stroke-width="1.6" marker-end="url(#hrA)"/>
@@ -111,11 +112,11 @@
 <path d="M572 190 C636 170 662 166 698 166" class="flow p s d3" stroke-width="2.6"/>
 <path d="M572 232 C636 254 662 318 698 318" class="flow w s d4" stroke-width="2.2"/>
 </svg>
-  <figcaption>The gate is the pivot: it proves the cheap model's actual output before anything ships. Pass — most of the time — and the strong model is never called. Fail, and the cascade escalates and proves again. Nothing is served unproven.</figcaption>
+  <figcaption>The gate is the pivot: it checks the cheap model's actual output before it is served. Pass — most of the time — and the strong model is never called. Fail, and the cascade escalates and checks again. If nothing passes, the best attempt is served and marked <code>best_attempt</code>, unless a blocking gate or cap refuses it.</figcaption>
 </div>
 <p>Because the decision is <em>proof</em> and not a prompt-time guess, most of the cheap rung's answers turn out good enough to serve as-is — and the ones that don't escalate. That isn't a hope: on a live run of <strong>974 real coding tasks</strong>, each scored by its real unit tests, the cheap rung's pass rate is measured:</p>
 <div class="figure"><svg class="fp-svg" viewBox="0 0 1000 372" role="img" aria-labelledby="moneyT">
-<title id="moneyT">On a live run of 974 real MBPP coding tasks, one model's outputs were scored by real unit-test gates: 82 percent cleared the conformal serve threshold and can be served on the cheap rung, while 18 percent fell below it and would escalate in a deployed cascade. The realized served-failure rate was 7.7 percent, under the 10 percent target at 95 percent confidence. Cost savings depend on your models and workload and are not measured here.</title>
+<title id="moneyT">On a live run of 974 real MBPP coding tasks, one model's outputs were scored by real unit-test gates: about 83 percent cleared the conformal serve threshold and can be served on the cheap rung, while 17 percent fell below it and would escalate in a deployed cascade. The realized served-failure rate was 7.7 percent, under the 10 percent target at 95 percent confidence. Cost savings depend on your models and workload and are not measured here.</title>
 <defs><marker id="mnA" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="var(--d-stroke)"/></marker></defs>
 <text x="40" y="34" class="ink" font-size="14" font-weight="700">The cheap rung on 974 live coding tasks</text>
 <text x="40" y="55" class="ink-mut" font-size="11.5">single-model conformal run · real unit-test gates, live provider</text>
@@ -123,11 +124,11 @@
 <text x="40" y="98" class="ink m" font-size="11.5" font-weight="640">Cheap-rung outputs, by the serve gate</text>
 <rect x="40" y="112" width="386" height="52" rx="9" class="pass"/>
 <rect x="428" y="112" width="86" height="52" rx="9" class="warn"/>
-<text x="233" y="144" text-anchor="middle" fill="var(--text-inv)" font-size="12.5" font-weight="700">82% cleared the serve gate</text>
-<text x="471" y="144" text-anchor="middle" fill="var(--text-inv)" font-size="10.5" font-weight="700">18%</text>
+<text x="233" y="144" text-anchor="middle" fill="var(--text-inv)" font-size="12.5" font-weight="700">83% cleared the serve gate</text>
+<text x="471" y="144" text-anchor="middle" fill="var(--text-inv)" font-size="10.5" font-weight="700">17%</text>
 <text x="40" y="188" class="pass m" font-size="10.5" font-weight="600">good enough to ship on the cheap rung — no escalation needed</text>
 <text x="40" y="204" class="warn m" font-size="10.5" font-weight="600">below the threshold — would escalate on proof of need</text>
-<text x="40" y="242" class="ink" font-size="15" font-weight="800">82% cleared the gate on the cheap rung.</text>
+<text x="40" y="242" class="ink" font-size="15" font-weight="800">83% cleared the gate on the cheap rung.</text>
 <text x="40" y="264" class="ink-mut" font-size="11">That is the savings lever — those requests need no strong model. Your dollar figure is your workload's; measure it.</text>
 <!-- RIGHT: cost bars -->
 <line x1="612" y1="300" x2="968" y2="300" class="n-stroke" stroke-width="1.3"/>
@@ -136,18 +137,18 @@
 <text x="677" y="318" text-anchor="middle" class="ink-mut" font-size="10">every call · top price</text>
 <rect x="788" y="250" width="82" height="50" rx="6" class="pass"/>
 <text x="829" y="242" text-anchor="middle" class="pass m" font-size="10.5" font-weight="700">Firstpass</text>
-<text x="829" y="318" text-anchor="middle" class="ink-mut" font-size="10">cheap-first, proven</text>
+<text x="829" y="318" text-anchor="middle" class="ink-mut" font-size="10">cheap-first, gated</text>
 <path d="M900 118 L900 294" fill="none" class="n-stroke" stroke-width="1.2" stroke-dasharray="3 3"/>
 <text x="910" y="200" class="ink-mut" font-size="10">strong paid</text>
-<text x="910" y="215" class="ink-mut" font-size="10">only on 18%</text>
-<text x="40" y="352" class="ink-mut" font-size="9.5">Measured: 82% serve fraction, 7.7% served-fail (single-model conformal). Cost bars illustrative — no dollar figure is measured; Firstpass measures your real savings.</text>
+<text x="910" y="215" class="ink-mut" font-size="10">only on 17%</text>
+<text x="40" y="352" class="ink-mut" font-size="9.5">Measured: ~83% serve fraction, 7.7% served-fail (in-sample, one run). Cost bars illustrative — no dollar figure is measured; Firstpass measures your real savings.</text>
 <!-- pulse -->
 <line x1="40" y1="138" x2="426" y2="138" class="flow p l" stroke-width="2"/>
 </svg>
-  <figcaption>Measured on 974 live MBPP tasks (single-model conformal): 82% of cheap-rung outputs cleared the serve gate and 7.7% served-failure, under the 10% bound at 95% confidence. In a deployed cascade the other 18% escalate; your cost savings depend on your models — measure them. Full run in <a href="benchmarks.html#live">Benchmarks</a>; the math in <a href="guarantee.html">The guarantee</a>.</figcaption>
+  <figcaption>Measured on 974 live MBPP tasks: about 83% of cheap-rung outputs cleared the serve gate with 7.7% served-failure, under the 10% target at 95% confidence by the exact-binomial test, on the same tasks that set the threshold. In a deployed cascade the other 17% escalate; your cost savings depend on your models — measure them. Full run in <a href="benchmarks.html#live">Benchmarks</a>; the math in <a href="guarantee.html">The guarantee</a>.</figcaption>
 </div>
 <div class="note"><span class="nt">New here? Read this after "How it works"</span> That page builds the gate and the ladder — the machinery under the picture above. This page is the guided tour: what a <em>request</em> is, how your prompts become hundreds of them, and how the same loop carries you from a one-shot question to a dynamic multi-agent workflow. The rest of the page is that loop, one request at a time.</div>
-<div class="recap">Route by proof of output, not prediction from prompt — the gate decides, and 82% of the time on a live coding run the cheap rung's output clears it.</div>
+<div class="recap">Route by proof of output, not prediction from prompt — the gate decides, and about 83% of the time on one live coding run the cheap rung's output cleared it.</div>
 
 <h2 id="request-shape">What a request looks like<a class="anchor" href="#request-shape" aria-label="Link to this section">#</a></h2>
 <div class="tldr">A request is a stock Anthropic (or OpenAI) API call — nothing Firstpass-specific on the wire. <b>The router reads exactly two optional headers and three structural body signals — tool count, image flag, a coarse prompt-size bucket — to choose a route.</b> It never reads your prompt text. Once a route matches, the full body is forwarded unchanged to whichever rung the route picks.</div>
@@ -358,7 +359,7 @@ x-firstpass-session: agent-run-4417     <span class="tk-c"># optional — budget
 <div class="recap">One loop, five outcomes. <b><code>served_from</code></b> on the receipt is the branch point for downstream code.</div>
 
 <h2 id="simple">A simple question<a class="anchor" href="#simple" aria-label="Link to this section">#</a></h2>
-<div class="tldr">Rung 0 runs, the gate passes, done. <b>No escalation, no overhead beyond a single cheap model call.</b> The receipt has one attempt, <code>served_from: "attempt"</code>, <code>served_rung: 0</code>. This is the common case — 82% of outputs on a live coding run clear the gate at rung 0.</div>
+<div class="tldr">Rung 0 runs, the gate passes, done. <b>No escalation, no overhead beyond a single cheap model call.</b> The receipt has one attempt, <code>served_from: "attempt"</code>, <code>served_rung: 0</code>. This is the common case — on one live coding run about 83% of outputs cleared the gate at rung 0.</div>
 <p>Start with the easy case. You ask a one-shot question that needs no tools. The agent sends one request; Firstpass opens it on rung 0 (the cheapest model), the gate passes, and that output is served. One request, one rung, done. Here is the actual call:</p>
 <div class="codeblock"><div class="cb-head"><span>bash</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code><span class="tk-c"># "model":"auto" hands the choice to the matched route's ladder</span>
 curl localhost:8080/v1/messages \
@@ -382,7 +383,7 @@ curl localhost:8080/v1/messages \
 <div class="recap"><code>served_from: "attempt"</code> · <code>served_rung: 0</code> — the cascade ran, the gate confirmed, the cheapest answer shipped.</div>
 
 <h2 id="complex">A complex question<a class="anchor" href="#complex" aria-label="Link to this section">#</a></h2>
-<div class="tldr">A complex task is a loop of independent requests — each routed and proven from scratch. <b>When the cheap rung's output fails the gate, the cascade climbs exactly one rung.</b> An easy turn later in the same loop re-enters at rung 0; the router never pins difficulty to a conversation.</div>
+<div class="tldr">A complex task is a loop of independent requests — each routed and gated from scratch. <b>When the cheap rung's output fails the gate, the cascade climbs exactly one rung.</b> By default an easy turn later in the same loop re-enters at rung 0; session promotion and pinning are opt-in.</div>
 <p>Now a real task: "find the bug in this handler and fix it." The agent can't answer in one shot — it reads files, reasons, edits, re-reads, and concludes. That is a <strong>loop</strong>, and every iteration is its own request:</p>
 <ul>
 <li>Request 1 — reason about the task, decide to read <code>handler.rs</code>.</li>
@@ -463,7 +464,7 @@ curl localhost:8080/v1/messages \
     &quot;api&quot;: &quot;anthropic.messages&quot;,
     &quot;prompt_hash&quot;: &quot;sha256:3d9b…&quot;,          <span class="tk-c">// salted hash — never the prompt text</span>
     &quot;features&quot;: {
-      &quot;version&quot;: 1, &quot;task_kind&quot;: &quot;code_edit&quot;, &quot;language&quot;: &quot;rust&quot;,
+      &quot;version&quot;: 1, &quot;task_kind&quot;: &quot;code_edit&quot;,
       &quot;agent&quot;: &quot;claude-code&quot;, &quot;prompt_token_bucket&quot;: 11,
       &quot;tool_count&quot;: 4, &quot;has_images&quot;: false, &quot;hour_bucket&quot;: 18
     }
@@ -495,8 +496,8 @@ curl localhost:8080/v1/messages \
 <div class="recap"><code>served_from: "attempt"</code> · <code>served_rung: 1</code> — a real gate ran, one escalation bought correctness; the receipt counts every dollar.</div>
 
 <h2 id="exhausted">Nothing clears the gate<a class="anchor" href="#exhausted" aria-label="Link to this section">#</a></h2>
-<div class="tldr">When no rung clears the gate — or a budget cap stops the climb — Firstpass never returns nothing. <b>It serves the strongest attempt it saw, stamped <code>served_from: "best_attempt"</code></b> so downstream code can detect and branch on it. Prefer a hard error? Set <code>on_exhausted = "error"</code>.</div>
-<p>Sometimes the task is hard enough that <em>no</em> rung passes the gate — or a per-request budget cap stops the climb first. Firstpass never returns nothing, and never pretends. It serves the <strong>strongest attempt it saw</strong> and stamps the receipt <code>served_from: "best_attempt"</code> — a flag your pipeline can branch on. Here a strict <code>json-valid</code> gate rejects every rung, and a <code>$0.02</code> per-request cap halts the climb before the top model is ever tried:</p>
+<div class="tldr">When no rung clears the gate, or a budget cap stops the climb, <b>Firstpass serves the best attempt it has, stamped <code>served_from: "best_attempt"</code></b> so downstream code can branch on it. With no usable attempt (every call failed, or a blocking gate withheld them all) the request ends in an error. <code>[budget] on_exhausted = "error"</code> also returns an error when a cap stops the climb.</div>
+<p>Sometimes the task is hard enough that <em>no</em> rung passes the gate — or a per-request budget cap stops the climb first. Firstpass then serves the <strong>best attempt it has</strong> and stamps the receipt <code>served_from: "best_attempt"</code> — a flag your pipeline can branch on. Here a strict <code>json-valid</code> gate rejects every rung, and a <code>$0.02</code> per-request cap halts the climb before the top model is ever tried:</p>
 <div class="figure"><svg class="fp-svg" viewBox="0 0 1000 340" role="img" aria-labelledby="exhT">
 <title id="exhT">Rung 0 (haiku) fails the json-valid gate, the cascade climbs to rung 1 (sonnet) which also fails, and the per-request budget cap stops the climb before the top rung is tried. With no rung passing, the best attempt seen — rung 1 — is served and the receipt is stamped served_from best_attempt, unproven, so downstream code can detect it.</title>
 <defs>
@@ -592,8 +593,8 @@ curl localhost:8080/v1/messages \
     &quot;counterfactual_baseline_usd&quot;: 0.0630
   }
 }</code></pre></div>
-<div class="note"><span class="nt">The served-failure guarantee, stated precisely</span> You always get bytes back — the strongest answer the budget bought — and the receipt marks it <em>unproven</em> so you can retry, flag, or fall back. It is never a silent bad answer dressed up as a good one. Prefer a hard error over a best-effort serve? Set <code>on_exhausted = "error"</code> and an exhausted ladder returns a structured error with <code>served_from: "error"</code> instead of a body. Either way the outcome is explicit — see <a href="guarantee.html">the guarantee</a>.</div>
-<div class="recap"><code>served_from: "best_attempt"</code> — unproven, flagged, and still real bytes. Never a silent bad answer, never a router error in place of a completion.</div>
+<div class="note"><span class="nt">What is served when nothing passes</span> The best attempt, marked <code>best_attempt</code> on the receipt so you can retry, flag, or fall back. Two settings turn this into an error: <code>[guard] block_on_fail</code> for attempts that fail a named gate, and <code>[budget] on_exhausted = "error"</code> when a cap stops the climb. See <a href="guarantee.html#delivery">the delivery rule</a>.</div>
+<div class="recap"><code>served_from: "best_attempt"</code> — unproven, flagged, and still real bytes. An error instead when a blocking gate, a budget cap or a breaker refuses, or no rung returned an answer.</div>
 
 <h2 id="failover">A provider is down<a class="anchor" href="#failover" aria-label="Link to this section">#</a></h2>
 <div class="tldr">A provider <code>5xx</code> is an <b>abstain</b>, not a gate failure. The cascade tries the next rung — which can live on a completely different provider. <b>The client sees one ordinary response; only the receipt reveals the failover.</b> A hard <code>4xx</code> stops immediately — the request itself was wrong, and another provider can't fix that.</div>
@@ -683,7 +684,7 @@ curl localhost:8080/v1/messages \
     &quot;escalations&quot;: 1
   }
 }</code></pre></div>
-<div class="note"><span class="nt">A hard 4xx is not a failover</span> A <code>4xx</code> means the request itself was wrong — malformed body, bad auth — and a stronger model on another provider can't fix that. So the ladder stops immediately with <code>served_from: "error"</code> and a structured error to the caller. Failover is only for provider-side faults (<code>5xx</code>, transport), where the <em>same</em> request may well succeed elsewhere.</div>
+<div class="note"><span class="nt">A hard 4xx is not a failover</span> A <code>4xx</code> means the request itself was wrong — malformed body, bad auth — and a stronger model on another provider can't fix that. So the ladder stops immediately with <code>served_from: "error"</code> and the caller gets the same status in its own API's error shape. A prompt too long for one rung is different: the ladder climbs, and only if no rung fits it does the caller get a <code>400</code> saying <code>prompt is too long</code>. Failover is for provider-side faults (<code>429</code>, <code>5xx</code>, transport), where the <em>same</em> request may well succeed elsewhere.</div>
 <div class="recap">Provider fault = <code>abstain</code> = try the next rung. Cross-provider failover is automatic when your ladder spans providers; the client never sees the switch.</div>
 
 <h2 id="observe">Observe mode: shadow, zero change<a class="anchor" href="#observe" aria-label="Link to this section">#</a></h2>
@@ -845,8 +846,8 @@ mode  = "observe"</code></pre></div>
 <div class="recap">Concurrency is just volume. Per-worker routes differentiate; a shared <code>x-firstpass-session</code> ties the team's spend to one budget cap.</div>
 
 <h2 id="multiturn">Multi-turn &amp; "previous context"<a class="anchor" href="#multiturn" aria-label="Link to this section">#</a></h2>
-<div class="tldr">The router keeps no memory between turns — <b>and that is the feature.</b> Context rides in the request body (the full history, resent every turn), so the model that answers turn 12 can be different from turn 1 and lose nothing. Every turn re-enters the cascade at the start rung and is proven from scratch.</div>
-<p>This is the question that trips people up, so here is the blunt version: <strong>the router does not remember your conversation, and that is the feature.</strong> Statelessness is what makes per-request proof safe to run on every call — a router that pinned "this conversation needs Opus" would be trading a correctness guarantee for a cost guess.</p>
+<div class="tldr">By default the router keeps no routing memory between turns. Context rides in the request body (the full history, resent every turn), so the model that answers turn 12 can be different from turn 1 and lose nothing. Every turn re-enters the cascade at the start rung and is gated again. <code>[escalation.session_promotion]</code> and <a href="routing.html#pinning">session pinning</a> are opt-in exceptions.</div>
+<p>This is the question that trips people up, so here is the blunt version: <strong>by default the router does not remember your conversation.</strong> Session promotion and session pinning change that only when you configure them, and the gates still run on every turn.</p>
 <p>Where does the context go, then? Into the request body. An LLM is stateless — every turn, the client (Claude Code, the SDK) resends the <em>entire</em> message history so the model can "remember." That history is part of the <code>POST</code> Firstpass forwards. So the context absolutely reaches the model — it just rides in the prompt, not in any router-side memory. You can watch it happen: turn&nbsp;2's body is turn&nbsp;1's body with the last exchange appended verbatim.</p>
 <div class="codeblock"><div class="cb-head"><span>json</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code><span class="tk-c">// TURN 1 — the POST body carries a single message</span>
 "messages": [
@@ -868,17 +869,17 @@ mode  = "observe"</code></pre></div>
   ] }
 ]</code></pre></div>
 <p class="subh">What actually carries across turns</p>
-<p>The body grew from one message to three, and it only ever grows — every future turn stacks on top of this one. Here is the payoff that surprises people: because the whole thread rides in the body, the rung that answers turn&nbsp;12 can be a <em>different</em> model than answered turn&nbsp;1 and lose nothing. Each call reads the transcript cold, so continuity lives in the bytes, not in any one model's memory. Turn&nbsp;12 re-enters the cascade at the same start rung as turn&nbsp;1 and is proven from scratch. Two things, and only two, thread across the calls of one conversation:</p>
+<p>The body grew from one message to three, and it only ever grows — every future turn stacks on top of this one. Here is the payoff that surprises people: because the whole thread rides in the body, the rung that answers turn&nbsp;12 can be a <em>different</em> model than answered turn&nbsp;1 and lose nothing. Each call reads the transcript cold, so continuity lives in the bytes, not in any one model's memory. Turn&nbsp;12 re-enters the cascade at the same start rung as turn&nbsp;1 and is gated again. By default, two things thread across the calls of one conversation:</p>
 <div class="tblwrap"><table>
 <thead><tr><th>Thread</th><th>What it carries across turns</th></tr></thead>
 <tbody>
-<tr><td><code>x-firstpass-session</code> → budget</td><td>A spend cap and an audit grouping. The <em>only</em> conversation-aware knob. It never changes which model is picked — only whether the session has money left.</td></tr>
-<tr><td>Learned start-rung <span class="ink-mut">(optional)</span></td><td>An off-by-default bandit (ADR&nbsp;0007) can learn a smarter <em>entry</em> rung for a class of traffic — keyed by request features, <strong>not</strong> by conversation. It moves where the climb begins; the gate still decides what ships, so it can never change correctness.</td></tr>
+<tr><td><code>x-firstpass-session</code> → budget</td><td>A spend cap and an audit grouping. On its own it does not change which model is picked, only whether the session has money left. With session promotion or pinning configured, the session also affects the start rung.</td></tr>
+<tr><td>Learned start-rung <span class="ink-mut">(optional)</span></td><td>An off-by-default bandit (ADR&nbsp;0007) can learn a smarter <em>entry</em> rung for a class of traffic — keyed by request features, <strong>not</strong> by conversation. It moves where the climb begins; the gate still runs on what is served.</td></tr>
 </tbody>
 </table></div>
-<div class="note warn"><span class="nt">Common mistake</span> Assuming that because turn 8 escalated to sonnet, turn 9 will start there too. It won't — every turn re-enters at rung 0 and is proven from scratch. An "easy" turn 9 answer from the cheap rung is exactly as cheap as it would have been in a brand-new conversation. The session budget is the one thing that connects turns; the routing logic treats each one as if no prior turns exist.</div>
+<div class="note warn"><span class="nt">Common mistake</span> Assuming that because turn 8 escalated to sonnet, turn 9 will start there too. By default it won't: the turn re-enters at the start rung and is gated again. An "easy" turn 9 answer from the cheap rung is exactly as cheap as it would have been in a brand-new conversation. Session promotion and pinning, when configured, do carry a start rung across turns.</div>
 <div class="figure"><svg class="fp-svg" viewBox="0 0 1000 250" role="img" aria-labelledby="mtT">
-<title id="mtT">Each turn of a conversation re-enters the cascade independently at the start rung and is proven from scratch. The router keeps no memory between turns. The only line connecting the turns is the session budget, which caps their combined spend.</title>
+<title id="mtT">Each turn of a conversation re-enters the cascade independently at the start rung and is gated again. By default the router keeps no routing memory between turns; the session budget caps their combined spend.</title>
 <defs><marker id="mtA" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="var(--accent)"/></marker></defs>
 <text x="40" y="30" class="ink" font-size="13" font-weight="640">Every turn starts fresh — only the budget carries over</text>
 <!-- turns -->
@@ -910,9 +911,9 @@ mode  = "observe"</code></pre></div>
 <line x1="115" y1="122" x2="115" y2="166" class="flow p s d2" stroke-width="2"/>
 <line x1="515" y1="122" x2="515" y2="166" class="flow p s d4" stroke-width="2"/>
 </svg>
-  <figcaption>Statelessness is the feature. A router that pinned "this conversation needs Opus" would trade a correctness guarantee for a cost guess — Firstpass re-proves every turn instead.</figcaption>
+  <figcaption>By default each turn is routed on its own and gated again. Session promotion and pinning are opt-in.</figcaption>
 </div>
-<div class="recap">Stateless router, stateful body — context rides in the bytes, not in any router-side memory; every turn is proven from scratch.</div>
+<div class="recap">Stateless router, stateful body — context rides in the bytes, not in any router-side memory; every turn is gated again.</div>
 
 <h2 id="modes">Claude Code vs the Agent SDK<a class="anchor" href="#modes" aria-label="Link to this section">#</a></h2>
 <div class="tldr">Both are HTTP clients that speak the Anthropic dialect. <b>Wire either to Firstpass with one env var or one constructor option</b> and every call — reasoning, tools, subagents — routes through the cascade. Everything on this page applies identically to either client.</div>
@@ -937,7 +938,7 @@ const client = new Anthropic({ baseURL: "http://localhost:8080" });
 <tr><td>The cascade proves and serves each request; the receipt counts its cost against an always-strong baseline.</td><td><strong>Long-context spend.</strong> History rides in every request, so a long session inflates <em>every</em> rung's input tokens. The cascade doesn't summarize history — that's the client's job — so name it, measure it on the receipts, and cap it with <code>per_session_usd</code>.</td></tr>
 </tbody>
 </table></div>
-<div class="note"><span class="nt">The safe default when routing can't apply</span> If a request can't be routed faithfully — an unknown dialect quirk, a translation Firstpass won't risk — it falls back to <em>observe</em> and forwards the original untouched. The served-failure guarantee holds: you never get a worse answer than the provider would have given, only a proven-cheaper one when the gate allows.</div>
+<div class="note"><span class="nt">The safe default when routing can't apply</span> If a request can't be routed faithfully — an unknown dialect quirk, a translation Firstpass won't risk — it falls back to <em>observe</em> and forwards the original untouched. Such a request is not gated, and the receipt records why.</div>
 <div class="recap">Zero config routes everything to one ladder in observe mode. Tags and mode switches add differentiation; <code>per_session_usd</code> caps total spend.</div>
 
 <h2 id="tackle">How Firstpass tackles all of it<a class="anchor" href="#tackle" aria-label="Link to this section">#</a></h2>
@@ -947,7 +948,7 @@ const client = new Anthropic({ baseURL: "http://localhost:8080" });
 <thead><tr><th>You have…</th><th>Firstpass sees…</th><th>You steer it with…</th></tr></thead>
 <tbody>
 <tr><td>A simple question</td><td>One request → rung 0 + gate</td><td>Nothing — the default just works</td></tr>
-<tr><td>A complex task</td><td>Many independent requests, each re-proven</td><td>The ladder + gate per route</td></tr>
+<tr><td>A complex task</td><td>Many independent requests, each gated again</td><td>The ladder + gate per route</td></tr>
 <tr><td>Subagents</td><td>Tagged requests matched to their own route</td><td><code>x-firstpass-subagent</code> + <code>[[route]]</code></td></tr>
 <tr><td>Agent teams / workflows</td><td>More concurrent requests, matched individually</td><td>Per-worker routes + shared session budget</td></tr>
 <tr><td>Multi-turn conversation</td><td>Independent turns; history rides in the body</td><td><code>x-firstpass-session</code> → <code>per_session_usd</code></td></tr>
@@ -963,7 +964,7 @@ const client = new Anthropic({ baseURL: "http://localhost:8080" });
 <footer class="foot"><div class="wrap">
   <div class="cols">
     <div><a class="brand" href="../index.html" style="margin-bottom:14px"><svg class="fp-mark" width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7.5" fill="#19E3B1"/><path class="st" d="M6.5 25.2H14.4V17.2H22.2V9.2H26.4" fill="none" stroke="#041410" stroke-width="2.5" stroke-opacity=".38" stroke-linecap="round" stroke-linejoin="round"/><path class="lit" d="M6.5 25.2H14.4" stroke="#041410" stroke-width="4.6" stroke-linecap="round"/></svg>Firstpass</a>
-      <p class="about">An open-source adaptive LLM router. Proof over prediction — the cheapest model takes the first pass, and it proves the output before it serves it.</p></div>
+      <p class="about">An open-source adaptive LLM router. Proof over prediction — the cheapest model takes the first pass, and it checks the output before it serves it.</p></div>
     <div><h4>Product</h4><a href="index.html">Overview</a><a href="how-it-works.html">How it works</a><a href="guarantee.html">The guarantee</a><a href="benchmarks.html">Benchmarks</a></div>
     <div><h4>Reference</h4><a href="configuration.html">Configuration</a><a href="cli.html">CLI</a><a href="api.html">API & MCP</a><a href="providers.html">Providers</a></div>
     <div><h4>Project</h4><a href="https://github.com/dshakes/firstpass">GitHub</a><a href="https://github.com/dshakes/firstpass/releases">Releases</a><a href="https://github.com/dshakes/firstpass/blob/main/LICENSE">License</a></div>

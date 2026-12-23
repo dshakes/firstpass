@@ -52,6 +52,7 @@
 <a href="benchmarks.html"><span class="num">15</span>Benchmarks</a>
 <a href="experiments.html"><span class="num">16</span>Choose by proof</a>
 <a href="agents.html"><span class="num">17</span>Coding agents</a>
+<a href="evaluation.html"><span class="num">18</span>Evaluation</a>
 </div>
 </nav></aside>
 <main class="content" id="main">
@@ -133,59 +134,31 @@
 <div class="note warn"><span class="nt">Common mistake</span> Assuming the hash chain detects dropped receipts. It catches <em>tampering with written records</em> — any edit, reorder, or in-place deletion breaks a <code>prev_hash</code> link. But a receipt that was <em>never written</em> leaves the chain over the surviving records perfectly intact: there is no mismatch to find, because the missing record was never a link. The chain proves the integrity of what's there, not the completeness of what should be. Use <a href="#durable">durable mode</a> to close that write gap first; the chain handles everything else.</div>
 <div class="recap">Each receipt's SHA-256 hash covers its content and its predecessor's hash — edit, reorder, or delete any record and the break is localized and provable at the exact index.</div>
 
+<div class="figure"><img src="../assets/diagrams/receipts.svg" alt="Receipts form a hash chain; verify re-derives it and a published checkpoint catches truncation or rewrite." style="width:100%;height:auto" loading="lazy"><figcaption>What plain verify catches, and what needs a checkpoint.</figcaption></div>
 <h2 id="record">A real receipt<a class="anchor" href="#record" aria-label="Link to this section">#</a></h2>
-<div class="tldr">A receipt (internally a <b>Trace</b>) carries: an <code>attempts[]</code> array — one entry per rung tried, with model, provider, in/out tokens, cost, latency, each gate's verdict, and the overall verdict — and a <code>final{}</code> block with the served rung and model, total cost, gate overhead, total latency, escalation count, the counterfactual baseline, and savings. The two hashes at the root are the chain links that make every record auditable.</div>
-<p>A receipt is a JSON object. The load-bearing fields are the trace id, the attempts (each with its gate verdicts and cost), the mode, the total cost, and the two hashes.</p>
+<div class="tldr">A receipt (internally a <b>Trace</b>) carries: an <code>attempts[]</code> array — one entry per rung tried, with model, provider, in/out tokens, cost, latency, each gate's verdict, and the overall verdict — and a <code>final{}</code> block with the served rung and model, total cost, gate overhead, total latency, escalation count, the counterfactual baseline, and savings. The <code>prev_hash</code> link at the root is what chains each record to the one before.</div>
+<p>A receipt is a JSON object. The sample below is from a run of the proxy against a local mock model, with fields trimmed. An export stores <code>prev_hash</code>; a record&#x27;s own hash is re-derived from its contents. The saving is negative here because the request paid for both rungs.</p>
 <p class="subh">The attempts array — one entry per rung tried</p>
-<p>Each entry in <code>attempts</code> records one model call end-to-end: which rung, which model and provider, how many tokens were consumed and at what cost, the latency, each gate's name and verdict, and the overall verdict (<code>"serve"</code> or <code>"escalate"</code>). If there are two attempts, the first rung failed a gate and the router escalated to the next rung automatically.</p>
+<p>Each entry in <code>attempts</code> records one model call end-to-end: which rung, which model and provider, how many tokens were consumed and at what cost, the latency, each gate's name and verdict, and the overall verdict (<code>"pass"</code>, <code>"fail"</code> or <code>"abstain"</code>). If there are two attempts, the first rung failed a gate and the router escalated to the next rung automatically.</p>
 <p class="subh">The final block — the decision summary</p>
-<p>The <code>final</code> block summarizes what the caller received. <code>served_rung</code> and <code>served_from</code> name the winning attempt. <code>counterfactual_baseline_usd</code> is what the same call would have cost routed straight to the configured strong model; <code>savings_usd</code> is the difference. These two fields are how you audit the router's cost claim — per call, in the log, not in a dashboard you have to trust.</p>
+<p>The <code>final</code> block summarizes what the caller received. <code>served_rung</code> names the winning rung and <code>served_from</code> says where the answer came from. <code>counterfactual_baseline_usd</code> is what the same call would have cost routed straight to the configured strong model; <code>savings_usd</code> is the difference. These two fields are how you audit the router's cost claim — per call, in the log, not in a dashboard you have to trust.</p>
 <div class="codeblock"><div class="cb-head"><span>json</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>{
-  &quot;trace_id&quot;: &quot;tr_9f2c8a41d3e7&quot;,
-  &quot;ts&quot;: &quot;2026-07-20T18:42:07Z&quot;,
-  &quot;tenant_id&quot;: &quot;acme-prod&quot;,
-  &quot;session_id&quot;: &quot;sess_8821b&quot;,
-  &quot;mode&quot;: &quot;balanced&quot;,
-  &quot;policy&quot;: &quot;default&quot;,
-  &quot;request&quot;: { &quot;api&quot;: &quot;anthropic.messages&quot;, &quot;prompt_hash&quot;: &quot;sha256:1a2b3c…&quot;,
-               &quot;features&quot;: { &quot;tool_count&quot;: 0, &quot;has_images&quot;: false } },
+  &quot;prev_hash&quot;: &quot;0000000000000000000000000000000000000000000000000000000000000000&quot;,
+  &quot;mode&quot;: &quot;enforce&quot;,
   &quot;attempts&quot;: [
-    {
-      &quot;rung&quot;: 0, &quot;model&quot;: &quot;anthropic/claude-haiku-4-5&quot;, &quot;provider&quot;: &quot;anthropic&quot;,
-      &quot;in_tokens&quot;: 312, &quot;out_tokens&quot;: 84, &quot;cost_usd&quot;: 0.0003, &quot;latency_ms&quot;: 418,
-      &quot;gates&quot;: [
-        { &quot;name&quot;: &quot;json-valid&quot;, &quot;verdict&quot;: &quot;pass&quot; },
-        { &quot;name&quot;: &quot;schema&quot;,     &quot;verdict&quot;: &quot;fail&quot;, &quot;reason&quot;: &quot;missing &#x27;total&#x27;&quot; }
-      ],
-      &quot;verdict&quot;: &quot;escalate&quot;
-    },
-    {
-      &quot;rung&quot;: 1, &quot;model&quot;: &quot;openai/gpt-4.1-mini&quot;, &quot;provider&quot;: &quot;openai&quot;,
-      &quot;in_tokens&quot;: 398, &quot;out_tokens&quot;: 91, &quot;cost_usd&quot;: 0.0018, &quot;latency_ms&quot;: 631,
-      &quot;gates&quot;: [
-        { &quot;name&quot;: &quot;json-valid&quot;, &quot;verdict&quot;: &quot;pass&quot; },
-        { &quot;name&quot;: &quot;schema&quot;,     &quot;verdict&quot;: &quot;pass&quot;, &quot;score&quot;: 0.83 }
-      ],
-      &quot;verdict&quot;: &quot;serve&quot;
-    }
+    { &quot;rung&quot;: 0, &quot;model&quot;: &quot;anthropic/claude-haiku-4-5&quot;, &quot;cost_usd&quot;: 0.000732,
+      &quot;gates&quot;: [{ &quot;gate_id&quot;: &quot;json-valid&quot;, &quot;verdict&quot;: &quot;fail&quot; }], &quot;verdict&quot;: &quot;fail&quot; },
+    { &quot;rung&quot;: 1, &quot;model&quot;: &quot;anthropic/claude-sonnet-5&quot;, &quot;cost_usd&quot;: 0.002196,
+      &quot;gates&quot;: [{ &quot;gate_id&quot;: &quot;json-valid&quot;, &quot;verdict&quot;: &quot;pass&quot; }], &quot;verdict&quot;: &quot;pass&quot; }
   ],
-  &quot;final&quot;: {
-    &quot;served_rung&quot;: 1,
-    &quot;served_from&quot;: &quot;openai/gpt-4.1-mini&quot;,
-    &quot;total_cost_usd&quot;: 0.0021,
-    &quot;gate_cost_usd&quot;: 0.0000,
-    &quot;total_latency_ms&quot;: 1049,
-    &quot;escalations&quot;: 1,
-    &quot;counterfactual_baseline_usd&quot;: 0.0089,
-    &quot;savings_usd&quot;: 0.0068
-  },
-  &quot;prev_hash&quot;: &quot;sha256:a91f7c…&quot;,
-  &quot;hash&quot;: &quot;sha256:5c02d9…&quot;
+  &quot;final&quot;: { &quot;served_rung&quot;: 1, &quot;served_from&quot;: &quot;attempt&quot;, &quot;escalations&quot;: 1,
+             &quot;total_cost_usd&quot;: 0.002928,
+             &quot;counterfactual_baseline_usd&quot;: 0.002196, &quot;savings_usd&quot;: -0.000732 }
 }</code></pre></div>
 <div class="note"><span class="nt">Key idea</span> The receipt tells you <em>what would have happened</em> alongside what did. <code>counterfactual_baseline_usd</code> is the cost if every call had gone straight to the strong model; <code>savings_usd</code> is the difference. This is how you audit the router's savings claim — per call, in the log, without trusting a dashboard.</div>
-<div class="note info"><span class="nt">Under the hood</span> The savings counterfactual counts cache-read tokens at full input price — a known modeling gap if your workload is heavily cached. <code>total_cost_usd</code> is what Firstpass actually spent; what you would have spent unrouted depends on your provider's cache pricing, which Firstpass does not model.</div>
+<div class="note info"><span class="nt">Under the hood</span> The counterfactual is an estimate about a call that never happened. It prices the served call's token counts at the top rung's rates and assumes the top model would have produced the same amount of output with an equally warm cache: tokens the served call read from or wrote to a prompt cache are priced as reads or writes at the top rung's own cache rates. When Firstpass itself moved the session to another model, always calling the top rung would have read some of what was written, so the baseline and the saving can read high on that request. Receipts written before this change left cached tokens out of the baseline, which understated savings on cached traffic; they are not rewritten.</div>
 <div class="note warn"><span class="nt">Common mistake</span> Reading only <code>total_cost_usd</code> and ignoring <code>gate_cost_usd</code>. Gate cost is the overhead Firstpass added to verify the output; it is already folded into <code>total_cost_usd</code>, but isolating it lets you measure the verification tax against the savings shown in <code>savings_usd</code>.</div>
-<div class="recap">A receipt is a <b>Trace</b> — an <code>attempts[]</code> array with per-rung costs and gate verdicts, and a <code>final{}</code> block with savings accounting — plus the two hash links that make it chain-verifiable.</div>
+<div class="recap">A receipt is a <b>Trace</b> — an <code>attempts[]</code> array with per-rung costs and gate verdicts, and a <code>final{}</code> block with savings accounting — plus the <code>prev_hash</code> link that makes it chain-verifiable.</div>
 
 <p class="subh" id="optional">Optional fields</p>
 <p>These fields are omitted when absent, so a receipt written without them hashes the same as before.</p>
@@ -200,12 +173,15 @@
 <p>All omitted when absent, so older receipts re-derive the same hash.</p>
 <div class="defs">
   <div class="row"><div class="k">session_pin</div><div class="v">On pinned routes: <code>rule</code> (<code>cold</code>, <code>pinned_tool_loop</code>, <code>stay</code>, <code>downgrade</code>, <code>upgrade_gate_fail</code>), <code>pinned_before</code>, <code>pinned_after</code>, and <code>switch</code> (the <a href="routing.html#breakeven">break-even inputs and result</a>, plus <code>penalty_billed_usd</code> and <code>penalty_delta_usd</code> after a switch). <code>upgrade_gate_fail</code> also covers an escalation caused by a provider error.</div></div>
-  <div class="row"><div class="k">skipped_rungs</div><div class="v">Rungs not called because the request could not fit their <code>context_window</code>: <code>rung</code>, <code>model</code>, <code>reason</code>. Not attempts: nothing was sent or billed.</div></div>
+  <div class="row"><div class="k">skipped_rungs</div><div class="v">Rungs not called: the request did not fit their <code>context_window</code>, could not be translated for them, or their provider had no key. On a <code>translation_rejected</code> or <code>native_shape_unsupported</code> relay, also the rungs that were called and refused, as <code>rejected_&lt;status&gt;</code>. <code>rung</code>, <code>model</code>, <code>reason</code> (<a href="providers.html#matrix">tokens</a>). Not attempts: nothing was billed.</div></div>
+  <div class="row"><div class="k">attempts[].stop_reason</div><div class="v"><code>refusal</code>, <code>pause_turn</code> or <code>model_context_window_exceeded</code>, whichever provider answered. A refusal is served without climbing unless the route sets <a href="configuration.html"><code>on_refusal = "escalate"</code></a>, and its verdict is <code>abstain</code>.</div></div>
+  <div class="row"><div class="k">attempts[].cache_write_1h_tokens</div><div class="v">The part of <code>cache_write_tokens</code> written with a one-hour lifetime, billed at its own rate.</div></div>
   <div class="row"><div class="k">attempts[].losses</div><div class="v">What translation dropped, rewrote or added: <code>kind</code>, <code>direction</code>, <code>count</code> and a fixed-vocabulary <code>detail</code>. Never content (<a href="providers.html#loss">table</a>).</div></div>
+  <div class="row"><div class="k">risk</div><div class="v">The serve threshold in force and the claim behind it: <code>source</code> (<code>eprocess</code>, <code>aci</code> or <code>fixed</code>), <code>threshold</code>, and for the e-process <code>alpha</code>, <code>delta</code>, <code>e_value</code>, <code>certified_at_round</code>, <code>calibration_n</code> (how many outcomes the e-value came from) and <code>calibration_digest</code> (a commitment to those outcomes, in order, and to the controller's parameters). To recompute the bound, replay the reported outcomes through the same parameters and compare both values. The controller lives in memory: the set starts at the last restart or reload that reset it. <code>aci</code> and <code>fixed</code> carry no digest; neither claims a per-request bound.</div></div>
   <div class="row"><div class="k">attempts[].gate_ms</div><div class="v">Wall time of that attempt's gates. They run concurrently, so it is not the sum of each gate's <code>ms</code>.</div></div>
   <div class="row"><div class="k">final.ttfb_ms</div><div class="v">Time from the request reaching the proxy to the gated answer being ready to send. Enforce path only.</div></div>
   <div class="row"><div class="k">attempts[].rate_limit_retries</div><div class="v">429s retried on that rung before the recorded outcome.</div></div>
-  <div class="row"><div class="k">ungated_reason</div><div class="v">Why an answer on an enforce route was not gated (for example <code>mode_observe</code>, <code>ladder_dialect_mismatch</code>), or <code>no_gate_ran</code> when no gate reached a verdict.</div></div>
+  <div class="row"><div class="k">ungated_reason</div><div class="v">Why an answer on an enforce route was not gated (for example <code>mode_observe</code>, <code>untranslatable_server_tool</code>), or <code>no_gate_ran</code> when no gate reached a verdict. <code>batch_cost_unknown</code> and <code>background_cost_unknown</code> mark a relayed <a href="api.html#relays">message batch or background response</a>: its <code>total_cost_usd</code> of 0 is not its cost. <code>embeddings_cost_estimated</code> means the cost is an estimate.</div></div>
   <div class="row"><div class="k">final.budget_stop</div><div class="v">The <code>[budget]</code> cap that stopped escalation or refused the request.</div></div>
   <div class="row"><div class="k">final.breaker</div><div class="v">The <code>[breaker]</code> that tripped: <code>name</code> and <code>action</code> (<code>refuse</code> or <code>warn</code>).</div></div>
 </div>
@@ -296,20 +272,20 @@ firstpass verify --checkpoint checkpoints.txt</code></pre></div>
 <div class="recap">Tool calls have their own hash chain, verified by <code>firstpass verify</code> against the local store only. Arguments appear as a hash and a size, never as values.</div>
 
 <h2 id="durable">Durable never-drop<a class="anchor" href="#durable" aria-label="Link to this section">#</a></h2>
-<div class="tldr">The default write mode is <code>best_effort</code>. Under load, a dropped write creates a <b>gap in the chain</b> — indistinguishable from a deletion if you need a complete audit trail. <code>FIRSTPASS_RECEIPTS=durable</code> spills receipts to disk under backpressure and drains on boot, so <b>no decision is silently lost</b> and the chain stays valid across restarts and load spikes.</div>
-<p>Under load, a best-effort writer might drop a receipt — and a gap in the chain is as bad as a tamper. Durable mode closes that hole:</p>
+<div class="tldr">The default write mode is <code>best_effort</code>. Under load, a dropped write leaves a <b>missing record</b> that <code>verify</code> cannot see. <code>FIRSTPASS_RECEIPTS=durable</code> spills receipts to disk under backpressure and drains on boot, so <b>backpressure does not lose receipts</b> and the chain stays valid across restarts and load spikes. It does not cover a process abort, or a dead writer or disk error; the last two are counted in <code>firstpass_traces_dropped_total</code>.</div>
+<p>Under load, a best-effort writer might drop a receipt. Durable mode covers that case:</p>
 <div class="codeblock"><div class="cb-head"><span>bash</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>FIRSTPASS_RECEIPTS=durable firstpass up</code></pre></div>
-<p>With <code>FIRSTPASS_RECEIPTS=durable</code>, receipts <strong>spill to disk under backpressure</strong> and <strong>drain on boot</strong>, so no decision is lost and the chain stays valid across restarts and load spikes. The default is <code>best_effort</code>; switch to <code>durable</code> when an unbroken audit trail is a requirement, not a nicety.</p>
-<div class="note warn"><span class="nt">Common mistake</span> Relying on the hash chain alone to detect dropped receipts. A receipt that was never written leaves no hash mismatch — the chain over the surviving records stays intact, so <code>verify</code> reports success even though a record is missing. The chain attests integrity, not completeness; use durable mode when a gapless audit trail is a hard requirement.</div>
-<div class="recap">Durable mode closes the write gap: receipts spill to disk under backpressure and drain on restart — the hash chain then handles everything else.</div>
+<p>With <code>FIRSTPASS_RECEIPTS=durable</code>, receipts <strong>spill to disk under backpressure</strong> and <strong>drain on boot</strong>, so backpressure loses no receipt and the chain stays valid across restarts and load spikes. The default is <code>best_effort</code>; switch to <code>durable</code> when an unbroken audit trail is a requirement, not a nicety.</p>
+<div class="note warn"><span class="nt">Common mistake</span> Relying on the hash chain alone to detect dropped receipts. A receipt that was never written leaves no hash mismatch — the chain over the surviving records stays intact, so <code>verify</code> reports success even though a record is missing. The chain attests integrity, not completeness; use durable mode, and alert on <code>firstpass_traces_dropped_total</code>, when completeness matters.</div>
+<div class="recap">Durable mode covers backpressure: receipts spill to disk under backpressure and drain on restart — the hash chain then handles everything else.</div>
 
 <h2 id="compliance">Compliance<a class="anchor" href="#compliance" aria-label="Link to this section">#</a></h2>
-<div class="tldr">The receipt chain is the foundation for compliance workflows: every served output traces to a full decision record, cost is itemized per call, tampering is provably detectable at a specific index, and the check runs <b>without the vendor in the loop</b>.</div>
+<div class="tldr">The receipt chain is the foundation for compliance workflows: every served output traces to a full decision record, cost is itemized per call, an edit inside the chain is reported at a specific index (checkpoints cover the tail), and the check runs <b>without the vendor in the loop</b>.</div>
 <p>The receipt chain is the substrate for audit and compliance workflows:</p>
 <ul>
   <li><strong>Answerability</strong> — every served output traces to a decision with its full rationale.</li>
   <li><strong>Cost attribution</strong> — model spend and gate cost are itemized per decision.</li>
-  <li><strong>Tamper evidence</strong> — an altered log is provably altered, at a specific index.</li>
+  <li><strong>Tamper evidence</strong> — an edit inside the chain is reported at a specific index; a published checkpoint covers the newest records.</li>
   <li><strong>Independence</strong> — the check runs without the vendor in the loop.</li>
 </ul>
 <p>Verify receipts programmatically over MCP with the <code>verify_receipts</code> tool — see <a href="api.html#mcp">API &amp; MCP</a>.</p>
@@ -323,7 +299,7 @@ firstpass verify --checkpoint checkpoints.txt</code></pre></div>
 <footer class="foot"><div class="wrap">
   <div class="cols">
     <div><a class="brand" href="../index.html" style="margin-bottom:14px"><svg class="fp-mark" width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7.5" fill="#19E3B1"/><path class="st" d="M6.5 25.2H14.4V17.2H22.2V9.2H26.4" fill="none" stroke="#041410" stroke-width="2.5" stroke-opacity=".38" stroke-linecap="round" stroke-linejoin="round"/><path class="lit" d="M6.5 25.2H14.4" stroke="#041410" stroke-width="4.6" stroke-linecap="round"/></svg>Firstpass</a>
-      <p class="about">An open-source adaptive LLM router. Proof over prediction — the cheapest model takes the first pass, and it proves the output before it serves it.</p></div>
+      <p class="about">An open-source adaptive LLM router. Proof over prediction — the cheapest model takes the first pass, and it checks the output before it serves it.</p></div>
     <div><h4>Product</h4><a href="index.html">Overview</a><a href="how-it-works.html">How it works</a><a href="guarantee.html">The guarantee</a><a href="benchmarks.html">Benchmarks</a></div>
     <div><h4>Reference</h4><a href="configuration.html">Configuration</a><a href="cli.html">CLI</a><a href="api.html">API & MCP</a><a href="providers.html">Providers</a></div>
     <div><h4>Project</h4><a href="https://github.com/dshakes/firstpass">GitHub</a><a href="https://github.com/dshakes/firstpass/releases">Releases</a><a href="https://github.com/dshakes/firstpass/blob/main/LICENSE">License</a></div>

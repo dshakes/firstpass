@@ -532,8 +532,9 @@ pub enum RouteClass {
     Model(Dialect),
     /// A $0 model-route call (count tokens): operator key injected; not checked or budgeted (D3).
     Free(Dialect),
-    /// A Gemini action other than generate / countTokens. It would be relayed with no receipt,
-    /// so its spend could not be metered: refused for VK requests (fail closed).
+    /// Everything not listed here: a Gemini action other than generate / countTokens, an
+    /// embeddings, batch or stored-response relay, and any route added later. Its spend is not
+    /// metered against a key, so VK requests are refused (fail closed).
     Unmetered,
     /// The MCP gateway (`/mcp/*`): a virtual key is a model-spend credential only, so it is
     /// refused here with the opaque 401 a legacy key gets on a model route (third review).
@@ -549,6 +550,8 @@ pub fn route_class(path: &str) -> RouteClass {
         "/v1/messages" => RouteClass::Model(Dialect::Anthropic),
         "/v1/messages/count_tokens" => RouteClass::Free(Dialect::Anthropic),
         "/v1/chat/completions" | "/v1/responses" => RouteClass::Model(Dialect::Openai),
+        "/v1/feedback" | "/v1/capabilities" | "/v1/models" | "/v1/receipts" | "/v1/experiments"
+        | "/v1/spend" => RouteClass::Other,
         p if p == "/mcp" || p.starts_with("/mcp/") => RouteClass::Mcp,
         p => match p.strip_prefix("/v1beta/models/") {
             // Classified on the DECODED segment, through the same validator the handler routes
@@ -564,7 +567,7 @@ pub fn route_class(path: &str) -> RouteClass {
                     _ => RouteClass::Unmetered,
                 }
             }
-            None => RouteClass::Other,
+            None => RouteClass::Unmetered,
         },
     }
 }
@@ -753,6 +756,14 @@ pub fn filter_anthropic_beta(headers: &mut HeaderMap) {
     headers.remove("anthropic-beta");
     if let Some(v) = value {
         headers.insert("anthropic-beta", v);
+    }
+}
+
+/// A VK request is paid with the operator's OpenAI key, so the caller has no say in the
+/// organization or project it bills or the betas it turns on.
+pub fn strip_openai_scope(headers: &mut HeaderMap) {
+    for name in crate::upstream::OPENAI_SCOPE_HEADERS {
+        headers.remove(name);
     }
 }
 
@@ -1191,21 +1202,21 @@ pub fn model_allowed(allowed: &[String], model: &str) -> bool {
 enum Cred<'a> {
     /// The operator key of this dialect (`config.operator_keys`).
     Injected(Dialect),
-    /// The provider's own env var.
-    Env(&'a str),
+    /// The provider's own env vars; any one that is set will do.
+    Env(Vec<&'a str>),
     /// Not an API key at all (Bedrock SigV4, Vertex OAuth).
     OwnChain,
-    /// Nothing: an `api_key` provider without `api_key_env`, or an unknown provider id.
+    /// Nothing: an unknown provider id.
     Missing,
 }
 
 fn rung_cred<'a>(rung: &str, providers: &'a [ProviderDef]) -> Cred<'a> {
     let pid = rung.split('/').next().unwrap_or_default();
-    if let Some(def) = providers.iter().find(|p| p.id == pid) {
-        return match (def.auth, def.api_key_env.as_deref()) {
-            (AuthScheme::ApiKey, Some(env)) => Cred::Env(env),
-            (AuthScheme::ApiKey, None) => Cred::Missing,
-            (AuthScheme::AwsSigv4 | AuthScheme::GcpOauth, _) => Cred::OwnChain,
+    // The last block with an id is the one requests use.
+    if let Some(def) = providers.iter().rev().find(|p| p.id == pid) {
+        return match def.auth {
+            AuthScheme::ApiKey | AuthScheme::AzureApiKey => Cred::Env(def.key_envs().collect()),
+            AuthScheme::AwsSigv4 | AuthScheme::GcpOauth => Cred::OwnChain,
         };
     }
     match pid {
@@ -1214,7 +1225,7 @@ fn rung_cred<'a>(rung: &str, providers: &'a [ProviderDef]) -> Cred<'a> {
         _ => BUILTIN_OPENAI_COMPATIBLE
             .iter()
             .find(|(id, _, _)| *id == pid)
-            .map_or(Cred::Missing, |(_, _, env)| Cred::Env(env)),
+            .map_or(Cred::Missing, |(_, _, env)| Cred::Env(vec![env])),
     }
 }
 
@@ -1239,7 +1250,9 @@ pub fn uncredentialed_rung<'r>(
             Cred::Injected(Dialect::Anthropic) => keys.anthropic.is_some(),
             Cred::Injected(Dialect::Openai) => keys.openai.is_some(),
             Cred::Injected(Dialect::Gemini) => keys.gemini.is_some(),
-            Cred::Env(e) => env(e).is_some_and(|v| !v.trim().is_empty()),
+            Cred::Env(names) => names
+                .iter()
+                .any(|e| env(e).is_some_and(|v| !v.trim().is_empty())),
             Cred::OwnChain => true,
             Cred::Missing => false,
         })
@@ -1281,11 +1294,11 @@ pub fn validate_config(
     if let Some(p) = routing
         .providers
         .iter()
-        .find(|p| p.auth == AuthScheme::ApiKey && p.api_key_env.is_none())
+        .find(|p| p.auth == AuthScheme::ApiKey && p.key_envs().next().is_none())
     {
         return fail(format!(
-            "[[provider]] {:?} has no api_key_env: with virtual keys it would be sent the \
-             operator's injected key. Set api_key_env",
+            "[[provider]] {:?} has no api_key_env: with virtual keys every rung needs a key \
+             of its own. Set api_key_env (or api_key_envs)",
             p.id
         ));
     }
@@ -1371,11 +1384,34 @@ pub fn floors<'a>(
         .and_then(|t| t.thinking_budget)
         .map_or(0, |b| u64::try_from(b).unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS));
     let out = out.saturating_add(gemini_thinking);
+    // body.len() is bytes, but long_context_threshold is in tokens.  Bytes over-count tokens
+    // (UTF-8 text tokenises at well under one token per byte), so the estimate is conservative:
+    // the long-context tier activates earlier than it would on real token counts.  That is the
+    // safe direction for a cap — the floor overestimates cost, never underestimates it.
+    // Consequence: a request that is just under the threshold in tokens but over it in bytes will
+    // be priced at the tiered (higher) rate.  VK max-cost checks that reject the floor refuse such
+    // a request.  This is the chosen behaviour: a key with a max-cost limit below the tiered floor
+    // cannot be used for requests whose body is large in bytes even if the token count would fit
+    // the base tier.  Operators can raise the key's max_cost_per_request to admit it.
     let input = u64::try_from(body.len())
         .unwrap_or(u64::MAX)
         .saturating_add(images.saturating_mul(IMAGE_INPUT_TOKENS));
+    // Use cost_with_cache (zero cache traffic) so the long-context tier is applied when
+    // body bytes already exceed the threshold. A floor estimated at the base rate would
+    // understate the worst case and allow a cap to be passed.
     Ok(models
-        .filter_map(|m| prices.get(m).map(|p| (m.to_owned(), p.cost(input, out))))
+        .filter_map(|m| {
+            prices.get(m).map(|p| {
+                (
+                    m.to_owned(),
+                    p.cost_with_cache(firstpass_core::cost::TokenUse {
+                        input,
+                        output: out,
+                        ..firstpass_core::cost::TokenUse::default()
+                    }),
+                )
+            })
+        })
         .collect())
 }
 
@@ -3674,6 +3710,124 @@ mod serving_tests {
         );
     }
 
+    /// `floors` applies the long-context tier when the request body exceeds the threshold.
+    ///
+    /// A request whose body bytes > the long-context threshold gets the higher per-token rate, so
+    /// the worst-case floor is higher. Using the base rate would underestimate and allow the cap
+    /// to be passed. `cost_with_cache` is the right primitive because it applies the tier first.
+    ///
+    /// Setup: model with $1/M base, $4/M long-context, threshold = 100 bytes.
+    /// Body: 150 bytes (> threshold) → long-context tier applies.
+    /// max_tokens = 10 → out = 10. cost = (150 * $4 + 10 * $4) / 1e6 (output rate = $4/M long-ctx).
+    ///
+    /// Wait, `floors` treats output at `out_rate`. `cost_with_cache` uses `long_context_output_per_mtok`
+    /// for output when the tier is active. Here, model price: in=$1, out=$2, lc_in=$4, lc_out=$8,
+    /// threshold=100.  body=150 bytes → input=150 (> 100) → tier active.
+    /// cost = (150 * $4 + 10 * $8) / 1e6.
+    ///
+    /// Mutation-check: without the tier, cost = (150 * $1 + 10 * $2) / 1e6 (smaller). If floors
+    /// used `p.cost()` instead of `p.cost_with_cache()`, the floor would be underestimated and
+    /// the cap could be passed for long-context requests.
+    #[test]
+    fn floors_applies_long_context_tier_to_budget_estimate() {
+        use firstpass_core::cost::PriceTable;
+        // Model: $1/M input, $2/M output at base. Long-context threshold = 100 bytes;
+        // above it: $4/M input, $8/M output.
+        let prices = PriceTable::new()
+            .with_rates("lc/model", 1.0, 2.0, None)
+            .with_long_context_tier("lc/model", Some(100), Some(4.0), Some(8.0));
+
+        // Body of 150 bytes (> threshold of 100). max_tokens = 10.
+        let body = serde_json::json!({"max_tokens": 10, "messages": "x".repeat(130)}).to_string();
+        let body_bytes = body.as_bytes();
+        let n = body_bytes.len() as f64;
+        assert!(
+            n > 100.0,
+            "body must exceed the 100-byte threshold; got {n}"
+        );
+
+        let f = floors(&prices, ["lc/model"].into_iter(), body_bytes, 0).unwrap();
+        // Long-context tier active: input rate = $4/M, output rate = $8/M.
+        let expected = (n * 4.0 + 10.0 * 8.0) / 1e6;
+        assert!(
+            (f["lc/model"] - expected).abs() < 1e-10,
+            "floor with long-context tier = {}, expected {expected}",
+            f["lc/model"]
+        );
+
+        // Mutation-check: without the tier (body < threshold), floor uses base rates.
+        let short_body = br#"{"max_tokens": 10}"#;
+        let n2 = short_body.len() as f64;
+        assert!(
+            n2 < 100.0,
+            "short body must be below the 100-byte threshold"
+        );
+        let f2 = floors(&prices, ["lc/model"].into_iter(), short_body, 0).unwrap();
+        let expected2 = (n2 * 1.0 + 10.0 * 2.0) / 1e6;
+        assert!(
+            (f2["lc/model"] - expected2).abs() < 1e-10,
+            "floor without tier = {}, expected {expected2}",
+            f2["lc/model"]
+        );
+        // The long-context floor must be strictly larger than the base-rate floor.
+        assert!(
+            f["lc/model"] > f2["lc/model"],
+            "long-context floor ({}) must exceed base-rate floor ({})",
+            f["lc/model"],
+            f2["lc/model"]
+        );
+    }
+
+    /// `floors` uses body bytes as the input token count, and `long_context_threshold` is in
+    /// tokens.  Bytes over-count tokens (UTF-8 text tokenises at <1 token/byte), so the
+    /// long-context tier can activate for a body whose actual token count is below the threshold.
+    ///
+    /// This test makes that behaviour explicit and mutation-checks it: a body whose byte count
+    /// exceeds the threshold gets the tiered (higher) rate, even though its actual token count
+    /// (here, hand-waved to 50 by using ASCII) might be lower than the 100-token threshold.
+    ///
+    /// The consequence: a VK whose `max_cost_per_request` is set to a value between the base-rate
+    /// floor and the tiered floor will refuse such a request.  Operators must raise the key's
+    /// max_cost_per_request to admit it.
+    #[test]
+    fn floors_bytes_over_token_threshold_activates_tiered_rate() {
+        use firstpass_core::cost::PriceTable;
+        // Model: $1/M input, $2/M output at base. Long-context threshold = 100 (tokens).
+        // Tiered: $4/M input, $8/M output.
+        let prices = PriceTable::new()
+            .with_rates("lc/model", 1.0, 2.0, None)
+            .with_long_context_tier("lc/model", Some(100), Some(4.0), Some(8.0));
+
+        // Build a JSON body whose byte count exceeds 100 but whose real token count would be ~50
+        // (this is ASCII text — roughly 4 bytes per token for English prose, so a 110-byte body
+        // is about 27-28 tokens, well below 100 tokens).  `floors` sees bytes, not tokens.
+        let body = format!(
+            "{{\"max_tokens\":10,\"messages\":\"{}\"}}",
+            "a".repeat(90) // padding to push total byte count above 100
+        );
+        let body_bytes = body.as_bytes();
+        let n = body_bytes.len() as f64;
+        assert!(n > 100.0, "body must exceed the 100-byte threshold; n={n}");
+
+        let f = floors(&prices, ["lc/model"].into_iter(), body_bytes, 0).unwrap();
+        // Tiered rate applies (bytes > threshold): $4/M in, $8/M out.
+        let tiered = (n * 4.0 + 10.0 * 8.0) / 1e6;
+        assert!(
+            (f["lc/model"] - tiered).abs() < 1e-10,
+            "floor should use tiered rate when bytes > threshold; got {}, expected {tiered}",
+            f["lc/model"]
+        );
+
+        // Mutation-check: if floors used actual token counts (hypothetically 50 < 100), the base
+        // rate would apply and the floor would be smaller.
+        let base_floor = (n * 1.0 + 10.0 * 2.0) / 1e6;
+        assert!(
+            f["lc/model"] > base_floor,
+            "tiered floor ({}) must exceed base-rate floor ({base_floor})",
+            f["lc/model"]
+        );
+    }
+
     /// Finding 2d: with no spend history the first requests reserve the floor, so a concurrent
     /// first burst on a fresh key is bounded by the cap: cap = 2.5 floors admits exactly 2.
     #[tokio::test]
@@ -3889,6 +4043,48 @@ mod serving_tests {
         assert_eq!(mock.hits().len(), allowed.len());
     }
 
+    /// The operator's OpenAI key is used with the operator's organization, project and betas,
+    /// whatever the caller sends, on observe and enforce alike.
+    #[tokio::test]
+    async fn a_virtual_key_cannot_choose_the_openai_organization_project_or_beta() {
+        for toml in [
+            PRICES.to_owned(),
+            enforce_toml(r#"["openai/gpt-4o-mini"]"#, ""),
+        ] {
+            let mock = Mock::default();
+            let upstream = spawn_mock(mock.clone()).await;
+            let db = temp_db();
+            let h = harness(vk_config(&db, &upstream, Some(toml), &["openai"], &[])).await;
+            let k = mk_key(&db, 100.0, &KeySpec::default());
+            for (uri, body) in [
+                (
+                    "/v1/chat/completions",
+                    json!({"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]}),
+                ),
+                (
+                    "/v1/responses",
+                    json!({"model": "gpt-4o-mini", "input": "hi", "store": false}),
+                ),
+            ] {
+                let req = axum::http::Request::post(uri)
+                    .header("authorization", format!("Bearer {}", k.plaintext()))
+                    .header("openai-organization", DECOY)
+                    .header("openai-project", DECOY)
+                    .header("openai-beta", DECOY)
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let (status, body) = h.send(req).await;
+                assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            }
+            let hits = mock.hits();
+            assert_eq!(hits.len(), 2);
+            for hit in hits {
+                assert!(!hit.dump.contains(DECOY), "{}", hit.dump);
+                assert!(hit.dump.contains(&op("openai")), "{}", hit.dump);
+            }
+        }
+    }
+
     /// Finding 4: `anthropic-beta` reaches the upstream holding only allow-listed flags (observe
     /// and enforce), and is dropped when none are allowed.
     #[tokio::test]
@@ -3932,6 +4128,68 @@ mod serving_tests {
                 hits[1].dump
             );
         }
+    }
+
+    /// A route nobody listed is refused for a virtual key and never runs, so one added later is
+    /// closed until someone decides otherwise. The relays are such routes.
+    #[tokio::test]
+    async fn a_route_nobody_listed_is_refused_for_virtual_keys() {
+        use axum::routing::any;
+        let mock = Mock::default();
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        let h = harness(vk_config(
+            &db,
+            &upstream,
+            None,
+            &["anthropic", "openai"],
+            &[],
+        ))
+        .await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        let ran = Arc::new(AtomicU32::new(0));
+        let count = ran.clone();
+        let unlisted = axum::Router::new()
+            .route(
+                "/v1/added-later",
+                any(move || async move { count.fetch_add(1, Ordering::SeqCst).to_string() }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                h.state.clone(),
+                crate::tenant_auth::auth_middleware,
+            ));
+        let router = unlisted.merge(app(h.state.clone()).unwrap());
+        for (method, uri) in [
+            ("GET", "/v1/added-later"),
+            ("POST", "/v1/embeddings"),
+            ("POST", "/v1/messages/batches"),
+            ("GET", "/v1/messages/batches/b1"),
+            ("POST", "/v1/messages/batches/b1/cancel"),
+            ("GET", "/v1/messages/batches/b1/results"),
+            ("GET", "/v1/responses/r1"),
+            ("DELETE", "/v1/responses/r1"),
+            ("POST", "/v1/responses/r1/cancel"),
+            ("GET", "/v1/responses/r1/input_items"),
+        ] {
+            for (key, want) in [
+                (Some(k.plaintext()), StatusCode::BAD_REQUEST),
+                (None, StatusCode::UNAUTHORIZED),
+            ] {
+                let mut req = axum::http::Request::builder().method(method).uri(uri);
+                if let Some(key) = key {
+                    req = req.header("x-firstpass-key", key);
+                }
+                let req = req.body(Body::from("{}")).unwrap();
+                let got = router.clone().oneshot(req).await.unwrap().status();
+                assert_eq!(got, want, "{method} {uri}");
+            }
+        }
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+        assert!(mock.hits().is_empty());
+        // The listed ones still answer.
+        let listed = axum::http::Request::get("/v1/spend").header("x-firstpass-key", k.plaintext());
+        let got = router.oneshot(listed.body(Body::empty()).unwrap()).await;
+        assert_eq!(got.unwrap().status(), StatusCode::OK);
     }
 
     // ── Finding 5: verification under load ──────────────────────────────────────────────
@@ -5075,6 +5333,16 @@ mod serving_tests {
             let err = validate_config(&cfg, env_seam).unwrap_err().to_string();
             assert!(err.contains(want), "want {want:?}, got {err}");
         }
+        // One set key of a pool is a credential; none is not.
+        for (envs, ok) in [
+            (r#"["NOPE", "PATH"]"#, true),
+            (r#"["NOPE", "NOPE2"]"#, false),
+        ] {
+            let block = custom(&format!("api_key_envs = {envs}\n"));
+            let toml = enforce_toml(r#"["op/m1"]"#, &block);
+            let cfg = vk_config(&db, up, Some(toml), &[], &[]);
+            assert_eq!(validate_config(&cfg, env_seam).is_ok(), ok, "{envs}");
+        }
     }
 
     /// T17: VK traffic is metered by the VK ledger, not `byok_gate`: a tiny `[budget]
@@ -5365,6 +5633,24 @@ mod serving_tests {
             "openai/gpt-4o"
         ));
         assert!(model_allowed(&[], "anything/x"));
+        // A model name with slashes: matched whole, and never by the vendor inside it.
+        let or = "openrouter/anthropic/claude-sonnet-5";
+        for (allowed, model, want) in [
+            (or, or, true),
+            (or, "openrouter/anthropic/claude-sonnet-5@low", true),
+            ("openrouter/anthropic/*", or, true),
+            ("openrouter/*", or, true),
+            ("anthropic/*", or, false),
+            ("openrouter/openai/*", or, false),
+            (or, "anthropic/claude-sonnet-5", false),
+        ] {
+            assert!(is_model_pattern(allowed));
+            assert_eq!(
+                model_allowed(&[allowed.to_owned()], model),
+                want,
+                "{allowed} {model}"
+            );
+        }
     }
 
     #[test]

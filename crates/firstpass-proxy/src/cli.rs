@@ -6,7 +6,8 @@ use crate::config::ProxyConfig;
 use firstpass_core::{AgentType, Mode, RequestClass, TaskKind, Trace};
 
 /// A single doctor check outcome.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum CheckStatus {
     /// Healthy.
     Ok,
@@ -17,7 +18,7 @@ pub enum CheckStatus {
 }
 
 /// One line of the doctor report.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct Check {
     /// Short check name.
     pub name: String,
@@ -25,6 +26,10 @@ pub struct Check {
     pub status: CheckStatus,
     /// Human-readable detail.
     pub detail: String,
+    /// The exact command to run to resolve this check, when it failed or warned. An agent can
+    /// execute this directly; a human can paste it. `None` for informational checks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix_cmd: Option<String>,
 }
 
 impl Check {
@@ -33,25 +38,38 @@ impl Check {
             name: name.into(),
             status,
             detail: detail.into(),
+            fix_cmd: None,
         }
+    }
+
+    fn with_fix(mut self, cmd: impl Into<String>) -> Self {
+        self.fix_cmd = Some(cmd.into());
+        self
     }
 }
 
 /// The result of `firstpass doctor`.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct DoctorReport {
     /// One entry per check, in report order.
     pub checks: Vec<Check>,
+    /// True iff no check failed (warnings do not affect this).
+    pub healthy: bool,
 }
 
 impl DoctorReport {
+    fn new(checks: Vec<Check>) -> Self {
+        let healthy = checks.iter().all(|c| c.status != CheckStatus::Fail);
+        Self { checks, healthy }
+    }
+
     /// Healthy iff no check failed (warnings are fine).
     #[must_use]
     pub fn healthy(&self) -> bool {
-        self.checks.iter().all(|c| c.status != CheckStatus::Fail)
+        self.healthy
     }
 
-    /// Render the report as human-readable lines (a rendering of the structured checks).
+    /// Render the report as human-readable lines. Failed checks print their `fix_cmd` indented.
     #[must_use]
     pub fn render(&self) -> String {
         let mut out = String::new();
@@ -62,8 +80,11 @@ impl DoctorReport {
                 CheckStatus::Fail => "✗",
             };
             out.push_str(&format!("{mark} {}: {}\n", c.name, c.detail));
+            if let Some(fix) = &c.fix_cmd {
+                out.push_str(&format!("     fix: {fix}\n"));
+            }
         }
-        out.push_str(if self.healthy() {
+        out.push_str(if self.healthy {
             "\nhealthy — ready to route.\n"
         } else {
             "\nnot healthy — fix the ✗ items above.\n"
@@ -122,11 +143,14 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
     if env("ANTHROPIC_API_KEY").is_some_and(|k| !k.is_empty()) {
         checks.push(Check::new("anthropic-key", CheckStatus::Ok, "present"));
     } else {
-        checks.push(Check::new(
-            "anthropic-key",
-            CheckStatus::Warn,
-            "ANTHROPIC_API_KEY not set — observe uses the caller's key; enforce needs one reachable",
-        ));
+        checks.push(
+            Check::new(
+                "anthropic-key",
+                CheckStatus::Warn,
+                "ANTHROPIC_API_KEY not set — observe uses the caller's key; enforce needs one reachable",
+            )
+            .with_fix("export ANTHROPIC_API_KEY=<your-key>"),
+        );
     }
 
     // A ladder rung on a built-in provider whose key is absent fails at the first REQUEST, not at
@@ -149,11 +173,14 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
         }
     }
     for (prov, key_env) in missing_keys {
-        checks.push(Check::new(
-            format!("provider:{prov}"),
-            CheckStatus::Fail,
-            format!("{key_env} not set — a rung on `{prov}` will fail at the first request"),
-        ));
+        checks.push(
+            Check::new(
+                format!("provider:{prov}"),
+                CheckStatus::Fail,
+                format!("{key_env} not set — a rung on `{prov}` will fail at the first request"),
+            )
+            .with_fix(format!("export {key_env}=<your-key>")),
+        );
     }
 
     // A rung with no known window is only found too small from the provider's error, a round trip
@@ -186,34 +213,22 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
                 CheckStatus::Ok,
                 format!("`{program}` found"),
             )),
-            Some(program) => checks.push(Check::new(
-                format!("gate:{}", def.id),
-                CheckStatus::Fail,
-                format!("`{program}` not found on PATH"),
-            )),
+            Some(program) => checks.push(
+                Check::new(
+                    format!("gate:{}", def.id),
+                    CheckStatus::Fail,
+                    format!("`{program}` not found on PATH"),
+                )
+                .with_fix(format!(
+                    "install `{program}` and ensure it is on PATH \
+                     (see https://dshakes.github.io/firstpass/guide/gates.html)"
+                )),
+            ),
             None => checks.push(Check::new(
                 format!("gate:{}", def.id),
                 CheckStatus::Fail,
                 "empty command",
             )),
-        }
-    }
-
-    if let Some(routing) = config.routing.as_ref() {
-        let providers = crate::provider::ProviderRegistry::from_config(
-            &routing.providers,
-            &config.upstream_anthropic,
-            &config.upstream_openai,
-        );
-        for (ix, inbound) in crate::proxy::never_gated_tool_routes(routing, &providers) {
-            checks.push(Check::new(
-                format!("route:{ix}:tool-gating"),
-                CheckStatus::Warn,
-                format!(
-                    "ladder mixes provider dialects: {inbound} tool traffic is never gated \
-                     (served as observe passthrough)"
-                ),
-            ));
         }
     }
 
@@ -248,11 +263,17 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
                     format!("{var} is set"),
                 ));
             } else {
-                checks.push(Check::new(
-                    format!("{name}:auth"),
-                    CheckStatus::Fail,
-                    format!("{var} is not set or empty — upstream calls would go out unauthenticated or fail"),
-                ));
+                checks.push(
+                    Check::new(
+                        format!("{name}:auth"),
+                        CheckStatus::Fail,
+                        format!(
+                            "{var} is not set or empty — upstream calls would go out \
+                             unauthenticated or fail"
+                        ),
+                    )
+                    .with_fix(format!("export {var}=<your-token>")),
+                );
             }
         }
         if config.require_auth && s.tenants.iter().any(|t| t == "*") {
@@ -294,14 +315,22 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
             format!("{} is writable", config.db_path),
         ));
     } else {
-        checks.push(Check::new(
-            "trace-store",
-            CheckStatus::Fail,
-            format!("cannot write near {}", config.db_path),
-        ));
+        let dir = std::path::Path::new(&config.db_path)
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(|d| d.display().to_string())
+            .unwrap_or_else(|| ".".to_owned());
+        checks.push(
+            Check::new(
+                "trace-store",
+                CheckStatus::Fail,
+                format!("cannot write near {}", config.db_path),
+            )
+            .with_fix(format!("mkdir -p {dir} && touch {}", config.db_path)),
+        );
     }
 
-    DoctorReport { checks }
+    DoctorReport::new(checks)
 }
 
 /// Receipts `doctor` samples for [`request_class_check`]: one indexed page, so it stays cheap.
@@ -536,6 +565,27 @@ pub struct EvalsSummary {
     /// Served, gate-passed answers that later got a downstream Pass/Fail (`/v1/feedback` or a
     /// deferred gate): `(labelled, failed)`. The only measure here the gate did not grade itself.
     pub gate_passed_labelled: (u64, u64),
+    /// The same measure over the randomized audit slice (ADR 0019 §D). Absent when no audited
+    /// session has a gate-passed answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit: Option<AuditEvals>,
+}
+
+/// Gate false accepts among sessions drawn at random. The session is the unit: answers within one
+/// are correlated, so each session contributes its first labelled, gate-passed answer and the exact
+/// interval applies to the count.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct AuditEvals {
+    /// Audited sessions with at least one served, gate-passed answer.
+    pub sessions: u64,
+    /// Those with a downstream Pass/Fail on such an answer.
+    pub labelled: u64,
+    /// Labelled sessions whose answer failed downstream.
+    pub failed: u64,
+    /// Smallest and largest logged propensity; they differ if the rate was changed.
+    pub propensity_min: f64,
+    /// See `propensity_min`.
+    pub propensity_max: f64,
 }
 
 /// Aggregate gate verdicts + routing behavior over `traces` (enforce only).
@@ -614,7 +664,11 @@ pub fn summarize_evals(traces: &[Trace]) -> EvalsSummary {
         gates: std::collections::BTreeMap::new(),
         served_by_rung: std::collections::BTreeMap::new(),
         gate_passed_labelled: (0, 0),
+        audit: None,
     };
+    // Audited sessions with a gate-passed answer → the outcome of the first labelled one.
+    let mut audited: std::collections::BTreeMap<(&str, &str), Option<bool>> =
+        std::collections::BTreeMap::new();
     for t in traces {
         if t.mode != Mode::Enforce {
             continue;
@@ -640,6 +694,22 @@ pub fn summarize_evals(traces: &[Trace]) -> EvalsSummary {
                 s.gate_passed_labelled.0 += 1;
                 s.gate_passed_labelled.1 += u64::from(failed);
             }
+            if gate_passed && let Some(a) = &t.audit {
+                let label = (failed || passed).then_some(failed);
+                let seen = audited
+                    .entry((t.tenant_id.as_str(), t.session_id.as_str()))
+                    .or_default();
+                *seen = seen.or(label);
+                let e = s.audit.get_or_insert(AuditEvals {
+                    sessions: 0,
+                    labelled: 0,
+                    failed: 0,
+                    propensity_min: a.propensity,
+                    propensity_max: a.propensity,
+                });
+                e.propensity_min = e.propensity_min.min(a.propensity);
+                e.propensity_max = e.propensity_max.max(a.propensity);
+            }
         }
         for attempt in &t.attempts {
             for g in &attempt.gates {
@@ -652,7 +722,53 @@ pub fn summarize_evals(traces: &[Trace]) -> EvalsSummary {
             }
         }
     }
+    if let Some(a) = &mut s.audit {
+        a.sessions = audited.len() as u64;
+        a.labelled = audited.values().flatten().count() as u64;
+        a.failed = audited.values().flatten().filter(|f| **f).count() as u64;
+    }
     s
+}
+
+/// The audit-slice lines of `firstpass evals`: the gate's false-accept rate on sessions drawn at
+/// random, and what is missing from it.
+fn format_audit(a: &AuditEvals) -> String {
+    let drawn = if a.propensity_min < a.propensity_max {
+        // Pooling periods sampled at different rates over-weights the busier-sampled ones.
+        format!(
+            "propensity changed ({} to {}), so periods weigh by their rate",
+            a.propensity_min, a.propensity_max
+        )
+    } else {
+        format!("propensity {}", a.propensity_min)
+    };
+    if a.labelled == 0 {
+        return format!(
+            "gate false accepts, audit slice: unmeasured ({} audited sessions, none with an \
+             outcome; {drawn})\n",
+            a.sessions
+        );
+    }
+    let (lo, hi) = firstpass_core::clopper_pearson_95(a.failed as usize, a.labelled as usize);
+    let mut out = format!(
+        "gate false accepts, audit slice (random-sample estimate): {} of {} sessions failed \
+         downstream = {:.1}% (95% exact interval {:.1}-{:.1}%)\n  \
+         sessions drawn at random, {drawn}; one gate-passed answer per session\n",
+        a.failed,
+        a.labelled,
+        100.0 * a.failed as f64 / a.labelled as f64,
+        100.0 * lo,
+        100.0 * hi,
+    );
+    let missing = a.sessions - a.labelled;
+    if missing > 0 {
+        out.push_str(&format!(
+            "  {missing} of {} audited sessions have no outcome: label every one, or this is a \
+             random sample only of the sessions you label\n",
+            a.sessions
+        ));
+    }
+    out
 }
 
 /// Render an [`EvalsSummary`] for humans (`--json` callers serialize the struct instead).
@@ -688,6 +804,9 @@ pub fn format_evals(s: &EvalsSummary) -> String {
             100.0 * lo,
             100.0 * hi,
         ));
+    }
+    if let Some(a) = &s.audit {
+        out.push_str(&format_audit(a));
     }
     out.trim_end().to_owned()
 }
@@ -1238,7 +1357,7 @@ pub fn export_receipts_jsonl(traces: &[Trace]) -> String {
 
 /// Aggregated spend/savings over a set of traces — the number the operator screenshots.
 /// Pure so it's unit-testable; `firstpass savings` feeds it the trace store.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct SavingsSummary {
     /// Traces aggregated.
     pub traces: usize,
@@ -1254,6 +1373,9 @@ pub struct SavingsSummary {
     pub savings_usd: f64,
     /// Savings as a fraction of baseline, `0.0` when there is no baseline.
     pub savings_pct: f64,
+    /// Message batches and background responses whose cost was not recorded, so it is in none of the
+    /// USD figures.
+    pub cost_not_recorded: u64,
 }
 
 /// Aggregate spend vs the always-top counterfactual over `traces`.
@@ -1267,8 +1389,10 @@ pub fn summarize_savings(traces: &[Trace]) -> SavingsSummary {
         baseline_usd: 0.0,
         savings_usd: 0.0,
         savings_pct: 0.0,
+        cost_not_recorded: 0,
     };
     for t in traces {
+        s.cost_not_recorded += u64::from(crate::relay::is_cost_unknown(t));
         if t.mode == Mode::Enforce {
             s.enforce_traces += 1;
         }
@@ -1289,7 +1413,7 @@ pub fn format_savings(s: &SavingsSummary) -> String {
     if s.traces == 0 {
         return "no traces recorded yet — route some traffic through the proxy first".to_owned();
     }
-    format!(
+    let mut out = format!(
         "traces: {} ({} enforce)\nspent:    ${:.4}  (gates ${:.4})\nbaseline: ${:.4}  (always top rung)\nsavings:  ${:.4}  ({:.1}%)",
         s.traces,
         s.enforce_traces,
@@ -1298,7 +1422,12 @@ pub fn format_savings(s: &SavingsSummary) -> String {
         s.baseline_usd,
         s.savings_usd,
         s.savings_pct * 100.0
-    )
+    );
+    if s.cost_not_recorded > 0 {
+        out.push_str("\nnot in spent: ");
+        out.push_str(&crate::relay::cost_unknown_text(s.cost_not_recorded));
+    }
+    out
 }
 
 /// Render the most recent `limit` traces as JSON lines — machine-first (SPEC §0.2): each line is a
@@ -1330,7 +1459,7 @@ pub fn experiment_next_step(
 ) -> String {
     const SNIPPET: &str = "  [[route]]\n  mode   = \"enforce\"\n  ladder = [\"anthropic/claude-opus-4-5\"]   # what you run today\n\n  [route.challenger]\n  ladder  = [\"openrouter/minimax-m2.5\"]    # what you would like to switch to\n  percent = 10                              # % of sessions served by it\n";
     let challengers = routing.map_or(0, |c| {
-        c.routes.iter().filter(|r| r.challenger.is_some()).count()
+        c.routes.iter().filter(|r| !r.challenger.is_empty()).count()
     });
     if challengers == 0 {
         let why = if routing.is_none() {
@@ -1759,30 +1888,6 @@ mod tests {
     }
 
     #[test]
-    fn doctor_warns_when_a_mixed_ladder_can_never_gate_tool_traffic() {
-        let toml = |ladder: &str| {
-            format!("[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = {ladder}\ngates = []\n")
-        };
-        let warn = |ladder: &str| {
-            let config = config_with(Some(&toml(ladder)), "/tmp/doctor-mixed.db");
-            doctor(&config, |_| None)
-                .checks
-                .into_iter()
-                .find(|c| c.name == "route:0:tool-gating")
-        };
-        let mixed = warn(r#"["anthropic/claude-haiku-4-5", "openai/gpt-4.1-mini"]"#).unwrap();
-        assert_eq!(mixed.status, CheckStatus::Warn);
-        assert!(
-            mixed.detail.contains("anthropic, openai/gemini"),
-            "{}",
-            mixed.detail
-        );
-        assert!(warn(r#"["anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-5"]"#).is_none());
-        // Single-dialect ladders are not "mixed", however they treat other inbound APIs.
-        assert!(warn(r#"["openai/gpt-4.1-mini", "openai/gpt-4.1-mini@low"]"#).is_none());
-    }
-
-    #[test]
     fn doctor_flags_a_missing_gate_binary() {
         let toml = "[[route]]\nmatch = {}\nmode = \"enforce\"\nladder = [\"anthropic/claude-haiku-4-5\"]\ngates = [\"good\", \"bad\"]\n\
                     [[gate]]\nid = \"good\"\ncmd = [\"sh\"]\n\
@@ -2130,6 +2235,8 @@ mod tests {
                 provider: "anthropic".to_owned(),
                 in_tokens: 10,
                 cache_write_tokens: 0,
+                cache_write_1h_tokens: 0,
+                stop_reason: None,
                 cache_read_tokens: 0,
                 out_tokens: 5,
                 cost_usd: 0.001,
@@ -2169,6 +2276,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            audit: None,
         };
         let t0 = mk(GENESIS_HASH, "s0");
         let t1 = mk(&t0.hash().unwrap(), "s1");
@@ -2255,6 +2363,69 @@ mod tests {
         assert!(format_evals(&summarize_evals(&traces[4..5])).contains("unmeasured"));
     }
 
+    /// The audit slice is counted by session, only over marked receipts, and says what is missing.
+    #[test]
+    fn evals_reports_the_audit_slice_per_session() {
+        use firstpass_core::Verdict::{Fail, Pass};
+        let t = |session: &str, p: Option<f64>, label: Option<firstpass_core::Verdict>| {
+            let mut t = trace_with_timing(1, &[(1, 0)]);
+            t.session_id = session.to_owned();
+            t.audit = p.map(|propensity| firstpass_core::AuditRecord {
+                propensity,
+                bucket: 0,
+            });
+            t.deferred
+                .extend(label.map(|verdict| firstpass_core::DeferredVerdict {
+                    gate_id: "feedback:ci".to_owned(),
+                    verdict,
+                    score: None,
+                    reported_at: jiff::Timestamp::UNIX_EPOCH,
+                    reporter: "ci".to_owned(),
+                }));
+            t
+        };
+        let p = Some(0.01);
+        let mut best_effort = t("d", p, Some(Fail));
+        best_effort.attempts[0].verdict = Fail;
+        let traces = [
+            t("a", p, None), // unlabelled turn, then the labelled one counts
+            t("a", p, Some(Fail)),
+            t("a", p, Some(Pass)), // later label of the same session: ignored
+            t("b", p, Some(Pass)),
+            t("c", p, None),
+            best_effort, // not a gate pass, so not a false accept candidate
+            t("e", None, Some(Fail)),
+        ];
+        let s = summarize_evals(&traces);
+        assert_eq!(
+            s.gate_passed_labelled,
+            (4, 2),
+            "the old measure is unchanged"
+        );
+        let a = s.audit.expect("audited sessions");
+        assert_eq!((a.sessions, a.labelled, a.failed), (3, 2, 1));
+        let out = format_evals(&s);
+        for want in [
+            "not a random sample",
+            "audit slice (random-sample estimate): 1 of 2 sessions failed downstream = 50.0% \
+             (95% exact interval 1.3-98.7%)",
+            "propensity 0.01",
+            "1 of 3 audited sessions have no outcome",
+        ] {
+            assert!(out.contains(want), "missing {want:?} in\n{out}");
+        }
+
+        let none = format_evals(&summarize_evals(&traces[4..5]));
+        assert!(
+            none.contains("audit slice: unmeasured (1 audited"),
+            "{none}"
+        );
+        let off = summarize_evals(&traces[6..]);
+        assert!(off.audit.is_none() && !format_evals(&off).contains("audit slice"));
+        let mixed = summarize_evals(&[t("a", p, Some(Pass)), t("b", Some(0.1), Some(Pass))]);
+        assert!(format_evals(&mixed).contains("propensity changed (0.01 to 0.1)"));
+    }
+
     fn trace_with_timing(total_ms: u64, attempts: &[(u64, u64)]) -> Trace {
         use firstpass_core::{
             Attempt, Features, FinalOutcome, GENESIS_HASH, GateResult, PolicyRef, RequestInfo,
@@ -2291,6 +2462,8 @@ mod tests {
                     provider: "anthropic".to_owned(),
                     in_tokens: 1,
                     cache_write_tokens: 0,
+                    cache_write_1h_tokens: 0,
+                    stop_reason: None,
                     cache_read_tokens: 0,
                     out_tokens: 1,
                     cost_usd: 0.0,
@@ -2335,6 +2508,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            audit: None,
         }
     }
 
@@ -2465,6 +2639,8 @@ mod tests {
                 provider: "anthropic".to_owned(),
                 in_tokens: 10,
                 cache_write_tokens: 0,
+                cache_write_1h_tokens: 0,
+                stop_reason: None,
                 cache_read_tokens: 0,
                 out_tokens: 5,
                 cost_usd: 0.004,
@@ -2504,6 +2680,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            audit: None,
         };
 
         let rows = export_training_jsonl(&[mk(Some(0.25), true), mk(None, false)]);
@@ -2561,6 +2738,8 @@ mod tests {
                     provider: "anthropic".to_owned(),
                     in_tokens: 1,
                     cache_write_tokens: 0,
+                    cache_write_1h_tokens: 0,
+                    stop_reason: None,
                     cache_read_tokens: 0,
                     out_tokens: 1,
                     cost_usd: 0.001,
@@ -2579,6 +2758,8 @@ mod tests {
                     provider: "anthropic".to_owned(),
                     in_tokens: 1,
                     cache_write_tokens: 0,
+                    cache_write_1h_tokens: 0,
+                    stop_reason: None,
                     cache_read_tokens: 0,
                     out_tokens: 1,
                     cost_usd: 0.01,
@@ -2619,6 +2800,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            audit: None,
         };
         let ex = explain_trace(&t);
         assert_eq!(
@@ -2783,6 +2965,137 @@ mod tests {
             ),
             Channel::Pipx
         );
+    }
+
+    // ---- doctor --json + fix_cmd (onboarding UX) -------------------------------------------
+
+    fn plain_config() -> ProxyConfig {
+        config_with(None, "/tmp/firstpass-test.db")
+    }
+
+    /// `doctor` with a missing API key must carry a `fix_cmd` and serialize to valid JSON.
+    #[test]
+    fn doctor_json_has_fix_cmd_on_missing_key() {
+        let report = doctor(&plain_config(), |_| None);
+        // The anthropic-key warn must carry a fix.
+        let key_check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "anthropic-key")
+            .expect("anthropic-key check present");
+        assert_eq!(key_check.status, CheckStatus::Warn);
+        assert!(
+            key_check.fix_cmd.is_some(),
+            "warn check must carry a fix command"
+        );
+        // The fix must name the env var but never a value.
+        let fix = key_check.fix_cmd.as_deref().unwrap();
+        assert!(
+            fix.contains("ANTHROPIC_API_KEY"),
+            "fix names the env var: {fix}"
+        );
+        // JSON round-trip: the shape must include healthy + checks[].
+        let json_str = serde_json::to_string(&report).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(val["healthy"], true, "healthy field present");
+        let checks = val["checks"].as_array().unwrap();
+        assert!(!checks.is_empty(), "checks array non-empty");
+        // fix_cmd appears only on non-ok checks.
+        for c in checks {
+            if c["status"] == "ok" {
+                assert!(
+                    c.get("fix_cmd").is_none(),
+                    "ok check must not carry fix_cmd"
+                );
+            }
+        }
+    }
+
+    /// A missing provider key must produce a Fail check with a fix command naming the env var.
+    /// Uses groq — an OpenAI-compatible built-in that is checked by `builtin_key_env`.
+    /// (openai and anthropic are handled by separate dedicated checks, not via builtin_key_env.)
+    #[test]
+    fn doctor_provider_key_fail_carries_fix_cmd() {
+        let toml = "[[route]]\nmatch = {}\nmode = \"enforce\"\n\
+                    ladder = [\"groq/llama-3.3-70b-versatile\"]\n\
+                    gates = [\"non-empty\"]\n\
+                    [[price]]\nmodel = \"groq/llama-3.3-70b-versatile\"\n\
+                    input_per_mtok = 0.59\noutput_per_mtok = 0.79\n";
+        let db = std::env::temp_dir().join("firstpass-doctor-groq.db");
+        let cfg = config_with(Some(toml), db.to_str().unwrap());
+        // No keys in env.
+        let report = doctor(&cfg, |_| None);
+        let groq_check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "provider:groq")
+            .expect("provider:groq check present");
+        assert_eq!(groq_check.status, CheckStatus::Fail);
+        let fix = groq_check
+            .fix_cmd
+            .as_deref()
+            .expect("fail check carries fix_cmd");
+        assert!(
+            fix.contains("GROQ_API_KEY"),
+            "fix names the right env var: {fix}"
+        );
+        // Key VALUE must not appear anywhere in fix or detail.
+        assert!(
+            !fix.contains("gsk_") && !fix.contains("secret"),
+            "fix must not contain a key value"
+        );
+        let _ = std::fs::remove_file(&db);
+    }
+
+    /// `DoctorReport` serializes to `{"healthy":..., "checks":[...]}` stable shape.
+    #[test]
+    fn doctor_report_serializes_stable_shape() {
+        let report = doctor(&plain_config(), |k| {
+            (k == "ANTHROPIC_API_KEY").then(|| "sk-test".to_owned())
+        });
+        let val: serde_json::Value = serde_json::to_value(&report).unwrap();
+        // Top-level keys.
+        assert!(val.get("healthy").is_some());
+        assert!(val.get("checks").is_some());
+        // Every check has name, status, detail.
+        for c in val["checks"].as_array().unwrap() {
+            assert!(c.get("name").is_some());
+            assert!(c.get("status").is_some());
+            assert!(c.get("detail").is_some());
+        }
+        // Status values are lowercase strings.
+        let statuses: Vec<&str> = val["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["status"].as_str().unwrap())
+            .collect();
+        for s in &statuses {
+            assert!(
+                ["ok", "warn", "fail"].contains(s),
+                "unexpected status value: {s}"
+            );
+        }
+    }
+
+    /// `render()` shows the fix command indented under a failed check.
+    #[test]
+    fn doctor_render_shows_fix_cmd() {
+        let toml = "[[route]]\nmatch = {}\nmode = \"enforce\"\n\
+                    ladder = [\"groq/llama-3.3-70b-versatile\"]\n\
+                    gates = [\"non-empty\"]\n\
+                    [[price]]\nmodel = \"groq/llama-3.3-70b-versatile\"\n\
+                    input_per_mtok = 0.59\noutput_per_mtok = 0.79\n";
+        let db = std::env::temp_dir().join("firstpass-doctor-render-fix.db");
+        let cfg = config_with(Some(toml), db.to_str().unwrap());
+        let report = doctor(&cfg, |_| None);
+        let rendered = report.render();
+        // The fix line is indented with "     fix:".
+        assert!(
+            rendered.contains("     fix: export GROQ_API_KEY"),
+            "fix shown in render: {rendered}"
+        );
+        let _ = std::fs::remove_file(&db);
     }
 }
 

@@ -241,6 +241,13 @@ speculation = 0
 # [escalation.exploration]
 # epsilon = 0.05   # 5 % of requests start at a random rung; receipts record propensity
 
+# Randomized audit slice (ADR 0019 D): mark a random share of sessions on their receipts, without
+# changing how they are served. Label those sessions through /v1/feedback and `firstpass evals`
+# reports the gate's false-accept rate on them as a random-sample estimate. Absent = off.
+#
+# [escalation.audit]
+# rate = 0.01      # 1 % of sessions
+
 # Shadow probe (ADR 0008 Phase 1): measure the k-sample gate-pass-count signal on a sampled
 # fraction of enforce requests WITHOUT changing serving — pure measurement, no behavior change.
 #

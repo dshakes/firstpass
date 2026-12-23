@@ -2,7 +2,213 @@
 
 ## [Unreleased]
 
+### Upgrading
+- **The proxy does not start if a config has one of these.** Run `firstpass doctor` with your config
+  first. Each error names the rung or gate.
+  - **A ladder or challenger rung with no provider** (`"claude-haiku-4-5"`), also on an `observe` route.
+    It could never be served. Write `provider/model`: `"anthropic/claude-haiku-4-5"`.
+  - **A rung with a space, a control character, or an empty, `.` or `..` part** (`"local/my model"`).
+    Rename the model on your server, or serve it under another name.
+  - **On a Gemini, Bedrock or Vertex provider, a model name with anything but** letters, digits, `.`, `_`
+    and `-` (also `:` on Bedrock, `@` on Vertex), or not starting with a letter or digit: in a ladder, a
+    challenger, a judge or a consistency gate. The name becomes part of the URL. A Bedrock ARN is
+    accepted, raw or with `:` and `/` percent-encoded; no other percent-encoding is.
+  - **A judge or consistency model with a control character.**
+- A judge or consistency model with no provider still loads and works as it did: `"qwen"` calls the
+  provider `qwen` with the model `qwen`, and a name that is no provider skips the gate with a warning.
+- A rung whose model holds a `/` used to fail and pass the request to the next rung. It is now served,
+  so traffic and spend can move to it.
+
+### Security
+- **A caller's key no longer reaches a custom provider.** A `[[provider]]` without `api_key_env` was
+  sent the caller's credential for its dialect (or the server's ambient one), so a keyless local or
+  third-party host received an OpenAI or Anthropic key. Now the caller's key goes to the built-in
+  provider of its own vendor only, and a keyless `[[provider]]` gets no credential header at all.
+  **Behaviour change:** if you relied on this (an `openai` override pointing at your own gateway, or
+  a Gemini rung using the client's `x-goog-api-key`), set `api_key_env`, or the new
+  `forward_caller_key = true`, on that block.
+- **A relay carries only its own vendor's credential.** The un-gated relays shared one header list, so
+  a client that sent both an Anthropic and an OpenAI key had both forwarded to whichever vendor the
+  request was relayed to. Each relay now sends its own vendor's credential and version headers. On
+  `/v1/messages`, `Authorization` is dropped when `x-api-key` is present; sent alone (Claude OAuth)
+  it is relayed to Anthropic as before.
+- **Repairing tool-call ids takes bounded time.** A request could choose ids that made the repair
+  quadratic and hold a worker thread. It is now linear, and a request with a non-string id, more than
+  65,536 ids to replace, or more than 64 collisions is a 400 before any provider is called.
+- **A route nobody has listed is refused for virtual keys.** The default was to accept the key there
+  without metering it, so a route added later would have been open. `/v1/feedback`, `/v1/capabilities`, `/v1/models`, `/v1/receipts`,
+  `/v1/experiments` and `/v1/spend` work as before.
+
+### Fixed
+- **Model names may contain `/`.** `openrouter/anthropic/claude-sonnet-5`, or a Together or Fireworks
+  id, used to load as a rung and then fail on every request. The provider is now the text before the
+  first `/` and the model is the rest. Names a request could not use are refused when the config is
+  read (see Upgrading).
+- **Bedrock ARNs work as rungs.** The `/` in one is encoded, so it stays one part of the URL. Not tried
+  against AWS.
+- **A `background: true` response can no longer pass a `[budget]` cap.** Its cost is not known when its
+  receipt is written. **Behaviour change:** it is a 400 while any cap is set, as is a `/v1/responses`
+  body Firstpass cannot parse. With no cap it works as before, and its receipt says
+  `background_cost_unknown`.
+- **With virtual keys, the credential check read the first of two `[[provider]]` blocks with one id.**
+  Requests use the last; now the check does too.
+- **The custom provider example in the docs had `/v1` in its base URL**, which sent calls to `/v1/v1/…`.
+- **A blocking guard also stops the native Responses relay.** When every rung refused a Responses
+  request's shape, or one did and another failed in passing, the request was relayed un-gated even
+  with a gate of the route in `[guard] block_on_fail`. It now follows the `translation_rejected` rule:
+  relayed only when every rung called refused it and nothing on the route blocks, with each refusal in
+  `skipped_rungs`. **Behaviour change:** otherwise the client gets the error: 400 when every rung
+  refused it (also when pinned, which was a 502) or the prompt fits none, 502 when a rung failed in
+  passing.
+- **`firstpass ope --start-rung` no longer prints $0 when no receipt has a propensity.** It says there
+  is nothing to estimate and why; the new `--json` gives `"estimate": null` and `no_estimate_reason`.
+- **A pinned request is never served by another model.** If the rung named by `x-firstpass-model`
+  cannot run (no key, content it cannot carry, too small a window), the request is a 400 that says
+  why and no other rung is called, also when `[escalation.condense]` is on.
+- **A streamed relay's receipt hashes what the client sent**, like a buffered one, not the copy with
+  `stream` removed.
+- **No wrong propensity.** With `[escalation.exploration]` or Thompson sampling, a request that some
+  rung could not run logs no `policy.propensity`, since the rung drawn may not be the one that ran.
+- **A 400 from the proxy has the inbound API's own `error.type`** (`invalid_request_error`) on the
+  Anthropic and OpenAI endpoints, and streamed Responses clients are told not to retry it.
+- **Conformal calibration could certify part of a tied group.** When many answers share a gate score,
+  `firstpass calibrate --method conformal` could stop partway through them and report a lower risk than
+  the threshold really has. It now takes a tied score whole or not at all. **Recalibrate** if your gate
+  gives few distinct scores, as test gates do. `ltt` was not affected. Published figures this changes
+  are listed in `docs/benchmarks/README.md`.
+- **Every lost receipt is counted.** `firstpass_traces_dropped_total` missed receipts lost to a dead
+  writer or a refused database write.
+- **Two latency queries never returned data.** The shipped alert and dashboard panel read histogram
+  buckets the proxy does not export.
+
 ### Added
+- **`firstpass provider list`, `add` and `test`.** `add` prints the config blocks for Ollama, LM Studio,
+  vLLM, llama.cpp or Azure OpenAI and writes nothing; `test` asks a host for its model list and exits 1
+  if it does not answer. Only a provider of your config is sent a key, and only its own.
+- **Azure OpenAI** as `auth = "azure_api_key"` with a required `api_version`. A rung names the
+  deployment. Tested against a local mock, not against Azure.
+- **Several keys for one host:** `api_key_envs` (2 to 8) on an OpenAI-dialect or Azure `[[provider]]`.
+  The next key is used only on a 429, one request makes at most one call per key that is set, and the
+  usual 429 retries do not run on top.
+- **`OpenAI-Organization`, `OpenAI-Project` and `OpenAI-Beta`** go to the built-in `openai` provider
+  beside the caller's own key, and to the OpenAI relays. No other provider gets them, and they are
+  removed from virtual-key requests.
+- **Relays for calls that used to be a 404:** `POST /v1/embeddings`; `GET` and `DELETE
+  /v1/responses/{id}`, `/cancel` and `/input_items`; Anthropic message batches (create, get, cancel,
+  results). Not gated.
+  - Embeddings are held to `per_day_usd` and `per_session_usd`. A model with no `[[price]]` is a 400 that
+    prints the block to add, and nothing is sent.
+  - Creating a batch is a 400 while any `[budget]` cap is set, since its cost is not known then.
+    Otherwise its receipt says `ungated_reason = "batch_cost_unknown"`. `firstpass spend`, `savings` and
+    `scorecard` report such batches and background responses as "N batch or background submissions,
+    cost not recorded" (`cost_not_recorded` in `--json`).
+  - An embeddings answer that is over 64 MB, breaks off or reports no usage is charged an estimate, one
+    input token per byte of the request, and the receipt says `embeddings_cost_estimated`.
+- **`anthropic-beta` is passed to Vertex.** It is not passed to Bedrock. Tested on the request that is
+  built, not against Vertex.
+- **`firstpass launch aider`** sets `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL`.
+- **Tool turns and images on mixed-vendor ladders:** each rung is sent the request in its own
+  dialect, so a Claude Code turn can be gated on OpenAI-compatible, local or Gemini rungs and
+  escalate to Anthropic within one request, and OpenAI-inbound tool turns can be gated on a mixed
+  ladder. The client always gets its own dialect back, streams included.
+  - Requests that used to be relayed on such ladders are now answered by the ladder's models, which
+    is a behaviour change for existing mixed or cross-vendor configs. `enforce_structured = false`
+    restores the relay.
+  - A rung that cannot carry a request (server tools, documents, some images) or whose provider has
+    no key is skipped and listed in the receipt's `skipped_rungs`.
+  - A 400/422 on a translated body climbs the ladder, while one on your own body still stops it; if
+    every rung called on an Anthropic client's all-translated ladder rejects it, the request is
+    relayed (`translation_rejected`) to the client's own vendor with the client's own key, even when
+    every rung is local. Not when a rung failed another way, or a gate of the route is in
+    `[guard] block_on_fail`. The receipt lists each refusal (`skipped_rungs`, `rejected_<status>`).
+  - Tool-call ids another vendor would reject are mapped one-to-one per request, so a session can
+    change vendor mid-conversation.
+  - `xhigh`, `max` and `output_config.effort` cross dialects; a lowered level is recorded as
+    `effort_rewritten` with detail `clamped`.
+  - Chat `tool_choice`, `parallel_tool_calls`, `stop`, `temperature` and `top_p` now reach Anthropic
+    and Gemini rungs where the model takes them.
+  - New loss kinds `image_relocated` and `upstream_transformed` (input edits the provider reports).
+    **A receipt with either cannot be read by an older Firstpass binary**, so read receipts written by
+    this version with this version or later. Older receipts read and verify as before.
+  - Limits: translation is tested against local mock servers, not live providers; Responses hosted
+    tools and Gemini inline images are still relayed; a same-dialect rung gets
+    your own body with `model` set, `stream` removed and tool-call ids repaired, so an effort field
+    an older Claude model rejects is still a 400.
+- **Row 4 — Session and day-cap spend re-seeded at boot:** A restarted proxy now reads today's
+  receipts from the SQLite store and re-seeds in-memory session spend (`SessionMeter`) and tenant
+  day-cap spend (`ByokMeter`) before the first request arrives. Per-caller-key day caps and agent/
+  request counters reset on restart (documented in module-level table in `budget.rs`). Seed queries:
+  `store::session_spend_since`, `store::tenant_day_spend_since`.
+
+- **Row 7 — Long-context price tiers:** `[[price]]` and `ModelPrice` gain three optional fields:
+  `long_context_threshold` (total input tokens), `long_context_input_per_mtok`, and
+  `long_context_output_per_mtok`. When total input tokens exceed the threshold the whole request
+  flips to the higher rates (step function, matching Google Gemini Pro's >200k pricing). Built-in
+  prices are unchanged. Parse errors for unpriced rungs now show the new commented-out optional
+  fields in the suggested `[[price]]` block.
+
+- **Row 8 — Trace store schema version and exclusive-writer lock:**
+  - `PRAGMA user_version` is set to `SCHEMA_VERSION = 1` on every migration. Opening a database
+    with a newer version fails with a clear message directing the operator to upgrade the binary.
+  - A PID lock file (`<db_path>.writer.pid`) prevents two proxy processes from forking the hash
+    chain on the same database. A stale lock (dead process) is silently overwritten; an alive
+    competing process returns a named error.
+  - `firstpass store stats` — prints schema version, row counts, oldest/newest timestamp, chain
+    head, and approximate DB size.
+  - See `docs/runbooks/store.md` for backup, restore, rotation, and upgrade procedures.
+
+- **Row 22 — GitHub artifact attestations:** `dist-workspace.toml` sets `github-attestations = true`.
+  UNVERIFIED against the live release workflow — does not trigger a release; the attestation
+  workflow requires `id-token: write` permission which cargo-dist should configure automatically.
+
+- **`/readyz` endpoint:** A `GET /readyz` probe distinct from `/healthz`. Returns `200 {"status":
+  "ready"}` only when the trace store is reachable with a quick read; returns `503` on store error.
+  The Helm chart now wires `readinessProbe` to `/readyz` (liveness stays at `/healthz`).
+
+- **Opt-in auth on `/metrics` and `/panel`:** Two new env vars restrict access:
+  - `FIRSTPASS_REQUIRE_METRICS_AUTH=true` — `/metrics` requires a valid tenant API key.
+  - `FIRSTPASS_REQUIRE_PANEL_AUTH=true` — `/panel` requires a valid tenant API key.
+  Both default to open (no auth). See the threat model for the tradeoff.
+
+### Added
+- **Onboarding UX improvements (round 2):**
+  - `firstpass onboard --help` (and `-h`) now prints the subcommand's own usage and exits 0
+    without running anything. All subcommands answer `--help` before dispatch.
+  - `firstpass` with no arguments shows a short ~8-line "start here" instead of the full help wall.
+    `firstpass --help` shows the full grouped help with section headings (START / RUN / SEE / PROVE / ADVANCED).
+  - Auto-detect: when `claude` or `codex` is on PATH, `firstpass onboard` selects the coding-agent
+    preset without asking. No flag required. Any explicit ladder flag (`--provider`, `--shape`, etc.)
+    still wins over auto-detect.
+  - Non-interactive with no coding CLI and no flags: a minimal observe config (gate: `non-empty`)
+    is generated instead of the JSON-extraction example with `id`/`total` schema. The
+    JSON-extraction example config still appears when `--shape json` is explicitly passed.
+  - After `firstpass onboard --apply`, a keyless self-test runs in-process (same path as
+    `firstpass handshake`), prints `trace_id` and `chain_verified`, and says `firstpass doctor`
+    if it fails. In `--json` mode, the self-test result appears as `selftest` in the output object.
+  - Step wording is now plain English stating what changes on disk or in the environment.
+    Dry-run ends with the single next command (`Run: firstpass onboard --apply`).
+  - `Environment` now exposes `has_codex_cli` (codex CLI on PATH detection).
+  - `kiosk::selftest` is now `pub` for use by `cmd_onboard`.
+
+- **`firstpass scorecard`:** one screen, or `--json`, from your own receipts: saving, wrong answers with
+  an exact interval or "unmeasured", escalation, gate results, overhead and stops.
+- **One evaluation suite:** `firstpass-bench --suite` scores every offline scenario on the same metrics
+  with intervals and provenance, and `--check` fails on a regression. CI runs both. See
+  `docs/benchmarks/scorecard.md`. Limit: simulations and replays only, no live calls.
+- **Metrics reference, dashboard and alerts:** `docs/observability/metrics.md` is checked against the
+  code by a test. The dashboard and 19 alert rules moved from `docs/observability/` to
+  `deploy/observability/`. **Breaking for rule files you loaded by path**, and
+  `FirstpassFalsePassSLOBreach`, `FirstpassTracesDropped` and others were renamed. New metrics:
+  `firstpass_gate_auto_disabled_total` and `firstpass_served_failure_target`.
+- **Agent-first onboarding UX:** `firstpass onboard --json` emits a stable JSON plan (steps,
+  config TOML, activate command, offboard command, next_command) so an agent can complete setup
+  without scraping prose. `firstpass doctor --json` serializes the health report to `{"healthy":
+  bool, "checks": [...]}` with a `fix_cmd` field on every failed check naming the exact shell
+  command to fix it. Exit codes are 0/1 throughout. All commands suppress interactive prompts when
+  stdin is not a TTY. `firstpass handshake` now adapts `route_your_agent.env` to the detected
+  provider (OpenAI → `OPENAI_BASE_URL`, Google → `GOOGLE_GEMINI_BASE_URL`) and adds `export_cmd`
+  and `offboard.cmd` fields. Key values never appear in any output. Quickstart docs extended with
+  an agent-interface section documenting all three JSON shapes.
 - **Session and day budgets with worst-case reservation:** `[budget] per_session_usd` and enforce-mode
   `per_day_usd` reserve each call's worst case before it is sent; receipts gain `final.budget_stop`.
   Limit: in memory per process, gate spend is not reserved, and a client that rotates session ids
@@ -24,8 +230,16 @@
   records proxy overhead; it is not a provider measurement.
 - **Certificate v2 (ADR 0019):** paired experiments count the first pair per session, and
   `firstpass experiment` prints what each certificate covers. `firstpass evals` reports gate false
-  accepts from downstream outcomes with an exact interval, or "unmeasured". Limit: one challenger
-  per route, and the labelled answers are not a random sample.
+  accepts from downstream outcomes with an exact interval, or "unmeasured". Limit: those labelled
+  answers are not a random sample (see the audit slice below).
+- **Several challengers per route (ADR 0019 §A):** repeat `[[route.challenger]]` (paired mode).
+  Certification uses Holm's step-down, so the chance of certifying any challenger that is worse by
+  the margin is at most `alpha` across all of them; reports state K, rank and threshold. Halts are
+  not corrected. Limit: each challenger is a full extra model call on sampled requests.
+- **Randomized audit slice (ADR 0019 §D):** `[escalation.audit] rate` marks a random share of
+  sessions on their receipts without changing how they are served; `firstpass evals` reports the
+  gate's false-accept rate on them as a random-sample estimate. Limit: you must label every marked
+  session, and the report counts the ones you have not.
 - **`firstpass onboard --preset coding-agent`:** one commented `firstpass.toml` for Claude Code or
   Codex with request-class routes, session pinning on the main loop, breakers in warn mode and
   budgets left commented out. `firstpass doctor` now reports the share of recent requests that
@@ -79,11 +293,63 @@
   on the old config; a refused file changes nothing. Logged and counted in `/metrics`.
 
 ### Changed
+
+- **`firstpass calibrate` defaults to `--method ltt`** (was `conformal`). On the held-out replays
+  in `docs/benchmarks/scorecard.md` the exact-binomial method certifies a threshold where the
+  Hoeffding-based one certifies none. Scripts that relied on the old default must pass
+  `--method conformal`; the two can choose different thresholds from the same data.
+- **An upstream 4xx is returned as that 4xx, not a 502.** When a provider refuses a request (400,
+  401, 402, 403, 404, 413, 422) the client gets the same status, an error type its SDK does not
+  retry and a message naming the class; a prompt that fits no rung is a 400 `prompt is too long`.
+  The provider's own body and host are never echoed. 429, 5xx, 408 and 409 behave as before.
+- **Errors use the inbound API's envelope:** Anthropic gets the top-level `"type": "error"`, OpenAI
+  `code` and `param`, Gemini `code` and `status`. `error.type` and `error.message` keep their place.
+- **Refused, paused and window-limited answers are recognised.** Receipts gain
+  `attempts[].stop_reason`. A refusal is served without climbing by default (new route key
+  `on_refusal = "escalate"` climbs instead) and is no longer cached as a pass; an answer cut off by
+  the model's context window is `truncated` and fails `non-empty`. Translated clients now see
+  `refusal` / `content_filter` / `SAFETY` where they saw a normal stop, and a Gemini answer blocked
+  before any output is no longer an engine error.
+- **Risk certificates can be recomputed:** an e-process certificate on a receipt gains
+  `calibration_n` and `calibration_digest`, a commitment to the outcomes and parameters behind its
+  e-value (ADR 0011 addendum). `aci` and `fixed` thresholds carry neither.
+- **Shutdown waits for the receipt writer,** up to 5 seconds, and warns if receipts are still queued.
+- **Two config keys that did nothing are now rejected at parse:** `match.language` (nothing detects a
+  request's language, so the route never fired) and `upgrade_on = ["repeat_tool_errors"]`. A config
+  that has either no longer starts; remove the key.
 - The proxy shuts down gracefully on SIGTERM as well as Ctrl-C. It used to ignore SIGTERM, so
   `docker stop` and Kubernetes waited out the grace period and killed it.
 - With `FIRSTPASS_CONFIG` set, SIGHUP no longer terminates the proxy.
 
 ### Fixed
+- An OpenAI-compatible host that ends a tool call with `finish_reason: "stop"` now reaches an
+  Anthropic client as `stop_reason: "tool_use"`; it was `end_turn`, which stops an agent loop.
+- A thinking budget is no longer sent to Haiku 4.5 and older over a tool call served by another
+  vendor, which Anthropic answers with a 400.
+- Chat audio, file and unknown content parts no longer reach an Anthropic or Gemini rung with the
+  part removed: that rung is skipped.
+- **`[route.rollout]`, guardrail demotion and `[route.shadow]` now apply to every inbound API.**
+  Chat Completions and Responses ignored all three, so a 5% rollout enforced all of that traffic;
+  Gemini ignored shadow. Expect less enforced traffic on those APIs if you run a rollout. Shadow no
+  longer spends on requests the ladder could not have carried.
+- **Savings on cached traffic.** The always-top baseline left out cached tokens while spend included
+  them, so savings read low or negative with prompt caching. The baseline now prices the same cache
+  reads and writes at the top rung's cache rates, assuming its cache would have been as warm. Stored
+  receipts are unchanged, so totals that span the upgrade mix both.
+- **One-hour cache writes are priced at their own rate.** Anthropic bills them at 2x input; they were
+  priced at the 5-minute 1.25x, understating receipts, caps and pin arithmetic. Receipts gain
+  `attempts[].cache_write_1h_tokens`, `[[price]]` gains `cache_write_1h_multiplier` (default 2.0).
+- **Cancelled speculative calls count against caps.** With `speculation > 0`, a prefetch cancelled
+  in flight is debited to `per_session_usd` / `per_day_usd` at its worst case. The receipt still
+  records only known cost, so capped spend can exceed the sum of receipts.
+- **The 10,000 distinct-keys-per-day limit is per tenant,** so one tenant cannot use it up for others.
+- **OTel span names in observe mode** are the operation only (`chat`); the client's model string
+  stays in `gen_ai.request.model`.
+- **`firstpass evals` and `get_evals` never saw posted outcomes.** They read sealed receipts, which do
+  not contain feedback, so gate false accepts always printed "unmeasured". Outcomes are now merged.
+- **Paired experiments counted extra pairs per session after a restart.** The replay (also used by
+  `firstpass experiment`) skipped the one-pair-per-session rule, so its e-values could exceed the
+  live ones. Pairs now store a session hash; pairs stored before this still count singly.
 - **Security: repeat-tool-call breaker.** Matching each tool result to its call scanned every earlier
   call, so one large request cost quadratic time on a worker thread. The search is now bounded.
 - **Security: enforce-mode `per_day_usd`.** The cap was bucketed by the caller's credential header
@@ -109,6 +375,10 @@
   client's.
 - Enforce receipts now record OpenAI-compatible `cached_tokens` (Chat and Responses) as cache reads
   instead of billing them as fresh input; observe does the same for non-streamed Responses bodies.
+
+### Removed
+- The startup warning and `firstpass doctor` line about ladders that can never gate tool traffic: no
+  such ladder is left.
 
 ## [0.11.0] - 2026-12-18
 

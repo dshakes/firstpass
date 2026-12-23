@@ -52,6 +52,7 @@
 <a href="benchmarks.html"><span class="num">15</span>Benchmarks</a>
 <a href="experiments.html"><span class="num">16</span>Choose by proof</a>
 <a href="agents.html"><span class="num">17</span>Coding agents</a>
+<a href="evaluation.html"><span class="num">18</span>Evaluation</a>
 </div>
 </nav></aside>
 <main class="content" id="main">
@@ -86,7 +87,10 @@ cargo install --git https://github.com/dshakes/firstpass</code></pre></div>
     <tr><td><code>firstpass offboard</code></td><td>Reverses onboarding cleanly — removes the proxy from the path.</td></tr>
     <tr><td><code>firstpass up</code></td><td>Start the proxy.</td></tr>
     <tr><td><code>firstpass doctor</code></td><td>Diagnose config, keys, connectivity, and sandbox readiness.</td></tr>
-    <tr><td><code>firstpass launch &lt;agent&gt; [-- args…]</code></td><td>Run a coding agent with its base-URL variable already pointed at the proxy (<code>claude</code>: <code>ANTHROPIC_BASE_URL</code>; <code>codex</code>: <code>OPENAI_BASE_URL</code> with <code>/v1</code> appended; <code>gemini</code>: <code>GOOGLE_GEMINI_BASE_URL</code>; <code>openai -- &lt;cmd&gt;</code> runs any command with <code>OPENAI_BASE_URL</code> set). It probes <code>/healthz</code> first and refuses if nothing is listening, or if what answers is not Firstpass. The address comes from <code>FIRSTPASS_BIND</code> (default <code>127.0.0.1:8080</code>). On unix it replaces itself with the agent, so Ctrl-C and terminal UIs behave as if you had run it by hand.</td></tr>
+    <tr><td><code>firstpass provider list [--json]</code></td><td>The presets <code>add</code> can print and the providers that need no block.</td></tr>
+    <tr><td><code>firstpass provider add &lt;preset&gt; [--id ID] [--base-url URL] [--model NAME] [--key-env VAR]</code></td><td>Print the <code>[[provider]]</code> and <code>[[price]]</code> blocks for a <a href="providers.html#presets">local server</a> or <a href="providers.html#azure">Azure OpenAI</a>. Writes nothing. <code>--key-env</code> takes the name of a variable, never a key.</td></tr>
+    <tr><td><code>firstpass provider test &lt;name-or-url&gt; [--json]</code></td><td>Ask a host for its model list. A provider of the loaded config is sent its own key; a preset name or a URL is sent none. Exit 0 if it answered, 1 if not, 2 on a usage error.</td></tr>
+    <tr><td><code>firstpass launch &lt;agent&gt; [-- args…]</code></td><td>Run a coding agent with its base-URL variable already pointed at the proxy (<code>claude</code>: <code>ANTHROPIC_BASE_URL</code>; <code>codex</code>: <code>OPENAI_BASE_URL</code> with <code>/v1</code> appended; <code>gemini</code>: <code>GOOGLE_GEMINI_BASE_URL</code>; <code>aider</code>: both <code>ANTHROPIC_BASE_URL</code> and <code>OPENAI_BASE_URL</code>; <code>openai -- &lt;cmd&gt;</code> runs any command with <code>OPENAI_BASE_URL</code> set). It probes <code>/healthz</code> first and refuses if nothing is listening, or if what answers is not Firstpass. The address comes from <code>FIRSTPASS_BIND</code> (default <code>127.0.0.1:8080</code>). On unix it replaces itself with the agent, so Ctrl-C and terminal UIs behave as if you had run it by hand.</td></tr>
     <tr><td><code>firstpass demo</code></td><td>One real gated decision against a local mock upstream, with its receipt. No keys, no config.</td></tr>
     <tr><td><code>firstpass upgrade</code></td><td>Upgrade in place if this copy came from the installer script; otherwise print the exact command for the channel that owns it.</td></tr>
   </tbody>
@@ -118,11 +122,12 @@ firstpass up</code></pre></div>
   <tbody>
     <tr><td><code>firstpass trace [--limit N] [--tenant ID]</code></td><td>Print recent audit traces as JSON lines (default 20): rungs, gate verdicts, cost, chain link.</td></tr>
     <tr><td><code>firstpass explain &lt;trace-id&gt; [--json]</code></td><td>Explain why one request routed the way it did.</td></tr>
+    <tr><td><code>firstpass scorecard [--since 7d|&lt;RFC3339&gt;] [--route N] [--json] [--tenant ID]</code></td><td>One screen: is it saving money, and are the answers right. Says <code>unmeasured</code> until you post outcomes (<a href="evaluation.html#yours">example and JSON</a>).</td></tr>
     <tr><td><code>firstpass savings</code></td><td>Net savings vs always-top-rung, with gate cost already subtracted.</td></tr>
     <tr><td><code>firstpass spend</code></td><td>Who burned the tokens: cost and the cache read/write split by session, agent, request class, model or key (<a href="#spend">below</a>).</td></tr>
     <tr><td><code>firstpass latency [--json]</code></td><td>p50, p95 and p99 of the time this proxy adds, then per route: proxy overhead, gate time, time to first byte and escalation tax (p50/p95). From your own receipts.</td></tr>
     <tr><td><code>firstpass predictor-eval [--json] [--lr L] [--l2 R]</code></td><td>Prequential AUC and Brier score of the per-query P(pass) predictor.</td></tr>
-    <tr><td><code>firstpass evals</code></td><td>Gate pass/fail/abstain, escalations, the rung that served, and the gate false-accept rate measured from downstream outcomes (<code>unmeasured</code> without any; <a href="guarantee.html#false-accept">details</a>).</td></tr>
+    <tr><td><code>firstpass evals</code></td><td>Gate pass/fail/abstain, escalations, the rung that served, and the gate false-accept rate measured from downstream outcomes (<code>unmeasured</code> without any), with a separate line for the randomized audit slice when configured (<a href="guarantee.html#false-accept">details</a>).</td></tr>
     <tr><td><code>firstpass modes</code></td><td>Show the resolved preset for each mode.</td></tr>
   </tbody>
 </table></div>
@@ -153,15 +158,15 @@ total                         57    6.4240    242000     2544000       248000   
     <tr><td><code>firstpass verify --file receipts.jsonl</code></td><td>Re-derive the hash chain from genesis; exit non-zero on tamper. No proxy/DB needed.</td></tr>
     <tr><td><code>firstpass checkpoint [--json]</code></td><td>Print each chain's head as one line: <code>firstpass-checkpoint v1 &lt;chain&gt; &lt;n&gt; &lt;head_hash&gt;</code>. Reads only.</td></tr>
     <tr><td><code>firstpass verify --checkpoint '&lt;line&gt;'</code></td><td>Also require record <code>n</code> to still have that hash. Repeatable, or pass a file of lines. Exit 1 chain broken, 2 could not check, 3 truncated, 4 rewritten.</td></tr>
-    <tr><td><code>firstpass calibrate --method conformal</code></td><td>Compute the split-conformal serve threshold + bound.</td></tr>
-    <tr><td><code>firstpass calibrate --method ltt</code></td><td>Learn-then-Test / RCPS — exact-binomial false-accept control.</td></tr>
+    <tr><td><code>firstpass calibrate</code> (<code>--method ltt</code>, the default)</td><td>Learn-then-Test / RCPS — exact-binomial bound on served failure.</td></tr>
+    <tr><td><code>firstpass calibrate --method conformal</code></td><td>The older Hoeffding-bound threshold. Looser: on the held-out replays in the scorecard it certifies no threshold.</td></tr>
   </tbody>
 </table></div>
 <div class="note"><span class="nt">Key idea</span> <code>firstpass verify --file receipts.jsonl</code> needs no running proxy and no database — it re-derives the hash chain from genesis purely from the exported JSONL. A third party (auditor, regulator, customer) can independently confirm the receipt log was not tampered with using only the file and the binary.</div>
 <div class="note info"><span class="nt">Under the hood</span> The receipt log is a hash chain: each receipt records a hash of the prior one. Editing a record breaks the link after it, so <code>verify</code> exits non-zero. It cannot catch a rewrite of the whole chain: see <a href="#chain-limits">what the chain proves</a>.</div>
 <div class="codeblock"><div class="cb-head"><span>bash</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>firstpass export --out receipts.jsonl
 firstpass verify --file receipts.jsonl &amp;&amp; echo &quot;chain intact&quot;
-firstpass calibrate --method conformal --alpha 0.10 --delta 0.05</code></pre></div>
+firstpass calibrate --alpha 0.10 --delta 0.05</code></pre></div>
 <div class="note warn"><span class="nt">Common mistake</span> Running <code>calibrate</code> on too little traffic. Both methods produce valid bounds with small samples, but the confidence interval widens — the threshold may be set conservatively. A few hundred calls is workable; a few thousand is comfortable. Check <code>firstpass evals</code> to see how many gate samples you have before calibrating.</div>
 <div class="recap"><b><code>verify</code></b> is the tamper-check (offline, no proxy needed); <b><code>calibrate</code></b> sets the serve threshold from your own traffic data, not a guess.</div>
 
@@ -175,7 +180,7 @@ firstpass calibrate --method conformal --alpha 0.10 --delta 0.05</code></pre></d
 <div class="tblwrap"><table>
   <thead><tr><th>Command</th><th>Does</th></tr></thead>
   <tbody>
-    <tr><td><code>firstpass ope</code></td><td>Policy rehearsal — off-policy evaluation of a routing change against recorded traffic, using IPS, SNIPS, or DR estimators. See a policy's effect before you ship it.</td></tr>
+    <tr><td><code>firstpass ope</code></td><td>Policy rehearsal — off-policy evaluation of a routing change against recorded traffic, using IPS, SNIPS, or DR estimators. See a policy's effect before you ship it. <code>--start-rung N</code> takes <code>--json</code>.</td></tr>
     <tr><td><code>firstpass modes</code></td><td>List modes and their resolved knobs.</td></tr>
   </tbody>
 </table></div>
@@ -237,7 +242,7 @@ firstpass key revoke vk_&lt;16 hex&gt;
 <footer class="foot"><div class="wrap">
   <div class="cols">
     <div><a class="brand" href="../index.html" style="margin-bottom:14px"><svg class="fp-mark" width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7.5" fill="#19E3B1"/><path class="st" d="M6.5 25.2H14.4V17.2H22.2V9.2H26.4" fill="none" stroke="#041410" stroke-width="2.5" stroke-opacity=".38" stroke-linecap="round" stroke-linejoin="round"/><path class="lit" d="M6.5 25.2H14.4" stroke="#041410" stroke-width="4.6" stroke-linecap="round"/></svg>Firstpass</a>
-      <p class="about">An open-source adaptive LLM router. Proof over prediction — the cheapest model takes the first pass, and it proves the output before it serves it.</p></div>
+      <p class="about">An open-source adaptive LLM router. Proof over prediction — the cheapest model takes the first pass, and it checks the output before it serves it.</p></div>
     <div><h4>Product</h4><a href="index.html">Overview</a><a href="how-it-works.html">How it works</a><a href="guarantee.html">The guarantee</a><a href="benchmarks.html">Benchmarks</a></div>
     <div><h4>Reference</h4><a href="configuration.html">Configuration</a><a href="cli.html">CLI</a><a href="api.html">API & MCP</a><a href="providers.html">Providers</a></div>
     <div><h4>Project</h4><a href="https://github.com/dshakes/firstpass">GitHub</a><a href="https://github.com/dshakes/firstpass/releases">Releases</a><a href="https://github.com/dshakes/firstpass/blob/main/LICENSE">License</a></div>

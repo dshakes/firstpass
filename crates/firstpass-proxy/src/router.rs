@@ -7,14 +7,17 @@
 //! version of the `Firstpass` policy proven in `firstpass-bench`; the semantics are identical.
 
 use crate::calibrate::gate_score;
+use crate::error::UpstreamRejection;
 use crate::gate::{Gate, GateHealthRegistry, aggregate_with_policy, evaluate_all};
-use crate::provider::{Auth, ModelRequest, ModelResponse, ProviderError, ProviderRegistry};
-use firstpass_core::config::OnExhausted;
+use crate::provider::{
+    Auth, ModelRequest, ModelResponse, ProviderError, ProviderRegistry, StopReason,
+};
+use firstpass_core::config::{OnExhausted, OnRefusal};
 use firstpass_core::verdict::reason;
 use firstpass_core::{
     Attempt, BudgetCap, ElasticAction, ElasticDecision, Features, FinalOutcome, GENESIS_HASH,
     GateResult, LossEntry, Mode, ModelRef, PolicyRef, PriceTable, RequestInfo, ServedFrom,
-    SkippedRung, Trace, Verdict,
+    SkippedRung, TokenUse, Trace, Verdict,
 };
 use jiff::Timestamp;
 use std::collections::HashMap;
@@ -33,6 +36,9 @@ pub enum EngineOutcome {
     RateLimited(Option<Duration>),
     /// Nothing could be served — every rung errored, or a hard (non-failover) error occurred.
     Failed(String),
+    /// Nothing could be served because a provider refused the request itself. The ladder stops at
+    /// such a refusal: see [`hard_error_outcome`] for which statuses these are.
+    Rejected(UpstreamRejection),
     /// A `[budget]` cap refused the request.
     OverBudget(BudgetCap),
 }
@@ -62,6 +68,8 @@ pub struct EnforceCtx<'a> {
     pub budget_per_request_usd: Option<f64>,
     /// What a cap that stops escalation does (`[budget] on_exhausted`).
     pub on_exhausted: OnExhausted,
+    /// What a refusal does to the ladder (`[[route]] on_refusal`).
+    pub on_refusal: OnRefusal,
     /// Session and day caps, checked before every upstream call. `None` = neither applies.
     pub hold: Option<&'a crate::budget::Hold>,
     /// Hard ceiling on rungs attempted this request.
@@ -93,6 +101,8 @@ pub struct EnforceCtx<'a> {
     /// If the predicted start rung fails the gate the ladder continues upward as normal; there
     /// is no downward retry (would re-spend money without new information).
     pub start_rung: u32,
+    /// The caller named `start_rung` (`x-firstpass-model`): it runs or nothing does.
+    pub pinned: bool,
     /// Tenant id.
     pub tenant_id: String,
     /// Session id.
@@ -129,12 +139,8 @@ async fn run_ladder(ctx: &EnforceCtx<'_>) -> LadderRun {
     // condense again, no matter what the provider says.
     let Some(cfg) = ctx.condense else { return run };
     if run.served_rung.is_some()
-        || (run.attempts.is_empty() && run.skipped.is_empty())
-        || !run.attempts.iter().all(|a| {
-            a.gates
-                .iter()
-                .any(|g| g.reason.as_deref() == Some(reason::CONTEXT_OVERFLOW))
-        })
+        || (run.attempts.is_empty() && !run.skipped.iter().any(too_small))
+        || !run.attempts.iter().all(overflowed)
     {
         return run;
     }
@@ -162,6 +168,7 @@ async fn run_ladder(ctx: &EnforceCtx<'_>) -> LadderRun {
         prices: ctx.prices,
         budget_per_request_usd: ctx.budget_per_request_usd,
         on_exhausted: ctx.on_exhausted,
+        on_refusal: ctx.on_refusal,
         hold: ctx.hold,
         max_rungs: ctx.max_rungs,
         rate_limit_retries: ctx.rate_limit_retries,
@@ -169,8 +176,13 @@ async fn run_ladder(ctx: &EnforceCtx<'_>) -> LadderRun {
         speculation: ctx.speculation,
         serve_threshold: ctx.serve_threshold,
         elastic: ctx.elastic,
-        // Retry on the rung with the largest window.
-        start_rung: (ctx.ladder.len().saturating_sub(1)) as u32,
+        // Retry on the rung with the largest window, unless the caller named another.
+        start_rung: if ctx.pinned {
+            ctx.start_rung
+        } else {
+            (ctx.ladder.len().saturating_sub(1)) as u32
+        },
+        pinned: ctx.pinned,
     };
     let mut retry = Box::pin(run_ladder(&retry_ctx)).await;
     // The retry is rebuilt from the normalized fields, without the middle of the history.
@@ -210,6 +222,7 @@ async fn run_ladder(ctx: &EnforceCtx<'_>) -> LadderRun {
         best: retry.best,
         served_rung: retry.served_rung,
         hard_error: retry.hard_error,
+        rejected: retry.rejected,
         rate_limits: RateLimits {
             count: run.rate_limits.count + retry.rate_limits.count,
             retry_after: retry.rate_limits.retry_after,
@@ -229,6 +242,7 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
         best,
         mut served_rung,
         hard_error,
+        rejected,
         rate_limits,
         elastic,
         budget_stop,
@@ -245,7 +259,7 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
         (Some(_), Some((_, resp))) => (
             EngineOutcome::Served(resp.clone()),
             ServedFrom::Attempt,
-            (resp.in_tokens, resp.out_tokens),
+            resp.usage(),
         ),
         (None, Some((idx, resp))) => {
             // No pass, but we produced output: serve the best (highest) attempt seen.
@@ -253,37 +267,70 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
             (
                 EngineOutcome::Served(resp.clone()),
                 ServedFrom::BestAttempt,
-                (resp.in_tokens, resp.out_tokens),
+                resp.usage(),
             )
         }
         (_, None) => {
-            // A withheld response outranks a shape-fallback hint: falling back to passthrough
+            // A withheld response outranks a relayable rejection: falling back to passthrough
             // would hand the client an ungated answer in place of the one the guard blocked.
             let withheld = attempts.iter().any(|a| is_blocked(&ctx, &a.gates));
             let outcome = if withheld {
                 EngineOutcome::Failed(WITHHELD_BY_GUARD.to_owned())
             } else if !attempts.is_empty() && rate_limits.count == attempts.len() {
                 EngineOutcome::RateLimited(rate_limits.retry_after)
+            } else if (!attempts.is_empty() || skipped.iter().any(too_small))
+                && attempts.iter().all(overflowed)
+            {
+                // Every rung was tried or sized, and none fits.
+                EngineOutcome::Rejected(UpstreamRejection::ContextOverflow)
             } else {
-                EngineOutcome::Failed(hard_error.unwrap_or_else(|| "all rungs failed".to_owned()))
+                // A relayable rejection is the outcome only when it is the whole story, in
+                // whatever order the rungs answered.
+                let fits_none =
+                    |a: &Attempt| overflowed(a) || rejected.iter().any(|r| r.rung == a.rung);
+                match hard_error {
+                    Some(EngineOutcome::Rejected(r))
+                        if r.is_relayable() && rejected.len() != attempts.len() =>
+                    {
+                        if attempts.iter().all(fits_none) {
+                            // Shortening the conversation is what can still help.
+                            EngineOutcome::Rejected(UpstreamRejection::ContextOverflow)
+                        } else {
+                            // The rung that failed in passing might serve a retry.
+                            EngineOutcome::Failed("all rungs failed".to_owned())
+                        }
+                    }
+                    Some(outcome) => {
+                        if matches!(outcome, EngineOutcome::Rejected(r) if r.is_relayable()) {
+                            crate::note::passed_over(skipped.iter().cloned().chain(rejected));
+                        }
+                        outcome
+                    }
+                    None => EngineOutcome::Failed("all rungs failed".to_owned()),
+                }
             };
-            (outcome, ServedFrom::Error, (0, 0))
+            (outcome, ServedFrom::Error, TokenUse::default())
         }
     };
 
     let (outcome, served_from, served_tokens) = match refused {
         Some(cap) => {
             served_rung = None;
-            (EngineOutcome::OverBudget(cap), ServedFrom::Error, (0, 0))
+            (
+                EngineOutcome::OverBudget(cap),
+                ServedFrom::Error,
+                TokenUse::default(),
+            )
         }
         None => (outcome, served_from, served_tokens),
     };
 
-    // Counterfactual: what the top rung would have cost for the served token counts.
+    // Counterfactual: what the top rung would have cost for the served token counts, assuming its
+    // prompt cache would have been as warm (see `PriceTable::baseline_usd`).
     let top_model = ctx.ladder.last().map(String::as_str).unwrap_or_default();
     let baseline = ctx
         .prices
-        .cost_usd(top_model, served_tokens.0, served_tokens.1)
+        .baseline_usd(top_model, served_tokens)
         .unwrap_or(spent);
 
     let total_latency_ms = attempts.iter().map(|a| a.latency_ms).sum();
@@ -339,9 +386,42 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
         ungated_reason: None,
         skipped_rungs: skipped,
         session_pin: None,
+        audit: None,
     };
     trace.recompute_savings();
     (outcome, trace)
+}
+
+/// The rung's provider said the prompt does not fit its context window.
+fn overflowed(a: &Attempt) -> bool {
+    a.gates
+        .iter()
+        .any(|g| g.reason.as_deref() == Some(reason::CONTEXT_OVERFLOW))
+}
+
+/// The rung and status behind a rejection that [`UpstreamRejection::is_relayable`], for the receipt
+/// of the relay that may follow.
+fn rejected_rung(
+    outcome: &EngineOutcome,
+    err: &ProviderError,
+    rung: u32,
+    model: &str,
+) -> Option<SkippedRung> {
+    match (outcome, err) {
+        (EngineOutcome::Rejected(r), ProviderError::Http { status, .. }) if r.is_relayable() => {
+            Some(SkippedRung {
+                rung,
+                model: model.to_owned(),
+                reason: format!("rejected_{status}"),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Passed over because the prompt does not fit its window, not for another reason.
+fn too_small(s: &SkippedRung) -> bool {
+    s.reason == reason::CONTEXT_OVERFLOW
 }
 
 /// The ladder state both engine variants produce; the shared tail turns it into a served outcome
@@ -353,7 +433,9 @@ struct LadderRun {
     gate_cost_total: f64,
     best: Option<(u32, ModelResponse)>,
     served_rung: Option<u32>,
-    hard_error: Option<String>,
+    hard_error: Option<EngineOutcome>,
+    /// Rungs whose provider gave a rejection that [`UpstreamRejection::is_relayable`].
+    rejected: Vec<SkippedRung>,
     rate_limits: RateLimits,
     /// Elastic verification decision on the served (or last-attempted) rung, `None` when elastic is
     /// off. Recorded on the trace so an auditor sees *why* the expensive gates were skipped or run.
@@ -419,6 +501,33 @@ fn is_blocked(ctx: &EnforceCtx<'_>, gate_results: &[GateResult]) -> bool {
                 .iter()
                 .any(|g| g.blocks_on_fail() && g.id() == r.gate_id)
     })
+}
+
+/// Apply the stop-reason rules on top of the serve decision: `(serve, verdict, halt)`, where
+/// `halt` ends the ladder and hands the client this answer as the best attempt.
+///
+/// - **Refusal**, `on_refusal = "serve"` (default): halt, verdict `Abstain`. A pricier model is not
+///   asked to overrule a refusal unless the operator says so, and it is neither a pass (so it is
+///   not cached) nor a quality failure. `"escalate"`: a `Fail`, so the ladder climbs.
+/// - **Paused turn**: serve it if the gates pass; if not, halt with `Abstain`, because only the
+///   client can continue the turn and another model would start it over.
+/// - Anything else, and any answer a blocking guard gate withheld: unchanged.
+fn settle_stop(
+    ctx: &EnforceCtx<'_>,
+    resp: &ModelResponse,
+    blocked: bool,
+    serve: bool,
+    verdict: Verdict,
+) -> (bool, Verdict, bool) {
+    match resp.stop_reason() {
+        _ if blocked => (serve, verdict, false),
+        Some(StopReason::Refusal) => match ctx.on_refusal {
+            OnRefusal::Serve => (false, Verdict::Abstain, true),
+            OnRefusal::Escalate => (false, Verdict::Fail, false),
+        },
+        Some(StopReason::PauseTurn) if !serve => (false, Verdict::Abstain, true),
+        _ => (serve, verdict, false),
+    }
 }
 
 /// Why nothing was served when a blocking gate withheld output. Generic on purpose: it reaches
@@ -515,6 +624,8 @@ pub async fn regate_cached(ctx: &EnforceCtx<'_>, resp: &ModelResponse) -> Regate
             provider,
             in_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_1h_tokens: 0,
+            stop_reason: None,
             cache_read_tokens: 0,
             out_tokens: 0,
             cost_usd: 0.0,
@@ -562,7 +673,8 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
     let mut gate_cost_total = 0.0_f64;
     let mut best: Option<(u32, ModelResponse)> = None;
     let mut served_rung: Option<u32> = None;
-    let mut hard_error: Option<String> = None;
+    let mut hard_error: Option<EngineOutcome> = None;
+    let mut rejected = Vec::new();
     let mut rate_limits = RateLimits::default();
     // Elastic decision on the most recent rung; on serve this is the served rung's decision, which
     // is what the trace records. Stays `None` while elastic is off.
@@ -638,23 +750,20 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                     ));
                     continue;
                 }
-                // A native Responses request this rung cannot serve (unsupported parameter or
-                // hosted tool): climb; if no rung can, the caller falls back to passthrough.
-                if is_unsupported_shape(&err, ctx.base_request) {
-                    attempts.push(abstain_attempt(
-                        idx,
-                        model_str,
-                        provider.id(),
-                        reason::PROVIDER_ERROR,
-                        ms,
-                    ));
-                    hard_error = Some(RESPONSES_SHAPE_UNSUPPORTED.to_owned());
+                let (outcome, climb) =
+                    hard_error_outcome(&err, provider.as_ref(), ctx.base_request);
+                attempts.push(abstain_attempt(
+                    idx,
+                    model_str,
+                    provider.id(),
+                    reason::PROVIDER_ERROR,
+                    ms,
+                ));
+                rejected.extend(rejected_rung(&outcome, &err, idx, model_str));
+                hard_error = Some(outcome);
+                if climb {
                     continue;
                 }
-                // Hard error (4xx / decode): do not escalate — the request itself is the problem.
-                let (r, msg) = hard_reason(&err);
-                attempts.push(abstain_attempt(idx, model_str, provider.id(), r, ms));
-                hard_error = Some(msg);
                 break;
             }
             Ok(resp) => {
@@ -664,13 +773,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                 // prefix reports ~20 input tokens). `[budget]` is fed by this same total.
                 let model_cost = ctx
                     .prices
-                    .cost_usd_with_cache(
-                        model_str,
-                        resp.in_tokens,
-                        resp.cache_write_tokens,
-                        resp.cache_read_tokens,
-                        resp.out_tokens,
-                    )
+                    .cost_usd_with_cache(model_str, resp.usage())
                     .unwrap_or(0.0);
                 spent += model_cost;
 
@@ -741,6 +844,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                     } else {
                         should_serve(ctx.serve_threshold, &gate_results, verdict)
                     };
+                let (serve, verdict, halt) = settle_stop(ctx, &resp, blocked, serve, verdict);
                 last_elastic = elastic_decision;
                 attempts.push(Attempt {
                     losses: Vec::new(),
@@ -750,6 +854,8 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                     provider: provider.id().to_owned(),
                     in_tokens: resp.in_tokens,
                     cache_write_tokens: resp.cache_write_tokens,
+                    cache_write_1h_tokens: resp.usage().cache_write_1h,
+                    stop_reason: resp.stop_reason().map(|r| r.as_str().to_owned()),
                     cache_read_tokens: resp.cache_read_tokens,
                     out_tokens: resp.out_tokens,
                     cost_usd: model_cost,
@@ -767,6 +873,9 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
 
                 if serve {
                     served_rung = Some(idx);
+                    break;
+                }
+                if halt {
                     break;
                 }
                 // Gate failed → escalate, unless the budget is already spent and a next rung exists.
@@ -789,6 +898,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
         best,
         served_rung,
         hard_error,
+        rejected,
         rate_limits,
         elastic: last_elastic,
         budget_stop,
@@ -807,7 +917,8 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
     let mut gate_cost_total = 0.0_f64;
     let mut best: Option<(u32, ModelResponse)> = None;
     let mut served_rung: Option<u32> = None;
-    let mut hard_error: Option<String> = None;
+    let mut hard_error: Option<EngineOutcome> = None;
+    let mut rejected = Vec::new();
     let mut rate_limits = RateLimits::default();
     let mut budget_stop: Option<BudgetCap> = None;
 
@@ -933,8 +1044,9 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                         ms,
                     ));
                     pos += 1;
-                } else if is_unsupported_shape(&err, ctx.base_request) {
-                    // As the serial path: this rung cannot serve a native Responses shape.
+                } else {
+                    let (outcome, climb) =
+                        hard_error_outcome(&err, provider.as_ref(), ctx.base_request);
                     attempts.push(abstain_attempt(
                         idx as u32,
                         model_str,
@@ -942,14 +1054,10 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                         reason::PROVIDER_ERROR,
                         ms,
                     ));
-                    hard_error = Some(RESPONSES_SHAPE_UNSUPPORTED.to_owned());
+                    rejected.extend(rejected_rung(&outcome, &err, idx as u32, model_str));
+                    hard_error = Some(outcome);
                     pos += 1;
-                } else {
-                    // Hard error (4xx / decode): do not escalate — the request is the problem.
-                    let (r, msg) = hard_reason(&err);
-                    attempts.push(abstain_attempt(idx as u32, model_str, provider.id(), r, ms));
-                    hard_error = Some(msg);
-                    done = true;
+                    done = !climb;
                 }
             }
             Ok(Ok(resp)) => {
@@ -958,13 +1066,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                 // prefix reports ~20 input tokens). `[budget]` is fed by this same total.
                 let model_cost = ctx
                     .prices
-                    .cost_usd_with_cache(
-                        model_str,
-                        resp.in_tokens,
-                        resp.cache_write_tokens,
-                        resp.cache_read_tokens,
-                        resp.out_tokens,
-                    )
+                    .cost_usd_with_cache(model_str, resp.usage())
                     .unwrap_or(0.0);
                 spent += model_cost;
 
@@ -986,6 +1088,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                 let verdict = aggregate_with_policy(&gate_results, &fail_closed);
                 let blocked = is_blocked(ctx, &gate_results);
                 let serve = !blocked && should_serve(ctx.serve_threshold, &gate_results, verdict);
+                let (serve, verdict, halt) = settle_stop(ctx, &resp, blocked, serve, verdict);
                 attempts.push(Attempt {
                     losses: Vec::new(),
                     reported_model: resp.reported_model(),
@@ -994,6 +1097,8 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                     provider: provider.id().to_owned(),
                     in_tokens: resp.in_tokens,
                     cache_write_tokens: resp.cache_write_tokens,
+                    cache_write_1h_tokens: resp.usage().cache_write_1h,
+                    stop_reason: resp.stop_reason().map(|r| r.as_str().to_owned()),
                     cache_read_tokens: resp.cache_read_tokens,
                     out_tokens: resp.out_tokens,
                     cost_usd: model_cost,
@@ -1012,6 +1117,8 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                 if serve {
                     served_rung = Some(idx as u32);
                     done = true;
+                } else if halt {
+                    done = true;
                 } else if let Some(cap) = ctx.budget_per_request_usd
                     && spent >= cap
                     && pos + 1 < rungs.len()
@@ -1026,8 +1133,8 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
 
     // Speculative rungs we never gated: those already finished DID bill us (honest waste, recorded
     // in `spent`); those still in flight are cancelled — `abort()` drops the in-flight reqwest.
-    // ponytail: harvest is best-effort — a call that finishes between is_finished() and abort() is
-    // dropped uncounted; exact wasted-spend under cancellation is unknowable, don't fabricate it.
+    // ponytail: harvest is best-effort — exact wasted spend under cancellation is unknowable, so
+    // the receipt does not invent it; session and day caps are debited the call's worst case.
     for (j, handle) in inflight.drain() {
         if handle.is_finished() {
             if let Ok((Ok(resp), ..)) = handle.await {
@@ -1038,16 +1145,13 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                 // honestly.
                 spent += ctx
                     .prices
-                    .cost_usd_with_cache(
-                        &ctx.ladder[j],
-                        resp.in_tokens,
-                        resp.cache_write_tokens,
-                        resp.cache_read_tokens,
-                        resp.out_tokens,
-                    )
+                    .cost_usd_with_cache(&ctx.ladder[j], resp.usage())
                     .unwrap_or(0.0);
             }
         } else {
+            if let Some(hold) = ctx.hold {
+                hold.cancelled(&ctx.ladder[j]);
+            }
             handle.abort();
         }
     }
@@ -1060,6 +1164,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
         best,
         served_rung,
         hard_error,
+        rejected,
         rate_limits,
         // The speculative engine intentionally ignores elastic (running every gate is always
         // bound-safe); no skip decision to record.
@@ -1086,34 +1191,92 @@ fn spawn_rung(ctx: &EnforceCtx<'_>, j: usize) -> Option<JoinHandle<RungCall>> {
     }))
 }
 
-/// Ladder indices this request may attempt, in order: from `start_rung`, ineligible `@batch` rungs
-/// and rungs the request cannot fit dropped, THEN capped at `max_rungs` — so a skipped rung never
-/// uses up a slot of the cap. The second value records the too-small rungs passed over.
+/// Ladder indices this request may attempt, in order: from `start_rung`, dropping ineligible
+/// `@batch` rungs, rungs the request cannot be translated for, rungs it cannot fit and rungs with
+/// no credential, THEN capped at `max_rungs` — so a skipped rung never uses up a slot of the cap.
+/// The second value records the rungs passed over (all but `@batch`). A pinned request has one
+/// candidate, whatever keeps it from running.
 fn eligible_rungs(ctx: &EnforceCtx<'_>) -> (Vec<usize>, Vec<SkippedRung>) {
-    let start = (ctx.start_rung as usize).min(ctx.ladder.len().saturating_sub(1));
+    eligible_from(ctx, ctx.start_rung, ctx.max_rungs)
+}
+
+fn eligible_from(
+    ctx: &EnforceCtx<'_>,
+    start: u32,
+    max_rungs: u32,
+) -> (Vec<usize>, Vec<SkippedRung>) {
+    let start = (start as usize).min(ctx.ladder.len().saturating_sub(1));
+    let provider = |j: usize| {
+        let m = ModelRef::parse(&ctx.ladder[j]).ok()?;
+        ctx.providers.get(&m.provider)
+    };
+    let refusal =
+        |j: usize| provider(j).and_then(|p| crate::translate::refusal(&*p, ctx.base_request));
     let mut skipped = Vec::new();
+    let skip = |skipped: &mut Vec<SkippedRung>, j: usize, reason: &str| {
+        skipped.push(SkippedRung {
+            rung: j as u32,
+            model: ctx.ladder[j].clone(),
+            reason: reason.to_owned(),
+        });
+    };
+    let mut candidates: Vec<usize> = Vec::new();
+    let end = if ctx.pinned {
+        (start + 1).min(ctx.ladder.len())
+    } else {
+        ctx.ladder.len()
+    };
+    for j in start..end {
+        match refusal(j) {
+            Some(why) => skip(&mut skipped, j, why),
+            None => candidates.push(j),
+        }
+    }
+    // Every rung from the start up refused it, so the one that can carry it is below.
+    if candidates.is_empty() && !ctx.pinned {
+        candidates = (0..start).filter(|&j| refusal(j).is_none()).collect();
+    }
     // Sized once, and only if some rung has a known window.
     let mut needed: Option<u64> = None;
-    let rungs = (start..ctx.ladder.len())
+    let mut rungs: Vec<usize> = candidates
+        .into_iter()
         .filter(|&j| !batch_ineligible(ctx, &ctx.ladder[j]))
         .filter(|&j| {
-            let model = &ctx.ladder[j];
-            let Some(window) = ctx.prices.context_window(model) else {
+            let Some(window) = ctx.prices.context_window(&ctx.ladder[j]) else {
                 return true;
             };
             let fits = *needed.get_or_insert_with(|| min_tokens(ctx.base_request)) <= window;
             if !fits {
-                skipped.push(SkippedRung {
-                    rung: j as u32,
-                    model: model.clone(),
-                    reason: reason::CONTEXT_OVERFLOW.to_owned(),
-                });
+                skip(&mut skipped, j, reason::CONTEXT_OVERFLOW);
             }
             fits
         })
-        .take(ctx.max_rungs as usize)
         .collect();
+    // With no usable rung at all, call them anyway: the provider's own 401 names the problem. A
+    // pinned rung is not called: the caller is told which rung has no key.
+    let keyless = |j: &usize| provider(*j).is_some_and(|p| p.lacks_credential(ctx.auth));
+    if ctx.pinned || !rungs.iter().all(keyless) {
+        rungs.retain(|j| {
+            let bare = keyless(j);
+            if bare {
+                skip(&mut skipped, *j, reason::NO_CREDENTIAL);
+            }
+            !bare
+        });
+    }
+    if rungs.len() > max_rungs as usize {
+        rungs.truncate(max_rungs as usize);
+        // Rungs past the cap were never in play, so their skips are not news.
+        let last = rungs.last().map_or(0, |&j| j as u32);
+        skipped.retain(|s| s.rung <= last);
+    }
     (rungs, skipped)
+}
+
+/// Whether every rung could be called for this request, so the rung a start-rung draw names is the
+/// rung that runs and the draw's probability is that rung's.
+pub(crate) fn every_rung_runs(ctx: &EnforceCtx<'_>) -> bool {
+    eligible_from(ctx, 0, u32::MAX).0.len() == ctx.ladder.len()
 }
 
 /// Bytes of text per token assumed by the pre-flight LOWER bound. English and code run about 3-4
@@ -1195,7 +1358,8 @@ fn batch_ineligible(ctx: &EnforceCtx<'_>, rung: &str) -> bool {
 type RungCall = (Result<ModelResponse, ProviderError>, u32, Vec<LossEntry>);
 
 /// [`call_once`], retrying a 429 on the same rung up to `max_retries` times while the waits fit
-/// in `max_wait`. `@batch` rungs are never retried: resubmitting a batch could bill it twice.
+/// in `max_wait`. `@batch` rungs are never retried: resubmitting a batch could bill it twice. Nor
+/// is a provider with a key pool, which has already tried every key.
 async fn call_rung(
     provider: &dyn crate::provider::Provider,
     req: &ModelRequest,
@@ -1203,12 +1367,15 @@ async fn call_rung(
     max_retries: u32,
     max_wait: Duration,
 ) -> RungCall {
-    let batch = firstpass_core::cost::split_rung(&req.model).2;
+    let once = firstpass_core::cost::split_rung(&req.model).2 || provider.rotates_keys();
     let mut waited = Duration::ZERO;
     let mut retries = 0;
     loop {
         // Each try builds the same body, so the last one's losses stand for the rung.
-        let (out, losses) = crate::loss::collect_async(call_once(provider, req, auth)).await;
+        let (out, mut losses) = crate::loss::collect_async(call_once(provider, req, auth)).await;
+        if let Ok(resp) = &out {
+            crate::loss::merge(&mut losses, crate::loss::upstream_edits(&resp.raw));
+        }
         let Err(ProviderError::Http {
             status: 429,
             retry_after,
@@ -1218,7 +1385,7 @@ async fn call_rung(
             return (out, retries, losses);
         };
         let delay = retry_after.unwrap_or_else(|| backoff(retries));
-        if batch || retries >= max_retries || delay > max_wait.saturating_sub(waited) {
+        if once || retries >= max_retries || delay > max_wait.saturating_sub(waited) {
             return (out, retries, losses);
         }
         tokio::time::sleep(delay).await;
@@ -1278,6 +1445,8 @@ fn abstain_attempt(rung: u32, model: &str, provider: &str, reason: &str, ms: u64
         in_tokens: 0,
         // Nothing was served, so there is no cache traffic to account for.
         cache_write_tokens: 0,
+        cache_write_1h_tokens: 0,
+        stop_reason: None,
         cache_read_tokens: 0,
         out_tokens: 0,
         cost_usd: 0.0,
@@ -1290,12 +1459,6 @@ fn abstain_attempt(rung: u32, model: &str, provider: &str, reason: &str, ms: u64
     }
 }
 
-/// Map a hard (non-failover) provider error to an abstain reason + a caller-facing message.
-///
-/// The caller-facing string stays deliberately generic (an upstream body can echo request
-/// content), but the body is logged server-side first: it is the only thing that says *why*.
-/// A bare "upstream http 404" hid a broken provider for weeks — the body it dropped named the
-/// exact model id that did not exist.
 /// Whether a provider rejection means "this prompt does not fit **this rung**" rather than "this
 /// request is broken".
 ///
@@ -1312,7 +1475,12 @@ fn is_context_overflow(err: &ProviderError) -> bool {
     let ProviderError::Http { status, body, .. } = err else {
         return false;
     };
-    if *status != 400 && *status != 413 {
+    says_overflow(*status, body)
+}
+
+/// [`is_context_overflow`] over a raw status and body.
+fn says_overflow(status: u16, body: &str) -> bool {
+    if status != 400 && status != 413 {
         return false;
     }
     let b = body.to_ascii_lowercase();
@@ -1327,10 +1495,13 @@ fn is_context_overflow(err: &ProviderError) -> bool {
         || (b.contains("too many tokens"))
 }
 
-/// The `EngineOutcome::Failed` message when every rung rejected a native Responses request's shape
-/// (see [`is_unsupported_shape`]). The proxy matches it to fall back to passthrough; it is never
-/// shown to a client.
-pub const RESPONSES_SHAPE_UNSUPPORTED: &str = "responses request shape unsupported by every rung";
+/// The class of a refused call, for an upstream answer relayed outside the ladder.
+pub(crate) fn rejection(status: u16, body: &str) -> Option<UpstreamRejection> {
+    if says_overflow(status, body) {
+        return Some(UpstreamRejection::ContextOverflow);
+    }
+    UpstreamRejection::from_status(status)
+}
 
 /// Whether a rung's 400/404/422 on a native Responses request means "this rung cannot serve this
 /// request shape" (an unsupported `reasoning`/`text.format`/hosted tool, or a base URL with no
@@ -1346,22 +1517,55 @@ fn is_unsupported_shape(err: &ProviderError, base: &ModelRequest) -> bool {
     ) && crate::responses::is_responses_body(&base.raw)
 }
 
-fn hard_reason(err: &ProviderError) -> (&'static str, String) {
-    match err {
+/// What a hard (non-failover) provider error does to the ladder: the outcome if nothing is served
+/// after it, and whether to climb. The one place this is decided.
+///
+/// Which upstream errors do what:
+/// - transport errors, 429 and 5xx: fail over to the next rung (429 is retried first)
+/// - 400/413 that names the context window: climb, since a taller rung may fit it
+/// - 400/404/422 on a native Responses request: climb. If none serves:
+///   [`UpstreamRejection::Shape`]
+/// - 400/422 on a body Firstpass translated for this rung: climb. The client did not write that
+///   body, so the fault may be the translation's or the model's (one without tools, say), and the
+///   next rung gets its own. If none serves: [`UpstreamRejection::Translation`]
+/// - 400/422 on the client's own body, and 401, 402, 403, 404, 413 on any: stop and return that
+///   class to the caller. A taller rung would hide a broken key, model id or request behind a
+///   bigger bill, and no translation causes the last five
+/// - every other 4xx (408, 409, ...) and an unreadable 2xx body: stop with a retryable 502
+///
+/// The caller learns only the class (an upstream body can echo request content), so the body is
+/// logged here first: it is the only thing that says *why*. A bare "upstream http 404" hid a
+/// broken provider for weeks — the body it dropped named the exact model id that did not exist.
+fn hard_error_outcome(
+    err: &ProviderError,
+    provider: &dyn crate::provider::Provider,
+    base: &ModelRequest,
+) -> (EngineOutcome, bool) {
+    if is_unsupported_shape(err, base) {
+        return (EngineOutcome::Rejected(UpstreamRejection::Shape), true);
+    }
+    let outcome = match err {
         ProviderError::Http { status, body, .. } => {
             tracing::warn!(
                 status = *status,
                 body = %body.chars().take(512).collect::<String>(),
                 "provider rejected the call"
             );
-            (reason::PROVIDER_ERROR, format!("upstream http {status}"))
+            if matches!(status, 400 | 422) && crate::translate::is_translated(provider, base) {
+                return (
+                    EngineOutcome::Rejected(UpstreamRejection::Translation),
+                    true,
+                );
+            }
+            UpstreamRejection::from_status(*status).map_or_else(
+                || EngineOutcome::Failed(format!("upstream http {status}")),
+                EngineOutcome::Rejected,
+            )
         }
-        ProviderError::Decode(_) => (reason::PROVIDER_ERROR, "upstream decode error".to_owned()),
-        ProviderError::Transport(_) => (
-            reason::PROVIDER_ERROR,
-            "upstream transport error".to_owned(),
-        ),
-    }
+        ProviderError::Decode(_) => EngineOutcome::Failed("upstream decode error".to_owned()),
+        ProviderError::Transport(_) => EngineOutcome::Failed("upstream transport error".to_owned()),
+    };
+    (outcome, false)
 }
 
 #[cfg(test)]
@@ -1443,6 +1647,7 @@ mod tests {
             max_tokens: 256,
             tools: Value::Null,
             raw: Value::Null,
+            raw_chat: false,
             cache_prefix: false,
             reasoning_effort: None,
         }
@@ -1491,6 +1696,7 @@ mod tests {
             prices,
             budget_per_request_usd: budget,
             on_exhausted: OnExhausted::default(),
+            on_refusal: OnRefusal::default(),
             hold: None,
             max_rungs: 3,
             rate_limit_retries: 2,
@@ -1500,12 +1706,123 @@ mod tests {
             elastic: None,
             features: Features::new(firstpass_core::TaskKind::CodeEdit),
             start_rung: 0,
+            pinned: false,
             tenant_id: "acme".into(),
             session_id: "sess-1".into(),
             prompt_hash: "deadbeef".into(),
             api: "anthropic.messages".into(),
             policy_id: "static-ladder@v0".into(),
         }
+    }
+
+    /// Haiku stops with `reason`, sonnet answers normally; both engines must agree. Returns the
+    /// serving rung, where it came from, and haiku's attempt.
+    async fn stop_run(
+        reason: &str,
+        text: &str,
+        on_refusal: OnRefusal,
+        gates: &[Box<dyn Gate>],
+    ) -> (Option<u32>, ServedFrom, usize, Attempt) {
+        let ladder = vec![HAIKU.to_owned(), SONNET.to_owned()];
+        let req = base_request();
+        let mut runs = Vec::new();
+        for speculation in [0, 1] {
+            let stopped = ModelResponse {
+                raw: serde_json::json!({ "stop_reason": reason }),
+                ..resp(HAIKU, text)
+            };
+            let providers = registry(vec![
+                ("anthropic", HAIKU, Ok(stopped)),
+                ("anthropic", SONNET, Ok(resp(SONNET, "whole answer"))),
+            ]);
+            let (auth, prices) = (Auth::default(), PriceTable::defaults());
+            let health = GateHealthRegistry::new();
+            let mut c = ctx(
+                &ladder, gates, &req, &providers, &auth, &prices, None, &health,
+            );
+            c.speculation = speculation;
+            c.on_refusal = on_refusal;
+            let (out, mut t) = route_enforce(c).await;
+            assert!(matches!(out, EngineOutcome::Served(_)), "{reason}: {out:?}");
+            let n = t.attempts.len();
+            runs.push((
+                t.final_.served_rung,
+                t.final_.served_from,
+                n,
+                t.attempts.remove(0),
+            ));
+        }
+        let speculative = runs.remove(1);
+        let serial = runs.remove(0);
+        assert_eq!(serial.0, speculative.0, "{reason}");
+        assert_eq!(serial.1, speculative.1, "{reason}");
+        assert_eq!(serial.2, speculative.2, "{reason}");
+        assert_eq!(serial.3.verdict, speculative.3.verdict, "{reason}");
+        assert_eq!(serial.3.stop_reason, speculative.3.stop_reason, "{reason}");
+        serial
+    }
+
+    #[tokio::test]
+    async fn stop_reasons_decide_whether_the_ladder_climbs() {
+        use Verdict::{Abstain, Fail, Pass};
+        let gates: Vec<Box<dyn Gate>> = vec![Box::new(NonEmptyGate)];
+        let serve = OnRefusal::Serve;
+        let (first, best) = (ServedFrom::Attempt, ServedFrom::BestAttempt);
+        for (reason, text, on_refusal, rung, from, tried, verdict) in [
+            // A refusal is served as is: with text the gates would pass, or with none.
+            ("refusal", "I can't help", serve, 0, best, 1, Abstain),
+            ("refusal", "", serve, 0, best, 1, Abstain),
+            ("refusal", "no", OnRefusal::Escalate, 1, first, 2, Fail),
+            // A paused turn passes on its merits and never moves to another model.
+            ("pause_turn", "so far", serve, 0, first, 1, Pass),
+            ("pause_turn", "", serve, 0, best, 1, Abstain),
+            // Cut off by the window: `non-empty` fails it although there is text.
+            (
+                "model_context_window_exceeded",
+                "half an ans",
+                serve,
+                1,
+                first,
+                2,
+                Fail,
+            ),
+        ] {
+            let (r, f, n, a) = stop_run(reason, text, on_refusal, &gates).await;
+            assert_eq!((r, f, n), (Some(rung), from, tried), "{reason} {text:?}");
+            assert_eq!(a.verdict, verdict, "{reason} {text:?}");
+            assert_eq!(a.stop_reason.as_deref(), Some(reason));
+            assert_eq!(a.truncated, reason.starts_with("model_context"), "{reason}");
+        }
+        // The caller's own cap is not a gate failure.
+        let (r, f, _, a) = stop_run("max_tokens", "half", serve, &gates).await;
+        assert_eq!((r, f), (Some(0), first));
+        assert_eq!((a.truncated, a.stop_reason), (true, None));
+    }
+
+    /// A refusal a blocking guard gate withheld is a failed attempt: the ladder climbs past it.
+    #[tokio::test]
+    async fn a_blocked_refusal_is_not_served() {
+        let gates = crate::gate::mark_blocking(
+            vec![Box::new(crate::gate::JsonValidGate)],
+            &["json-valid".to_owned()],
+        );
+        let ladder = vec![HAIKU.to_owned(), SONNET.to_owned()];
+        let refused = ModelResponse {
+            raw: serde_json::json!({"stop_reason": "refusal"}),
+            ..resp(HAIKU, "no")
+        };
+        let providers = registry(vec![
+            ("anthropic", HAIKU, Ok(refused)),
+            ("anthropic", SONNET, Ok(resp(SONNET, "{}"))),
+        ]);
+        let (req, auth, prices) = (base_request(), Auth::default(), PriceTable::defaults());
+        let health = GateHealthRegistry::new();
+        let (_, trace) = route_enforce(ctx(
+            &ladder, &gates, &req, &providers, &auth, &prices, None, &health,
+        ))
+        .await;
+        assert_eq!(trace.attempts[0].verdict, Verdict::Fail);
+        assert_eq!(trace.final_.served_rung, Some(1));
     }
 
     #[tokio::test]
@@ -1673,6 +1990,74 @@ mod tests {
             );
             assert_eq!(trace.final_.served_rung, Some(2));
         }
+    }
+
+    /// A document only an Anthropic rung can carry. Condensing would drop it, so it is never the
+    /// answer to a refusal; a carrying rung below the start is.
+    #[tokio::test]
+    async fn a_refused_request_is_never_condensed_and_may_be_served_below_the_start() {
+        let (other, sonnet) = ("other/m".to_owned(), SONNET.to_owned());
+        let gates: Vec<Box<dyn Gate>> = vec![Box::new(NonEmptyGate)];
+        let mut req = base_request();
+        req.messages = (0..40)
+            .map(|i| crate::provider::ChatMessage::text("user", format!("turn {i}")))
+            .collect();
+        req.raw = serde_json::json!({ "messages": [{ "role": "user",
+            "content": [{ "type": "document" }] }] });
+        let other_provider = crate::provider::OpenAiProvider {
+            id: "other".to_owned(),
+            base_url: "http://127.0.0.1:1".to_owned(),
+            ..Default::default()
+        };
+        let anthropic = crate::provider::AnthropicProvider {
+            id: "anthropic".to_owned(),
+            base_url: "http://127.0.0.1:1".to_owned(),
+            api_key_env: None,
+            http: reqwest::Client::new(),
+        };
+        let providers = ProviderRegistry::from_map(HashMap::from([
+            (
+                "other".to_owned(),
+                Arc::new(other_provider) as Arc<dyn Provider>,
+            ),
+            ("anthropic".to_owned(), Arc::new(anthropic)),
+        ]));
+        let (auth, prices) = (Auth::default(), PriceTable::defaults());
+        let health = GateHealthRegistry::new();
+        let cfg = firstpass_core::config::CondenseConfig {
+            keep_head: 2,
+            keep_tail: 3,
+        };
+
+        let ladder = vec![other.clone()];
+        let mut c = ctx(
+            &ladder, &gates, &req, &providers, &auth, &prices, None, &health,
+        );
+        c.condense = Some(&cfg);
+        let (out, trace) = route_enforce(c).await;
+        // Nothing overflowed, so the client is not told to shorten its prompt.
+        assert!(matches!(out, EngineOutcome::Failed(_)), "{out:?}");
+        assert_eq!(trace.skipped_rungs[0].reason, "untranslatable_document");
+        assert!(trace.attempts.is_empty());
+
+        let ladder = vec![sonnet, other];
+        let mut c = ctx(
+            &ladder, &gates, &req, &providers, &auth, &prices, None, &health,
+        );
+        c.start_rung = 1;
+        let (_, trace) = route_enforce(c).await;
+        let tried: Vec<_> = trace.attempts.iter().map(|a| a.rung).collect();
+        assert_eq!(tried, [0], "the rung that can carry it, and no other");
+
+        // Unless the caller named the rung.
+        let mut c = ctx(
+            &ladder, &gates, &req, &providers, &auth, &prices, None, &health,
+        );
+        c.start_rung = 1;
+        c.pinned = true;
+        let (_, trace) = route_enforce(c).await;
+        assert!(trace.attempts.is_empty());
+        assert_eq!(trace.skipped_rungs[0].reason, "untranslatable_document");
     }
 
     /// Fake `/v1/systemone` server: low probability for a candidate containing `NOT_GOOD_ENOUGH`,
@@ -1951,7 +2336,10 @@ mod tests {
         .await;
 
         assert!(
-            matches!(out, EngineOutcome::Failed(_)),
+            matches!(
+                out,
+                EngineOutcome::Rejected(UpstreamRejection::InvalidRequest)
+            ),
             "4xx is a hard error, not failover"
         );
         assert_eq!(
@@ -2307,7 +2695,7 @@ mod tests {
     }
 
     /// A native Responses request a cheap rung rejects (400/404/422) climbs instead of aborting;
-    /// if every rung rejects it the outcome is the fall-back-to-passthrough marker. Auth, rate
+    /// if every rung rejects it the outcome is the rejection the proxy may relay. Auth, rate
     /// limit and Chat-shaped 4xx stay hard errors, so the second rung is never tried for them.
     #[tokio::test]
     async fn native_responses_shape_rejection_climbs_but_other_4xx_stay_hard() {
@@ -2350,7 +2738,7 @@ mod tests {
             c.speculation = spec;
             let (out, _) = route_enforce(c).await;
             assert!(
-                matches!(&out, EngineOutcome::Failed(m) if m == RESPONSES_SHAPE_UNSUPPORTED),
+                matches!(out, EngineOutcome::Rejected(UpstreamRejection::Shape)),
                 "spec={spec}: {out:?}"
             );
 
@@ -2366,7 +2754,7 @@ mod tests {
                 c.speculation = spec;
                 let (out, _) = route_enforce(c).await;
                 assert!(
-                    matches!(&out, EngineOutcome::Failed(m) if m != RESPONSES_SHAPE_UNSUPPORTED),
+                    matches!(&out, EngineOutcome::Rejected(_)),
                     "{s}/spec={spec}: {out:?}"
                 );
                 if spec == 0 {

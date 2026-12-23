@@ -143,7 +143,38 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
     // `auth_header`, missing credential, forbidden upstream address) fire before anything binds.
     let mcp_gateway = crate::mcp_gateway::from_env(&config)?;
     let (traces, spill, writer) = store::open_with_receipts(&config.db_path, config.receipts_mode)?;
+
+    // Row 4: re-seed session spend from today's receipts. This runs AFTER the writer opens (so
+    // migrate() has set user_version) but BEFORE state is built, so the first live request sees
+    // the correct per-session totals.
+    //
+    // Day caps are intentionally NOT re-seeded. `tenant_day_spend_since` returns all non-VK traces
+    // but cannot distinguish requests billed to `anon:{tenant}` from requests billed to
+    // `sha256(caller_key)` on BYOK enforce paths (`ladder_spends_caller_key = true`). Seeding
+    // `anon:{tenant}` with the combined total would over-count BYOK spend and refuse traffic that
+    // was within its cap. The day counter resets to zero on restart; this is documented in the
+    // runbook's rotation section as the known trade-off.
+    let now = jiff::Timestamp::now();
+    let today = crate::vk::utc_day(now); // "YYYY-MM-DD" for SQLite ts >= prefix comparison
+    let byok: Arc<crate::byok::ByokMeter> = Default::default();
+    let sessions: Arc<crate::budget::SessionMeter> = Default::default();
+    if let Ok(conn) = store::open_migrated(&config.db_path) {
+        // Session spend only — session_id is unambiguous, no BYOK vs anon ambiguity.
+        match store::session_spend_since(&conn, &today) {
+            Ok(rows) => {
+                let n = rows.len();
+                for (session, tenant, usd) in rows {
+                    let now_i = std::time::Instant::now();
+                    sessions.seed(&tenant, &session, usd, now_i);
+                }
+                tracing::debug!(n, "boot: re-seeded session spend");
+            }
+            Err(e) => tracing::warn!(err = %e, "boot: could not re-seed session spend"),
+        }
+    }
+
     let bind = config.bind.clone();
+    let db_path = config.db_path.clone();
     // Build the provider registry from any `[[provider]]` entries in the routing config (Groq,
     // Together, Ollama, …), on top of the built-in anthropic/openai defaults. No config => defaults.
     let provider_defs = config
@@ -157,16 +188,6 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
         &config.upstream_openai,
     );
     let gate_health = build_gate_health(&config);
-    if let Some(routing) = config.routing.as_ref() {
-        for (route, inbound) in crate::proxy::never_gated_tool_routes(routing, &providers) {
-            tracing::warn!(
-                route,
-                inbound,
-                "enforce route mixes provider dialects: tool traffic from these inbound APIs will \
-                 never be gated (served as observe passthrough)"
-            );
-        }
-    }
     if let Some(routing) = config.routing.as_ref() {
         crate::sunset::announce(None, routing);
     }
@@ -292,8 +313,8 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
         providers,
         gate_health: Arc::new(gate_health),
         shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
-        byok: Default::default(),
-        sessions: Default::default(),
+        byok,
+        sessions,
         mcp_gateway,
         paired_ledger,
         experiments,
@@ -321,11 +342,14 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
         .config_hash
         .as_ref()
         .and_then(|_| std::env::var_os("FIRSTPASS_CONFIG"));
+    let mut sighup: Option<tokio::task::JoinHandle<()>> = None;
     let router = match config_path {
         Some(path) => {
             let reloader = crate::reload::Reloader::new(state, path.into())?;
             #[cfg(unix)]
-            reloader.listen_sighup()?;
+            {
+                sighup = Some(reloader.listen_sighup()?);
+            }
             reloader.router()
         }
         None => app(state)?,
@@ -352,11 +376,21 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
         worker.shutdown(std::time::Duration::from_secs(3)).await;
     }
 
-    // Dropping `traces` (via `state`, already out of scope) closes the channel; wait for the
-    // writer to flush and exit before the process ends.
-    drop(writer);
+    // The writer exits when the last sender is dropped. The server's went with the router; the
+    // SIGHUP listener holds another, and detached work (receipts being built, shadow and paired
+    // calls) may hold more for a moment, hence the bounded wait.
+    if let Some(task) = sighup.take() {
+        task.abort();
+    }
+    store::drain_writer(writer, WRITER_DRAIN).await;
+    // Release the writer lock so the next process can start immediately without a stale PID.
+    store::release_writer_lock(std::path::Path::new(&db_path));
     Ok(())
 }
+
+/// How long shutdown waits for queued receipts to reach the store. Under the 10 s `docker stop`
+/// allows before it kills the process.
+const WRITER_DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Resolves on Ctrl-C or, on unix, SIGTERM: what `docker stop` and a Kubernetes pod termination
 /// send. Without it the process ignores the request and is killed when the grace period ends.

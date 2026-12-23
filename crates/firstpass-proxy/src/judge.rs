@@ -99,13 +99,7 @@ impl Gate for JudgeGate {
                 // caches well and would otherwise be priced at a fraction of what it cost.
                 r.cost_usd = self
                     .prices
-                    .cost_usd_with_cache(
-                        &self.judge_model,
-                        judgment.in_tokens,
-                        judgment.cache_write_tokens,
-                        judgment.cache_read_tokens,
-                        judgment.out_tokens,
-                    )
+                    .cost_usd_with_cache(&self.judge_model, judgment.usage())
                     .unwrap_or(0.0);
                 r
             }
@@ -142,6 +136,7 @@ pub fn build_judge_request(judge_model: &str, rubric: &str, candidate: &str) -> 
         raw: Value::Null,   // synthesized request — normalized fields are the wire truth
         // A judge prompt is synthesized here, not routed from a caller; caching it is a separate
         // decision from the operator's `[escalation] prompt_cache` for their own traffic.
+        raw_chat: false,
         cache_prefix: false,
         reasoning_effort: None,
     }
@@ -342,6 +337,10 @@ mod tests {
                 output_per_mtok: 5.0,
                 cache_read_multiplier: 0.1,
                 cache_write_multiplier: 1.25,
+                cache_write_1h_multiplier: 2.0,
+                long_context_threshold: None,
+                long_context_input_per_mtok: None,
+                long_context_output_per_mtok: None,
             },
         );
         let g = JudgeGate::new(

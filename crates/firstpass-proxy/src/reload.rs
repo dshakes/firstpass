@@ -114,17 +114,16 @@ impl Reloader {
     /// # Errors
     /// If the signal handler cannot be installed.
     #[cfg(unix)]
-    pub fn listen_sighup(&self) -> std::io::Result<()> {
+    pub fn listen_sighup(&self) -> std::io::Result<tokio::task::JoinHandle<()>> {
         use tokio::signal::unix::{SignalKind, signal};
         let mut hup = signal(SignalKind::hangup())?;
         let this = self.clone();
-        tokio::spawn(async move {
+        Ok(tokio::spawn(async move {
             while hup.recv().await.is_some() {
                 // Logged and counted inside; a refused reload keeps the old config.
                 let _ = this.reload().await;
             }
-        });
-        Ok(())
+        }))
     }
 
     /// Re-read the config file and swap it in. Logs and counts the outcome.
@@ -223,7 +222,7 @@ fn check_reloadable(old: &Config, new: &Config) -> Result<(), ReloadError> {
             .routes
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.challenger.is_some())
+            .filter(|(_, r)| !r.challenger.is_empty())
             .collect();
         if routes.is_empty() {
             String::new()
@@ -345,14 +344,6 @@ async fn rebuild(
     // Stateless, and its `rungs` were validated against the new ladders.
     state.prior = run::build_prior(&config);
 
-    for (route, inbound) in crate::proxy::never_gated_tool_routes(now, &state.providers) {
-        tracing::warn!(
-            route,
-            inbound,
-            "enforce route mixes provider dialects: tool traffic from these inbound APIs will \
-             never be gated (served as observe passthrough)"
-        );
-    }
     // Last, after every fallible step: this registry is shared with the old config. Auto-disabled
     // gates stay disabled.
     for route in &now.routes {

@@ -52,6 +52,7 @@
 <a href="benchmarks.html"><span class="num">15</span>Benchmarks</a>
 <a href="experiments.html"><span class="num">16</span>Choose by proof</a>
 <a href="agents.html"><span class="num">17</span>Coding agents</a>
+<a href="evaluation.html"><span class="num">18</span>Evaluation</a>
 </div>
 </nav></aside>
 <main class="content" id="main">
@@ -146,7 +147,7 @@
 <div class="tldr">Three checks run with <b>zero configuration</b> and add <b>no model calls</b>: <code>non-empty</code> rejects blank or whitespace outputs, <code>json-valid</code> rejects outputs that don't parse as valid JSON, and <code>tool-args-valid</code> checks an agent's tool-call arguments against the request's schema. Enable them as a floor on every rung — they cost nothing and catch a surprising share of model failures before pricier checks ever fire.</div>
 <p>Three checks run with zero configuration and no extra model calls:</p>
 <div class="defs">
-  <div class="row"><div class="k">non-empty</div><div class="v">The output is not empty or whitespace. The floor.</div></div>
+  <div class="row"><div class="k">non-empty</div><div class="v">The output is not empty or whitespace. The floor. An answer cut off because the model's context window filled up fails too, even with text, so the ladder climbs. One cut off by the request's own <code>max_tokens</code> does not fail: the caller chose that cap and every rung would hit it (the receipt says <code>truncated</code>).</div></div>
   <div class="row"><div class="k">json-valid</div><div class="v">The output parses as JSON. The first line of defense for structured outputs. On a tool turn (the reply calls a tool and the request declared tools) it passes: the JSON contract applies to the final answer.</div></div>
   <div class="row"><div class="k">tool-args-valid</div><div class="v">Every tool call's arguments satisfy the request's <code>input_schema</code> (Anthropic) or <code>parameters</code> (OpenAI). Fails on an undeclared tool or a schema violation; passes when there are no tool calls. Codex's freeform <code>apply_patch</code> is checked against the full patch grammar, not just its envelope. See <a href="agents.html#tools">Coding agents</a>.</div></div>
 </div>
@@ -162,7 +163,7 @@
 </div>
 <p>The patterns are deterministic and precision-first, not a classifier. They never abstain. On a hit the gate fails and its reason holds only the rule ids (for example <code>secret:jwt</code>); the matched text is never written to a receipt, log line or error. A failing guard escalates like any other gate failure, and when every rung fails the best attempt is still served, unless the gate is blocking.</p>
 <p>List a gate id (built-in or a <code>[[gate]]</code> classifier you supply) in <code>[guard] block_on_fail</code> to make it blocking: an attempt that fails it is never served, never becomes the best-attempt fallback, and never reaches the verified cache. If no rung is clean, the request ends as HTTP 502 <code>engine_error</code>. See <a href="configuration.html#guard">[guard]</a>.</p>
-<div class="note warn"><span class="nt">Limits</span> Only model output on the enforce path is scanned. Observe passthrough, including an enforce request that falls back to passthrough, is not, and there is no input-side check on prompts or tool results. Verified-cache replays are not re-scanned. <code>injection-markers</code> has low recall; for real detection supply a classifier as a subprocess gate and make it blocking. Email matching is syntactic and prefixed-token rules can hit documentation examples, which is why blocking is opt-in. Each blocked attempt increments <code>firstpass_guard_blocked_total{gate}</code>.</div>
+<div class="note warn"><span class="nt">Limits</span> Only model output on the enforce path is scanned. Observe passthrough, including an enforce request relayed because no rung can carry it (<a href="configuration.html#guard">which relays a blocking gate stops</a>), is not, and there is no input-side check on prompts or tool results. Verified-cache replays are not re-scanned. <code>injection-markers</code> has low recall; for real detection supply a classifier as a subprocess gate and make it blocking. Email matching is syntactic and prefixed-token rules can hit documentation examples, which is why blocking is opt-in. Each blocked attempt increments <code>firstpass_guard_blocked_total{gate}</code>.</div>
 <div class="recap"><b>no-secrets</b>, <b>no-pii</b> and <b>injection-markers</b> record by default and block only when listed in <code>[guard] block_on_fail</code>; they never redact, and they do not cover passthrough or inputs.</div>
 
 <h2 id="schema">schema<a class="anchor" href="#schema" aria-label="Link to this section">#</a></h2>
@@ -273,7 +274,7 @@ consistency = { model = &quot;anthropic/claude-haiku-4-5&quot;, k = 5, threshold
 <footer class="foot"><div class="wrap">
   <div class="cols">
     <div><a class="brand" href="../index.html" style="margin-bottom:14px"><svg class="fp-mark" width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7.5" fill="#19E3B1"/><path class="st" d="M6.5 25.2H14.4V17.2H22.2V9.2H26.4" fill="none" stroke="#041410" stroke-width="2.5" stroke-opacity=".38" stroke-linecap="round" stroke-linejoin="round"/><path class="lit" d="M6.5 25.2H14.4" stroke="#041410" stroke-width="4.6" stroke-linecap="round"/></svg>Firstpass</a>
-      <p class="about">An open-source adaptive LLM router. Proof over prediction — the cheapest model takes the first pass, and it proves the output before it serves it.</p></div>
+      <p class="about">An open-source adaptive LLM router. Proof over prediction — the cheapest model takes the first pass, and it checks the output before it serves it.</p></div>
     <div><h4>Product</h4><a href="index.html">Overview</a><a href="how-it-works.html">How it works</a><a href="guarantee.html">The guarantee</a><a href="benchmarks.html">Benchmarks</a></div>
     <div><h4>Reference</h4><a href="configuration.html">Configuration</a><a href="cli.html">CLI</a><a href="api.html">API & MCP</a><a href="providers.html">Providers</a></div>
     <div><h4>Project</h4><a href="https://github.com/dshakes/firstpass">GitHub</a><a href="https://github.com/dshakes/firstpass/releases">Releases</a><a href="https://github.com/dshakes/firstpass/blob/main/LICENSE">License</a></div>

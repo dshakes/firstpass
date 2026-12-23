@@ -48,8 +48,8 @@ async fn spawn_proxy(upstream: &str) -> (String, std::path::PathBuf) {
 
     let (traces, _writer) = store::open(&db_path).unwrap();
     let providers = firstpass_proxy::provider::ProviderRegistry::new(
-        "https://api.anthropic.com",
-        "https://api.openai.com",
+        firstpass_proxy::config::UNROUTABLE,
+        firstpass_proxy::config::UNROUTABLE,
     );
     let state = AppState {
         config: Arc::new(config),

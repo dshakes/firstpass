@@ -50,12 +50,12 @@ pub mod verdict;
 pub use config::{
     AbstainPolicy, AuthScheme, BanditAlgorithm, BanditConfig, Breaker, Budget, Config,
     ConsistencyDef, DecisionDef, Dialect, DowngradePolicy, Escalation, GateDef, JudgeDef,
-    McpServerDef, Mode, ModePreset, ModelAlias, ModelRef, OnExhausted, PredictorConfig, PriceDef,
-    PriorConfig, ProbeConfig, ProviderDef, Route, RoutingMode, SessionConfig, SessionPolicy,
-    SessionPromotion, UpgradeSignal,
+    McpServerDef, Mode, ModePreset, ModelAlias, ModelRef, OnExhausted, OnRefusal, PredictorConfig,
+    PriceDef, PriorConfig, ProbeConfig, ProviderDef, Route, RoutingMode, SessionConfig,
+    SessionPolicy, SessionPromotion, UpgradeSignal,
 };
 pub use conformal::{ConformalResult, calibrate, served_failure_rate};
-pub use cost::{ModelPrice, PriceTable};
+pub use cost::{ModelPrice, PriceTable, TokenUse};
 pub use error::{Error, Result};
 pub use features::{AgentType, FEATURE_VERSION, Features, RequestClass, TaskKind};
 pub use guardrail::{Guardrail, GuardrailAction, GuardrailVerdict};
@@ -66,16 +66,16 @@ pub use hashchain::{
 pub use ltt::{LttDiagnostic, LttResult};
 pub use predictor::PassPredictor;
 pub use prior::cumulative_pass;
-pub use rollout::{Challenger, Rollout, RolloutDecision, RolloutKey};
+pub use rollout::{AuditConfig, Challenger, Rollout, RolloutDecision, RolloutKey};
 pub use select::{
-    Arm, Experiment, GuaranteeDescriptor, OutcomeSource, Report as ExperimentReport,
-    Status as ExperimentStatus, clopper_pearson_95,
+    Arm, Experiment, FamilyCertificate, GuaranteeDescriptor, OutcomeSource,
+    Report as ExperimentReport, Status as ExperimentStatus, clopper_pearson_95, holm_step_down,
 };
 pub use switch::{BreakEven, SwitchCost, SwitchDecision, SwitchTraffic, switch_cost};
 pub use trace::{
-    Attempt, BreakerAction, BreakerKind, BreakerTrip, BudgetCap, DeferredVerdict, ElasticAction,
-    ElasticDecision, ExperimentRecord, FinalOutcome, LossDirection, LossEntry, LossKind, PinRule,
-    PolicyRef, ProbeRegime, ProbeSignal, RequestInfo, ServedFrom, SessionPinDecision, SkippedRung,
-    SwitchArithmetic, Trace,
+    Attempt, AuditRecord, BreakerAction, BreakerKind, BreakerTrip, BudgetCap, DeferredVerdict,
+    ElasticAction, ElasticDecision, ExperimentRecord, FamilyRecord, FinalOutcome, LossDirection,
+    LossEntry, LossKind, PinRule, PolicyRef, ProbeRegime, ProbeSignal, RequestInfo, ServedFrom,
+    SessionPinDecision, SkippedRung, SwitchArithmetic, Trace,
 };
 pub use verdict::{GateResult, Score, Verdict};
