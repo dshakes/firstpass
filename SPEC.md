@@ -855,8 +855,10 @@ same. The reservation is taken in one step with the check, and replaced by the a
 call ends, so concurrent requests cannot together pass a cap. Spend is what receipts record, plus the
 worst case of a call that may have been billed and whose final usage was never read: a connection lost
 after the request was sent, a stream cut short, a cancelled speculative call. A 4xx or 5xx answer, or
-a call the vendor never had in full (no connection, an upload that broke off), releases its whole
-reservation, as does one that was reserved and then not sent. A call in flight at 00:00 UTC is held and
+a call the vendor never had in full (no connection, an upload the transport reports as broken),
+releases its whole reservation, as does one that was reserved and then not sent. A connection reset
+part-way through a large upload is not always reported as a broken upload (on Linux it is not), and is
+then charged as a lost call. A call in flight at 00:00 UTC is held and
 billed in the new day. A
 session with no id is a session of its own, and one idle for 24 h starts over. At most 50,000
 sessions are tracked; when all are live, new ones are refused. Virtual-key requests use their own

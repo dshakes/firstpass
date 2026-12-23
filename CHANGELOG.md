@@ -358,8 +358,10 @@
 - **A call lost after it was sent is no longer receipted at $0.** The receipt has an estimate and
   `cost_estimated` (`embeddings_cost_estimated` as the reason for embeddings), and the caps are charged
   the same: the worst case, or the reported input plus the output cap for a relayed stream that broke
-  off. On an enforced request a call lost in transit is charged to the caps only. An upload that broke
-  off before the vendor had all of it costs nothing.
+  off. On an enforced request a call lost in transit is charged to the caps only. A call the vendor
+  refused, or never received a connection for, costs nothing. A connection reset part-way through a
+  large upload is charged as a lost call unless the transport reports the upload itself as broken
+  (it does not on Linux).
 - **A call reserved and then not sent gives its reservation back**, and one in flight at 00:00 UTC is
   held and billed in the new day.
 - **Requests with no credential cannot refuse paid ones.** Relayed ones have a day bucket of their own,

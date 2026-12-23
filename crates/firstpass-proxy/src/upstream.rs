@@ -338,7 +338,9 @@ async fn read(response: reqwest::Response) -> Result<Bytes, ProxyError> {
 }
 
 /// Whether a request that failed with `e` cannot have been billed: the vendor was not reached, or
-/// the upload broke off before the vendor had all of it.
+/// the transport says the upload itself broke. Anything else is charged as a lost call. That
+/// includes a reset part-way through an upload that surfaces as a plain connection reset (Linux
+/// does this), which cannot be told from a reset after the vendor had the whole request.
 pub(crate) fn never_sent(e: &reqwest::Error) -> bool {
     // hyper's name for a failed write of the body. Reworded, the call would be charged again.
     let broke_off = |e: &(dyn std::error::Error + 'static)| {

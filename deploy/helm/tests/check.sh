@@ -7,8 +7,9 @@ cd "$(dirname "$0")"
 chart=../firstpass
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
-# The chart and app versions change at every release; everything else must match.
-unversioned() { sed -E 's/(helm\.sh\/chart: firstpass-|app\.kubernetes\.io\/version: "|image: "[^:]*:v)[0-9][^"]*/\1X/'; }
+# The chart and app versions change at every release, and Helm versions differ in the blank lines
+# they leave between documents; everything else must match.
+unversioned() { sed -E -e '/^[[:space:]]*$/d' -e 's/(helm\.sh\/chart: firstpass-|app\.kubernetes\.io\/version: "|image: "[^:]*:v)[0-9][^"]*/\1X/'; }
 same() { # <golden file> <helm template args...>
   local golden=$1; shift
   diff <(unversioned < "$golden") <(helm template fp "$chart" "$@" | unversioned) \
