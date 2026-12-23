@@ -108,6 +108,10 @@
   the model's context window is `truncated` and fails `non-empty`. Translated clients now see
   `refusal` / `content_filter` / `SAFETY` where they saw a normal stop, and a Gemini answer blocked
   before any output is no longer an engine error.
+- **Risk certificates can be recomputed:** an e-process certificate on a receipt gains
+  `calibration_n` and `calibration_digest`, a commitment to the outcomes and parameters behind its
+  e-value (ADR 0011 addendum). `aci` and `fixed` thresholds carry neither.
+- **Shutdown waits for the receipt writer,** up to 5 seconds, and warns if receipts are still queued.
 - **Two config keys that did nothing are now rejected at parse:** `match.language` (nothing detects a
   request's language, so the route never fired) and `upgrade_on = ["repeat_tool_errors"]`. A config
   that has either no longer starts; remove the key.

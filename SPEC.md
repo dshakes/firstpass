@@ -987,6 +987,11 @@ provider drift from workload change, **never changes routing**, and is per proce
 }
 ```
 
+`risk` (omitted when no serve threshold is in force) records the threshold and the claim behind it. An
+`eprocess` certificate carries `calibration_n` and `calibration_digest`, a commitment to the outcomes
+and parameters its e-value was computed from, so the bound can be recomputed by replaying them
+(construction and limits: ADR 0011, addendum 2026-12-22).
+
 ### 9.2 Feature vector (the bandit's context; privacy-safe by construction)
 
 No prompt text — only derived features:

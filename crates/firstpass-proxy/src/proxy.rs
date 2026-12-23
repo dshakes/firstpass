@@ -886,12 +886,16 @@ fn risk_certificate(
         delta: None,
         e_value: None,
         certified_at_round: None,
+        calibration_n: None,
+        calibration_digest: None,
     };
     if let Some((c, alpha, delta)) = eprocess {
         return Some(RiskCertificate {
             delta: Some(delta),
             e_value: Some(c.e_value),
             certified_at_round: Some(c.certified_at_round),
+            calibration_n: Some(c.n),
+            calibration_digest: Some(c.digest),
             ..cert(ThresholdSource::Eprocess, c.threshold, Some(alpha))
         });
     }
@@ -8887,6 +8891,8 @@ mod tests {
             threshold: 0.6,
             e_value: 30.0,
             certified_at_round: 200,
+            n: 240,
+            digest: "d".to_owned(),
         };
         let r = risk_certificate(Some((c, 0.1, 0.05)), Some((0.4, 0.1)), Some(0.9)).unwrap();
         assert_eq!(r.source, ThresholdSource::Eprocess);
@@ -8894,10 +8900,15 @@ mod tests {
             (r.threshold, r.e_value, r.delta, r.certified_at_round),
             (0.6, Some(30.0), Some(0.05), Some(200))
         );
+        assert_eq!(
+            (r.calibration_n, r.calibration_digest.as_deref()),
+            (Some(240), Some("d"))
+        );
 
         let r = risk_certificate(None, Some((0.4, 0.1)), Some(0.9)).unwrap();
         assert_eq!((r.source, r.threshold), (ThresholdSource::Aci, 0.4));
         assert_eq!((r.alpha, r.e_value), (Some(0.1), None));
+        assert_eq!((r.calibration_n, &r.calibration_digest), (None, &None));
 
         let r = risk_certificate(None, None, Some(0.9)).unwrap();
         assert_eq!(

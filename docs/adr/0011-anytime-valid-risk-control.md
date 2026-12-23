@@ -169,3 +169,19 @@ Tests: `trace::risk_none_serializes_byte_identically_to_before`,
 `proxy::risk_certificate_follows_adr_0011_precedence`, and end-to-end
 `receipt_carries_the_risk_certificate_it_was_served_under` (real store, chain verified;
 mutation-tested: dropping the stamp fails it).
+
+## Addendum (2026-12-22): what an auditor needs to recompute the bound
+
+`RiskCertificate` gains two optional fields, set for `eprocess` only: `calibration_n`, the outcomes
+the e-value was computed from, and `calibration_digest`, a running SHA-256 over compact JSON:
+`d0 = sha256([alpha, delta, bet, cap, grid])`, then `d = sha256([d, score, correct])` per outcome.
+`bet` is the value after clamping and `cap` is 10.0. `EProcessRiskControl` in `firstpass-core` does
+the replay.
+
+- **Order is part of the commitment**, because the cap makes the e-value depend on it. Outcomes are
+  applied in the order the controller took them, which for two feedback calls arriving together can
+  differ from their stored order; an auditor may have to swap neighbours to match.
+- **The set starts when the controller does.** It is per process and in memory, so a restart, or a
+  reload that changes `[escalation.eprocess]`, begins a new set. With replicas, each has its own.
+- **`aci` and `fixed` have no digest.** ACI promises a long-run average, not a bound at this
+  request. A `fixed` threshold is a number the operator typed; the proxy never saw what it came from.

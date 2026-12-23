@@ -419,6 +419,14 @@ pub struct RiskCertificate {
     /// Round at which the threshold was first certified (e-process only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certified_at_round: Option<u64>,
+    /// Outcomes the e-value was computed from (e-process only). Absent on receipts written before
+    /// the field existed, which re-derive the same hash; so is `calibration_digest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_n: Option<u64>,
+    /// Commitment to those outcomes, in order, and the controller's parameters (e-process only).
+    /// See [`crate::eprocess::EProcessRiskControl::digest`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_digest: Option<String>,
 }
 
 /// Reference to the policy that produced a decision.
@@ -1696,8 +1704,11 @@ mod tests {
             delta: Some(0.05),
             e_value: Some(25.0),
             certified_at_round: Some(312),
+            calibration_n: None,
+            calibration_digest: None,
         });
         let j = serde_json::to_string(&t0).unwrap();
+        assert!(!j.contains("calibration_"), "absent when None: {j}");
         assert!(j.contains("\"source\":\"eprocess\""), "{j}");
         let back: Trace = serde_json::from_str(&j).unwrap();
         assert_eq!(back.risk, t0.risk);
