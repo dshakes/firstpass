@@ -11,14 +11,14 @@ implemented from its behavioural description against our own types.
 
 ## The thing that does not appear on this page
 
-Parity is a floor, not a claim. The routers surveyed all decide **before** generation — from a
-prompt classifier, a trajectory judge, request headers, or static weights. Their response-side
-processors log: RL traces, routing records, stats. None of them can reject a produced answer and
-re-route.
+Parity is a floor, not a claim. In the source and public API docs audited here (as of
+2026-08-05), routing was decided **before** generation — from a prompt classifier, a trajectory
+judge, request headers, or static weights — and the response-side processors we read only logged.
 
-Firstpass decides **after** the output exists, and that is not on the parity list because nothing
-surveyed has it to be at parity with. Everything below is table stakes we owe users so that
-choosing verification does not cost them a feature they already had.
+Firstpass decides **after** the output exists. Other routers outside this audit also check
+answers after generation, so that is not unique to Firstpass, and it is not on the parity list.
+Everything below is table stakes we owe users so that choosing verification does not cost them a
+feature they already had.
 
 ## Verified gaps
 

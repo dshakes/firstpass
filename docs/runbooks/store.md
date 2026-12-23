@@ -43,37 +43,34 @@ chain head hash, approximate database size.
 
 ## Checkpoint
 
-Before pruning, publish a checkpoint:
-
 ```
-firstpass checkpoint           # prints each chain's head (TRACE_CHAIN, TOOL_RECEIPT_CHAIN)
+firstpass checkpoint           # prints each chain's head
 ```
 
-Publish the output somewhere you do not control alone (a Git commit, a team Slack message, an
-append-only log). This anchors the chain: an auditor with the checkpoint can verify any trailing
-window even after pruning.
+Publish the output somewhere you do not control alone (a Git commit, a team message, an
+append-only log). `firstpass verify --checkpoint <line or file>` then detects truncation or a
+rewrite up to that point.
 
-## Prune
+## Rotation and retention
 
-```
-firstpass store prune --before 90d          # delete rows older than 90 days
-firstpass store prune --before 2026-01-01   # delete rows with ts < 2026-01-01
-```
+**Pruning the store in place is not supported.** `firstpass verify` checks the chain from
+genesis, so a database with its oldest rows deleted reports `TAMPERED` and fails
+`verify --checkpoint`. Do not run the `store prune` subcommand, even though the binary still
+lists it.
 
-After deletion the remaining chain is verified from the last-pruned row's hash. If verification
-fails, the error message describes the break.
+Rotate the whole file instead:
 
-**Post-prune:** re-publish a checkpoint:
+1. Publish a checkpoint.
+2. Stop the proxy. Check that `firstpass verify` exits 0.
+3. Move `firstpass.db` (and any `-wal`, `-shm` and `.spill.jsonl` files) to your archive. If a
+   `.spill.jsonl` file is not empty, start and stop the proxy once first so it drains.
+4. Start the proxy. It creates a new database with a new chain from genesis.
 
-```
-firstpass checkpoint
-```
-
-The first surviving row's `prev_hash` is the new verification anchor for auditors.
-
-**Chain safety:** pruning only removes a leading prefix. The first surviving row's `prev_hash`
-still links to the last pruned row's hash. An auditor with that hash (from a published checkpoint)
-can verify the remaining chain with `firstpass verify --checkpoint <hash>`.
+The archived file still verifies with `FIRSTPASS_DB=<archive> firstpass verify`. Today's spend
+for budget caps is re-seeded from receipts, so it restarts at zero in the new file; rotate at
+the day boundary if caps matter. Everything else kept in that file starts over too: feedback
+verdicts, experiment results and halts, and virtual keys. Do not rotate a store you rely on for
+those without planning for it.
 
 ## Backup
 
@@ -118,26 +115,9 @@ When upgrading to a binary with a new `SCHEMA_VERSION`:
 Downgrading to a binary with a lower `SCHEMA_VERSION` will fail to open the database (see
 "Schema version" above). Restore from backup to downgrade.
 
-## Verify after prune
-
-```sh
-# Publish a checkpoint before pruning:
-firstpass checkpoint | tee checkpoint.txt
-
-# Prune:
-firstpass store prune --before 90d
-
-# Verify from the saved checkpoint:
-firstpass verify --checkpoint checkpoint.txt
-```
-
-`firstpass verify --checkpoint` accepts either a raw hash string or a file containing the output
-of `firstpass checkpoint`. It verifies the remaining chain starting from that hash as the genesis,
-and exits 0 (chain intact) or 1 (broken).
-
 ## Tampering detection
 
-Altering any row's `body`, `hash`, `prev_hash`, `tenant`, `session`, or `ts` field breaks every
-hash after it. `firstpass verify` detects this. Deleting a row from the middle of the chain
-similarly breaks the linkage. Pruning the **leading prefix** only (oldest rows) is the only safe
-deletion and is what `firstpass store prune` performs.
+Editing a receipt body breaks the link at the next row, and `firstpass verify` reports it. It does
+not catch an edit to the newest row, removal of rows from the end, or a rewrite of the whole
+chain; `verify --checkpoint` covers those up to the checkpoint. Deleting a row from the middle or
+the start also breaks verification.

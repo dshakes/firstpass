@@ -48,7 +48,7 @@ keys or anything beyond the candidate + request metadata it needs.").
 | STRIDE | Risk | Mitigation in place | Residual risk |
 | --- | --- | --- | --- |
 | Spoofing | A caller impersonates a legitimate agent to spend the operator's provider budget | Opt-in tenant API-key auth (`FIRSTPASS_REQUIRE_AUTH=true`, ADR 0004 §D1); virtual-key mode (`FIRSTPASS_VIRTUAL_KEYS`) adds per-key budgets. Without auth, it trusts whatever key arrives on the request, same as calling the provider directly | Deploy Firstpass behind the same network boundary you'd put a raw provider call behind; auth defaults to off for single-operator installs |
-| Information disclosure | Key leaks via logs, error responses, or the trace | Structured `tracing` logs never log the key; error responses are opaque (`error.rs:101`, "operators keep the diagnostic while clients get an opaque message"); trace records carry request/response content, not credentials | A `Debug` derive added carelessly to a struct that transiently holds the key could leak it into a log line — no automated secret-scanning in CI today (tracked as a GA gap in ADR 0003) |
+| Information disclosure | Key leaks via logs, error responses, or the trace | Structured `tracing` logs never log the key; error responses are opaque (`error.rs:101`, "operators keep the diagnostic while clients get an opaque message"); trace records carry routing metadata and a salted prompt hash, not prompt text or credentials | A `Debug` derive added carelessly to a struct that transiently holds the key could leak it into a log line — no automated secret-scanning in CI today (tracked as a GA gap in ADR 0003) |
 | Tampering | Key modified in flight | TLS is the operator's responsibility (ingress), not provided by Firstpass itself | Operator must terminate TLS in front of Firstpass; plaintext HTTP exposes the key on the wire |
 | Repudiation | N/A — keys aren't tied to trace entries | — | — |
 
@@ -65,7 +65,7 @@ warning, not an OOM.
 | --- | --- | --- | --- |
 | Tampering | Operator (or an attacker with disk access) edits a past trace row | `firstpass verify` detects an edit by anyone who does not recompute the later hashes; `verify --checkpoint` also detects rewrites and truncation up to a published checkpoint | Detection, not prevention. Without a checkpoint held elsewhere, whoever controls the file can rewrite or truncate the chain undetected (see below) |
 | Repudiation | Operator denies a decision was made | Hash-chained trace is designed to make this costly to fake | Anchoring is manual (`firstpass checkpoint`, published by the operator); records after the last checkpoint can still be forged |
-| Denial of service | Trace writer starved (disk full, DB locked) blocks or crashes request serving | Bounded channel + load-shedding (`proxy.rs:66-69`) decouples the hot path; writer failures are logged, not fatal to serving | If the writer thread dies (`store.rs:107`, "trace writer: failed to load chain head, stopping"), traces silently stop being written until restart — no alert wired to that condition yet (see SOC2 monitoring gap) |
+| Denial of service | Trace writer starved (disk full, DB locked) blocks or crashes request serving | Bounded channel + load-shedding (`proxy.rs:66-69`) decouples the hot path; writer failures are logged, not fatal to serving | If the writer thread dies (`store.rs:107`, "trace writer: failed to load chain head, stopping"), traces stop being written until restart; each one lost is counted in `firstpass_traces_dropped_total`, which the shipped `FirstpassReceiptsLost` alert rule watches |
 | Information disclosure | Trace DB contains request metadata (a prompt salt-keyed hash, not raw prompt text; token counts; routing decisions; costs). Full prompt/response content is **not** stored. | File lives on the operator's own disk under the operator's own permissions — no network exposure by Firstpass; prompt text is hashed with an operator-controlled salt (`prompt_salt`) before storage | No at-rest encryption of the trace DB; operator must supply disk-level encryption if required. The `/metrics` and `/panel` endpoints are unauthenticated by default (opt-in auth via `FIRSTPASS_REQUIRE_METRICS_AUTH` / `FIRSTPASS_REQUIRE_PANEL_AUTH`) — `/metrics` leaks route-shape and cost metadata but no prompt content |
 
 #### What the chain proves and what it does not
@@ -120,7 +120,7 @@ infrastructure, under their own trust.
 | Trust boundary | Primary risk | Status |
 | --- | --- | --- |
 | BYOK keys in flight | Leak via logs/errors | Mitigated (opaque errors, no key in trace); TLS is operator's job |
-| Trace store on disk | Silent tamper / silent writer death | Tamper *detected* via hash chain; no alerting on writer death yet |
+| Trace store on disk | Silent tamper / silent writer death | Tamper *detected* via hash chain (within the limits above); lost receipts are counted and have an alert rule |
 | Bench sandbox | Container escape | Fail-closed + gVisor-preferred; `runc` fallback is a disclosed, not eliminated, gap |
 | Gate subprocess | Injection via candidate | Stdin-only contract closes the injection vector; gate binary itself is operator-trusted |
 | Gate error budget | Cross-tenant DoS | Not a live risk single-tenant; would need per-tenant budgets before multi-tenant GA |

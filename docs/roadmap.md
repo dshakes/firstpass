@@ -2,11 +2,11 @@
 
 Firstpass is **verified cascade routing**: predict where to *start* (a learned start-rung),
 verify before you *serve* (gates on the actual output), bound what slips through (a
-distribution-free served-failure guarantee), and give every decision a tamper-evident
+distribution-free served-failure bound), and give every decision a tamper-evident
 receipt. The routing literature's two documented failure modes — predictive routers that
 collapse toward always-picking-the-strongest model, and cascades that pay for every rung —
-are exactly what the predict-to-start + verify-to-serve split avoids; the guarantee and the
-receipt are the parts we did not find in the routers we compared against ([related work](related-work.md)).
+are what the predict-to-start + verify-to-serve split aims to reduce; as of 2026-08 we had not
+found the bound and the receipt in the routers compared in [related work](related-work.md).
 
 This roadmap is ordered by a single rule: **never claim what a committed command can't
 reproduce**, then widen the traffic the engine can route, then deepen the science, then
@@ -74,7 +74,7 @@ must route that traffic, not fall back around it.
 - [x] OpenAI-compatible inbound endpoint (`/v1/chat/completions`) alongside the Anthropic
       one (SPEC §M1).
 - [x] Per-provider live smoke tests in CI (`provider-smoke.yml`, key-gated); badges flip to
-      verified only on CI green. Anthropic proven; others await repo secrets (human gate).
+      verified only on CI green. Anthropic has passed in earlier work; others await repo secrets (human gate).
 
 **Exit gate:** a real coding agent completes a full session through enforce with tools and
 streaming — receipts intact, zero fidelity loss, measured not asserted.
@@ -99,14 +99,14 @@ baseline.
       serve-without-gate (65% @ 99% safe) or escalate-now (12% @ 0%), concentrating verification
       on the ambiguous 23%. **Phase 3 offline-validated** (`firstpass-bench --elastic`,
       [artifact](benchmarks/elastic-validation.txt)): the calibrated skip cuts verification cost
-      ~61% while holding held-out served-failure at 7.5% ≤ α=10% — the un-verified serves keep the
-      same bound. Next: replicate under drift + beyond MBPP, then the (default-off) serving-path change.
+      ~61% with held-out served-failure among skips of 7.5% ≤ α=10%, in simulation. The serving path
+      is implemented and off by default. Next: replicate under drift and beyond MBPP on real traffic.
 - [x] Learn-then-Test threshold calibration (`--method ltt` in `firstpass calibrate`):
       distribution-free finite-sample risk control via fixed-sequence exact-binomial testing
       (Angelopoulos et al. 2021 / RCPS). Includes per-λ diagnostics and the gate's empirical
       false-accept rate (verifier ROC point) at the chosen threshold.
-- [x] Live adaptive-conformal loop closing the guarantee under drift: ACI wired to the
-      realized-served-failure gauge so the bound holds as the workload shifts.
+- [x] Live adaptive-conformal loop: ACI wired to the realized-served-failure gauge, targeting the
+      long-run served-failure rate as the workload shifts.
       (`[escalation.adaptive]` → `conformal::AdaptiveConformal`, read in `run.rs` and passed to
       the server; `firstpass_serve_threshold` and `firstpass_realized_served_failure` are the
       exported gauges. A live A/B of the loop under real drift is still unmeasured.)
@@ -138,7 +138,7 @@ GA is an audit + soak + process stamp, not a code stamp (ADR 0003).
 - [ ] External security review of tenant auth + key custody (ADR 0004 §D7) — human gate.
 - [x] Durable receipts: `FIRSTPASS_RECEIPTS=durable` spills to `<db>.spill.jsonl` under
       backpressure (synced, ordered) and drains on boot with the hash chain verified valid —
-      no receipt is ever silently dropped. (Postgres store option remains open.)
+      receipts are not dropped under backpressure, and other losses are counted. (Postgres store option remains open.)
 - [x] Observability suite: per-provider/per-rung/per-gate latency + failure + cost series,
       committed dashboards, false-pass SLO alarm (SPEC §M3).
       Dimensioned series: `firstpass_attempt_latency_ms{provider,rung}`,
@@ -149,7 +149,7 @@ GA is an audit + soak + process stamp, not a code stamp (ADR 0003).
       not by traffic. The existing aggregate series are unchanged, so the committed dashboard's
       panels keep their meaning (`sum(...)` over a new label reproduces the old total).
       False-pass SLO alarm and the rest of the soak's checks:
-      `deploy/observability/firstpass-alerts.yml` (10 rules, every expression verified against a
+      `deploy/observability/firstpass-alerts.yml` (every expression verified against a
       series the proxy actually emits — an alert on a non-existent metric is permanently green and
       reads as safety).
       **Not yet done:** dashboard *panels* for the new per-attempt and per-gate series — the
@@ -167,7 +167,7 @@ GA is an audit + soak + process stamp, not a code stamp (ADR 0003).
       and reads back estimated cost + served-failure before enforcing anything.
 - [x] Receipts as a compliance artifact: `firstpass export` (sealed JSONL) + `firstpass verify`
       re-derive the hash chain from genesis with no proxy/DB in the loop — tamper and reorder
-      break the chain at their index and exit non-zero. Live-proven end-to-end.
+      break the chain at their index and exit non-zero.
 - [x] SLO-backed guarantee language: [docs/compliance/slo.md](compliance/slo.md) states the
       served-failure SLO contractually and ties it to the same receipts an auditor verifies.
 - [x] MCP tools for savings, rehearsal, and route explanation: `get_savings`, `get_evals`,

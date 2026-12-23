@@ -89,7 +89,7 @@ Firstpass answers by checking the output, not predicting from the prompt. Verify
 <img src="assets/request-path.svg" alt="The enforce request path: classify and breaker check, route, session pin, budget hold, rung call, gates, escalate, serve, receipt, feedback, calibrate." width="900">
 
 1. **Route.** The first matching route gives the ladder. The request starts at the bottom rung unless a learned start rung is configured.
-2. **Check.** Gates run on the real output. A gate that errors abstains; it never passes.
+2. **Check.** Gates run on the real output. A gate that errors abstains. By default an abstain does not block serving; set `on_abstain = "fail_closed"` on a gate to make it block.
 3. **Escalate.** Only on failure, one rung up, within your caps, then check again.
 4. **Record.** A hash-chained receipt. Outcomes you learn later go to `POST /v1/feedback` without altering it.
 
@@ -167,7 +167,7 @@ Session budgets and breakers key on headers the client sends. They stop accident
 
 What has been run against which client: [compatibility matrix](docs/benchmarks/agent-compat.md) (observe mode, fake upstream).
 
-**Providers.** Built in: `anthropic`, `openai`, `groq`, `deepseek`, `together`, `fireworks`, `mistral`, `openrouter`, `xai`, `cerebras`. Gemini, AWS Bedrock, Google Vertex, Azure, Ollama or vLLM need a `[[provider]]` block ([example config](firstpass.example.toml)). Every rung needs a price; models without a built-in one need a `[[price]]` block. The Anthropic path is live-verified; the other adapters are tested offline and await live verification.
+**Providers.** Built in: `anthropic`, `openai`, `groq`, `deepseek`, `together`, `fireworks`, `mistral`, `openrouter`, `xai`, `cerebras`. Gemini, AWS Bedrock, Google Vertex, Azure, Ollama or vLLM need a `[[provider]]` block ([example config](firstpass.example.toml)). Every rung needs a price; models without a built-in one need a `[[price]]` block. The Anthropic path was live-verified in earlier work; the other adapters are tested against local mocks only. Nothing unreleased has been run against a live provider.
 
 ## Evidence
 
@@ -176,7 +176,7 @@ Each number links to a committed artifact. Each belongs to one dataset and ladde
 | Finding | Kind of run |
 |---|---|
 | 974 MBPP coding tasks, haiku to opus: gating added **+15.2 points** of success over always-cheap (95% CI 12.9 to 17.5) and made no task worse than always-cheap. It cost **57% less** per success than always-opus and was **2.3 points less** successful ([artifact](docs/benchmarks/mbpp-policy-974-opus.txt)). On this workload opus is no better than sonnet; against a sonnet top rung the saving is **12%** ([artifact](docs/benchmarks/mbpp-policy-974.txt)). The gate's asserts are also in the prompt. | Live calls |
-| Same tasks, target of at most 10% served failure at 95% confidence: served failure **7.7%**, 82% served by the cheap model, gate false-accept rate 14.7%. Measured on the set used to calibrate ([artifact](docs/benchmarks/mbpp-live-base.txt), [correction](docs/benchmarks/README.md#corrections)). | Live calls, one run |
+| Same tasks, target of at most 10% served failure at 95% confidence: served failure **7.7%**, about 83% (813 of 974) served by the cheap model, gate false-accept rate 14.7%. The exact-binomial `ltt` method certifies that threshold; the default method does not. Measured on the set used to calibrate, not held out ([artifact](docs/benchmarks/mbpp-live-base.txt), [correction](docs/benchmarks/README.md#corrections)). | Live calls, one run |
 | 500 SWE-bench Verified agent runs per model: **no per-request cascade beat always using the top model.** Choosing one model for the whole workload solved 374 against 384 (difference not significant, though non-inferiority within 1 point was not shown) at **71% lower cost** ([numbers](docs/benchmarks/agentic-real-runs.md)). | Replay of public runs |
 | Certified selection: MBPP **halted** the cheaper model (84.6% against 95.4%); APPS (290 problems) stayed **undecided**. The run also exposed three Firstpass bugs, since fixed ([write-up](docs/benchmarks/live-certified-selection.md)). | Live calls |
 
@@ -189,6 +189,8 @@ Your numbers will differ. Receipts record the always-top counterfactual, so meas
 It is not a hosted service, a prompt-based classifier, or a multi-replica gateway: the Helm chart runs one pod because each replica would keep its own receipt chain.
 
 **Not verified:**
+- Anything in the unreleased work against a live provider.
+- The Helm chart beyond one install on a local kind cluster.
 - Session-pinning savings on live traffic.
 - Effort rungs on current Claude models against the live API.
 - The non-Anthropic provider adapters against live endpoints.
@@ -196,7 +198,9 @@ It is not a hosted service, a prompt-based classifier, or a multi-replica gatewa
 - Proxy overhead against a real provider (there is a [mock-upstream benchmark](docs/benchmarks/proxy-overhead.md)).
 
 **Not built:**
-- Streaming while verifying. Enforced answers are buffered, checked, then sent.
+- Streaming while verifying. Enforced answers are buffered, checked, then sent; `stream = "window"` is rejected at parse.
+- Pruning the receipt store in place. Rotate the database file instead ([store runbook](docs/runbooks/store.md)).
+- Multiple replicas. A receipt store takes one writer.
 
 **Status:** pre-1.0. No external security audit or soak period yet. The GA checklist is public ([ADR 0003](docs/adr/0003-production-ga-readiness.md)).
 

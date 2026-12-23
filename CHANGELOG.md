@@ -66,9 +66,9 @@
     competing process returns a named error.
   - `firstpass store stats` — prints schema version, row counts, oldest/newest timestamp, chain
     head, and approximate DB size.
-  - `firstpass store prune --before <DATE|DURATION>` — deletes receipts older than the cutoff,
-    verifies the remaining chain, prints deleted count, and advises running `firstpass checkpoint`.
-  - See `docs/runbooks/store.md` for backup, restore, prune and upgrade procedures.
+  - `firstpass store prune` exists but is **not supported**: `firstpass verify` checks from
+    genesis and reports a pruned store as tampered. Rotate the database file instead.
+  - See `docs/runbooks/store.md` for backup, restore, rotation and upgrade procedures.
 
 - **Row 22 — GitHub artifact attestations:** `dist-workspace.toml` sets `github-attestations = true`.
   UNVERIFIED against the live release workflow — does not trigger a release; the attestation

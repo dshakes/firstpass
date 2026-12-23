@@ -59,9 +59,9 @@
 <button class="btn sidebar-toggle" aria-label="Open docs menu" aria-expanded="false" type="button" style="margin-bottom:18px">☰ Menu</button>
 <p class="crumb"><a href="index.html">Docs</a> / Benchmarks</p>
 <h1>Benchmarks</h1>
-<p class="page-sub">Every number Firstpass publishes regenerates from a committed command. This page is the index of those artifacts, the provenance rules that keep them honest, and the exact commands to reproduce them on your own account.</p>
+<p class="page-sub">Each number on this page points to a committed artifact and the command that produced it. This page is the index of those artifacts, the provenance rules that keep them honest, and the exact commands to reproduce them on your own account.</p>
 
-<div class="tldr">On <b>974 real coding tasks</b> with real unit-test gates: gating recovered <b>+15.2 points</b> of quality over the cheap model alone and made <b>zero of those 974 tasks worse</b>, while holding a <b>7.7% served-failure rate</b> below the pre-registered 10% target at 95% confidence. Every published number here traces to a committed, reproducible artifact; if the artifact isn't in <code>docs/benchmarks/</code>, the number is stale.</div>
+<div class="tldr">On <b>974 real coding tasks</b> with real unit-test gates: gating (haiku to opus) recovered <b>+15.2 points</b> of quality over the cheap model alone and made <b>zero of those 974 tasks worse</b>. A separate run measured a <b>7.7% served-failure rate</b> against the pre-registered 10% target at 95% confidence (exact-binomial test, measured on the calibration set). Numbers here trace to committed artifacts in <code>docs/benchmarks/</code>.</div>
 
 <h2 id="rule">The provenance rule<a class="anchor" href="#rule" aria-label="Link to this section">#</a></h2>
 <div class="tldr">Every public number Firstpass cites must have a <b>committed artifact</b> — the harness's raw stdout, unedited. No artifact means the number is stale; the missing artifact is the bug to file, not the number to debate.</div>
@@ -70,17 +70,17 @@
 <div class="recap">No committed artifact means <b>the number is stale</b> — open a bug, not a debate.</div>
 
 <h2 id="live">MBPP live bound<a class="anchor" href="#live" aria-label="Link to this section">#</a></h2>
-<div class="tldr">The headline result: <b>82% of outputs cleared the gate on the cheap rung</b> at a <b>7.7% served-failure rate</b> across 974 real MBPP coding tasks — under the pre-registered 10% target at 95% confidence. The full artifact is <code>docs/benchmarks/mbpp-live-base.txt</code>.</div>
+<div class="tldr">The headline result: about <b>83% of outputs (813 of 974) cleared the gate on the cheap rung</b> at a <b>7.7% served-failure rate</b> across 974 real MBPP coding tasks — under the pre-registered 10% target at 95% confidence by the exact-binomial test, on the same tasks that set the threshold. The full artifact is <code>docs/benchmarks/mbpp-live-base.txt</code>.</div>
 <p>The headline guarantee artifact: <code>docs/benchmarks/mbpp-live-base.txt</code>. 974 real MBPP coding tasks, gated by real unit tests in a Docker sandbox, live against an Anthropic solver, with pre-registered <code>α=0.10, δ=0.05</code>.</p>
 <div class="chips">
   <div class="chip"><div class="cn">974</div><div class="cl">tasks</div></div>
   <div class="chip"><div class="cn">77<span class="u">%</span></div><div class="cl">candidate oracle pass-rate</div></div>
   <div class="chip good"><div class="cn">4.2<span class="u">%</span></div><div class="cl">served-failure at the strictest threshold</div></div>
   <div class="chip"><div class="cn">7.7<span class="u">%</span></div><div class="cl">served-failure at threshold</div></div>
-  <div class="chip good"><div class="cn">82<span class="u">%</span></div><div class="cl">served (cheap tier)</div></div>
+  <div class="chip good"><div class="cn">83<span class="u">%</span></div><div class="cl">served (cheap tier)</div></div>
 </div>
 <div class="figure"><svg class="fp-svg" viewBox="0 0 1000 340" role="img" aria-labelledby="gcT">
-<title id="gcT">On 974 MBPP tasks: the realized served-failure rate is 7.7%, below the 10% distribution-free target line at 95% confidence, and 4.2% at the strictest threshold. Separately, 82% of requests are served from the cheap tier.</title>
+<title id="gcT">On 974 MBPP tasks: the realized served-failure rate is 7.7%, below the 10% distribution-free target line at 95% confidence, and 4.2% at the strictest threshold. Separately, about 83% of requests are served from the cheap tier.</title>
 <!-- left: served-failure bar vs target -->
 <text x="60" y="40" class="ink" font-size="13" font-weight="640">Served-failure vs the ≤10% target</text>
 <!-- axis -->
@@ -101,10 +101,10 @@
 <text x="560" y="40" class="ink" font-size="13" font-weight="640">Where requests are served</text>
 <rect x="560" y="120" width="380" height="46" rx="8" class="track"/>
 <rect x="560" y="120" width="312" height="46" rx="8" class="accent"/>
-<text x="716" y="148" text-anchor="middle" fill="#04140f" font-size="15" font-weight="700">82% cheap tier</text>
-<text x="906" y="148" text-anchor="middle" class="ink-mut" font-size="12" font-weight="600">18%</text>
-<text x="560" y="192" class="ink-mut" font-size="12">82% of requests clear the gate on the cheapest rung — no escalation, no expensive call.</text>
-<text x="560" y="212" class="ink-mut" font-size="12">The remaining 18% escalate on proof of need.</text>
+<text x="716" y="148" text-anchor="middle" fill="#04140f" font-size="15" font-weight="700">83% cheap tier</text>
+<text x="906" y="148" text-anchor="middle" class="ink-mut" font-size="12" font-weight="600">17%</text>
+<text x="560" y="192" class="ink-mut" font-size="12">About 83% of requests clear the gate on the cheapest rung — no escalation, no expensive call.</text>
+<text x="560" y="212" class="ink-mut" font-size="12">The remaining 17% escalate.</text>
 <!-- caption stats -->
 <g font-size="11.5">
   <rect x="560" y="238" width="180" height="70" rx="10" class="n-fill n-stroke" stroke-width="1.3"/>
@@ -119,8 +119,8 @@
 <p>The raw artifact also records the gate's real error: a 14.7% false-accept rate (P(full visible pass | incorrect)) and 0.0% false-reject. Calibration is what turns that imperfect gate into a certified serve threshold. See <a href="guarantee.html">The guarantee</a> for the math.</p>
 <div class="note info"><span class="nt">Under the hood</span> <b>Served-failure</b> is not a system error — it means the gate cleared the cheap-rung output, Firstpass served it, and then the oracle (the unit test) found it incorrect. The gate is imperfect by design: with a 14.7% false-accept rate, some incorrect outputs slip through. Calibration turns that imperfect gate into a threshold with a bound. Here the threshold was set and measured on the same tasks.</div>
 <div class="note warn"><span class="nt">Correction</span> The run printed a calibrated risk of 5.5%. That figure came from a defect, since fixed: it stopped partway through a group of answers with the same score. Counted whole, the default method certifies only the strictest threshold, where 4.2% of served answers were wrong. The exact-binomial <code>ltt</code> method certifies the 0.500 threshold and its 7.7%. Held-out figures are in <a href="evaluation.html#scorecard">Evaluation</a>.</div>
-<div class="note"><span class="nt">Key idea</span> The <b>82% figure</b> is the efficiency number: four out of five requests never needed a strong-model call. The <b>7.7% served-failure rate</b> is the safety number: of the cheap-tier serves, how often does the unit test disagree? Both hold simultaneously — that is the point of the conformal bound.</div>
-<div class="recap">82% cheap-tier, 7.7% served-failure, 974 live tasks, real unit-test gates — one committed artifact, one command to reproduce.</div>
+<div class="note"><span class="nt">Key idea</span> The <b>83% figure</b> is the efficiency number: about five in six requests never needed a strong-model call. The <b>7.7% served-failure rate</b> is the safety number: of the cheap-tier serves, how often does the unit test disagree? Both are measured on one in-sample run.</div>
+<div class="recap">About 83% cheap-tier, 7.7% served-failure (in-sample), 974 live tasks, real unit-test gates — one committed artifact, one command to reproduce.</div>
 
 <h2 id="policy">Does routing beat picking one model?<a class="anchor" href="#policy" aria-label="Link to this section">#</a></h2>
 <div class="tldr">A guarantee is half the question; the other half is whether any of this beats picking one model and living with it. On the same 974 tasks: gating recovered <b>+15.2 points</b> of quality over the cheap model alone and made <b>zero of the 974 tasks worse</b>, at 12&ndash;57% lower cost per success depending on the ladder. Artifacts: <code>docs/benchmarks/mbpp-policy-974.txt</code> and <code>mbpp-policy-974-opus.txt</code>.</div>
@@ -193,7 +193,7 @@
 <div class="recap">Every row is a committed artifact &mdash; <b>the badge is the evidence</b>.</div>
 
 <h2 id="repro">Reproduce<a class="anchor" href="#repro" aria-label="Link to this section">#</a></h2>
-<div class="tldr">One command per artifact. The <b>bound machinery reproduces exactly</b> — give it your own run's gate/oracle outcomes and it recomputes the same certified threshold. The raw pass/fail counts will differ (model updates, sampling); cross-run dollar comparisons are not meaningful.</div>
+<div class="tldr">One command per artifact. These are live runs: a re-run computes its own threshold from its own outcomes. The raw pass/fail counts will differ (model updates, sampling); cross-run dollar comparisons are not meaningful.</div>
 <p>The MBPP dataset is not vendored (license + size); the command fetches the same public <code>mbpp.jsonl</code> the published runs used — 974 rows, with loader-rejected rows counted in the artifact.</p>
 <div class="codeblock"><div class="cb-head"><span>bash</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code><span class="tk-c"># the live served-failure bound</span>
 FIRSTPASS_CODING_DATASET=./mbpp.jsonl \
@@ -204,9 +204,9 @@ FIRSTPASS_CODING_DATASET=./mbpp.jsonl FIRSTPASS_PROBE_K=5 \
   firstpass-bench --probe-study</code></pre></div>
 <p class="subh">What reproduces and what doesn't</p>
 <div class="note info"><span class="nt">What is reproducible</span> A re-run on your account will differ (model updates, sampling). The <strong>bound machinery</strong> is the reproducible part: the harness recomputes the conformal bound from your own run's gate/oracle outcomes with the same pre-registered <code>α/δ</code>. Cross-artifact dollar comparisons are not meaningful — prices drift — but each artifact is internally consistent.</div>
-<div class="note info"><span class="nt">Under the hood</span> The receipt's <code>counterfactual_baseline_usd</code> field is how Firstpass computes savings: what would this traffic have cost if every call went to the strong tier? Known modeling gap: <b>cache-read tokens in the counterfactual are priced at full input rate</b>, not the cheaper cache-read rate that providers charge when prompt caching is in play. This means reported savings may be slightly overstated on heavily cached traffic. The served-failure bound is unaffected — this only touches cost accounting.</div>
+<div class="note info"><span class="nt">Under the hood</span> The receipt's <code>counterfactual_baseline_usd</code> field is how Firstpass computes savings: what would this traffic have cost if every call went to the strong tier? The baseline prices cached tokens at the top rung's cache rates and assumes its cache would have been as warm (<a href="receipts.html">details</a>).</div>
 <div class="note warn"><span class="nt">Common mistake</span> Comparing dollar figures across artifact runs. Prices drift — a <code>counterfactual_baseline_usd</code> from one run and a <code>total_cost_usd</code> from another run months later aren't directly comparable. Compare <em>rates</em> (served-failure rate, escalation rate, cheap-tier fraction) across runs, not absolute dollar figures.</div>
-<div class="recap">The conformal bound is what reproduces — the raw numbers are yours; <b>the certified threshold is universal</b>.</div>
+<div class="recap">The method is what reproduces — the raw numbers are yours; <b>the certified threshold belongs to the data it was computed on</b>.</div>
 
 <nav class="pager" aria-label="Pagination"><a class="prev" href="elastic-verification.html"><span class="dir">← Previous</span><span class="t">Elastic verification</span></a><span></span></nav>
 </main>
@@ -215,7 +215,7 @@ FIRSTPASS_CODING_DATASET=./mbpp.jsonl FIRSTPASS_PROBE_K=5 \
 <footer class="foot"><div class="wrap">
   <div class="cols">
     <div><a class="brand" href="../index.html" style="margin-bottom:14px"><svg class="fp-mark" width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7.5" fill="#19E3B1"/><path class="st" d="M6.5 25.2H14.4V17.2H22.2V9.2H26.4" fill="none" stroke="#041410" stroke-width="2.5" stroke-opacity=".38" stroke-linecap="round" stroke-linejoin="round"/><path class="lit" d="M6.5 25.2H14.4" stroke="#041410" stroke-width="4.6" stroke-linecap="round"/></svg>Firstpass</a>
-      <p class="about">An open-source adaptive LLM router. Proof over prediction — the cheapest model takes the first pass, and it proves the output before it serves it.</p></div>
+      <p class="about">An open-source adaptive LLM router. Proof over prediction — the cheapest model takes the first pass, and it checks the output before it serves it.</p></div>
     <div><h4>Product</h4><a href="index.html">Overview</a><a href="how-it-works.html">How it works</a><a href="guarantee.html">The guarantee</a><a href="benchmarks.html">Benchmarks</a></div>
     <div><h4>Reference</h4><a href="configuration.html">Configuration</a><a href="cli.html">CLI</a><a href="api.html">API & MCP</a><a href="providers.html">Providers</a></div>
     <div><h4>Project</h4><a href="https://github.com/dshakes/firstpass">GitHub</a><a href="https://github.com/dshakes/firstpass/releases">Releases</a><a href="https://github.com/dshakes/firstpass/blob/main/LICENSE">License</a></div>

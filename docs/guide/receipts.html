@@ -272,20 +272,20 @@ firstpass verify --checkpoint checkpoints.txt</code></pre></div>
 <div class="recap">Tool calls have their own hash chain, verified by <code>firstpass verify</code> against the local store only. Arguments appear as a hash and a size, never as values.</div>
 
 <h2 id="durable">Durable never-drop<a class="anchor" href="#durable" aria-label="Link to this section">#</a></h2>
-<div class="tldr">The default write mode is <code>best_effort</code>. Under load, a dropped write creates a <b>gap in the chain</b> — indistinguishable from a deletion if you need a complete audit trail. <code>FIRSTPASS_RECEIPTS=durable</code> spills receipts to disk under backpressure and drains on boot, so <b>no decision is silently lost</b> and the chain stays valid across restarts and load spikes.</div>
-<p>Under load, a best-effort writer might drop a receipt — and a gap in the chain is as bad as a tamper. Durable mode closes that hole:</p>
+<div class="tldr">The default write mode is <code>best_effort</code>. Under load, a dropped write leaves a <b>missing record</b> that <code>verify</code> cannot see. <code>FIRSTPASS_RECEIPTS=durable</code> spills receipts to disk under backpressure and drains on boot, so <b>backpressure does not lose receipts</b> and the chain stays valid across restarts and load spikes. It does not cover a process abort, or a dead writer or disk error; the last two are counted in <code>firstpass_traces_dropped_total</code>.</div>
+<p>Under load, a best-effort writer might drop a receipt. Durable mode covers that case:</p>
 <div class="codeblock"><div class="cb-head"><span>bash</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>FIRSTPASS_RECEIPTS=durable firstpass up</code></pre></div>
-<p>With <code>FIRSTPASS_RECEIPTS=durable</code>, receipts <strong>spill to disk under backpressure</strong> and <strong>drain on boot</strong>, so no decision is lost and the chain stays valid across restarts and load spikes. The default is <code>best_effort</code>; switch to <code>durable</code> when an unbroken audit trail is a requirement, not a nicety.</p>
-<div class="note warn"><span class="nt">Common mistake</span> Relying on the hash chain alone to detect dropped receipts. A receipt that was never written leaves no hash mismatch — the chain over the surviving records stays intact, so <code>verify</code> reports success even though a record is missing. The chain attests integrity, not completeness; use durable mode when a gapless audit trail is a hard requirement.</div>
-<div class="recap">Durable mode closes the write gap: receipts spill to disk under backpressure and drain on restart — the hash chain then handles everything else.</div>
+<p>With <code>FIRSTPASS_RECEIPTS=durable</code>, receipts <strong>spill to disk under backpressure</strong> and <strong>drain on boot</strong>, so backpressure loses no receipt and the chain stays valid across restarts and load spikes. The default is <code>best_effort</code>; switch to <code>durable</code> when an unbroken audit trail is a requirement, not a nicety.</p>
+<div class="note warn"><span class="nt">Common mistake</span> Relying on the hash chain alone to detect dropped receipts. A receipt that was never written leaves no hash mismatch — the chain over the surviving records stays intact, so <code>verify</code> reports success even though a record is missing. The chain attests integrity, not completeness; use durable mode, and alert on <code>firstpass_traces_dropped_total</code>, when completeness matters.</div>
+<div class="recap">Durable mode covers backpressure: receipts spill to disk under backpressure and drain on restart — the hash chain then handles everything else.</div>
 
 <h2 id="compliance">Compliance<a class="anchor" href="#compliance" aria-label="Link to this section">#</a></h2>
-<div class="tldr">The receipt chain is the foundation for compliance workflows: every served output traces to a full decision record, cost is itemized per call, tampering is provably detectable at a specific index, and the check runs <b>without the vendor in the loop</b>.</div>
+<div class="tldr">The receipt chain is the foundation for compliance workflows: every served output traces to a full decision record, cost is itemized per call, an edit inside the chain is reported at a specific index (checkpoints cover the tail), and the check runs <b>without the vendor in the loop</b>.</div>
 <p>The receipt chain is the substrate for audit and compliance workflows:</p>
 <ul>
   <li><strong>Answerability</strong> — every served output traces to a decision with its full rationale.</li>
   <li><strong>Cost attribution</strong> — model spend and gate cost are itemized per decision.</li>
-  <li><strong>Tamper evidence</strong> — an altered log is provably altered, at a specific index.</li>
+  <li><strong>Tamper evidence</strong> — an edit inside the chain is reported at a specific index; a published checkpoint covers the newest records.</li>
   <li><strong>Independence</strong> — the check runs without the vendor in the loop.</li>
 </ul>
 <p>Verify receipts programmatically over MCP with the <code>verify_receipts</code> tool — see <a href="api.html#mcp">API &amp; MCP</a>.</p>
@@ -299,7 +299,7 @@ firstpass verify --checkpoint checkpoints.txt</code></pre></div>
 <footer class="foot"><div class="wrap">
   <div class="cols">
     <div><a class="brand" href="../index.html" style="margin-bottom:14px"><svg class="fp-mark" width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7.5" fill="#19E3B1"/><path class="st" d="M6.5 25.2H14.4V17.2H22.2V9.2H26.4" fill="none" stroke="#041410" stroke-width="2.5" stroke-opacity=".38" stroke-linecap="round" stroke-linejoin="round"/><path class="lit" d="M6.5 25.2H14.4" stroke="#041410" stroke-width="4.6" stroke-linecap="round"/></svg>Firstpass</a>
-      <p class="about">An open-source adaptive LLM router. Proof over prediction — the cheapest model takes the first pass, and it proves the output before it serves it.</p></div>
+      <p class="about">An open-source adaptive LLM router. Proof over prediction — the cheapest model takes the first pass, and it checks the output before it serves it.</p></div>
     <div><h4>Product</h4><a href="index.html">Overview</a><a href="how-it-works.html">How it works</a><a href="guarantee.html">The guarantee</a><a href="benchmarks.html">Benchmarks</a></div>
     <div><h4>Reference</h4><a href="configuration.html">Configuration</a><a href="cli.html">CLI</a><a href="api.html">API & MCP</a><a href="providers.html">Providers</a></div>
     <div><h4>Project</h4><a href="https://github.com/dshakes/firstpass">GitHub</a><a href="https://github.com/dshakes/firstpass/releases">Releases</a><a href="https://github.com/dshakes/firstpass/blob/main/LICENSE">License</a></div>

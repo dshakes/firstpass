@@ -133,7 +133,7 @@
   <div class="how">
     <ol class="steps">
       <li><div><h3>Cheapest model first</h3><p>Every request opens on the least expensive rung of the model ladder you configure. No classifier picks the model. A rung can also pin a reasoning effort or the provider’s batch tier: <code>provider/model[@low|@medium|@high][@batch]</code>.</p></div></li>
-      <li><div><h3>Your gate checks the real output</h3><p>A gate is your definition of “good”: your test suite, a JSON schema, an LLM judge, or self-consistency across samples. A gate that errors abstains. It never passes by default.</p>
+      <li><div><h3>Your gate checks the real output</h3><p>A gate is your definition of “good”: your test suite, a JSON schema, an LLM judge, or self-consistency across samples. A gate that errors abstains; set <code>on_abstain = "fail_closed"</code> to make an abstain block serving.</p>
         <ul class="gates" aria-label="Gate kinds"><li><span>tests / command</span></li><li><span>JSON schema</span></li><li><span>LLM judge</span></li><li><span>self-consistency</span></li><li><span>json-valid</span></li><li><span>non-empty</span></li></ul></div></li>
       <li><div><h3>Escalate only on failure</h3><p>Pass, and the answer is served. Fail, and Firstpass climbs exactly one rung and gates again. The expensive model is spent only when the cheap one is shown not to be enough.</p></div></li>
     </ol>
@@ -173,7 +173,7 @@
     </article>
     <article class="pcard">
       <h3>Savings net of measured quality</h3>
-      <p>A cheaper model is certified or halted on your sessions, and the gate&#8217;s own false accepts are measured from downstream outcomes.</p>
+      <p>A cheaper model is certified, halted or left undecided on your sessions, and the gate&#8217;s own false accepts are measured from downstream outcomes.</p>
       <p><a href="guide/experiments.html">Choose by proof &rarr;</a></p>
     </article>
   </div>
@@ -227,8 +227,8 @@
     <article class="stat">
       <p class="tag">Served failures · one live run</p>
       <p class="big">7.7%<small>served wrong</small></p>
-      <p class="what">against a ≤10% target at 95% confidence, earned on this run.</p>
-      <div class="minor"><span><b>82%</b>served from the cheap tier</span><span><b>14.7%</b>gate false-accept rate</span></div>
+      <p class="what">against a ≤10% target at 95% confidence (exact-binomial test), measured on the same tasks that set the threshold.</p>
+      <div class="minor"><span><b>83%</b>served from the cheap tier</span><span><b>14.7%</b>gate false-accept rate</span></div>
       <p class="qual">One run on one dataset (MBPP). The bound is earned per run, not a universal promise. The gate’s false-accept rate is stated, not hidden.</p>
       <p class="src"><a href="https://github.com/dshakes/firstpass/blob/main/docs/benchmarks/mbpp-live-base.txt" rel="noopener">mbpp-live-base.txt →</a></p>
     </article>
