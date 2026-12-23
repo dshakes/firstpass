@@ -28,7 +28,7 @@ Negative cost is cheaper. Negative success is worse.
 
 ## Bounds
 
-`held-out` = the threshold was chosen on a seeded half and measured on the other. Nothing here is in-sample. `conformal` is the default method of `firstpass calibrate`; `ltt` is its exact-binomial alternative.
+`held-out` = the threshold was chosen on a seeded half and measured on the other. Nothing here is in-sample. `ltt` (exact binomial) is the default method of `firstpass calibrate`; `conformal` is its Hoeffding-bound alternative.
 
 | check | provenance | sample | limit | threshold | observed | n | status |
 |---|---|---|---|---|---|---|---|

@@ -267,6 +267,11 @@
   on the old config; a refused file changes nothing. Logged and counted in `/metrics`.
 
 ### Changed
+
+- **`firstpass calibrate` defaults to `--method ltt`** (was `conformal`). On the held-out replays
+  in `docs/benchmarks/scorecard.md` the exact-binomial method certifies a threshold where the
+  Hoeffding-based one certifies none. Scripts that relied on the old default must pass
+  `--method conformal`; the two can choose different thresholds from the same data.
 - **An upstream 4xx is returned as that 4xx, not a 502.** When a provider refuses a request (400,
   401, 402, 403, 404, 413, 422) the client gets the same status, an error type its SDK does not
   retry and a message naming the class; a prompt that fits no rung is a 400 `prompt is too long`.

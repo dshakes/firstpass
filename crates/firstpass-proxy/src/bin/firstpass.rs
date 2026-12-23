@@ -67,7 +67,7 @@ PROVE:
     firstpass verify [--file F] [--json] [--checkpoint LINE|FILE]...
                                    re-derive the receipt hash chain; exit 1 broken, 2 bad input
     firstpass export [--out F] [--format rl]  sealed receipt log as JSONL, or RL training rows
-    firstpass calibrate [--method conformal|ltt|eprocess] [--alpha A] [--delta D] [--min-n N]
+    firstpass calibrate [--method ltt|conformal|eprocess] [--alpha A] [--delta D] [--min-n N]
     firstpass predictor-eval [--json] [--lr L] [--l2 R]
     firstpass ope --config <candidate.toml>  evaluate a candidate policy before enforcing
     firstpass experiment [--json] [--tenant ID]  certified model selection live results
@@ -186,7 +186,7 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
              --format rl as flat training rows carrying the logged propensity.",
         ),
         "calibrate" => Some(
-            "firstpass calibrate [--method conformal|ltt|eprocess]\n\
+            "firstpass calibrate [--method ltt|conformal|eprocess]\n\
              \x20                 [--alpha A] [--delta D] [--min-n N]\n\
              \n\
              Recalibrate the serving threshold from deferred feedback.\n\
@@ -1449,6 +1449,12 @@ fn cmd_verify(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 /// recalibrate the serving threshold from real deferred feedback recorded in the trace store.
 /// An empty or not-yet-created store reports 0 pairs (feasible: false) and exits 0, like
 /// `trace`; only a genuine store read error exits non-zero.
+/// `--method`, defaulting to `ltt`: on held-out replays it certifies a threshold where the
+/// Hoeffding-based `conformal` bound certifies none (docs/benchmarks/scorecard.md, Bounds).
+fn calibrate_method(args: &[String]) -> &str {
+    flag_value(args, "--method").unwrap_or("ltt")
+}
+
 fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let flag = |name: &str, default: f64| -> f64 {
         args.iter()
@@ -1470,12 +1476,7 @@ fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         }
     }
-    let method = args
-        .iter()
-        .position(|a| a == "--method")
-        .and_then(|i| args.get(i + 1))
-        .map(String::as_str)
-        .unwrap_or("conformal");
+    let method = calibrate_method(args);
 
     let config = ProxyConfig::from_env()?;
     let tenant = tenant_arg(args, &config);
@@ -1746,6 +1747,14 @@ mod tests {
     // --- wants_coding_agent ---
 
     /// Finding a CLI on PATH must not change how requests are routed.
+    #[test]
+    fn calibrate_defaults_to_ltt() {
+        let args = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(calibrate_method(&args(&["firstpass", "calibrate"])), "ltt");
+        let explicit = args(&["firstpass", "calibrate", "--method", "conformal"]);
+        assert_eq!(calibrate_method(&explicit), "conformal");
+    }
+
     #[test]
     fn an_auto_detected_preset_only_observes() {
         use firstpass_core::Mode;

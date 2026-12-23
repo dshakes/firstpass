@@ -994,8 +994,8 @@ impl Scorecard {
         o.push_str(
             "\n## Bounds\n\n\
              `held-out` = the threshold was chosen on a seeded half and measured on the other. \
-             Nothing here is in-sample. `conformal` is the default method of `firstpass calibrate`; \
-             `ltt` is its exact-binomial alternative.\n\n\
+             Nothing here is in-sample. `ltt` (exact binomial) is the default method of `firstpass calibrate`; \
+             `conformal` is its Hoeffding-bound alternative.\n\n\
              | check | provenance | sample | limit | threshold | observed | n | status |\n\
              |---|---|---|---|---|---|---|---|\n",
         );

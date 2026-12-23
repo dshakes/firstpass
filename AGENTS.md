@@ -33,8 +33,8 @@ crates/
   firstpass-proxy/             (M1) the axum binary: server, provider clients, router, trace store
 ```
 
-Run the proof: `cargo run -p firstpass-bench` (Markdown) or `--json`. Numbers are simulation until the
-real-provider backend lands; the report labels itself so.
+Run the proof: `cargo run -p firstpass-bench` (Markdown) or `--json`. `--suite` prints the scorecard
+(`docs/benchmarks/scorecard.md`); every row labels itself `simulation` or `replay`, and no committed row is live.
 
 ## Build / test / lint (run before handing back — non-negotiable)
 
@@ -73,7 +73,7 @@ Config surface (the parser is `deny_unknown_fields`, so a wrong key is a hard fa
   openrouter, xai, cerebras). A `google`/Gemini or local (Ollama, vLLM) ladder needs its own
   `[[provider]]` block or the rung never resolves. Every rung still needs a price.
 - **Built-in gates are `non-empty`, `json-valid`, and `tool-args-valid`.** All others (`schema`, `tests`, `judge`, `consistency`) need a `[[gate]]` block. An inline `gates` (or `elastic.expensive_gates`) id that is neither built in nor defined is rejected at parse (`Config::parse`), not skipped; `deferred_gates` name feedback sources and need no block.
-  - `non-empty`: passes when the response has non-blank text, or has a tool call AND the request declared tools; an undeclared tool call with empty text fails.
+  - `non-empty`: passes when the response has non-blank text, or has a tool call AND the request declared tools; an undeclared tool call with empty text fails. An answer cut off by the model's context window (`truncated`) fails; one cut off by the caller's own `max_tokens` still passes.
   - `json-valid`: fails when text is not valid JSON; **passes** (not abstains) on a tool turn — the response has a tool call and the request declared tools. Any text alongside the call is preamble ("I'll check that"), not the JSON answer, so it is not parsed. The JSON contract applies to the final answer turn; tool arguments are `tool-args-valid`'s job. Pair `json-valid` with `tool-args-valid` on agent routes.
   - `schema`: same tool-turn rule as `json-valid`. Use `tool-args-valid` to gate tool schemas.
   - `tool-args-valid`: validates every tool call's arguments against `input_schema` (Anthropic) / `parameters` (OpenAI); fails if a called tool was not declared in the request (hallucinated tool), if the request declares no tools but the response contains calls, or if any argument violates its schema; **passes** (not abstains) when there are no tool calls. Reserve Abstain for genuine transient errors — `on_abstain = "fail_closed"` converts Abstain to Fail, and high Abstain rates trigger GateHealth auto-disable.

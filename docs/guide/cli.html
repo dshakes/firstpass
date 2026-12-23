@@ -158,15 +158,15 @@ total                         57    6.4240    242000     2544000       248000   
     <tr><td><code>firstpass verify --file receipts.jsonl</code></td><td>Re-derive the hash chain from genesis; exit non-zero on tamper. No proxy/DB needed.</td></tr>
     <tr><td><code>firstpass checkpoint [--json]</code></td><td>Print each chain's head as one line: <code>firstpass-checkpoint v1 &lt;chain&gt; &lt;n&gt; &lt;head_hash&gt;</code>. Reads only.</td></tr>
     <tr><td><code>firstpass verify --checkpoint '&lt;line&gt;'</code></td><td>Also require record <code>n</code> to still have that hash. Repeatable, or pass a file of lines. Exit 1 chain broken, 2 could not check, 3 truncated, 4 rewritten.</td></tr>
-    <tr><td><code>firstpass calibrate --method conformal</code></td><td>Compute the split-conformal serve threshold + bound.</td></tr>
-    <tr><td><code>firstpass calibrate --method ltt</code></td><td>Learn-then-Test / RCPS — exact-binomial false-accept control.</td></tr>
+    <tr><td><code>firstpass calibrate</code> (<code>--method ltt</code>, the default)</td><td>Learn-then-Test / RCPS — exact-binomial bound on served failure.</td></tr>
+    <tr><td><code>firstpass calibrate --method conformal</code></td><td>The older Hoeffding-bound threshold. Looser: on the held-out replays in the scorecard it certifies no threshold.</td></tr>
   </tbody>
 </table></div>
 <div class="note"><span class="nt">Key idea</span> <code>firstpass verify --file receipts.jsonl</code> needs no running proxy and no database — it re-derives the hash chain from genesis purely from the exported JSONL. A third party (auditor, regulator, customer) can independently confirm the receipt log was not tampered with using only the file and the binary.</div>
 <div class="note info"><span class="nt">Under the hood</span> The receipt log is a hash chain: each receipt records a hash of the prior one. Editing a record breaks the link after it, so <code>verify</code> exits non-zero. It cannot catch a rewrite of the whole chain: see <a href="#chain-limits">what the chain proves</a>.</div>
 <div class="codeblock"><div class="cb-head"><span>bash</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>firstpass export --out receipts.jsonl
 firstpass verify --file receipts.jsonl &amp;&amp; echo &quot;chain intact&quot;
-firstpass calibrate --method conformal --alpha 0.10 --delta 0.05</code></pre></div>
+firstpass calibrate --alpha 0.10 --delta 0.05</code></pre></div>
 <div class="note warn"><span class="nt">Common mistake</span> Running <code>calibrate</code> on too little traffic. Both methods produce valid bounds with small samples, but the confidence interval widens — the threshold may be set conservatively. A few hundred calls is workable; a few thousand is comfortable. Check <code>firstpass evals</code> to see how many gate samples you have before calibrating.</div>
 <div class="recap"><b><code>verify</code></b> is the tamper-check (offline, no proxy needed); <b><code>calibrate</code></b> sets the serve threshold from your own traffic data, not a guess.</div>
 
