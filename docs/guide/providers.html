@@ -292,8 +292,8 @@ auth     = &quot;api_key&quot;       # api_key (default) | aws_sigv4 | gcp_oauth
 <div class="recap">Pick the auth mode that matches the <b>endpoint</b> — Bedrock needs SigV4, Vertex needs GCP OAuth, everything else is <code>api_key</code>.</div>
 
 <h2 id="verify">Verification status<a class="anchor" href="#verify" aria-label="Link to this section">#</a></h2>
-<div class="tldr">Anthropic end-to-end and both inbound dialects are <b>live-verified</b> — tested on real traffic against real provider APIs. Other outbound dialects are <b>implemented</b> and exercised by nightly CI, but have not yet been proven on live production traffic.</div>
-<p>Firstpass is precise about what has been proven on live wires versus what is implemented and pending verification:</p>
+<div class="tldr">Anthropic end-to-end and both inbound dialects were <b>live-verified</b> in earlier work. Other outbound dialects are <b>implemented</b> and tested against local mocks. Nothing unreleased has been run against a live provider.</div>
+<p>What has been run against live provider APIs, and what has not:</p>
 <div class="tblwrap"><table>
   <thead><tr><th>Path</th><th>Status</th></tr></thead>
   <tbody>
@@ -302,9 +302,9 @@ auth     = &quot;api_key&quot;       # api_key (default) | aws_sigv4 | gcp_oauth
     <tr><td>Other outbound dialects</td><td><span class="badge warn">awaiting live wire verification</span></td></tr>
   </tbody>
 </table></div>
-<p>A nightly per-provider smoke CI exercises each dialect so regressions surface before they reach you.</p>
-<div class="note"><span class="nt">Key idea</span> "Live-verified" means tested on real traffic against the actual provider API, not just unit tests. "Awaiting live wire verification" means the code ships and nightly CI runs the dialect's serialization, but it hasn't been stress-proven on production traffic yet. Anthropic is the proven path today; other dialects gain live-verified status as nightly CI accumulates signal.</div>
-<div class="recap">Anthropic is the <b>proven path</b>; other dialects are implemented and CI-exercised, gaining live-verified status as signal accumulates.</div>
+<p>A nightly smoke workflow covers a subset of providers and skips any without a key. A skipped job still shows green, so read the run summary.</p>
+<div class="note"><span class="nt">Key idea</span> "Live-verified" means tested against the actual provider API, not just unit tests. "Awaiting live wire verification" means the code ships but has not been run that way.</div>
+<div class="recap">Anthropic has been run live in earlier work; treat the other dialects as unverified until you have run them.</div>
 
 <nav class="pager" aria-label="Pagination"><a class="prev" href="receipts.html"><span class="dir">← Previous</span><span class="t">Receipts & audit</span></a><a class="next" href="configuration.html"><span class="dir">Next →</span><span class="t">Configuration</span></a></nav>
 </main>
@@ -313,7 +313,7 @@ auth     = &quot;api_key&quot;       # api_key (default) | aws_sigv4 | gcp_oauth
 <footer class="foot"><div class="wrap">
   <div class="cols">
     <div><a class="brand" href="../index.html" style="margin-bottom:14px"><svg class="fp-mark" width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7.5" fill="#19E3B1"/><path class="st" d="M6.5 25.2H14.4V17.2H22.2V9.2H26.4" fill="none" stroke="#041410" stroke-width="2.5" stroke-opacity=".38" stroke-linecap="round" stroke-linejoin="round"/><path class="lit" d="M6.5 25.2H14.4" stroke="#041410" stroke-width="4.6" stroke-linecap="round"/></svg>Firstpass</a>
-      <p class="about">An open-source adaptive LLM router. Proof over prediction — the cheapest model takes the first pass, and it proves the output before it serves it.</p></div>
+      <p class="about">An open-source adaptive LLM router. Proof over prediction — the cheapest model takes the first pass, and it checks the output before it serves it.</p></div>
     <div><h4>Product</h4><a href="index.html">Overview</a><a href="how-it-works.html">How it works</a><a href="guarantee.html">The guarantee</a><a href="benchmarks.html">Benchmarks</a></div>
     <div><h4>Reference</h4><a href="configuration.html">Configuration</a><a href="cli.html">CLI</a><a href="api.html">API & MCP</a><a href="providers.html">Providers</a></div>
     <div><h4>Project</h4><a href="https://github.com/dshakes/firstpass">GitHub</a><a href="https://github.com/dshakes/firstpass/releases">Releases</a><a href="https://github.com/dshakes/firstpass/blob/main/LICENSE">License</a></div>

@@ -35,21 +35,21 @@ the exported log and the `firstpass` binary (or any SHA-256 implementation).
 
 ## What verification catches
 
-- **Any altered field** in a sealed receipt — the receipt's own hash changes, so the *next*
-  receipt's `prev_hash` no longer matches, and the chain breaks at that index.
+- **Any altered field** in a sealed receipt that has a successor — its hash changes, so the
+  *next* receipt's `prev_hash` no longer matches. The newest receipt has no successor yet.
 - **Reordering** — the links only line up in the original sequence.
 - **Deletion of a middle receipt** — same: the surrounding links stop matching.
 
 What it deliberately does not cover: the deferred-verdict table (by design not chained), and
-truncation of the *tail* of the log (a shortened-but-consistent prefix still verifies — pair
-export with your own retention/offsite policy if tail-truncation is in your threat model).
+truncation of the *tail* of the log or a rewrite of the whole chain (both still verify — publish
+`firstpass checkpoint` output somewhere the operator cannot edit and check it with
+`firstpass verify --checkpoint`).
 
 ## Why this matters
 
-Predictive and black-box routers can show you a dashboard number; they cannot hand a regulator
-a log that a third party re-derives from first principles. This is the concrete substance
-behind "tamper-evident audit trail" — the EU-AI-Act-style logging obligation satisfied by a
-file and a one-line command, not a promise.
+A third party can re-derive the exported log with a file and one command. That is what
+"tamper-evident audit trail" means here. It may help with record-keeping obligations; it is
+not a claim of compliance with the EU AI Act or any other regulation.
 
 The chain algorithm is `crates/firstpass-core/src/hashchain.rs` (`verify_chain`) — small,
 dependency-light, and independently re-implementable from the field definitions in

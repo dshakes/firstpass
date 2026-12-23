@@ -46,60 +46,33 @@ chain head hash, approximate database size.
 ## Checkpoint
 
 ```
-firstpass checkpoint           # prints each chain's head (TRACE_CHAIN, TOOL_RECEIPT_CHAIN)
+firstpass checkpoint           # prints each chain's head
 ```
 
-Publish the output somewhere you do not control alone (a Git commit, a team Slack message, an
-append-only log). This anchors the chain: an auditor with the checkpoint can verify any trailing
-window of a file, or verify the archive after rotation.
+Publish the output somewhere you do not control alone (a Git commit, a team message, an
+append-only log). `firstpass verify --checkpoint <line or file>` then detects truncation or a
+rewrite up to that point.
 
-## Rotation (retention / archiving)
+## Rotation and retention
 
-**In-place pruning is not supported.** Deleting rows from the middle or leading prefix of a live
-chain breaks `firstpass verify` (which requires that every chain starts from the genesis hash) and
-prevents new checkpoints until the break is repaired. Supporting pruning safely would require a
-stored anchor that `verify` and `checkpoint` understand — a change to the audit contract that needs
-its own ADR.
+**Pruning the store in place is not supported.** `firstpass verify` checks the chain from
+genesis, so a database with its oldest rows deleted reports `TAMPERED` and fails
+`verify --checkpoint`. There is no prune command.
 
-Instead, manage retention with **rotation**: every file in the archive is a complete, self-contained
-chain from genesis. Nothing links the new chain to the old one except the operator's own published
-checkpoints.
+Rotate the whole file instead:
 
-### Rotation procedure
+1. Publish a checkpoint.
+2. Stop the proxy. Check that `firstpass verify` exits 0.
+3. Move `firstpass.db` (and any `-wal`, `-shm` and `.spill.jsonl` files) to your archive. If a
+   `.spill.jsonl` file is not empty, start and stop the proxy once first so it drains.
+4. Start the proxy. It creates a new database with a new chain from genesis.
 
-```sh
-# 1. Publish and record a checkpoint of the live chain.
-firstpass checkpoint | tee checkpoint-$(date +%Y%m%d).txt
-# Publish that file (Git, S3, Slack — anywhere you can't silently edit it later).
-
-# 2. Stop the proxy (wait for it to flush the WAL and release the lock).
-systemctl stop firstpass        # or your process manager
-
-# 3. Move the live database to the archive. Move the WAL and SHM if present.
-mv firstpass.db    archive/firstpass-$(date +%Y%m%d).db
-mv firstpass.db-wal archive/firstpass-$(date +%Y%m%d).db-wal 2>/dev/null || true
-mv firstpass.db-shm archive/firstpass-$(date +%Y%m%d).db-shm 2>/dev/null || true
-
-# 4. Start the proxy. It creates a new database and starts a fresh chain at genesis.
-systemctl start firstpass
-```
-
-After rotation the archived file is a complete chain:
-
-```sh
-FIRSTPASS_DB=archive/firstpass-20260101.db \
-  firstpass verify --checkpoint checkpoint-20260101.txt
-```
-
-The new live database starts at genesis and can be verified without any prior checkpoint:
-
-```sh
-firstpass verify
-```
-
-**Day-cap note:** the day budget counter resets to zero on restart (the new chain has no prior spend
-to seed from). Session caps are re-seeded from the new store's existing session rows. This is
-intentional: the rotation boundary is a clean break.
+The archived file still verifies with `FIRSTPASS_DB=<archive> firstpass verify --checkpoint <line>`.
+Nothing links the new chain to the old one except your published checkpoints. Session caps are
+re-seeded from the store at boot, so they restart at zero in the new file; the day cap restarts
+at zero on every restart. Rotate at the day boundary if caps matter. Everything else kept in that file starts over too: feedback
+verdicts, experiment results and halts, and virtual keys. Do not rotate a store you rely on for
+those without planning for it.
 
 ## Backup
 
@@ -146,7 +119,7 @@ Downgrading to a binary with a lower `SCHEMA_VERSION` will fail to open the data
 
 ## Tampering detection
 
-Altering any row's `body`, `hash`, `prev_hash`, `tenant`, `session`, or `ts` field breaks every
-hash after it. `firstpass verify` detects this. Deleting a row from the middle of the chain
-similarly breaks the linkage. The only safe way to remove old rows is rotation (above), which
-replaces the entire file with a new chain rather than modifying an existing one.
+Editing a receipt body breaks the link at the next row, and `firstpass verify` reports it. It does
+not catch an edit to the newest row, removal of rows from the end, or a rewrite of the whole
+chain; `verify --checkpoint` covers those up to the checkpoint. Deleting a row from the middle or
+the start also breaks verification.

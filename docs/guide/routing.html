@@ -251,14 +251,14 @@ algorithm = &quot;ucb1&quot;         # or &quot;thompson&quot;</code></pre></div
 
 <h2 id="speculation">Speculative escalation<a class="anchor" href="#speculation" aria-label="Link to this section">#</a></h2>
 <div class="tldr">When escalation is likely, speculation fires the <b>next rung in parallel</b> — so a probable gate failure pays no extra serial latency. The first rung to clear the gate is served; the rest are aborted. <b>Output is byte-identical</b> to the serial path. Latency changes; correctness never does.</div>
-<p>When an escalation is likely, waiting for the gate to fail before starting the next rung pays serial latency. Speculation prefetches <code>k</code> rungs ahead in parallel, serves the first that passes, and discards the rest. The served bytes are <strong>byte-identical</strong> to the serial path — speculation changes latency, never output.</p>
+<p>When an escalation is likely, waiting for the gate to fail before starting the next rung pays serial latency. Speculation prefetches <code>k</code> rungs ahead in parallel, serves the first that passes, and discards the rest. Gates are still evaluated in rung order, so the same rule picks the served rung; speculation changes latency and spend.</p>
 <p class="subh">The speculation band</p>
 <p>To avoid speculating on requests that will obviously pass or obviously fail, a <code>speculation_band</code> fires the prefetch only in the marginal gate-pass zone:</p>
 <div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[escalation]
 speculation      = 1              # prefetch 1 rung ahead
 speculation_band = [0.35, 0.65]   # only speculate when the pass-signal is marginal</code></pre></div>
 <div class="figure"><svg class="fp-svg" viewBox="0 0 1000 280" role="img" aria-labelledby="specT">
-<title id="specT">Speculative escalation: in the marginal zone, rung 0 and rung 1 fire in parallel. Rung 0's gate resolves first and its output is served; the speculative rung 1, already in flight, is aborted and discarded. The served bytes are byte-identical to the serial path.</title>
+<title id="specT">Speculative escalation: in the marginal zone, rung 0 and rung 1 fire in parallel. Rung 0's gate resolves first and its output is served; the speculative rung 1, already in flight, is aborted and discarded. Gates are still evaluated in rung order.</title>
 <defs><marker id="sp" markerWidth="9" markerHeight="9" refX="6" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="var(--d-stroke)"/></marker>
 <marker id="spp" markerWidth="9" markerHeight="9" refX="6" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="var(--d-pass)"/></marker></defs>
 <text x="80" y="30" class="ink" font-size="13" font-weight="640">Both rungs fire at once — serve the first to clear, discard the rest</text>
@@ -291,18 +291,18 @@ speculation_band = [0.35, 0.65]   # only speculate when the pass-signal is margi
 <path d="M144 134 C185 134 190 81 246 81" class="flow s" stroke-width="2.2"/>
 <path d="M144 134 C185 134 190 197 246 197" class="flow s" stroke-width="2.2" opacity=".55"/>
 <line x1="487" y1="81" x2="766" y2="81" class="flow p s d3" stroke-width="2.4"/>
-<text x="628" y="120" text-anchor="middle" class="ink-mut m" font-size="10">byte-identical to the serial path</text>
+<text x="628" y="120" text-anchor="middle" class="ink-mut m" font-size="10">same rung order as serial</text>
 </svg>
   <figcaption>In the marginal band, the next rung is prefetched in parallel so a likely escalation pays no serial latency. The first rung to clear the gate is served; the speculative rung is aborted. Latency changes; output never does.</figcaption>
 </div>
-<div class="note info"><span class="nt">Under the hood</span> SSE streaming is buffered to the gate boundary before the serve decision is made, then re-emitted as SSE once the winning rung is chosen. The served-failure guarantee holds under speculation: if every speculative rung fails or is aborted, Firstpass serves the best attempt on hand — never a router error in place of a completion.</div>
+<div class="note info"><span class="nt">Under the hood</span> SSE streaming is buffered to the gate boundary before the serve decision is made, then re-emitted as SSE once the winning rung is chosen. The exhaustion rule is the same under speculation: the best attempt is served, or an error if a blocking gate or cap refuses it or no rung answered.</div>
 <div class="note warn"><span class="nt">Common mistake</span> Setting <code>speculation_band = [0, 1]</code> to always speculate. This fires parallel rungs on every request — including obvious cheap passes — burning higher-rung compute as wasted cost. The band is a guard: only speculate when the pass signal is genuinely marginal.</div>
 <div class="recap">Speculation trades higher-rung compute for lower latency on likely escalations — <b>output is byte-identical</b>, only the timing changes.</div>
 
 <h2 id="failover">Failover &amp; budgets<a class="anchor" href="#failover" aria-label="Link to this section">#</a></h2>
 <div class="tldr">A transport error or provider 5xx triggers <b>automatic cross-provider failover</b> — the next rung fires exactly as it would on a gate failure. Budget caps bound spend at three levels (per request, per session, per day). Cap exhaustion serves the best attempt on hand by default; a request refused before any attempt gets HTTP 402.</div>
 <p>Escalation doubles as resilience. An upstream 429 is first retried on the same rung (<a href="configuration.html#escalation">retry keys</a>). A transport error or a 5xx from a provider triggers <strong>cross-provider failover</strong> — the next rung may be a different vendor, so one provider's outage degrades gracefully instead of failing the request.</p>
-<div class="note"><span class="nt">Key idea</span> Failover and escalation use the same mechanism at different triggers. Gate failure &rarr; climb one rung. Transport error or provider 5xx &rarr; climb one rung. The served-failure guarantee holds in both cases: Firstpass never returns a router error in place of a completion.</div>
+<div class="note"><span class="nt">Key idea</span> Failover and escalation use the same mechanism at different triggers. Gate failure &rarr; climb one rung. Transport error or provider 5xx &rarr; climb one rung. If the ladder runs out, the best attempt is served; if no rung returned an answer, the client gets an error.</div>
 <p class="subh">Budget caps</p>
 <p>Spend is bounded at three levels, plus the rung cap:</p>
 <div class="defs">
@@ -378,7 +378,7 @@ curl localhost:8080/v1/messages \
 <footer class="foot"><div class="wrap">
   <div class="cols">
     <div><a class="brand" href="../index.html" style="margin-bottom:14px"><svg class="fp-mark" width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7.5" fill="#19E3B1"/><path class="st" d="M6.5 25.2H14.4V17.2H22.2V9.2H26.4" fill="none" stroke="#041410" stroke-width="2.5" stroke-opacity=".38" stroke-linecap="round" stroke-linejoin="round"/><path class="lit" d="M6.5 25.2H14.4" stroke="#041410" stroke-width="4.6" stroke-linecap="round"/></svg>Firstpass</a>
-      <p class="about">An open-source adaptive LLM router. Proof over prediction — the cheapest model takes the first pass, and it proves the output before it serves it.</p></div>
+      <p class="about">An open-source adaptive LLM router. Proof over prediction — the cheapest model takes the first pass, and it checks the output before it serves it.</p></div>
     <div><h4>Product</h4><a href="index.html">Overview</a><a href="how-it-works.html">How it works</a><a href="guarantee.html">The guarantee</a><a href="benchmarks.html">Benchmarks</a></div>
     <div><h4>Reference</h4><a href="configuration.html">Configuration</a><a href="cli.html">CLI</a><a href="api.html">API & MCP</a><a href="providers.html">Providers</a></div>
     <div><h4>Project</h4><a href="https://github.com/dshakes/firstpass">GitHub</a><a href="https://github.com/dshakes/firstpass/releases">Releases</a><a href="https://github.com/dshakes/firstpass/blob/main/LICENSE">License</a></div>

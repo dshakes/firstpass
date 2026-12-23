@@ -1,33 +1,36 @@
 # The Firstpass served-failure SLO
 
-Firstpass is the only router that can put a **served-failure rate** in a contract and back it
-with math and a live instrument. This document states the guarantee precisely enough to write
-into an SLA, and points at the mechanism that holds it.
+Firstpass can state a **served-failure rate** with a statistical bound and a live gauge. This
+document states the bound and its conditions precisely enough to write into an SLA.
 
 ## The guarantee
 
 > Of the requests Firstpass **serves** (i.e. an output cleared the gate at or above the serve
-> threshold), no more than **α** are wrong, at confidence **1 − δ**, distribution-free.
+> threshold), no more than **α** are wrong, at confidence **1 − δ**, for a threshold calibrated
+> with `--method ltt` on labelled outcomes exchangeable with the traffic served.
+
+The default `conformal` method adds a Hoeffding slack at each candidate threshold without a
+multiple-testing correction, so quote the confidence level for `ltt`.
 
 - **α** (target served-failure rate) and **δ** (confidence) are yours to set. The published
   benchmark uses α = 0.10, δ = 0.05. On 974 real MBPP tasks served failure was 7.7%, measured on
-  the set used to calibrate ([artifact](../benchmarks/mbpp-live-base.txt),
+  the set used to calibrate, not held out ([artifact](../benchmarks/mbpp-live-base.txt),
   [correction](../benchmarks/README.md#corrections)).
-- **Distribution-free** means no assumption about your traffic's shape — the bound comes from
-  conformal / Learn-then-Test finite-sample statistics, not a model of your workload.
-- "Wrong" is defined by *your* gate. The guarantee is about the gate's served-failure rate;
-  choosing a gate that reflects your quality bar is the operator's job (tests are strongest).
+- **Distribution-free** means no assumption about the shape of the distribution. It does assume
+  the calibration outcomes look like the traffic served; drift breaks that.
+- "Wrong" is defined by the outcome labels you calibrate and report with. A label source that
+  is weaker than your quality bar weakens the statement by the same amount.
 
 ## How it is set, and how it holds under drift
 
 1. **Calibrate** the serve threshold from your own labeled receipts:
    `firstpass calibrate --method ltt` gives the distribution-free, finite-sample
    (risk-controlling) threshold and reports the gate's observed false-accept rate at that
-   point — the verifier ROC the bound rests on.
+   point.
 2. **Enforce** at that threshold (`serve_threshold` in config).
 3. **Track it live**: `[escalation.adaptive]` runs adaptive conformal inference against the
-   realized-served-failure gauge, nudging the threshold as traffic drifts so the served-failure
-   rate stays at α instead of silently decaying. Two Prometheus gauges make it observable:
+   realized-served-failure gauge, nudging the threshold toward a long-run served-failure rate of
+   α as traffic drifts. That is not a bound on any one window. Two Prometheus gauges make it observable:
    `firstpass_serve_threshold` and `firstpass_realized_served_failure`.
 
 ## Making it contractual
@@ -36,10 +39,10 @@ into an SLA, and points at the mechanism that holds it.
   `firstpass_served_failure_target` (the shipped
   [alert rules](../../deploy/observability/firstpass-alerts.yml) do this, and the
   [Grafana dashboard](../../deploy/observability/grafana-firstpass.json) plots both).
-- **Prove compliance after the fact**: the served-failure rate is computed from the same sealed,
-  hash-chained receipts an auditor can independently verify (`firstpass export` +
-  `firstpass verify`, see [receipt-audit.md](receipt-audit.md)). The number in the SLA and the
-  number in the audit log are the same number, and neither is takeable on trust.
+- **Check after the fact**: the decisions are in hash-chained receipts an auditor can verify
+  (`firstpass export` + `firstpass verify`, see [receipt-audit.md](receipt-audit.md)). The
+  outcomes reported to `/v1/feedback` that the rate is computed from are stored beside the
+  chain, not in it, so verification does not cover them.
 
 ## Honest limits
 
