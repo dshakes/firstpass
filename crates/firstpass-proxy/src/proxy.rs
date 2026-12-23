@@ -1161,17 +1161,40 @@ pub(crate) fn app_with_limit(
         .merge(business)
         .route(
             "/metrics",
-            get(|State(state): State<AppState>| async move {
-                // Recomputed per scrape: "days remaining" moves without a reload.
-                if let Some(routing) = state.config.routing.as_ref() {
-                    crate::sunset::publish(routing, crate::sunset::today());
-                }
-                crate::metrics::handler().await
-            }),
+            get(
+                |State(state): State<AppState>, headers: HeaderMap| async move {
+                    // Optional auth guard: `FIRSTPASS_REQUIRE_METRICS_AUTH=true` restricts scraping to
+                    // callers that can supply a valid tenant key. Default: open (no auth required).
+                    if state.config.require_metrics_auth
+                        && let Err(r) = check_operator_auth(&state, &headers).await
+                    {
+                        return r.into_response();
+                    }
+                    // Recomputed per scrape: "days remaining" moves without a reload.
+                    if let Some(routing) = state.config.routing.as_ref() {
+                        crate::sunset::publish(routing, crate::sunset::today());
+                    }
+                    crate::metrics::handler().await.into_response()
+                },
+            ),
         )
         // Static markup only — it carries no receipt data of its own, it fetches `/v1/receipts`,
         // which stays behind auth. So serving the page unauthenticated leaks nothing.
-        .route("/panel", get(panel))
+        // Optional auth guard: `FIRSTPASS_REQUIRE_PANEL_AUTH=true` restricts the panel HTML to
+        // callers that supply a valid tenant key.
+        .route(
+            "/panel",
+            get(
+                |State(state): State<AppState>, headers: HeaderMap| async move {
+                    if state.config.require_panel_auth
+                        && let Err(r) = check_operator_auth(&state, &headers).await
+                    {
+                        return r.into_response();
+                    }
+                    panel().await.into_response()
+                },
+            ),
+        )
         // Explicit body-size ceiling (DoS/OOM guard) across every route.
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         // Concurrency load-shed: cap in-flight requests under the cap rather than falling over.
@@ -1180,7 +1203,39 @@ pub(crate) fn app_with_limit(
         // After the limit, so outside it: a liveness probe that queues behind in-flight requests
         // gets a busy pod killed, and the restart drops them and zeroes every in-memory cap.
         .route("/healthz", get(healthz))
+        // Readiness probe: separate from liveness. Only reports ready when the store is writable
+        // and config is loaded. Kubernetes should wire readinessProbe here, livenessProbe to /healthz.
+        .route("/readyz", get(readyz))
         .with_state(state))
+}
+
+/// Check that the caller has supplied a valid tenant API key. Used by the opt-in auth guards on
+/// `/metrics` and `/panel`. When auth is satisfied returns `Ok(())`; otherwise returns
+/// `Err(Response)` with a `401 Unauthorized` JSON body for the caller to return.
+async fn check_operator_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(), axum::response::Response> {
+    // Reuse the same key-extraction logic as the full auth middleware.
+    let verified = match crate::tenant_auth::extract_key(headers) {
+        Some(key) => {
+            let config = state.config.clone();
+            tokio::task::spawn_blocking(move || config.tenant_keys.verify(&key))
+                .await
+                .ok()
+                .flatten()
+        }
+        None => None,
+    };
+    if verified.is_some() {
+        Ok(())
+    } else {
+        Err((
+            axum::http::StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error":"unauthorized"})),
+        )
+            .into_response())
+    }
 }
 
 /// `GET /healthz` — liveness probe.
@@ -1195,6 +1250,49 @@ async fn healthz() -> impl IntoResponse {
         "service": "firstpass",
         "version": env!("CARGO_PKG_VERSION"),
     }))
+}
+
+/// `GET /readyz` — readiness probe.
+///
+/// Kubernetes (and any other orchestrator) should use this for `readinessProbe`, not `/healthz`.
+/// Returns `200 {"status":"ready"}` only when the config is loaded (implicit: the server started)
+/// and the trace store is reachable with a quick read. Returns `503 {"status":"not-ready"}` when
+/// the store query fails.
+///
+/// The store check is a lightweight `SELECT 1` read-connection open, NOT a write — it must not
+/// race with the background writer. It runs in a `spawn_blocking` block so it never blocks the
+/// async executor.
+async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
+    let db_path = state.config.db_path.clone();
+    let store_ok = tokio::task::spawn_blocking(move || {
+        crate::store::open_migrated(&db_path)
+            .and_then(|conn| {
+                conn.execute_batch("SELECT 1")
+                    .map_err(crate::store::StoreError::Sqlite)
+            })
+            .is_ok()
+    })
+    .await
+    .unwrap_or(false);
+
+    if store_ok {
+        (
+            axum::http::StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ready",
+                "service": "firstpass",
+                "version": env!("CARGO_PKG_VERSION"),
+            })),
+        )
+    } else {
+        (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "not-ready",
+                "reason": "trace store unreachable",
+            })),
+        )
+    }
 }
 
 /// `GET /v1/capabilities` — agent-first discovery (SPEC §0.2, §7.4): what this proxy speaks,

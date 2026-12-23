@@ -3,6 +3,45 @@
 ## [Unreleased]
 
 ### Added
+- **Row 4 — Session and day-cap spend re-seeded at boot:** A restarted proxy now reads today's
+  receipts from the SQLite store and re-seeds in-memory session spend (`SessionMeter`) and tenant
+  day-cap spend (`ByokMeter`) before the first request arrives. Per-caller-key day caps and agent/
+  request counters reset on restart (documented in module-level table in `budget.rs`). Seed queries:
+  `store::session_spend_since`, `store::tenant_day_spend_since`.
+
+- **Row 7 — Long-context price tiers:** `[[price]]` and `ModelPrice` gain three optional fields:
+  `long_context_threshold` (total input tokens), `long_context_input_per_mtok`, and
+  `long_context_output_per_mtok`. When total input tokens exceed the threshold the whole request
+  flips to the higher rates (step function, matching Google Gemini Pro's >200k pricing). Built-in
+  prices are unchanged. Parse errors for unpriced rungs now show the new commented-out optional
+  fields in the suggested `[[price]]` block.
+
+- **Row 8 — Trace store schema version and exclusive-writer lock:**
+  - `PRAGMA user_version` is set to `SCHEMA_VERSION = 1` on every migration. Opening a database
+    with a newer version fails with a clear message directing the operator to upgrade the binary.
+  - A PID lock file (`<db_path>.writer.pid`) prevents two proxy processes from forking the hash
+    chain on the same database. A stale lock (dead process) is silently overwritten; an alive
+    competing process returns a named error.
+  - `firstpass store stats` — prints schema version, row counts, oldest/newest timestamp, chain
+    head, and approximate DB size.
+  - `firstpass store prune --before <DATE|DURATION>` — deletes receipts older than the cutoff,
+    verifies the remaining chain, prints deleted count, and advises running `firstpass checkpoint`.
+  - See `docs/runbooks/store.md` for backup, restore, prune and upgrade procedures.
+
+- **Row 22 — GitHub artifact attestations:** `dist-workspace.toml` sets `github-attestations = true`.
+  UNVERIFIED against the live release workflow — does not trigger a release; the attestation
+  workflow requires `id-token: write` permission which cargo-dist should configure automatically.
+
+- **`/readyz` endpoint:** A `GET /readyz` probe distinct from `/healthz`. Returns `200 {"status":
+  "ready"}` only when the trace store is reachable with a quick read; returns `503` on store error.
+  The Helm chart now wires `readinessProbe` to `/readyz` (liveness stays at `/healthz`).
+
+- **Opt-in auth on `/metrics` and `/panel`:** Two new env vars restrict access:
+  - `FIRSTPASS_REQUIRE_METRICS_AUTH=true` — `/metrics` requires a valid tenant API key.
+  - `FIRSTPASS_REQUIRE_PANEL_AUTH=true` — `/panel` requires a valid tenant API key.
+  Both default to open (no auth). See the threat model for the tradeoff.
+
+### Added
 - **Onboarding UX improvements (round 2):**
   - `firstpass onboard --help` (and `-h`) now prints the subcommand's own usage and exits 0
     without running anything. All subcommands answer `--help` before dispatch.
