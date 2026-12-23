@@ -31,7 +31,7 @@ firstpass demo
 # set it up for this machine: prints the plan first, changes nothing until --apply
 firstpass onboard
 firstpass onboard --apply      # writes firstpass.toml, starts the proxy in observe mode, self-tests
-firstpass launch claude        # or: codex, gemini. Your agent now runs through the proxy
+firstpass launch claude        # or: codex, gemini, aider. Your agent now runs through the proxy
 firstpass spend                # what each session, agent and model cost
 firstpass offboard             # undo: removes the shell line, stops the proxy
 ```
@@ -162,7 +162,8 @@ Session budgets and breakers key on headers the client sends. They stop accident
 | Claude Code | `ANTHROPIC_BASE_URL`, or `firstpass launch claude` |
 | Codex | `firstpass launch codex` |
 | Gemini CLI | `firstpass launch gemini` |
-| OpenAI-compatible (aider, SDKs) | base URL `http://127.0.0.1:8080/v1`, or `firstpass launch openai -- <cmd>` |
+| aider | `firstpass launch aider` |
+| OpenAI-compatible (SDKs) | base URL `http://127.0.0.1:8080/v1`, or `firstpass launch openai -- <cmd>` |
 | Cursor IDE | needs a public URL and tenant auth ([steps and limits](https://dshakes.github.io/firstpass/guide/agents.html#cursor)) |
 
 What has been run against which client: [compatibility matrix](docs/benchmarks/agent-compat.md) (observe mode, fake upstream).

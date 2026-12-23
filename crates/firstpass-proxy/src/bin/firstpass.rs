@@ -16,7 +16,7 @@ firstpass — route every LLM call to the cheapest model that provably passes, w
   firstpass demo             try it with no key: one gated request and its receipt
   firstpass onboard          show the setup plan for this machine (changes nothing)
   firstpass onboard --apply  write firstpass.toml, start the proxy, run a self-test
-  firstpass launch claude    start your agent through the proxy (also: codex, gemini)
+  firstpass launch claude    start your agent through the proxy (also: codex, gemini, aider)
   firstpass spend            what each session, agent and model cost
   firstpass offboard         undo it: remove the shell line and stop the proxy
 
@@ -42,7 +42,8 @@ RUN:
     firstpass up                  start the proxy (serves until Ctrl-C)
     firstpass launch <agent> [-- args…]
                                   start a coding agent already pointed here (claude, codex,
-                                  gemini, or openai -- <cmd>); refuses if no proxy is listening
+                                  gemini, aider, or openai -- <cmd>); refuses if no proxy
+                                  is listening
     firstpass kiosk               one keypress: write config, route one REAL request, receipt
     firstpass demo                keyless: run one gated decision with a mock upstream
     firstpass handshake           JSON: keys found, config, keyless self-test, env vars to set
@@ -125,7 +126,7 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
             "firstpass launch <agent> [-- args…]\n\
              \n\
              Start a coding agent already pointed at this proxy.\n\
-             Agents: claude, codex, gemini, openai.\n\
+             Agents: claude, codex, gemini, aider, openai.\n\
              Refuses if no proxy is listening on FIRSTPASS_BIND.",
         ),
         "provider" => Some(firstpass_proxy::provider_cli::USAGE),

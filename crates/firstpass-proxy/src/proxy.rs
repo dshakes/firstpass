@@ -3129,7 +3129,8 @@ pub(crate) fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
 /// Claude Code `claude-cli/{ver}` (published cli.js), Codex `codex_cli_rs/{ver}`
 /// (codex-rs/login/src/auth/default_client.rs `DEFAULT_ORIGINATOR`), Gemini CLI `GeminiCLI` /
 /// `GeminiCLI-{client}` (gemini-cli packages/core/src/core/contentGenerator.ts).
-// ponytail: aider/Cline/Cursor use generic SDK User-Agents; they still need the header.
+// ponytail: any other client needs the header. aider 0.86.2 was measured sending its SDKs' names,
+// `OpenAI/Python {ver}` and `litellm/{ver}`, which other programs send too.
 pub(crate) fn agent_label(headers: &HeaderMap) -> Option<String> {
     if let Some(a) = header_str(headers, AGENT_HEADER).filter(|a| !a.trim().is_empty()) {
         return Some(a);

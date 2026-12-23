@@ -61,6 +61,14 @@ const AGENTS: &[Agent] = &[
         vars: &["GOOGLE_GEMINI_BASE_URL"],
         extra: &[],
     },
+    // aider talks to whichever vendor its `--model` names, so both are routed. Run against a
+    // loopback server, 0.86.2 honoured both variables.
+    Agent {
+        name: "aider",
+        bin: "aider",
+        vars: &["ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"],
+        extra: &[],
+    },
 ];
 
 /// Print a multi-line diagnostic and exit non-zero.
@@ -332,5 +340,13 @@ mod tests {
             "GOOGLE_GEMINI_BASE_URL must point at the proxy root, not /v1"
         );
         // mutant: if we add /v1 to GOOGLE vars, this assertion fails
+        let aider = AGENTS.iter().find(|a| a.name == "aider").expect("aider");
+        assert_eq!(aider.bin, "aider");
+        let url = "http://127.0.0.1:8080";
+        let both = [
+            ("ANTHROPIC_BASE_URL".to_owned(), url.to_owned()),
+            ("OPENAI_BASE_URL".to_owned(), format!("{url}/v1")),
+        ];
+        assert_eq!(env_for(aider, url), HashMap::from(both));
     }
 }
