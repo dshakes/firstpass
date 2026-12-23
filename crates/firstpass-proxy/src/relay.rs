@@ -29,16 +29,78 @@ const BATCHES: &str = "/v1/messages/batches";
 /// `total_cost_usd` is 0 because the field is a number, not because the batch was free.
 const BATCH_COST_UNKNOWN: &str = "batch_cost_unknown";
 
-/// Whether this receipt is a batch whose cost was not recorded, so that no report shows its 0 as
-/// spend.
-pub(crate) fn is_batch_cost_unknown(t: &firstpass_core::Trace) -> bool {
-    t.ungated_reason.as_deref() == Some(BATCH_COST_UNKNOWN)
+/// [`BATCH_COST_UNKNOWN`] for a background response.
+const BACKGROUND_COST_UNKNOWN: &str = "background_cost_unknown";
+
+/// The `ungated_reason` of an embeddings call whose cost is the estimate its caps were checked
+/// with, because the answer's own usage could not be read.
+const EMBEDDINGS_COST_ESTIMATED: &str = "embeddings_cost_estimated";
+
+/// Whether this receipt's cost was not recorded, so that no report shows its 0 as spend.
+pub(crate) fn is_cost_unknown(t: &firstpass_core::Trace) -> bool {
+    matches!(
+        t.ungated_reason.as_deref(),
+        Some(BATCH_COST_UNKNOWN | BACKGROUND_COST_UNKNOWN)
+    )
 }
 
 /// How a report says so.
-pub(crate) fn batches_text(n: u64) -> String {
+pub(crate) fn cost_unknown_text(n: u64) -> String {
     let s = if n == 1 { "" } else { "s" };
-    format!("{n} batch submission{s}, cost not recorded")
+    format!("{n} batch or background submission{s}, cost not recorded")
+}
+
+/// Whether any `[budget]` cap is set.
+fn capped(config: &crate::ProxyConfig) -> bool {
+    config.routing.as_ref().is_some_and(|r| {
+        let b = &r.budget;
+        let cap = b.per_request_usd.or(b.per_session_usd).or(b.per_day_usd);
+        cap.is_some()
+    })
+}
+
+/// The refusal, while a cap is set, of `what`: something whose cost is known only after it runs.
+fn uncappable(what: &str) -> ProxyError {
+    ProxyError::BadRequest(format!(
+        "{what} while a [budget] cap is set: what it will cost is not known when it is created, so \
+         no cap could hold it"
+    ))
+}
+
+/// A Responses request asking for `background`, refused while a cap is set. So is one with any
+/// value there but a boolean or null, or a body this proxy cannot read and the vendor might.
+pub(crate) fn background_refused(config: &crate::ProxyConfig, body: &[u8]) -> Option<ProxyError> {
+    if !capped(config) {
+        return None;
+    }
+    let what = match serde_json::from_slice::<Value>(body) {
+        Ok(v)
+            if matches!(
+                v.get("background"),
+                None | Some(Value::Null | Value::Bool(false))
+            ) =>
+        {
+            return None;
+        }
+        Ok(_) => "`background` responses are refused",
+        Err(_) => "a body that cannot be read, so may ask for a `background` response, is refused",
+    };
+    Some(uncappable(what))
+}
+
+/// Whether `body`, relayed to `path`, asks for a background response.
+pub(crate) fn is_background(path: &str, body: &[u8]) -> bool {
+    path == upstream::OPENAI_RESPONSES_PATH
+        && serde_json::from_slice::<Value>(body).is_ok_and(|v| v["background"] == true)
+}
+
+/// Say on the receipt of a background response that its cost is not known, unless the vendor
+/// reported usage.
+pub(crate) fn mark_background(trace: &mut firstpass_core::Trace) {
+    let used = |a: &firstpass_core::Attempt| a.billable_input() + a.out_tokens > 0;
+    if !trace.attempts.iter().any(used) {
+        trace.ungated_reason = Some(BACKGROUND_COST_UNKNOWN.to_owned());
+    }
 }
 
 pub(crate) fn routes() -> axum::Router<AppState> {
@@ -118,16 +180,29 @@ struct Usage {
     usage: Option<Value>,
 }
 
-/// Why this embeddings model cannot be called: with no price, its receipt would say $0 and no cap
-/// would hold it. The same rule a ladder rung is held to when the config is read.
-fn unpriced(config: &crate::ProxyConfig, model: Option<&str>) -> Option<ProxyError> {
+/// What this embeddings call costs if every byte of its body is an input token, as the session cap
+/// assumes ([`crate::vk::floors`]).
+///
+/// # Errors
+/// The model has no price: its receipt would say $0 and no cap would hold it. The same rule a
+/// ladder rung is held to when the config is read.
+fn estimate(
+    config: &crate::ProxyConfig,
+    model: Option<&str>,
+    body: &[u8],
+) -> Result<f64, ProxyError> {
     let Some(model) = model.filter(|m| note::safe(m)) else {
-        return Some(ProxyError::BadRequest(
+        return Err(ProxyError::BadRequest(
             "`model` must be the name of an embeddings model".to_owned(),
         ));
     };
     let rung = format!("openai/{}", model.strip_prefix("openai/").unwrap_or(model));
-    config.prices.get(&rung).is_none().then(|| {
+    let input = u64::try_from(body.len()).unwrap_or(u64::MAX);
+    let use_ = firstpass_core::TokenUse {
+        input,
+        ..Default::default()
+    };
+    config.prices.cost_usd_with_cache(&rung, use_).map_err(|_| {
         ProxyError::BadRequest(format!(
             "embeddings model {rung:?} has no price, so its cost would be recorded as $0.00 and no \
              [budget] cap would hold it. Nothing was sent. Add this to the file FIRSTPASS_CONFIG \
@@ -153,9 +228,10 @@ async fn embeddings(
     const PROVIDER: &str = "openai";
     const API: &str = "openai.embeddings";
     let model = proxy::body_model(&body);
-    if let Some(refused) = unpriced(&state.config, model.as_deref()) {
-        return refused.into_response();
-    }
+    let estimate = match estimate(&state.config, model.as_deref(), &body) {
+        Ok(usd) => usd,
+        Err(refused) => return refused.into_response(),
+    };
     let call = proxy::BreakerRequest {
         headers: &headers,
         body: &body,
@@ -204,27 +280,37 @@ async fn embeddings(
     }
     .await;
     let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let ok = matches!(&answer, Ok((status, _, _)) if status.is_success());
     let mut usage = None;
-    if let Ok((status, _, bytes)) = &answer
-        && status.is_success()
+    if let Ok((_, _, Ok(bytes))) = &answer
+        && ok
     {
-        let bytes = match bytes {
-            Ok(bytes) => bytes.clone(),
-            Err(_) => Bytes::new(),
-        };
+        let bytes = bytes.clone();
         // Megabytes of JSON: not on an async worker.
         let read = tokio::task::spawn_blocking(move || serde_json::from_slice::<Usage>(&bytes));
-        let read = read.await.ok().and_then(Result::ok);
-        let read = read.and_then(|r| r.usage);
-        if read.is_none() {
-            tracing::warn!("an embeddings answer had no readable usage; receipted as 0 tokens");
-        }
+        let read = read.await.ok().and_then(Result::ok).and_then(|r| r.usage);
         // Without the answer's model name: the price checked above is the one it is billed at.
-        usage = Some(Bytes::from(json!({ "usage": read }).to_string()));
+        usage = read
+            .filter(|u| u["prompt_tokens"].as_u64().is_some_and(|n| n > 0))
+            .map(|u| Bytes::from(json!({ "usage": u }).to_string()));
     }
-    proxy::spawn_trace(
-        &state, body, usage, latency_ms, session, tenant, PROVIDER, API, None, meter,
-    );
+    if ok && usage.is_none() {
+        tracing::warn!("no readable usage in an embeddings answer; charged the estimate");
+        let served = matches!(&answer, Ok((_, _, Ok(_))));
+        let build = move |config: &crate::ProxyConfig, body: &Bytes, session: Option<&str>| {
+            let from = (PROVIDER, API);
+            let mut trace = proxy::build_estimated_trace(
+                config, body, latency_ms, session, from, estimate, served,
+            );
+            trace.ungated_reason = Some(EMBEDDINGS_COST_ESTIMATED.to_owned());
+            trace
+        };
+        proxy::spawn_receipt(&state, body, session, tenant, meter, build);
+    } else {
+        proxy::spawn_trace(
+            &state, body, usage, latency_ms, session, tenant, PROVIDER, API, None, meter,
+        );
+    }
     match answer {
         Ok((status, headers, Ok(bytes))) => (status, headers, bytes).into_response(),
         Ok((_, _, Err(e))) | Err(e) => e.into_response(),
@@ -242,19 +328,8 @@ async fn create_batch(
     body: Bytes,
 ) -> Response {
     const PROVIDER: &str = "anthropic";
-    let budget = state.config.routing.as_ref().map(|r| &r.budget);
-    if budget.is_some_and(|b| {
-        b.per_request_usd
-            .or(b.per_session_usd)
-            .or(b.per_day_usd)
-            .is_some()
-    }) {
-        return ProxyError::BadRequest(
-            "message batches are refused while a [budget] cap is set: what a batch will cost is \
-             not known when it is created, so no cap could hold it"
-                .to_owned(),
-        )
-        .into_response();
+    if capped(&state.config) {
+        return uncappable("message batches are refused").into_response();
     }
     note::passthrough(PROVIDER, None);
     let session = proxy::header_session(&headers, &state.config.prompt_salt);
@@ -299,7 +374,7 @@ async fn create_batch(
 #[cfg(test)]
 mod tests {
     use axum::http::StatusCode;
-    use firstpass_core::Trace;
+    use firstpass_core::{ServedFrom, Trace, Verdict};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::sync::mpsc;
     use tower::ServiceExt as _;
@@ -584,14 +659,160 @@ mod tests {
         }
     }
 
+    /// The vendor billed the answer whether or not it could be read here. Under a cap that holds
+    /// one and a half estimates, the second call is therefore refused, and never sent.
     #[tokio::test]
-    async fn an_oversized_embeddings_answer_is_refused_not_held() {
+    async fn an_embeddings_answer_without_readable_usage_is_charged_the_estimate() {
         let huge = json!({"data": "x".repeat(MAX_EMBEDDINGS_BYTES)});
-        let (url, _calls) = upstream(move |_| (200, huge.clone())).await;
-        let (state, mut rx) = app_state(&url, &[SONNET], EMBEDDINGS_PRICE);
-        let (status, body) = post_json(&state, EMBEDDINGS, &[], &embed()).await;
-        assert_eq!(status, 502, "{body}");
-        assert_eq!(receipt(&mut rx).await.request.api, "openai.embeddings");
+        let mut no_usage = embedded();
+        no_usage.as_object_mut().unwrap().remove("usage");
+        let mut empty_usage = embedded();
+        empty_usage["usage"] = json!({});
+        // Every byte of the body as a token, which is what the cap check assumes.
+        let estimate = embed().to_string().len() as f64 * 0.02 / 1e6;
+        let headers = [
+            ("authorization", "Bearer caller"),
+            ("x-firstpass-session", "s1"),
+        ];
+        for (reply, status, from, verdict) in [
+            (huge, 502, ServedFrom::Error, Verdict::Abstain),
+            (no_usage, 200, ServedFrom::Attempt, Verdict::Pass),
+            (empty_usage, 200, ServedFrom::Attempt, Verdict::Pass),
+        ] {
+            for cap in ["per_day_usd", "per_session_usd"] {
+                let answer = reply.clone();
+                let (url, calls) = upstream(move |_| (200, answer.clone())).await;
+                let cap = format!("[budget]\n{cap} = {:.12}\n", estimate * 1.5);
+                let (state, mut rx) =
+                    app_state(&url, &[SONNET], &format!("{EMBEDDINGS_PRICE}{cap}"));
+                let first = post_json(&state, EMBEDDINGS, &headers, &embed()).await;
+                assert_eq!(first.0, status, "{cap}");
+                let t = receipt(&mut rx).await;
+                assert!((t.final_.total_cost_usd - estimate).abs() < 1e-15, "{cap}");
+                assert_eq!(t.attempts[0].cost_usd, t.final_.total_cost_usd);
+                assert_eq!(
+                    (t.final_.served_from, t.attempts[0].verdict),
+                    (from, verdict)
+                );
+                assert_eq!(t.final_.served_rung.is_some(), status == 200);
+                assert_eq!(
+                    t.ungated_reason.as_deref(),
+                    Some("embeddings_cost_estimated")
+                );
+                let second = post_json(&state, EMBEDDINGS, &headers, &embed()).await;
+                assert_eq!(second.0, 402, "{cap}: {}", second.1);
+                assert_eq!(calls.lock().unwrap().len(), 1, "{cap}");
+            }
+        }
+    }
+
+    /// `[breaker]` counts embeddings like any other call.
+    #[tokio::test]
+    async fn embeddings_are_held_to_the_breaker() {
+        let (url, calls) = upstream(|_| (200, embedded())).await;
+        let extra = format!(
+            "{EMBEDDINGS_PRICE}[breaker]\nmax_requests_per_session = 1\non_trip = \"refuse\"\n"
+        );
+        let (state, mut rx) = app_state(&url, &[SONNET], &extra);
+        let headers = [("x-firstpass-session", "s1")];
+        for want in [200, 402] {
+            let (status, text) = post_json(&state, EMBEDDINGS, &headers, &embed()).await;
+            assert_eq!(status, want, "{text}");
+            let tripped = receipt(&mut rx).await.final_.breaker.is_some();
+            assert_eq!(tripped, want == 402);
+        }
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    const RESPONSES: &str = "/v1/responses";
+
+    /// What a background response costs is known only after its receipt is written, so no cap could
+    /// hold it, and `GET /v1/responses/{id}` would hand over the answer.
+    #[tokio::test]
+    async fn a_background_response_is_refused_while_any_spend_cap_is_set() {
+        let ask = |background: Value| json!({"model": "m", "input": "a", "background": background});
+        for cap in ["per_request_usd", "per_session_usd", "per_day_usd"] {
+            let (url, calls) = upstream(|_| (200, json!({"id": "r", "status": "queued"}))).await;
+            let (state, _rx) = app_state(&url, &[SONNET], &format!("[budget]\n{cap} = 1000.0\n"));
+            let mut stream = ask(json!(true));
+            stream["stream"] = json!(true);
+            // Not a boolean: what the vendor would make of it is not known here.
+            for body in [ask(json!(true)), stream, ask(json!("true")), ask(json!(1))] {
+                let (status, text) = post_json(&state, RESPONSES, &EVERY_KEY, &body).await;
+                assert_eq!(status, 400, "{cap}: {text}");
+                let error: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(error["error"]["type"], "invalid_request_error", "{text}");
+                assert!(
+                    text.contains("`background`") && text.contains("[budget] cap"),
+                    "{text}"
+                );
+            }
+            // JSON a vendor may read and this proxy does not, so it cannot see `background` in it.
+            let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
+            for odd in ["\"\\ud800\"", deep.as_str()] {
+                let body = format!(r#"{{"model":"m","background":true,"input":{odd}}}"#);
+                let request = axum::http::Request::post(RESPONSES)
+                    .body(Body::from(body))
+                    .unwrap();
+                let response = proxy::app(state.clone()).unwrap().oneshot(request).await;
+                assert_eq!(response.unwrap().status(), 400, "{odd}");
+            }
+            assert!(calls.lock().unwrap().is_empty(), "{cap}");
+            for body in [ask(json!(false)), ask(Value::Null)] {
+                post_json(&state, RESPONSES, &EVERY_KEY, &body).await;
+                assert_eq!(
+                    std::mem::take(&mut *calls.lock().unwrap()).len(),
+                    1,
+                    "{cap}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_background_response_without_a_cap_is_receipted_as_background_cost_unknown() {
+        const UNKNOWN: Option<&str> = Some("background_cost_unknown");
+        let queued = json!({"id": "resp_1", "status": "queued", "usage": null});
+        let done = json!({"id": "resp_1", "status": "completed", "model": "m",
+            "usage": {"input_tokens": 5, "output_tokens": 1}});
+        for stream in [false, true] {
+            for (status, reply, background, marked) in [
+                (200, &queued, true, true),
+                // It may have been created before the failure.
+                (500, &queued, true, true),
+                (400, &queued, true, false),
+                (200, &done, true, stream),
+                (200, &queued, false, false),
+            ] {
+                let answer = reply.clone();
+                let (url, calls) = upstream(move |_| (status, answer.clone())).await;
+                let (state, mut rx) = app_state(&url, &[SONNET], "");
+                let body = json!({"model": "m", "input": "a", "store": true,
+                    "background": background, "stream": stream});
+                assert_eq!(
+                    post_json(&state, RESPONSES, &EVERY_KEY, &body).await.0,
+                    status
+                );
+                assert_eq!(sent(&calls), [format!("POST {RESPONSES}")]);
+                let reason = receipt(&mut rx).await.ungated_reason;
+                let case = format!("{stream} {status} {background}: {reason:?}");
+                assert_eq!(reason.as_deref() == UNKNOWN, marked, "{case}");
+            }
+        }
+        // Followed to its end, a background stream reports its usage.
+        let events = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":\
+            {\"model\":\"m\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n";
+        let app = axum::Router::new()
+            .fallback(move || async move { ([("content-type", "text/event-stream")], events) });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let (state, mut rx) = app_state(&url, &[SONNET], "");
+        let body = json!({"model": "m", "input": "a", "background": true, "stream": true});
+        assert_eq!(post_json(&state, RESPONSES, &[], &body).await.0, 200);
+        let t = receipt(&mut rx).await;
+        assert_eq!(t.attempts[0].in_tokens, 5);
+        assert_ne!(t.ungated_reason.as_deref(), UNKNOWN);
     }
 
     #[tokio::test]

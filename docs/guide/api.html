@@ -254,21 +254,24 @@ curl http://localhost:8080/healthz           # 200 when ready</code></pre></div>
   <tbody>
     <tr><td>Embeddings, model priced</td><td>yes, with its cost</td><td><code>per_day_usd</code> and <code>per_session_usd</code>, and <code>[breaker]</code></td></tr>
     <tr><td>Embeddings, no price for the model</td><td>no: refused (400), nothing is sent</td><td>not applicable</td></tr>
+    <tr><td>Embeddings, no usable <code>usage</code> in the answer</td><td>yes, with an estimated cost and <code>ungated_reason = "embeddings_cost_estimated"</code></td><td>the estimate counts against both caps</td></tr>
     <tr><td>Create a batch</td><td>yes, with <code>ungated_reason = "batch_cost_unknown"</code></td><td>refused (400) while any <code>[budget]</code> cap is set. Otherwise nothing holds it, <code>[breaker]</code> included</td></tr>
+    <tr><td><code>POST /v1/responses</code> with <code>background: true</code></td><td>yes, with <code>ungated_reason = "background_cost_unknown"</code></td><td>refused (400) while any <code>[budget]</code> cap is set. Otherwise only <code>[breaker]</code> applies</td></tr>
     <tr><td>Read, cancel or delete by id</td><td>no</td><td>not applicable</td></tr>
   </tbody>
 </table></div>
-<div class="note warn"><span class="nt">A batch's receipt shows 0</span> Its <code>total_cost_usd</code> is <code>0</code> because that field is always a number, not because the batch was free. <code>firstpass spend</code>, <code>savings</code> and <code>scorecard</code> count these apart (&ldquo;2 batch submissions, cost not recorded&rdquo;; <code>batches_cost_unknown</code> in <code>--json</code>). The panel and <code>GET /v1/receipts</code> do not: there they add 0.</div>
+<div class="note warn"><span class="nt">A batch or background receipt shows 0</span> Its <code>total_cost_usd</code> is <code>0</code> because that field is always a number, not because the call was free. <code>firstpass spend</code>, <code>savings</code> and <code>scorecard</code> count these apart (&ldquo;2 batch or background submissions, cost not recorded&rdquo;; <code>cost_not_recorded</code> in <code>--json</code>). The panel and <code>GET /v1/receipts</code> do not: there they add 0. A background response streamed to its end reports its usage, and is receipted at its cost like any other.</div>
 <p>Every embeddings model needs a price, since none is built in. The 400 prints the block to add. Declare <code>0.0</code> only for a model you host yourself:</p>
 <div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[[price]]
 model = &quot;openai/text-embedding-3-small&quot;
 input_per_mtok = 0.02     # an example: use your provider&#x27;s rate
 output_per_mtok = 0.0</code></pre></div>
 <ul>
-  <li>Embeddings are billed at the price of the model asked for. If the answer has no usage, the receipt says 0 tokens and $0, as on any other relay, and a warning is logged.</li>
-  <li>An embeddings answer over 64 MB is a 502. Batch results and stored responses are streamed, whatever their size.</li>
+  <li>Embeddings are billed at the price of the model asked for.</li>
+  <li>An embeddings answer over 64 MB is a 502, though the vendor has billed it. Ask for <code>encoding_format: "base64"</code> or fewer inputs per call. If the answer is too large, breaks off or reports no input tokens, the receipt and the caps are charged the estimate the session cap is checked with: every byte of the request as one input token. That is usually well above the real cost.</li>
+  <li>Batch results and stored responses are streamed, whatever their size.</li>
   <li>A batch's <code>results_url</code> is Anthropic's own address; it is passed back unchanged. Listing and deleting batches are not relayed.</li>
-  <li>A background response is receipted when it is created, before its usage is known, so its cost is not in any receipt. Polling does not add it.</li>
+  <li>Polling a background response does not add its cost to any receipt. While a cap is set, a <code>/v1/responses</code> body Firstpass cannot parse is refused too, since it may ask for one.</li>
   <li>Virtual keys are refused on all of these (400).</li>
 </ul>
 

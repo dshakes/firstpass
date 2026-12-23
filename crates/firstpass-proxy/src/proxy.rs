@@ -5435,6 +5435,7 @@ async fn observe_stream(
                 status.is_success(),
                 "anthropic.messages",
                 None,
+                false,
                 key.clone(),
             );
             let tap = SseTap::new(response.bytes_stream(), on_done);
@@ -5463,6 +5464,8 @@ async fn observe_stream(
 /// Runs inline (not spawned) so it is safe to call from `SseTap::drop`, which may run outside
 /// a Tokio runtime during shutdown. The work is cheap and non-blocking.
 ///
+/// `background` marks a Responses request that may have created a background response.
+///
 /// `upstream_success` is `true` when the upstream HTTP status was 2xx. For non-2xx responses
 /// we record an error trace even if the stream delivered some bytes.
 #[allow(clippy::too_many_arguments)]
@@ -5476,6 +5479,7 @@ fn stream_trace_callback(
     upstream_success: bool,
     api: &'static str,
     model_hint: Option<String>,
+    background: bool,
     key: crate::vk::Meter,
 ) -> impl FnOnce(SseUsage, SseEndReason) + Send + 'static {
     let config = state.config.clone();
@@ -5584,6 +5588,9 @@ fn stream_trace_callback(
         // request-borne.
         trace.tenant_id = tenant;
         trace.ungated_reason = ungated_reason;
+        if background {
+            crate::relay::mark_background(&mut trace);
+        }
         trace.skipped_rungs = passed_over;
         trace.final_.breaker = breaker;
         wire.apply(&mut trace.request.features);
@@ -5897,6 +5904,33 @@ pub(crate) fn spawn_trace(
     model_hint: Option<String>,
     key: crate::vk::Meter,
 ) {
+    let build = move |config: &ProxyConfig, req_body: &Bytes, session: Option<&str>| match resp_body
+    {
+        Some(resp) => build_trace(
+            config,
+            req_body,
+            &resp,
+            latency_ms,
+            session,
+            provider,
+            api,
+            model_hint.as_deref(),
+        ),
+        None => build_error_trace(config, req_body, latency_ms, session, provider, api),
+    };
+    spawn_receipt(state, req_body, session_header, tenant, key, build);
+}
+
+/// [`spawn_trace`] of the receipt `build` makes from the config, the request body and the session.
+/// An `ungated_reason` it sets is kept.
+pub(crate) fn spawn_receipt(
+    state: &AppState,
+    req_body: Bytes,
+    session_header: Option<String>,
+    tenant: String,
+    key: crate::vk::Meter,
+    build: impl FnOnce(&ProxyConfig, &Bytes, Option<&str>) -> Trace + Send + 'static,
+) {
     let config = state.config.clone();
     let traces = state.traces.clone();
     let spill = state.spill.clone();
@@ -5908,29 +5942,10 @@ pub(crate) fn spawn_trace(
     let request_note = note::current();
     let sessions = state.sessions.clone();
     tokio::spawn(async move {
-        let mut trace = match resp_body {
-            Some(resp) => build_trace(
-                &config,
-                &req_body,
-                &resp,
-                latency_ms,
-                session_header.as_deref(),
-                provider,
-                api,
-                model_hint.as_deref(),
-            ),
-            None => build_error_trace(
-                &config,
-                &req_body,
-                latency_ms,
-                session_header.as_deref(),
-                provider,
-                api,
-            ),
-        };
+        let mut trace = build(&config, &req_body, session_header.as_deref());
         // Stamp the resolved tenant identity — never the config default nor anything request-borne.
         trace.tenant_id = tenant;
-        trace.ungated_reason = ungated_reason;
+        trace.ungated_reason = trace.ungated_reason.or(ungated_reason);
         trace.skipped_rungs = passed_over;
         trace.final_.breaker = breaker;
         wire.apply(&mut trace.request.features);
@@ -6131,6 +6146,41 @@ fn billed_cost(
             .then(|| price(&req_model))
             .flatten()
     })
+}
+
+/// The receipt of a relayed call the vendor billed without saying how much: `cost_usd` and no
+/// tokens. `served` is whether the caller got the answer.
+pub(crate) fn build_estimated_trace(
+    config: &ProxyConfig,
+    req_body: &Bytes,
+    latency_ms: u64,
+    session: Option<&str>,
+    (provider, api): (&str, &str),
+    cost_usd: f64,
+    served: bool,
+) -> Trace {
+    let mut trace = build_stream_trace_from_usage(
+        config,
+        req_body,
+        latency_ms,
+        session,
+        SseUsage::default(),
+        provider,
+        if served {
+            StreamOutcome::Served
+        } else {
+            StreamOutcome::MidStreamError
+        },
+        api,
+        None,
+    );
+    for a in &mut trace.attempts {
+        a.cost_usd = cost_usd;
+    }
+    trace.final_.total_cost_usd = cost_usd;
+    trace.final_.counterfactual_baseline_usd = cost_usd;
+    trace.recompute_savings();
+    trace
 }
 
 /// Build the observe-mode trace for a request that was successfully forwarded and answered.
@@ -7339,6 +7389,7 @@ async fn relay_openai(
     if let Err(e) = key.dispatch() {
         return e.into_response();
     }
+    let background = crate::relay::is_background(path, &body);
     let start = Instant::now();
     let result = crate::upstream::forward_openai_path(
         &state.http,
@@ -7349,39 +7400,33 @@ async fn relay_openai(
     )
     .await;
     let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let (status, for_trace) = match &result {
+        Ok((status, _, resp_body)) => {
+            key.upstream_status(*status); // a complete 4xx is proven free
+            (
+                Some(*status),
+                status.is_success().then(|| resp_body.clone()),
+            )
+        }
+        Err(_) => (None, None),
+    };
+    // Only a complete 4xx says nothing was created.
+    let created = background && !status.is_some_and(|s| s.is_client_error());
+    spawn_receipt(&state, body, session_header, tenant, key, move |c, b, s| {
+        const PROVIDER: &str = "openai";
+        const API: &str = "openai.chat_completions";
+        let mut trace = match for_trace {
+            Some(resp) => build_trace(c, b, &resp, latency_ms, s, PROVIDER, API, None),
+            None => build_error_trace(c, b, latency_ms, s, PROVIDER, API),
+        };
+        if created {
+            crate::relay::mark_background(&mut trace);
+        }
+        trace
+    });
     match result {
-        Ok((status, resp_headers, resp_body)) => {
-            key.upstream_status(status); // a complete 4xx is proven free
-            let for_trace = status.is_success().then_some(resp_body.clone());
-            spawn_trace(
-                &state,
-                body,
-                for_trace,
-                latency_ms,
-                session_header,
-                tenant,
-                "openai",
-                "openai.chat_completions",
-                None,
-                key.clone(),
-            );
-            (status, resp_headers, resp_body).into_response()
-        }
-        Err(err) => {
-            spawn_trace(
-                &state,
-                body,
-                None,
-                latency_ms,
-                session_header,
-                tenant,
-                "openai",
-                "openai.chat_completions",
-                None,
-                key.clone(),
-            );
-            err.into_response()
-        }
+        Ok((status, resp_headers, resp_body)) => (status, resp_headers, resp_body).into_response(),
+        Err(err) => err.into_response(),
     }
 }
 
@@ -7429,6 +7474,7 @@ async fn observe_stream_openai_path(
     if let Err(e) = key.dispatch() {
         return e.into_response();
     }
+    let background = crate::relay::is_background(path, &body);
     let start = Instant::now();
     let result = crate::upstream::forward_openai_streaming_path(
         &state.http,
@@ -7442,6 +7488,7 @@ async fn observe_stream_openai_path(
     match result {
         Ok((status, resp_headers, response)) => {
             key.upstream_status(status); // a complete 4xx is proven free
+            let created = background && !status.is_client_error();
             let on_done = stream_trace_callback(
                 &state,
                 body,
@@ -7452,6 +7499,7 @@ async fn observe_stream_openai_path(
                 status.is_success(),
                 "openai.chat_completions",
                 None,
+                created,
                 key.clone(),
             );
             let tap = SseTap::new(response.bytes_stream(), on_done);
@@ -7459,18 +7507,14 @@ async fn observe_stream_openai_path(
             (status, resp_headers, stream_body).into_response()
         }
         Err(err) => {
-            spawn_trace(
-                &state,
-                body,
-                None,
-                latency_ms,
-                session_header,
-                tenant,
-                "openai",
-                "openai.chat_completions",
-                None,
-                key.clone(),
-            );
+            spawn_receipt(&state, body, session_header, tenant, key, move |c, b, s| {
+                let mut trace =
+                    build_error_trace(c, b, latency_ms, s, "openai", "openai.chat_completions");
+                if background {
+                    crate::relay::mark_background(&mut trace);
+                }
+                trace
+            });
             err.into_response()
         }
     }
@@ -7659,6 +7703,9 @@ async fn responses(
         },
     ) {
         return denied.into_response();
+    }
+    if let Some(refused) = crate::relay::background_refused(&state.config, &body) {
+        return refused.into_response();
     }
     let mut session_header = header_session(&headers, &state.config.prompt_salt);
 
@@ -8564,6 +8611,7 @@ async fn observe_passthrough_gemini(
                     status.is_success(),
                     "gemini.generate_content",
                     model_hint,
+                    false,
                     key.clone(),
                 );
                 let tap = SseTap::new(response.bytes_stream(), on_done);
@@ -15280,6 +15328,7 @@ mod tests {
             true,
             "anthropic.messages",
             None,
+            false,
             crate::vk::Meter::None,
         );
         cb(usage, SseEndReason::UpstreamError);
@@ -15321,6 +15370,7 @@ mod tests {
             true,
             "anthropic.messages",
             None,
+            false,
             crate::vk::Meter::None,
         );
         cb(usage, SseEndReason::Dropped);
@@ -15405,6 +15455,7 @@ mod tests {
                 true,
                 "anthropic.messages",
                 None,
+                false,
                 crate::vk::Meter::None,
             );
             cb(
