@@ -25,6 +25,22 @@ const MAX_EMBEDDINGS_BYTES: usize = 64 * 1024 * 1024;
 const EMBEDDINGS: &str = "/v1/embeddings";
 const BATCHES: &str = "/v1/messages/batches";
 
+/// The `ungated_reason` of a batch that was, or may have been, created. Its receipt's
+/// `total_cost_usd` is 0 because the field is a number, not because the batch was free.
+const BATCH_COST_UNKNOWN: &str = "batch_cost_unknown";
+
+/// Whether this receipt is a batch whose cost was not recorded, so that no report shows its 0 as
+/// spend.
+pub(crate) fn is_batch_cost_unknown(t: &firstpass_core::Trace) -> bool {
+    t.ungated_reason.as_deref() == Some(BATCH_COST_UNKNOWN)
+}
+
+/// How a report says so.
+pub(crate) fn batches_text(n: u64) -> String {
+    let s = if n == 1 { "" } else { "s" };
+    format!("{n} batch submission{s}, cost not recorded")
+}
+
 pub(crate) fn routes() -> axum::Router<AppState> {
     axum::Router::new()
         .route(EMBEDDINGS, post(embeddings))
@@ -96,15 +112,37 @@ async fn send(
     upstream::relay(&state.http, vendor, base, method, path, headers, body).await
 }
 
-/// The parts of an embeddings answer a receipt needs, without building the vectors in memory.
+/// The part of an embeddings answer a receipt needs, without building the vectors in memory.
 #[derive(serde::Deserialize)]
 struct Usage {
-    model: Option<String>,
     usage: Option<Value>,
 }
 
+/// Why this embeddings model cannot be called: with no price, its receipt would say $0 and no cap
+/// would hold it. The same rule a ladder rung is held to when the config is read.
+fn unpriced(config: &crate::ProxyConfig, model: Option<&str>) -> Option<ProxyError> {
+    let Some(model) = model.filter(|m| note::safe(m)) else {
+        return Some(ProxyError::BadRequest(
+            "`model` must be the name of an embeddings model".to_owned(),
+        ));
+    };
+    let rung = format!("openai/{}", model.strip_prefix("openai/").unwrap_or(model));
+    config.prices.get(&rung).is_none().then(|| {
+        ProxyError::BadRequest(format!(
+            "embeddings model {rung:?} has no price, so its cost would be recorded as $0.00 and no \
+             [budget] cap would hold it. Nothing was sent. Add this to the file FIRSTPASS_CONFIG \
+             names and restart:\n\n\
+             [[price]]\n\
+             model = {rung:?}\n\
+             input_per_mtok  = 0.0\n\
+             output_per_mtok = 0.0\n\n\
+             (use the real price per 1M tokens; 0.0 is correct only for a model you host yourself)"
+        ))
+    })
+}
+
 /// `POST /v1/embeddings`: held to the same breaker, session and day caps as any other relay, and
-/// receipted at its price. A model with no price is relayed and receipted as `cost_unknown`.
+/// receipted at the price of the model asked for. A model with no price is refused.
 async fn embeddings(
     State(state): State<AppState>,
     Extension(TenantId(tenant)): Extension<TenantId>,
@@ -114,6 +152,10 @@ async fn embeddings(
 ) -> Response {
     const PROVIDER: &str = "openai";
     const API: &str = "openai.embeddings";
+    let model = proxy::body_model(&body);
+    if let Some(refused) = unpriced(&state.config, model.as_deref()) {
+        return refused.into_response();
+    }
     let call = proxy::BreakerRequest {
         headers: &headers,
         body: &body,
@@ -126,7 +168,6 @@ async fn embeddings(
         return *refused;
     }
     let mut session = proxy::header_session(&headers, &state.config.prompt_salt);
-    let model = proxy::body_model(&body);
     let meter = proxy::observe_meter(
         &state,
         None,
@@ -174,15 +215,12 @@ async fn embeddings(
         // Megabytes of JSON: not on an async worker.
         let read = tokio::task::spawn_blocking(move || serde_json::from_slice::<Usage>(&bytes));
         let read = read.await.ok().and_then(Result::ok);
-        let read = read.map_or_else(
-            || json!({}),
-            |r| json!({"model": r.model, "usage": r.usage}),
-        );
-        let read = Bytes::from(read.to_string());
-        if proxy::observed_cost(&state.config, PROVIDER, &read, model.as_deref()).is_none() {
-            note::ungated(note::COST_UNKNOWN);
+        let read = read.and_then(|r| r.usage);
+        if read.is_none() {
+            tracing::warn!("an embeddings answer had no readable usage; receipted as 0 tokens");
         }
-        usage = Some(read);
+        // Without the answer's model name: the price checked above is the one it is billed at.
+        usage = Some(Bytes::from(json!({ "usage": read }).to_string()));
     }
     proxy::spawn_trace(
         &state, body, usage, latency_ms, session, tenant, PROVIDER, API, None, meter,
@@ -195,7 +233,7 @@ async fn embeddings(
 
 /// `POST /v1/messages/batches`. A batch holds many requests and is billed as they finish, so
 /// neither its cost nor a bound on it is known here: it is refused while any `[budget]` cap is
-/// set, and receipted as `cost_unknown` otherwise.
+/// set, and receipted as [`BATCH_COST_UNKNOWN`] otherwise.
 async fn create_batch(
     State(state): State<AppState>,
     Extension(TenantId(tenant)): Extension<TenantId>,
@@ -235,7 +273,7 @@ async fn create_batch(
     let status = answer.as_ref().ok().map(|(status, _, _)| *status);
     // Only a complete 4xx says nothing was created.
     if !status.is_some_and(|s| s.is_client_error()) {
-        note::ungated(note::COST_UNKNOWN);
+        note::ungated(BATCH_COST_UNKNOWN);
     }
     let created = status.is_some_and(|s| s.is_success());
     proxy::spawn_trace(
@@ -469,25 +507,57 @@ mod tests {
         assert_eq!(trace.ungated_reason, None);
     }
 
-    /// A zero in `total_cost_usd` is never the only thing a receipt says about a call that was
-    /// billed and could not be priced.
+    /// The message has the block to add: pasted into the config, it makes the same call work.
     #[tokio::test]
-    async fn an_embeddings_call_that_cannot_be_priced_is_receipted_as_cost_unknown() {
-        let mut no_usage = embedded();
-        no_usage.as_object_mut().unwrap().remove("usage");
-        for (prices, status, reply, want) in [
-            ("", 200, embedded(), Some("cost_unknown")),
-            (EMBEDDINGS_PRICE, 200, no_usage, Some("cost_unknown")),
-            // Refused by the vendor: nothing was billed.
-            ("", 400, json!({"error": {}}), None),
-        ] {
-            let (url, _calls) = upstream(move |_| (status, reply.clone())).await;
-            let (state, mut rx) = app_state(&url, &[SONNET], prices);
-            assert_eq!(post_json(&state, EMBEDDINGS, &[], &embed()).await.0, status);
-            let trace = receipt(&mut rx).await;
-            assert_eq!(trace.ungated_reason.as_deref(), want, "{status}");
-            assert_eq!(trace.final_.total_cost_usd, 0.0);
+    async fn an_embeddings_model_with_no_price_is_refused_and_nothing_is_sent() {
+        let (url, calls) = upstream(|_| (200, embedded())).await;
+        let (state, mut rx) = app_state(&url, &[SONNET], "");
+        for model in ["text-embedding-3-small", "openai/text-embedding-3-small"] {
+            let body = json!({"model": model, "input": "a"});
+            let (status, text) = post_json(&state, EMBEDDINGS, &EVERY_KEY, &body).await;
+            assert_eq!(status, 400, "{text}");
+            let error: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(error["error"]["type"], "invalid_request_error", "{text}");
+            let message = error["error"]["message"].as_str().unwrap();
+            let block = &message[message.find("[[price]]").unwrap()..];
+            let block = &block[..block.find("\n\n").unwrap()];
+            assert!(
+                block.contains("\"openai/text-embedding-3-small\""),
+                "{block}"
+            );
+            let (priced, _rx) = app_state(&url, &[SONNET], &format!("{block}\n"));
+            assert!(calls.lock().unwrap().is_empty());
+            assert_eq!(post_json(&priced, EMBEDDINGS, &[], &body).await.0, 200);
+            calls.lock().unwrap().clear();
         }
+        for body in [
+            json!({"input": "a"}),
+            json!({"model": 3, "input": "a"}),
+            json!({"model": "", "input": "a"}),
+            json!({"model": "a\"\nb", "input": "a"}),
+        ] {
+            let (status, text) = post_json(&state, EMBEDDINGS, &[], &body).await;
+            assert_eq!(status, 400, "{text}");
+            assert!(text.contains("name of an embeddings model"), "{text}");
+        }
+        assert!(calls.lock().unwrap().is_empty());
+        // Refused before it was a call, so there is no receipt either.
+        let hi = json!({"model": "m", "max_tokens": 9,
+            "messages": [{"role": "user", "content": "hi"}]});
+        assert_no_receipt_before_the_next(&state, &mut rx, "anthropic.messages", (MESSAGES, hi))
+            .await;
+    }
+
+    /// The vendor may name a version that has no price: what was checked is what is billed.
+    #[tokio::test]
+    async fn embeddings_are_billed_at_the_price_of_the_model_asked_for() {
+        let mut renamed = embedded();
+        renamed["model"] = json!("text-embedding-3-small-v2");
+        let (url, _calls) = upstream(move |_| (200, renamed.clone())).await;
+        let (state, mut rx) = app_state(&url, &[SONNET], EMBEDDINGS_PRICE);
+        assert_eq!(post_json(&state, EMBEDDINGS, &[], &embed()).await.0, 200);
+        let trace = receipt(&mut rx).await;
+        assert!((trace.final_.total_cost_usd - 0.02 / 1000.0).abs() < 1e-12);
     }
 
     /// `per_day_usd` holds priced embeddings to the caller's key, `per_session_usd` to its session.
@@ -521,16 +591,15 @@ mod tests {
         let (state, mut rx) = app_state(&url, &[SONNET], EMBEDDINGS_PRICE);
         let (status, body) = post_json(&state, EMBEDDINGS, &[], &embed()).await;
         assert_eq!(status, 502, "{body}");
-        let reason = receipt(&mut rx).await.ungated_reason;
-        assert_eq!(reason.as_deref(), Some("cost_unknown"));
+        assert_eq!(receipt(&mut rx).await.request.api, "openai.embeddings");
     }
 
     #[tokio::test]
-    async fn a_batch_is_relayed_and_receipted_as_cost_unknown() {
+    async fn a_batch_is_relayed_and_receipted_as_batch_cost_unknown() {
         for (status, want) in [
-            (200, Some("cost_unknown")),
+            (200, Some("batch_cost_unknown")),
             // It may have been created before the failure.
-            (500, Some("cost_unknown")),
+            (500, Some("batch_cost_unknown")),
             (400, None),
         ] {
             let (url, calls) = upstream(move |_| (status, json!({"id": "msgbatch_1"}))).await;
@@ -566,6 +635,70 @@ mod tests {
             assert_eq!(status, 400, "{cap}: {body}");
             assert!(body.contains("[budget] cap"), "{body}");
             assert!(calls.lock().unwrap().is_empty(), "{cap}");
+        }
+    }
+
+    /// A relay and a model call take slots from the same limit, and wait for one the same way: with
+    /// the slot held by either, the other is not sent until it is free.
+    #[tokio::test]
+    async fn relays_and_model_calls_share_the_concurrency_limit() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::sync::Semaphore;
+
+        let (arrived, release) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+        let gates = (arrived.clone(), release.clone());
+        // Answers a call once `release` has a permit for it.
+        let slow = axum::Router::new().fallback(move || {
+            let (arrived, release) = gates.clone();
+            async move {
+                arrived.add_permits(1);
+                release.acquire().await.unwrap().forget();
+                axum::Json(anthropic_ok())
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, slow).await });
+
+        let (mut state, _rx) = app_state(&url, &[SONNET], EMBEDDINGS_PRICE);
+        let mut config = (*state.config).clone();
+        config.max_concurrency = 1;
+        state.config = Arc::new(config);
+        let app = proxy::app(state).unwrap();
+        let start = |(method, uri, body): &(Method, &str, Value)| {
+            let request = axum::http::Request::builder().method(method).uri(*uri);
+            let request = request.header("content-type", "application/json");
+            let request = request.body(Body::from(body.to_string())).unwrap();
+            tokio::spawn(app.clone().oneshot(request))
+        };
+        let hi = json!({"model": "m", "max_tokens": 9,
+            "messages": [{"role": "user", "content": "hi"}]});
+        let model_call = (Method::POST, MESSAGES, hi);
+        let calls = [
+            model_call.clone(),
+            (Method::POST, EMBEDDINGS, embed()),
+            (Method::POST, BATCHES, json!({"requests": []})),
+            (Method::GET, "/v1/responses/id1", json!({})),
+        ];
+        let long = Duration::from_secs(5);
+        let arrival = || async { arrived.acquire().await.unwrap().forget() };
+        let pairs = calls
+            .iter()
+            .flat_map(|c| [(&model_call, c), (c, &model_call)]);
+        for (first, second) in pairs {
+            let held = start(first);
+            tokio::time::timeout(long, arrival()).await.unwrap();
+            let waiting = start(second);
+            let sent = tokio::time::timeout(Duration::from_millis(150), arrival()).await;
+            assert!(sent.is_err(), "{} was sent past {}", second.1, first.1);
+            assert!(!waiting.is_finished(), "{} did not wait", second.1);
+            release.add_permits(2);
+            for call in [held, waiting] {
+                let response = tokio::time::timeout(long, call).await.unwrap().unwrap();
+                assert_eq!(response.unwrap().status(), 200, "{} {}", first.1, second.1);
+            }
+            tokio::time::timeout(long, arrival()).await.unwrap();
         }
     }
 

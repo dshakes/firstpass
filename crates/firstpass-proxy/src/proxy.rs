@@ -6133,29 +6133,6 @@ fn billed_cost(
     })
 }
 
-/// [`billed_cost`] of a response about to be receipted by [`build_trace`], which records an
-/// unknown cost as 0. `None` too when the response reported no usage.
-pub(crate) fn observed_cost(
-    config: &ProxyConfig,
-    provider: &str,
-    resp_body: &[u8],
-    req_model: Option<&str>,
-) -> Option<f64> {
-    let usage = response_usage(resp_body);
-    let billed = firstpass_core::TokenUse {
-        input: usage.in_tokens,
-        cache_write: usage.cache_write_tokens,
-        cache_write_1h: usage.cache_write_1h_tokens,
-        cache_read: usage.cache_read_tokens,
-        output: usage.out_tokens,
-    };
-    if billed.input + billed.cache_write + billed.cache_read + billed.output == 0 {
-        return None;
-    }
-    let model = usage.model.as_deref().or(req_model)?;
-    billed_cost(config, provider, model, req_model, billed)
-}
-
 /// Build the observe-mode trace for a request that was successfully forwarded and answered.
 ///
 /// `api` is the wire API name recorded in the trace (e.g. `"anthropic.messages"`,

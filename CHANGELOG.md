@@ -73,10 +73,11 @@
 - **Relays for calls that used to be a 404:** `POST /v1/embeddings`; `GET` and `DELETE
   /v1/responses/{id}`, `/cancel` and `/input_items`; Anthropic message batches (create, get, cancel,
   results). Not gated.
-  - Embeddings are held to `per_day_usd` and `per_session_usd` when the model has a `[[price]]`. Without
-    one the receipt says `ungated_reason = "cost_unknown"` and **no cap holds the spend**.
+  - Embeddings are held to `per_day_usd` and `per_session_usd`. A model with no `[[price]]` is a 400 that
+    prints the block to add, and nothing is sent.
   - Creating a batch is a 400 while any `[budget]` cap is set, since its cost is not known then.
-    Otherwise it is receipted as `cost_unknown`.
+    Otherwise its receipt says `ungated_reason = "batch_cost_unknown"`, and `firstpass spend`, `savings`
+    and `scorecard` report "N batch submissions, cost not recorded" (`batches_cost_unknown` in `--json`).
 - **`anthropic-beta` is passed to Vertex.** It is not passed to Bedrock. Tested on the request that is
   built, not against Vertex.
 - **`firstpass launch aider`** sets `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL`.

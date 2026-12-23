@@ -293,9 +293,9 @@ pub struct Trace {
     pub key_id: Option<String>,
     /// Why this request was served WITHOUT gating although an `enforce` route matched it (e.g.
     /// `ladder_dialect_mismatch`, `mode_observe`), or `no_gate_ran` when no gate reached a verdict
-    /// on the served answer, or `cost_unknown` on a relayed call that could not be priced (its
-    /// `total_cost_usd` is then 0 without being a price). Absent otherwise, and skipped when absent, so a receipt written
-    /// before this field existed still deserializes and re-derives the same hash.
+    /// on the served answer. `batch_cost_unknown` marks a relayed message batch, whose
+    /// `total_cost_usd` is 0 without being its cost. Absent otherwise, and skipped when absent, so
+    /// a receipt written before this field existed still deserializes and re-derives the same hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ungated_reason: Option<String>,
     /// Rungs passed over without an upstream call because the request could not run on them. Not

@@ -176,7 +176,8 @@ pub struct Scorecard {
     /// Those on an enforce route.
     pub enforced: u64,
     /// Spend against always calling the top rung, over enforce receipts. The top-rung figure is an
-    /// estimate priced from each receipt's tokens, not a bill.
+    /// estimate priced from each receipt's tokens, not a bill. `batches_cost_unknown` counts every
+    /// receipt in the window, since a batch is never on an enforce route.
     pub savings: SavingsSummary,
     /// Enforced answers served by the cheapest rung.
     pub cheapest_rung: Share,
@@ -227,9 +228,13 @@ impl Scorecard {
             .total
             .cache_read_share;
         let requests = traces.len() as u64;
+        let batches_cost_unknown = cli::summarize_savings(&traces).batches_cost_unknown;
         traces.retain(|t| t.mode == Mode::Enforce);
         let enforced = traces.len() as u64;
-        let savings = cli::summarize_savings(&traces);
+        let savings = SavingsSummary {
+            batches_cost_unknown,
+            ..cli::summarize_savings(&traces)
+        };
         let served_failure = served_failure(&evals);
         let (verdict, summary) = verdict(requests, enforced, &savings, served_failure);
         Self {
@@ -303,6 +308,10 @@ impl Scorecard {
             );
             row("served by cheapest rung", self.cheapest_rung.text());
             row("needed escalation", self.escalated.text());
+        }
+        let batches = self.savings.batches_cost_unknown;
+        if batches > 0 {
+            row("batches", crate::relay::batches_text(batches));
         }
         for g in &self.gates {
             row(

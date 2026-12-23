@@ -197,6 +197,9 @@ pub struct SpendRow {
     pub escalations: u64,
     /// Requests whose answer no gate checked.
     pub ungated: u64,
+    /// Message batches among `requests`. What they cost was not recorded, so it is not in
+    /// `cost_usd`.
+    pub batches_cost_unknown: u64,
     /// Drain flag; only when grouping by session.
     pub drain: Option<bool>,
     #[serde(skip)]
@@ -253,6 +256,7 @@ impl SpendRow {
         let unchecked = !matches!(t.final_.served_from, ServedFrom::Cache | ServedFrom::Error)
             && t.attempts.iter().all(|a| a.gates.is_empty());
         self.ungated += u64::from(t.ungated_reason.is_some() || unchecked);
+        self.batches_cost_unknown += u64::from(crate::relay::is_batch_cost_unknown(t));
     }
 
     fn add_whole(&mut self, t: &Trace) {
@@ -731,6 +735,9 @@ pub fn format(r: &Report) -> String {
     if let Some(s) = &r.session {
         lines.insert(0, format!("session {}", printable(s)));
     }
+    if r.total.batches_cost_unknown > 0 {
+        lines.push(crate::relay::batches_text(r.total.batches_cost_unknown));
+    }
     if r.omitted > 0 {
         lines.push(format!(
             "({} more rows not shown; total includes them)",
@@ -910,6 +917,49 @@ mod tests {
         let all = total(&traces);
         assert!(close(all.cost_usd, 1.85));
         assert!(close(all.cache_read_share.unwrap(), 0.8));
+    }
+
+    /// A batch's 0 is not a cost: spend, savings and the scorecard all say so, in text and JSON.
+    #[test]
+    fn a_batch_is_counted_apart_from_spend_in_every_report() {
+        use crate::{cli, scorecard};
+        let mut batch = fixture().remove(0);
+        batch.mode = firstpass_core::Mode::Observe;
+        batch.ungated_reason = Some("batch_cost_unknown".to_owned());
+        batch.final_.total_cost_usd = 0.0;
+        for (n, line) in [
+            (0, None),
+            (1, Some("1 batch submission, cost not recorded")),
+            (2, Some("2 batch submissions, cost not recorded")),
+        ] {
+            let mut traces = vec![fixture().remove(0)];
+            traces.extend(vec![batch.clone(); n]);
+            let mut said = Vec::new();
+            for by in [GroupBy::Agent, GroupBy::Model, GroupBy::Session] {
+                let r = report(
+                    traces.clone(),
+                    &Options {
+                        by: Some(by),
+                        ..Options::default()
+                    },
+                );
+                let v = serde_json::to_value(&r).unwrap();
+                said.push((format(&r), v["total"]["batches_cost_unknown"].clone()));
+            }
+            let s = cli::summarize_savings(&traces);
+            let v = serde_json::to_value(&s).unwrap();
+            said.push((cli::format_savings(&s), v["batches_cost_unknown"].clone()));
+            let c = scorecard::Scorecard::from_traces(traces, &scorecard::Options::default());
+            let v = serde_json::to_value(&c).unwrap();
+            said.push((c.render(), v["savings"]["batches_cost_unknown"].clone()));
+            for (text, json) in said {
+                assert_eq!(json, n, "{text}");
+                match line {
+                    Some(line) => assert!(text.contains(line), "{text}"),
+                    None => assert!(!text.contains("batch submission"), "{text}"),
+                }
+            }
+        }
     }
 
     #[test]

@@ -194,8 +194,9 @@ Feedback API is what no predictive router has.
   (§6.5) forwards MCP tool calls; it is not a model endpoint. `/v1/embeddings`,
   `/v1/responses/{id}` (with `/cancel` and `/input_items`) and `/v1/messages/batches` are relayed to
   their vendor without a ladder or a gate. An `{id}` outside `[A-Za-z0-9_-]{1,128}` is a 400. Embeddings
-  are held to the session and day caps when their model is priced. Creating a batch is refused while a
-  `[budget]` cap is set. A call whose cost is not known is receipted `cost_unknown`. A harness adopts Firstpass by changing one base URL
+  are held to the session and day caps; a model with no price is a 400 and nothing is sent. Creating a
+  batch is refused while a `[budget]` cap is set; otherwise its receipt has
+  `ungated_reason = "batch_cost_unknown"`, and spend reports count it apart instead of as $0. A harness adopts Firstpass by changing one base URL
   (`ANTHROPIC_BASE_URL=https://localhost:4130` or the hosted equivalent) — the same
   insertion pattern proven by compression/caching proxies.
 - Transparent pass-through of everything the policy doesn't touch: tool definitions,

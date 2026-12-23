@@ -1373,6 +1373,9 @@ pub struct SavingsSummary {
     pub savings_usd: f64,
     /// Savings as a fraction of baseline, `0.0` when there is no baseline.
     pub savings_pct: f64,
+    /// Message batches among the traces. What they cost was not recorded, so it is in none of the
+    /// USD figures.
+    pub batches_cost_unknown: u64,
 }
 
 /// Aggregate spend vs the always-top counterfactual over `traces`.
@@ -1386,8 +1389,10 @@ pub fn summarize_savings(traces: &[Trace]) -> SavingsSummary {
         baseline_usd: 0.0,
         savings_usd: 0.0,
         savings_pct: 0.0,
+        batches_cost_unknown: 0,
     };
     for t in traces {
+        s.batches_cost_unknown += u64::from(crate::relay::is_batch_cost_unknown(t));
         if t.mode == Mode::Enforce {
             s.enforce_traces += 1;
         }
@@ -1408,7 +1413,7 @@ pub fn format_savings(s: &SavingsSummary) -> String {
     if s.traces == 0 {
         return "no traces recorded yet — route some traffic through the proxy first".to_owned();
     }
-    format!(
+    let mut out = format!(
         "traces: {} ({} enforce)\nspent:    ${:.4}  (gates ${:.4})\nbaseline: ${:.4}  (always top rung)\nsavings:  ${:.4}  ({:.1}%)",
         s.traces,
         s.enforce_traces,
@@ -1417,7 +1422,12 @@ pub fn format_savings(s: &SavingsSummary) -> String {
         s.baseline_usd,
         s.savings_usd,
         s.savings_pct * 100.0
-    )
+    );
+    if s.batches_cost_unknown > 0 {
+        out.push_str("\nbatches:  ");
+        out.push_str(&crate::relay::batches_text(s.batches_cost_unknown));
+    }
+    out
 }
 
 /// Render the most recent `limit` traces as JSON lines — machine-first (SPEC §0.2): each line is a
