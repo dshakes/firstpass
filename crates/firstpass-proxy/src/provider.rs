@@ -2395,8 +2395,10 @@ impl AwsEnvCredentials {
     }
 }
 
-/// Build the Bedrock `invoke` URL for a region + wire model id.
+/// Build the Bedrock `invoke` URL for a region + wire model id. The `/` of an ARN is encoded, so
+/// it stays one path segment.
 fn bedrock_url(region: &str, model: &str) -> String {
+    let model = model.replace('/', "%2F");
     format!("https://bedrock-runtime.{region}.amazonaws.com/model/{model}/invoke")
 }
 
@@ -3820,6 +3822,13 @@ mod tests {
             bedrock_url("us-east-1", "anthropic.claude-3-5-haiku-20241022-v1:0"),
             "https://bedrock-runtime.us-east-1.amazonaws.com/model/anthropic.claude-3-5-haiku-20241022-v1:0/invoke"
         );
+        // An ARN stays one path segment, whether its `/` was written raw or encoded.
+        for arn in ["arn:aws:x:profile/a1", "arn:aws:x:profile%2Fa1"] {
+            assert_eq!(
+                bedrock_url("r", arn),
+                "https://bedrock-runtime.r.amazonaws.com/model/arn:aws:x:profile%2Fa1/invoke"
+            );
+        }
     }
 
     #[tokio::test]

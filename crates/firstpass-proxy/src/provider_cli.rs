@@ -405,6 +405,17 @@ impl Probe {
     }
 }
 
+/// `url` as it may be printed: with no user name or password.
+fn shown(url: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(url) else {
+        return "a base_url that is not a URL".to_owned();
+    };
+    // These fail only for a URL that cannot hold either.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.to_string()
+}
+
 async fn test(
     args: &[String],
     load: impl FnOnce() -> Result<Option<Config>, String>,
@@ -419,7 +430,8 @@ async fn test(
         let defs = config.map(|c| c.providers).unwrap_or_default();
         // Azure's preset address is a placeholder: there is nothing to ask until it is configured.
         let preset = PRESETS.iter().find(|p| p.name == target && !p.azure);
-        match (defs.iter().find(|d| d.id == target), preset) {
+        // The last block with an id is the one requests use.
+        match (defs.iter().rev().find(|d| d.id == target), preset) {
             (Some(def), _) => Probe::of(def),
             (None, Some(p)) => Ok(Probe::keyless(p.base_url)),
             (None, None) => {
@@ -430,7 +442,7 @@ async fn test(
             }
         }
     };
-    let url = probe.as_ref().ok().map(|p| p.url.clone());
+    let url = probe.as_ref().ok().map(|p| shown(&p.url));
     let key_env = probe.as_ref().ok().and_then(|p| p.key_env.clone());
     let (status, result) = match probe {
         Ok(p) => p.send().await,
@@ -691,5 +703,72 @@ mod tests {
         assert_eq!(unset.code, 1);
         assert!(unset.stdout.contains("FIRSTPASS_TEST_UNSET_KEY is not set"));
         assert!(calls.lock().unwrap().is_empty(), "nothing was sent");
+    }
+
+    /// A password in a configured URL is used and never shown, whether or not the probe works.
+    #[tokio::test]
+    async fn test_never_prints_a_password_in_a_configured_url() {
+        let (mock, _calls) = host().await;
+        let with_password = mock.replace("http://", "http://someone:hunter2@");
+        for (url, code) in [
+            (with_password.as_str(), 0),
+            ("http://someone:hunter2@127.0.0.1:1", 1),
+            ("http://:hunter2@127.0.0.1:1", 1),
+            ("http://hunter2@127.0.0.1:1", 1),
+            ("http://someone:hunter2/x@127.0.0.1:1", 1),
+        ] {
+            let config =
+                format!("[[provider]]\nid = \"gw\"\ndialect = \"openai\"\nbase_url = \"{url}\"\n");
+            for args in [&["test", "gw"][..], &["test", "gw", "--json"]] {
+                let out = cmd(args, &config).await;
+                assert_eq!(out.code, code, "{url}: {}", out.stdout);
+                let all = out.stdout + &out.stderr;
+                assert!(
+                    !all.contains("hunter2") && !all.contains("someone"),
+                    "{all}"
+                );
+            }
+        }
+        // The one config error that would quote a base URL.
+        let e = cmd(
+            &["test", "az"],
+            "[[provider]]\nid = \"az\"\ndialect = \"openai\"\nauth = \"azure_api_key\"\n\
+             api_key_env = \"K\"\napi_version = \"2024-10-21\"\n\
+             base_url = \"https://someone:hunter2@h/openai\"\n",
+        )
+        .await;
+        assert!(e.stderr.contains("base_url"), "{}", e.stderr);
+        assert!(!e.stderr.contains("hunter2"), "{}", e.stderr);
+    }
+
+    /// Of two blocks with one id, requests use the last: so does the probe, and so does the
+    /// virtual-key check for a credential.
+    #[tokio::test]
+    async fn a_repeated_provider_id_means_its_last_block_everywhere() {
+        let ((first, unused), (last, used)) = (host().await, host().await);
+        let block = |url: &str, env: &str| {
+            format!(
+                "[[provider]]\nid = \"twice\"\ndialect = \"openai\"\nbase_url = \"{url}\"\n\
+                 api_key_env = \"{env}\"\n"
+            )
+        };
+        let blocks = block(&first, "FIRSTPASS_TEST_UNSET_KEY") + &block(&last, "CARGO_PKG_NAME");
+        let out = cmd(&["test", "twice"], &blocks).await;
+        assert_eq!(out.code, 0, "{}", out.stdout);
+        let price = "[[price]]\nmodel = \"twice/m\"\ninput_per_mtok = 1.0\noutput_per_mtok = 1.0\n";
+        let (state, _rx) = app_state(&last, &["twice/m"], &(blocks + price));
+        let hi = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        assert_eq!(post(&state, "/v1/chat/completions", &[], &hi).await.0, 200);
+        assert_eq!(used.lock().unwrap().len(), 2);
+        assert!(unused.lock().unwrap().is_empty());
+
+        let routing = state.config.routing.as_ref().unwrap();
+        let rung = crate::vk::uncredentialed_rung(
+            &routing.routes[0],
+            &routing.providers,
+            &crate::config::OperatorKeys::default(),
+            |env: &str| (env == "CARGO_PKG_NAME").then(|| "k".to_owned()),
+        );
+        assert_eq!(rung, None);
     }
 }

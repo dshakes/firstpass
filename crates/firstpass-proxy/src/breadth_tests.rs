@@ -409,6 +409,36 @@ async fn a_model_name_with_slashes_is_served_priced_and_pinned() {
     }
 }
 
+/// A judge named by a bare provider id is called there, with that id as its model.
+#[tokio::test]
+async fn a_judge_named_by_a_bare_provider_id_still_judges() {
+    let (url, calls) = upstream(|call| match call.path.as_str() {
+        MESSAGES => (200, anthropic_ok()),
+        _ => (200, openai_ok()),
+    })
+    .await;
+    let extra = format!(
+        "[[provider]]\nid = \"qwen\"\ndialect = \"openai\"\nbase_url = \"{url}\"\n\
+         [[gate]]\nid = \"j\"\njudge = {{ model = \"qwen\", threshold = 0.5 }}\n"
+    );
+    let (mut state, _rx) = app_state(&url, &[SONNET], &extra);
+    let mut config = (*state.config).clone();
+    let mut routing = config.routing.take().unwrap();
+    routing.routes[0].gates = vec!["j".to_owned()];
+    config.routing = Some(routing);
+    state.config = Arc::new(config);
+    let body =
+        json!({"model": "m", "max_tokens": 9, "messages": [{"role": "user", "content": "hi"}]});
+    post(&state, MESSAGES, &[("x-api-key", "k")], &body).await;
+    let calls = calls.lock().unwrap();
+    let judged = calls
+        .iter()
+        .find(|c| c.path == CHAT)
+        .expect("the judge was called");
+    let sent: Value = serde_json::from_str(&judged.body).unwrap();
+    assert_eq!(sent["model"], "qwen");
+}
+
 // ── The provider, agent and API guides ───────────────────────────────────────
 
 /// Every TOML example in these pages is a config the binary loads, and no OpenAI-dialect base URL

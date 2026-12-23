@@ -197,9 +197,9 @@ pub struct SpendRow {
     pub escalations: u64,
     /// Requests whose answer no gate checked.
     pub ungated: u64,
-    /// Message batches among `requests`. What they cost was not recorded, so it is not in
-    /// `cost_usd`.
-    pub batches_cost_unknown: u64,
+    /// Message batches and background responses among `requests` whose cost was not recorded, so it
+    /// is not in `cost_usd`.
+    pub cost_not_recorded: u64,
     /// Drain flag; only when grouping by session.
     pub drain: Option<bool>,
     #[serde(skip)]
@@ -256,7 +256,7 @@ impl SpendRow {
         let unchecked = !matches!(t.final_.served_from, ServedFrom::Cache | ServedFrom::Error)
             && t.attempts.iter().all(|a| a.gates.is_empty());
         self.ungated += u64::from(t.ungated_reason.is_some() || unchecked);
-        self.batches_cost_unknown += u64::from(crate::relay::is_batch_cost_unknown(t));
+        self.cost_not_recorded += u64::from(crate::relay::is_cost_unknown(t));
     }
 
     fn add_whole(&mut self, t: &Trace) {
@@ -735,8 +735,8 @@ pub fn format(r: &Report) -> String {
     if let Some(s) = &r.session {
         lines.insert(0, format!("session {}", printable(s)));
     }
-    if r.total.batches_cost_unknown > 0 {
-        lines.push(crate::relay::batches_text(r.total.batches_cost_unknown));
+    if r.total.cost_not_recorded > 0 {
+        lines.push(crate::relay::cost_unknown_text(r.total.cost_not_recorded));
     }
     if r.omitted > 0 {
         lines.push(format!(
@@ -919,21 +919,29 @@ mod tests {
         assert!(close(all.cache_read_share.unwrap(), 0.8));
     }
 
-    /// A batch's 0 is not a cost: spend, savings and the scorecard all say so, in text and JSON.
+    /// The 0 of a batch or a background response is not a cost: spend, savings and the scorecard all say so, in text and JSON.
     #[test]
-    fn a_batch_is_counted_apart_from_spend_in_every_report() {
+    fn a_cost_that_was_not_recorded_is_counted_apart_from_spend_in_every_report() {
         use crate::{cli, scorecard};
         let mut batch = fixture().remove(0);
         batch.mode = firstpass_core::Mode::Observe;
         batch.ungated_reason = Some("batch_cost_unknown".to_owned());
         batch.final_.total_cost_usd = 0.0;
+        let mut background = batch.clone();
+        background.ungated_reason = Some("background_cost_unknown".to_owned());
         for (n, line) in [
             (0, None),
-            (1, Some("1 batch submission, cost not recorded")),
-            (2, Some("2 batch submissions, cost not recorded")),
+            (
+                1,
+                Some("1 batch or background submission, cost not recorded"),
+            ),
+            (
+                2,
+                Some("2 batch or background submissions, cost not recorded"),
+            ),
         ] {
             let mut traces = vec![fixture().remove(0)];
-            traces.extend(vec![batch.clone(); n]);
+            traces.extend([&background, &batch].into_iter().take(n).cloned());
             let mut said = Vec::new();
             for by in [GroupBy::Agent, GroupBy::Model, GroupBy::Session] {
                 let r = report(
@@ -944,19 +952,19 @@ mod tests {
                     },
                 );
                 let v = serde_json::to_value(&r).unwrap();
-                said.push((format(&r), v["total"]["batches_cost_unknown"].clone()));
+                said.push((format(&r), v["total"]["cost_not_recorded"].clone()));
             }
             let s = cli::summarize_savings(&traces);
             let v = serde_json::to_value(&s).unwrap();
-            said.push((cli::format_savings(&s), v["batches_cost_unknown"].clone()));
+            said.push((cli::format_savings(&s), v["cost_not_recorded"].clone()));
             let c = scorecard::Scorecard::from_traces(traces, &scorecard::Options::default());
             let v = serde_json::to_value(&c).unwrap();
-            said.push((c.render(), v["savings"]["batches_cost_unknown"].clone()));
+            said.push((c.render(), v["savings"]["cost_not_recorded"].clone()));
             for (text, json) in said {
                 assert_eq!(json, n, "{text}");
                 match line {
                     Some(line) => assert!(text.contains(line), "{text}"),
-                    None => assert!(!text.contains("batch submission"), "{text}"),
+                    None => assert!(!text.contains("cost not recorded"), "{text}"),
                 }
             }
         }

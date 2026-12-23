@@ -195,8 +195,10 @@ Feedback API is what no predictive router has.
   `/v1/responses/{id}` (with `/cancel` and `/input_items`) and `/v1/messages/batches` are relayed to
   their vendor without a ladder or a gate. An `{id}` outside `[A-Za-z0-9_-]{1,128}` is a 400. Embeddings
   are held to the session and day caps; a model with no price is a 400 and nothing is sent. Creating a
-  batch is refused while a `[budget]` cap is set; otherwise its receipt has
-  `ungated_reason = "batch_cost_unknown"`, and spend reports count it apart instead of as $0. A harness adopts Firstpass by changing one base URL
+  batch, or a Responses request with `background: true`, is refused while a `[budget]` cap is set;
+  otherwise its receipt has `ungated_reason = "batch_cost_unknown"` or `"background_cost_unknown"`, and
+  spend reports count it apart instead of as $0. An embeddings answer whose usage cannot be read is
+  charged the pre-call estimate (`"embeddings_cost_estimated"`). A harness adopts Firstpass by changing one base URL
   (`ANTHROPIC_BASE_URL=https://localhost:4130` or the hosted equivalent) — the same
   insertion pattern proven by compression/caching proxies.
 - Transparent pass-through of everything the policy doesn't touch: tool definitions,
@@ -1062,8 +1064,8 @@ than 65,536 ids to replace, or more than 64 collisions with ids it already uses 
 upstream call. A caller's credential, on a rung or on a relay, reaches only the built-in
 provider of its own vendor, or a `[[provider]]` with `forward_caller_key = true`; a `[[provider]]` with
 no key of its own is sent no credential. A rung is `provider/model`, split at the first `/`; a model that
-is put in a URL (Gemini, Azure, Bedrock, Vertex) may hold no `/`, `?`, `#` or `%`, and a config with one is
-refused at parse. A provider with `api_key_envs` (2 to 8 keys, OpenAI dialect or
+is put in a URL (Gemini, Azure, Bedrock, Vertex) may hold no `/`, `?`, `#` or `%`, except in a Bedrock ARN,
+and a config with one is refused at parse. A provider with `api_key_envs` (2 to 8 keys, OpenAI dialect or
 Azure) is called at most once per key that is set, moving to the next only on a 429. The matrix and the full
 loss table are in `docs/guide/providers.html`.
 

@@ -154,7 +154,7 @@ Saving about 64% against always calling the top model. At most 24.9% of gate-pas
     <tr><td><code>summary</code></td><td>The first line above.</td></tr>
     <tr><td><code>since</code>, <code>route</code></td><td>The filters used, or <code>null</code>.</td></tr>
     <tr><td><code>requests</code>, <code>enforced</code></td><td>Receipts in the window, and how many were routed.</td></tr>
-    <tr><td><code>savings</code></td><td><code>spent_usd</code>, <code>gate_usd</code>, <code>baseline_usd</code>, <code>savings_usd</code>, <code>savings_pct</code>, <code>traces</code>, <code>enforce_traces</code>, <code>batches_cost_unknown</code> (batch submissions in the window, whose cost is in none of the figures)</td></tr>
+    <tr><td><code>savings</code></td><td><code>spent_usd</code>, <code>gate_usd</code>, <code>baseline_usd</code>, <code>savings_usd</code>, <code>savings_pct</code>, <code>traces</code>, <code>enforce_traces</code>, <code>cost_not_recorded</code> (batch and background submissions in the window, whose cost is in none of the figures)</td></tr>
     <tr><td><code>served_failure</code></td><td><code>{"status": "unmeasured"}</code>, or <code>"measured"</code> with <code>sample</code>, <code>n</code>, <code>failed</code>, <code>rate</code>, <code>lo</code>, <code>hi</code>. <code>sample</code> is <code>random_audit</code>, <code>partial_audit</code> or <code>labelled_answers</code>; only the first is a random sample.</td></tr>
     <tr><td><code>cheapest_rung</code>, <code>escalated</code></td><td><code>count</code> and <code>of</code></td></tr>
     <tr><td><code>gates</code></td><td><code>gate_id</code>, <code>pass</code>, <code>fail</code>, <code>abstain</code> for each gate</td></tr>

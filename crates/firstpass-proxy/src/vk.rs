@@ -1212,7 +1212,8 @@ enum Cred<'a> {
 
 fn rung_cred<'a>(rung: &str, providers: &'a [ProviderDef]) -> Cred<'a> {
     let pid = rung.split('/').next().unwrap_or_default();
-    if let Some(def) = providers.iter().find(|p| p.id == pid) {
+    // The last block with an id is the one requests use.
+    if let Some(def) = providers.iter().rev().find(|p| p.id == pid) {
         return match def.auth {
             AuthScheme::ApiKey | AuthScheme::AzureApiKey => Cred::Env(def.key_envs().collect()),
             AuthScheme::AwsSigv4 | AuthScheme::GcpOauth => Cred::OwnChain,

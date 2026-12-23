@@ -373,6 +373,19 @@ fn is_url_safe_name(s: &str, max: usize, extra: &[u8]) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b) || extra.contains(&b))
 }
 
+/// Whether `s` is a Bedrock ARN, written raw or with its `:` and `/` percent-encoded. An
+/// application inference profile has no other name. No other escape is allowed, and no part
+/// between slashes is empty, `.` or `..`, so once its `/` are encoded it is one path segment.
+fn is_bedrock_arn(s: &str) -> bool {
+    let mut arn = s.to_owned();
+    for (escape, c) in [("%3A", ":"), ("%3a", ":"), ("%2F", "/"), ("%2f", "/")] {
+        arn = arn.replace(escape, c);
+    }
+    arn.starts_with("arn:")
+        && is_url_safe_name(&arn, 2048, b":/")
+        && !arn.split('/').any(|part| matches!(part, "" | "." | ".."))
+}
+
 /// What to do when an upstream MCP tool's definition changes after first being seen (ADR 0018 D3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2784,40 +2797,47 @@ impl Config {
         Ok(())
     }
 
-    /// Every model this config can call is a `provider/model`, so none is refused for its form on
-    /// the first request instead. Most providers take the model in the request body. Four build
-    /// their URL from it, and there it may hold nothing that could add to the path or query.
+    /// Every rung is a `provider/model`, so none is refused for its form on the first request
+    /// instead. A judge or consistency model may be a bare name: it is looked up as a provider and
+    /// is also the model. Most providers take the model in the request body. Four build their URL
+    /// from it, and there it may hold nothing that could add to the path or query.
     fn validate_models(&self) -> Result<()> {
-        let mut models: Vec<(String, &String)> = Vec::new();
+        // (where it was written, whether it is a rung, the model)
+        let mut models: Vec<(String, bool, &String)> = Vec::new();
         for (i, r) in self.routes.iter().enumerate() {
-            models.extend(
-                r.ladder
-                    .iter()
-                    .map(|m| (format!("route[{i}] ladder rung"), m)),
-            );
+            let ladder = r.ladder.iter();
+            models.extend(ladder.map(|m| (format!("route[{i}] ladder rung"), true, m)));
             let challengers = r.challenger.iter().flat_map(|c| &c.ladder);
-            models.extend(challengers.map(|m| (format!("route[{i}] challenger rung"), m)));
+            models.extend(challengers.map(|m| (format!("route[{i}] challenger rung"), true, m)));
         }
         for g in &self.gate_defs {
             let judge = g.judge.as_ref().map(|j| &j.model);
             let used = judge
                 .into_iter()
                 .chain(g.consistency.as_ref().map(|c| &c.model));
-            models.extend(used.map(|m| (format!("gate {:?} model", g.id), m)));
+            models.extend(used.map(|m| (format!("gate {:?} model", g.id), false, m)));
         }
-        for (what, rung) in models {
+        for (what, is_rung, name) in models {
             // `@low` and `@batch` are the rung's, not the model's.
-            let m = ModelRef::parse(crate::cost::split_rung(rung).0).map_err(|_| {
-                Error::InvalidConfig(format!(
-                    "{what} {rung:?} is not a `provider/model` string (no spaces, no empty, `.` or \
+            let base = crate::cost::split_rung(name).0;
+            if is_rung && ModelRef::parse(base).is_err() {
+                return Err(Error::InvalidConfig(format!(
+                    "{what} {name:?} is not a `provider/model` string (no spaces, no empty, `.` or \
                      `..` part)"
-                ))
-            })?;
-            let Some(p) = self.providers.iter().rev().find(|p| p.id == m.provider) else {
+                )));
+            }
+            if base.contains(char::is_control) {
+                return Err(Error::InvalidConfig(format!(
+                    "{what} {name:?} holds a control character"
+                )));
+            }
+            let (provider, model) = base.split_once('/').unwrap_or((base, base));
+            let Some(p) = self.providers.iter().rev().find(|p| p.id == provider) else {
                 continue;
             };
             let (max, extra, kind) = match (p.auth, p.dialect) {
                 (AuthScheme::AzureApiKey, _) => (64, "", "an Azure deployment"),
+                (AuthScheme::AwsSigv4, _) if is_bedrock_arn(model) => continue,
                 // Model ids like `anthropic.claude-3-5-haiku-20241022-v1:0`.
                 (AuthScheme::AwsSigv4, _) => (256, ":", "a Bedrock model"),
                 // Model ids like `claude-haiku-4-5@20251001`.
@@ -2826,12 +2846,11 @@ impl Config {
                 (AuthScheme::ApiKey, Dialect::Gemini) => (256, "", "a Gemini model"),
                 (AuthScheme::ApiKey, Dialect::Openai | Dialect::Anthropic) => continue,
             };
-            if !is_url_safe_name(&m.model, max, extra.as_bytes()) {
+            if !is_url_safe_name(model, max, extra.as_bytes()) {
                 return Err(Error::InvalidConfig(format!(
-                    "{what} {rung:?}: {:?} is not {kind} name. It becomes part of the URL, so it may \
-                     hold letters, digits and `._-{extra}` only, start with a letter or digit, and be \
-                     at most {max} long",
-                    m.model
+                    "{what} {name:?}: {model:?} is not {kind} name. It becomes part of the URL, so \
+                     it may hold letters, digits and `._-{extra}` only, start with a letter or \
+                     digit, and be at most {max} long"
                 )));
             }
         }
@@ -2871,12 +2890,12 @@ impl Config {
             let base = p.base_url.trim_end_matches('/');
             let is_http = base.starts_with("https://") || base.starts_with("http://");
             if !is_http || base.contains(['?', '#']) || base.ends_with("/openai") {
-                return bad(format!(
-                    "base_url {:?} must be the resource address, \
-                     https://<resource>.openai.azure.com, with no /openai, query or fragment: \
-                     the rest of the path is added per request",
-                    p.base_url
-                ));
+                // Not quoted: it may hold a password.
+                return bad(
+                    "base_url must be the resource address, https://<resource>.openai.azure.com, \
+                     with no /openai, query or fragment: the rest of the path is added per request"
+                        .to_owned(),
+                );
             }
         }
         Ok(())
@@ -3720,9 +3739,9 @@ project = "my-gcp-project"
         assert_eq!(c.unwrap().routes[0].ladder, [M]);
     }
 
-    /// Whatever a request would refuse is refused here, with the place it was written.
+    /// A rung no request could be served by is refused here, with the place it was written.
     #[test]
-    fn a_model_that_is_no_reference_is_refused_at_parse_wherever_it_is_named() {
+    fn a_rung_that_is_no_reference_is_refused_at_parse() {
         const OK: &str = "openai/gpt-4.1-mini";
         for bad in [
             "no-slash",
@@ -3736,15 +3755,11 @@ project = "my-gcp-project"
             "openai/@low",
             "openai/..@low",
         ] {
-            for (at, want) in [
-                (0, "route[0] ladder rung"),
-                (1, "route[0] challenger rung"),
-                (2, "gate \"j\" model"),
-                (3, "gate \"c\" model"),
+            for (m, want) in [
+                ([bad, OK], "route[0] ladder rung"),
+                ([OK, bad], "route[0] challenger rung"),
             ] {
-                let mut m = [OK; 4];
-                m[at] = bad;
-                let e = Config::parse(&with_models("", m[0], m[1], m[2], m[3]))
+                let e = Config::parse(&with_models("", m[0], m[1], OK, OK))
                     .unwrap_err()
                     .to_string();
                 assert!(
@@ -3753,6 +3768,70 @@ project = "my-gcp-project"
                 );
             }
         }
+    }
+
+    /// A judge or consistency model needs no `provider/`: a bare provider id is called with that
+    /// name as its model, and one naming no provider is skipped with a warning. Neither ever
+    /// stopped the config from loading. A control character does.
+    #[test]
+    fn a_gate_model_needs_no_provider_prefix() {
+        const OK: &str = "openai/gpt-4.1-mini";
+        let qwen = "[[provider]]\nid = \"qwen\"\ndialect = \"openai\"\nbase_url = \"http://h\"\n";
+        for m in [
+            "qwen",
+            "claude-haiku-4-5",
+            "qwen/",
+            "qwen//m",
+            "qwen/a b",
+            "qwen/../m",
+        ] {
+            let c = Config::parse(&with_models(qwen, OK, "qwen/m", m, m)).unwrap();
+            assert_eq!(c.gate_defs[0].judge.as_ref().unwrap().model, m);
+        }
+        for bad in ["qwen\n", "qwen/a\tb", "a\r"] {
+            for m in [[bad, OK], [OK, bad]] {
+                let e = Config::parse(&with_models("", OK, "qwen/m", m[0], m[1])).unwrap_err();
+                assert!(e.to_string().contains("control character"), "{bad:?}: {e}");
+            }
+        }
+    }
+
+    /// A Bedrock ARN loads as written or percent-encoded, since an application inference profile
+    /// has no other name. It is the one name with a `/` or `%` that a URL-path provider takes.
+    #[test]
+    fn a_bedrock_arn_loads_raw_or_encoded_and_nothing_else_with_a_percent() {
+        let bedrock = "[[provider]]\nid = \"p\"\ndialect = \"anthropic\"\nauth = \"aws_sigv4\"\nregion = \"us-east-1\"\n";
+        for arn in [
+            "p/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a1b2c3",
+            "p/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Aapplication-inference-profile%2Fa1b2c3",
+            "p/arn%3aaws%3abedrock%3aus-east-1%3a123456789012%3ainference-profile%2fa1b2c3",
+        ] {
+            Config::parse(&with_models(bedrock, arn, "openai/m", arn, arn)).unwrap();
+        }
+        const OK: &str = "openai/gpt-4.1-mini";
+        for bad in [
+            "p/arn:aws:x/../y",
+            "p/arn%3Aaws%3Ax%2F..%2Fy",
+            "p/arn%3Aaws%3Ax%2F%2e%2e%2Fy",
+            "p/arn:aws:x%252Fy",
+            "p/arn:aws:x//y",
+            "p/arn:aws:x/",
+            "p/arn:aws:x?y",
+            "p/arn:aws:x#y",
+            "p/arn:aws:x%3Fy",
+            "p/x%2Fy",
+            "p/x/y",
+        ] {
+            for m in [[bad, OK], [OK, bad]] {
+                let e = Config::parse(&with_models(bedrock, m[0], "openai/m", m[1], OK));
+                let e = e.unwrap_err().to_string();
+                assert!(e.contains(&format!("{bad:?}")), "{bad}: {e}");
+            }
+        }
+        // A bare id is checked too: it is the model name that goes in the URL.
+        Config::parse(&with_models(bedrock, OK, "openai/m", "p", "p")).unwrap();
+        let odd = bedrock.replace("\"p\"", "\"p?x\"");
+        assert!(Config::parse(&with_models(&odd, OK, "openai/m", "p?x", OK)).is_err());
     }
 
     /// On the providers that build a URL from the model, nothing that could add a path segment, a

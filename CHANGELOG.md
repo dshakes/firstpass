@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+### Upgrading
+- **The proxy does not start if a config has one of these.** Run `firstpass doctor` with your config
+  first. Each error names the rung or gate.
+  - **A ladder or challenger rung with no provider** (`"claude-haiku-4-5"`), also on an `observe` route.
+    It could never be served. Write `provider/model`: `"anthropic/claude-haiku-4-5"`.
+  - **A rung with a space, a control character, or an empty, `.` or `..` part** (`"local/my model"`).
+    Rename the model on your server, or serve it under another name.
+  - **On a Gemini, Bedrock or Vertex provider, a model name with anything but** letters, digits, `.`, `_`
+    and `-` (also `:` on Bedrock, `@` on Vertex), or not starting with a letter or digit: in a ladder, a
+    challenger, a judge or a consistency gate. The name becomes part of the URL. A Bedrock ARN is
+    accepted, raw or with `:` and `/` percent-encoded; no other percent-encoding is.
+  - **A judge or consistency model with a control character.**
+- A judge or consistency model with no provider still loads and works as it did: `"qwen"` calls the
+  provider `qwen` with the model `qwen`, and a name that is no provider skips the gate with a warning.
+- A rung whose model holds a `/` used to fail and pass the request to the next rung. It is now served,
+  so traffic and spend can move to it.
+
 ### Security
 - **A caller's key no longer reaches a custom provider.** A `[[provider]]` without `api_key_env` was
   sent the caller's credential for its dialect (or the server's ambient one), so a keyless local or
@@ -25,10 +42,16 @@
 ### Fixed
 - **Model names may contain `/`.** `openrouter/anthropic/claude-sonnet-5`, or a Together or Fireworks
   id, used to load as a rung and then fail on every request. The provider is now the text before the
-  first `/` and the model is the rest. **Behaviour change:** a model name a request could not use is
-  now refused when the config is read, with the rung named: one with spaces or an empty, `.` or `..`
-  part, and on Gemini, Azure, Bedrock and Vertex, whose URLs hold the model, one with anything but
-  letters, digits, `.`, `_`, `-` (and `:` on Bedrock, `@` on Vertex).
+  first `/` and the model is the rest. Names a request could not use are refused when the config is
+  read (see Upgrading).
+- **Bedrock ARNs work as rungs.** The `/` in one is encoded, so it stays one part of the URL. Not tried
+  against AWS.
+- **A `background: true` response can no longer pass a `[budget]` cap.** Its cost is not known when its
+  receipt is written. **Behaviour change:** it is a 400 while any cap is set, as is a `/v1/responses`
+  body Firstpass cannot parse. With no cap it works as before, and its receipt says
+  `background_cost_unknown`.
+- **With virtual keys, the credential check read the first of two `[[provider]]` blocks with one id.**
+  Requests use the last; now the check does too.
 - **The custom provider example in the docs had `/v1` in its base URL**, which sent calls to `/v1/v1/…`.
 - **A blocking guard also stops the native Responses relay.** When every rung refused a Responses
   request's shape, or one did and another failed in passing, the request was relayed un-gated even
@@ -76,8 +99,11 @@
   - Embeddings are held to `per_day_usd` and `per_session_usd`. A model with no `[[price]]` is a 400 that
     prints the block to add, and nothing is sent.
   - Creating a batch is a 400 while any `[budget]` cap is set, since its cost is not known then.
-    Otherwise its receipt says `ungated_reason = "batch_cost_unknown"`, and `firstpass spend`, `savings`
-    and `scorecard` report "N batch submissions, cost not recorded" (`batches_cost_unknown` in `--json`).
+    Otherwise its receipt says `ungated_reason = "batch_cost_unknown"`. `firstpass spend`, `savings` and
+    `scorecard` report such batches and background responses as "N batch or background submissions,
+    cost not recorded" (`cost_not_recorded` in `--json`).
+  - An embeddings answer that is over 64 MB, breaks off or reports no usage is charged an estimate, one
+    input token per byte of the request, and the receipt says `embeddings_cost_estimated`.
 - **`anthropic-beta` is passed to Vertex.** It is not passed to Bedrock. Tested on the request that is
   built, not against Vertex.
 - **`firstpass launch aider`** sets `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL`.

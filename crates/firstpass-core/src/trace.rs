@@ -293,8 +293,9 @@ pub struct Trace {
     pub key_id: Option<String>,
     /// Why this request was served WITHOUT gating although an `enforce` route matched it (e.g.
     /// `ladder_dialect_mismatch`, `mode_observe`), or `no_gate_ran` when no gate reached a verdict
-    /// on the served answer. `batch_cost_unknown` marks a relayed message batch, whose
-    /// `total_cost_usd` is 0 without being its cost. Absent otherwise, and skipped when absent, so
+    /// on the served answer. `batch_cost_unknown` and `background_cost_unknown` mark a message
+    /// batch and a background response, whose `total_cost_usd` is 0 without being the cost;
+    /// `embeddings_cost_estimated` marks one that is an estimate. Absent otherwise, and skipped when absent, so
     /// a receipt written before this field existed still deserializes and re-derives the same hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ungated_reason: Option<String>,
