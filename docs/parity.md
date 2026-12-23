@@ -53,7 +53,7 @@ which is the usual shape of parity work:
 ### Struck on re-check — already present
 
 - **Subagent-aware routing.** `[route.match]` already matches on `subagent`, and also on `agent`,
-  `task_kind`, and `language`. Wider than the surveyed equivalent, which keys on subagent alone.
+  `task_kind`, `request_class`, `agent_type` and `client_model`. Wider than the surveyed equivalent, which keys on subagent alone.
 - **Stage router.** The gated ladder *is* staged escalation, with the stage boundary decided by a
   gate on real output rather than a prediction. Composing profiles is a config-ergonomics nicety,
   not a missing capability.

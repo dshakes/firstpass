@@ -102,6 +102,9 @@
   The provider's own body and host are never echoed. 429, 5xx, 408 and 409 behave as before.
 - **Errors use the inbound API's envelope:** Anthropic gets the top-level `"type": "error"`, OpenAI
   `code` and `param`, Gemini `code` and `status`. `error.type` and `error.message` keep their place.
+- **Two config keys that did nothing are now rejected at parse:** `match.language` (nothing detects a
+  request's language, so the route never fired) and `upgrade_on = ["repeat_tool_errors"]`. A config
+  that has either no longer starts; remove the key.
 - The proxy shuts down gracefully on SIGTERM as well as Ctrl-C. It used to ignore SIGTERM, so
   `docker stop` and Kubernetes waited out the grace period and killed it.
 - With `FIRSTPASS_CONFIG` set, SIGHUP no longer terminates the proxy.

@@ -950,7 +950,8 @@ pub struct Match {
     /// Require a specific task kind.
     #[serde(default)]
     pub task_kind: Option<TaskKind>,
-    /// Require the language to be one of these (or this one, if a bare string).
+    /// Reserved: rejected by [`Config::parse`], because nothing sets [`Features::language`] on a
+    /// request and a route that names one could never fire.
     #[serde(default)]
     pub language: Option<StringOrVec>,
     /// Require what the agent says this request is: `main`, `subagent`, `workflow`,
@@ -1087,7 +1088,7 @@ pub enum UpgradeSignal {
     /// A gate failure on the pinned rung triggers an escalation; the session re-pins to the rung
     /// that passed.
     GateFail,
-    /// (future) Repeated tool-call errors trigger an upgrade.
+    /// Reserved: rejected by [`Config::parse`], because nothing acts on it.
     RepeatToolErrors,
 }
 
@@ -1992,6 +1993,24 @@ impl Config {
                 return Err(Error::InvalidConfig(format!(
                     "route[{i}]: stream = \"window\" is not yet supported (enforce mode has no \
                      streaming upstream call); remove the key or set \"buffer\""
+                )));
+            }
+            // Both parsed for a while and did nothing. The keys stay known so the message can say
+            // why, where `unknown field` could not.
+            if route.match_.language.is_some() {
+                return Err(Error::InvalidConfig(format!(
+                    "route[{i}]: match.language can never match: nothing detects a request's \
+                     language, so this route would silently never fire; remove the key (match on \
+                     agent, subagent, request_class, agent_type or client_model instead)"
+                )));
+            }
+            if let Some(s) = &route.session
+                && s.upgrade_on.contains(&UpgradeSignal::RepeatToolErrors)
+            {
+                return Err(Error::InvalidConfig(format!(
+                    "route[{i}]: session.upgrade_on = \"repeat_tool_errors\" is not implemented \
+                     and would never upgrade a session; use \"gate_fail\" ([breaker] \
+                     max_repeat_tool_calls stops repeated failing calls)"
                 )));
             }
             // A `*` anywhere else would be compared literally, so the route would never match.
@@ -3568,6 +3587,26 @@ id = "verify"
 decision = { provider = "typesafe", timeout_ms = 0 }
 "#;
         assert!(matches!(Config::parse(toml), Err(Error::InvalidConfig(_))));
+    }
+
+    #[test]
+    fn keys_that_could_never_act_are_rejected_with_the_reason() {
+        let route = |m: &str, extra: &str| {
+            format!(
+                "[[route]]\nmatch = {{ {m} }}\nmode = \"enforce\"\n\
+                 ladder = [\"anthropic/claude-haiku-4-5\"]\n{extra}"
+            )
+        };
+        let err = |toml: String| Config::parse(&toml).unwrap_err().to_string();
+        for lang in ["\"rust\"", "[\"rust\", \"go\"]"] {
+            let e = err(route(&format!("language = {lang}"), ""));
+            assert!(e.contains("can never match"), "{e}");
+        }
+        let session =
+            |on: &str| format!("[route.session]\npolicy = \"pin\"\nupgrade_on = [{on}]\n");
+        let e = err(route("", &session("\"gate_fail\", \"repeat_tool_errors\"")));
+        assert!(e.contains("not implemented"), "{e}");
+        assert!(Config::parse(&route("", &session("\"gate_fail\""))).is_ok());
     }
 
     #[test]

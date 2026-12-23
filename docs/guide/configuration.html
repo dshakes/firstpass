@@ -112,12 +112,12 @@ gates  = [&quot;non-empty&quot;]</code></pre></div>
 <div class="recap">One required block, one required env var (<code>FIRSTPASS_CONFIG</code>, no default path). Every optional section defaults to off and adds no behaviour until you add it.</div>
 
 <h2 id="route">[[route]]<a class="anchor" href="#route" aria-label="Link to this section">#</a></h2>
-<div class="tldr">Repeatable and ordered — <b>first match wins</b>. Routing is a predicate over request <b>features</b> (calling agent, subagent, task kind, language) — <b>not a URL path</b>: both wire endpoints (<code>/v1/messages</code>, <code>/v1/chat/completions</code>) share the same route table. An empty <code>match = {}</code> matches everything, so put it last as the catch-all.</div>
+<div class="tldr">Repeatable and ordered — <b>first match wins</b>. Routing is a predicate over request <b>features</b> (calling agent, subagent, task kind) — <b>not a URL path</b>: both wire endpoints (<code>/v1/messages</code>, <code>/v1/chat/completions</code>) share the same route table. An empty <code>match = {}</code> matches everything, so put it last as the catch-all.</div>
 <p>Each <code>[[route]]</code> binds a slice of traffic to a <code>mode</code> and a <code>ladder</code>. Routes are matched top to bottom; the first one whose <code>match</code> claims the request wins.</p>
 <div class="tblwrap"><table>
   <thead><tr><th>Key</th><th>Type</th><th>Default</th><th>Meaning</th></tr></thead>
   <tbody>
-    <tr><td><code>match</code></td><td>table</td><td><code>{}</code> (matches all)</td><td><code>agent</code>, <code>subagent</code> (string or list), <code>task_kind</code>, <code>language</code> (string or list), <code>request_class</code>, <code>agent_type</code>, <code>client_model</code> (<a href="#match">below</a>). Every present field is an AND-constraint.</td></tr>
+    <tr><td><code>match</code></td><td>table</td><td><code>{}</code> (matches all)</td><td><code>agent</code>, <code>subagent</code> (string or list), <code>task_kind</code>, <code>request_class</code>, <code>agent_type</code>, <code>client_model</code> (<a href="#match">below</a>). Every present field is an AND-constraint.</td></tr>
     <tr><td><code>mode</code></td><td><code>"enforce"</code> | <code>"observe"</code></td><td>—, required</td><td>Gate before serving (enforce) or forward + record only (observe).</td></tr>
     <tr><td><code>ladder</code></td><td>list of <code>provider/model</code></td><td><code>[]</code></td><td>Ordered cheapest→most capable. Firstpass always opens on entry 0. A rung may carry an effort and tier suffix (<a href="#rungs">below</a>).</td></tr>
     <tr><td><code>gates</code></td><td>list of gate ids</td><td><code>[]</code></td><td>Inline gates run before serving (enforce mode).</td></tr>
@@ -148,7 +148,7 @@ ladder = [&quot;anthropic/claude-opus-4-8&quot;]
 [[gate]]
 id    = &quot;judge&quot;
 judge = { model = &quot;anthropic/claude-opus-4-8&quot;, rubric = &quot;Is the answer correct and complete?&quot;, threshold = 0.7 }</code></pre></div>
-<div class="note warn"><span class="nt">Common mistake</span> Writing <code>match = "/v1/chat/completions"</code> to scope a route to one wire endpoint. <code>match</code> is a struct of request <b>features</b> — it has no concept of a URL path. Both inbound endpoints share the same route table and are distinguished only by which wire dialect the caller used to talk to Firstpass, translated transparently either way. Scope routes by <code>agent</code> / <code>subagent</code> / <code>task_kind</code> / <code>language</code> instead.</div>
+<div class="note warn"><span class="nt">Common mistake</span> Writing <code>match = "/v1/chat/completions"</code> to scope a route to one wire endpoint. <code>match</code> is a struct of request <b>features</b> — it has no concept of a URL path. Both inbound endpoints share the same route table and are distinguished only by which wire dialect the caller used to talk to Firstpass, translated transparently either way. Scope routes by <code>agent</code> / <code>subagent</code> / <code>task_kind</code> instead.</div>
 <div class="note info"><span class="nt">Under the hood</span> An unlisted inline gate id in <code>gates</code> (misspelled, or never defined by a <code>[[gate]]</code> block) is a parse error: the proxy refuses to start and names the id. It used to be skipped at request time with only a log line, which made a silently dropped gate look identical to a passing one.</div>
 <p class="subh" id="match">Wire-signal match keys</p>
 <p>These three read what the coding agent already says about a request, from its headers, with no model call and no prompt inspection.</p>
@@ -160,7 +160,7 @@ judge = { model = &quot;anthropic/claude-opus-4-8&quot;, rubric = &quot;Is the a
     <tr><td><code>client_model</code></td><td>exact name, or a prefix ending in <code>*</code></td><td>The <code>model</code> the client asked for.</td></tr>
   </tbody>
 </table></div>
-<div class="note warn"><span class="nt">Limits</span> Claude Code sends the class and agent type only with <code>CLAUDE_CODE_GATEWAY_HINT_HEADERS=1</code>, which <code>firstpass launch claude</code> sets (<a href="agents.html#signals">signals</a>). The headers are client claims: do not give a class a weaker route than you would give any caller. <code>task_kind</code> is set only for agent types <code>explore</code> and <code>review</code>, and <code>language</code> is not set.</div>
+<div class="note warn"><span class="nt">Limits</span> Claude Code sends the class and agent type only with <code>CLAUDE_CODE_GATEWAY_HINT_HEADERS=1</code>, which <code>firstpass launch claude</code> sets (<a href="agents.html#signals">signals</a>). The headers are client claims: do not give a class a weaker route than you would give any caller. <code>task_kind</code> is set only for agent types <code>explore</code> and <code>review</code>. <code>match.language</code> is rejected at parse: nothing detects a request's language, so such a route could never fire.</div>
 <p class="subh" id="rungs">Effort and tier suffixes on a rung</p>
 <p>A ladder entry is <code>provider/model</code>, optionally followed by <code>@low</code>, <code>@medium</code> or <code>@high</code>, and then <code>@batch</code>: <code>provider/model[@low|@medium|@high][@batch]</code>. Only those exact suffixes are recognised, so a model id that itself contains <code>@</code> passes through as a plain model.</p>
 <ul>
@@ -221,7 +221,7 @@ decision = { provider = &quot;typesafe&quot;, model = &quot;jev-latest&quot;, th
     <tr><td><code>policy</code></td><td><code>"pin"</code> | <code>"per_request"</code></td><td>required</td><td><code>"pin"</code> turns pinning on. <code>"per_request"</code> is the same as no block.</td></tr>
     <tr><td><code>safety_margin</code></td><td>float &ge; 0</td><td><code>0.5</code></td><td>A downgrade needs expected remaining calls <em>greater than</em> break-even &times; <code>(1 + safety_margin)</code>.</td></tr>
     <tr><td><code>expected_remaining_calls</code></td><td>float &gt; 0</td><td>learned</td><td>Override the estimate. Without it: 3 &times; the session's mean calls per turn (at least 10) once a turn has completed, else 20.</td></tr>
-    <tr><td><code>upgrade_on</code></td><td>list</td><td><code>["gate_fail"]</code></td><td>Whether an escalation is recorded as an upgrade. <code>"repeat_tool_errors"</code> parses and does nothing yet.</td></tr>
+    <tr><td><code>upgrade_on</code></td><td>list</td><td><code>["gate_fail"]</code></td><td>Whether an escalation is recorded as an upgrade. <code>"repeat_tool_errors"</code> is not implemented and is rejected at parse.</td></tr>
     <tr><td><code>downgrade</code></td><td><code>"at_turn_boundary"</code> | <code>"never"</code></td><td><code>"at_turn_boundary"</code></td><td>A turn boundary is read from the request body: its last item is new user text, not a tool result.</td></tr>
   </tbody>
 </table></div>

@@ -719,7 +719,7 @@ cmd = ["scripts/gates/lint-diff"]
 ```
 
 `match` keys are ANDed and the first matching route wins: `agent`, `subagent`, `task_kind`,
-`language`, `request_class`, `agent_type`, `client_model`.
+`request_class`, `agent_type`, `client_model`.
 
 - `request_class`: `main` | `subagent` | `workflow` | `compaction` | `auxiliary` | `unknown`.
 - `agent_type`: `explore` | `plan` | `general-purpose` | `custom` | `teammate` | `fork` | `review`.
@@ -730,7 +730,8 @@ These come from request headers, with no model call and no prompt inspection, in
 `x-claude-code-agent-type` (sent when the client runs with `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1`,
 which `firstpass launch claude` sets); Codex's `x-openai-subagent`; else `x-claude-code-agent-id`
 implies `subagent`; else `unknown`. `task_kind` is set only for agent type `explore` and `review`;
-nothing infers `code_edit`, `test_gen`, `extract` or `chat`, and `language` is not yet set.
+nothing infers `code_edit`, `test_gen`, `extract` or `chat`. `match.language` is rejected at parse:
+nothing detects a request's language, so the route could never fire.
 
 The headers are client claims. They choose among the routes the operator configured and nothing
 else: virtual-key allow-lists and budgets are checked against the route they select. A client can
@@ -746,7 +747,7 @@ switches that would rewrite more cache than the remaining session would ever sav
 policy                   = "pin"
 safety_margin            = 0.5     # authorise switch only when break_even × 1.5 ≤ remaining
 expected_remaining_calls = 30.0    # optional override; default: 3 × mean calls per turn (min 10), else 20
-upgrade_on               = ["gate_fail"]          # default
+upgrade_on               = ["gate_fail"]          # default, and the only signal implemented
 downgrade                = "at_turn_boundary"     # default; or "never"
 ```
 
