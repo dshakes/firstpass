@@ -709,6 +709,29 @@ async fn shadow_paired_and_probe_calls_are_held_to_the_day_cap() {
     }
 }
 
+/// A probe of a rung the caller's key pays for, on a ladder the operator pays for, is the only
+/// charge to that key: nothing else would store it.
+#[tokio::test]
+async fn a_probe_is_still_counted_after_a_restart() {
+    let (url, calls) = prompt_vendor(Messages, false, Duration::ZERO).await;
+    let extra = "[escalation.probe]\nk = 2\nsample_rate = 1.0\n[budget]\nper_day_usd = 100.0\n";
+    let (mut state, mut rx) = app_state(&url, &[HAIKU, MINI], extra);
+    remember(&mut state);
+    let request = axum::http::Request::post(MESSAGES)
+        .header("x-api-key", "caller")
+        .body(Body::from(Messages.big(false)))
+        .unwrap();
+    let response = app(state.clone()).unwrap().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let served = receipt(&mut rx).await.final_.total_cost_usd;
+    assert!(
+        state.byok.spent() > served * 2.5,
+        "the probe was not charged"
+    );
+    restart(&mut state).await;
+}
+
 /// An enforced rung whose connection is lost after the request was sent may have been billed.
 #[tokio::test]
 async fn an_enforced_call_that_is_lost_is_charged_to_the_caps() {
