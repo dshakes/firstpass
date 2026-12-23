@@ -28,12 +28,12 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/dshakes/firstpass/relea
 # see one gated decision and its receipt: no API key, local mock model
 firstpass demo
 
-# observe your own traffic
-firstpass up
-# in another terminal:
-export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
-# use your agent as usual, then, from the directory where the proxy runs:
-firstpass trace
+# set it up for this machine: prints the plan first, changes nothing until --apply
+firstpass onboard
+firstpass onboard --apply      # writes firstpass.toml, starts the proxy in observe mode, self-tests
+firstpass launch claude        # or: codex, gemini. Your agent now runs through the proxy
+firstpass spend                # what each session, agent and model cost
+firstpass offboard             # undo: removes the shell line, stops the proxy
 ```
 
 Turn on routing with a `firstpass.toml`:
