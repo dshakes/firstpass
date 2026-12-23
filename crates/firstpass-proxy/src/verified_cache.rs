@@ -871,6 +871,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            stream_window: None,
             audit: None,
         }
     }

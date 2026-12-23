@@ -1889,7 +1889,7 @@ pub fn monitor_from_traces(
             route_ix,
             rec,
             t.final_.total_cost_usd,
-            t.final_.served_from == firstpass_core::ServedFrom::Error,
+            t.final_.served_from == firstpass_core::ServedFrom::Error && !t.client_disconnected(),
             truncated_attempts(t),
         );
         if rec.arm == Arm::Incumbent {
@@ -2328,6 +2328,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            stream_window: None,
             audit: None,
         }
     }

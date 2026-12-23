@@ -41,6 +41,8 @@ pub(crate) struct Note {
     /// Set when the enforce pipeline takes the request, before it has an outcome (streaming).
     engaged: OnceLock<bool>,
     served: OnceLock<Served>,
+    /// Set when the answer may be window-streamed (`stream = "window"`).
+    windowed: OnceLock<()>,
     /// A `[breaker]` in warn mode tripped: stamped on this request's receipt.
     breaker: OnceLock<firstpass_core::BreakerTrip>,
     /// What inbound translation lost, for every rung sent the translated form.
@@ -171,6 +173,12 @@ pub(crate) fn passthrough(provider: &str, model: Option<&str>) {
 pub(crate) fn engaged(route_has_gates: bool) {
     with(|n| {
         let _ = n.engaged.set(route_has_gates);
+    });
+}
+
+pub(crate) fn windowed() {
+    with(|n| {
+        let _ = n.windowed.set(());
     });
 }
 
@@ -338,14 +346,15 @@ impl Note {
     }
 
     fn stamp(&self, headers: &mut HeaderMap, success: bool) {
-        // Every request the enforce pipeline takes is buffered: `stream = "window"` is rejected
-        // at config parse until there is a streaming enforce path.
         if self.passthrough.get().is_none()
             && (self.served.get().is_some() || (success && self.engaged.get().is_some()))
         {
             headers.insert(
                 HeaderName::from_static("x-firstpass-stream-mode"),
-                HeaderValue::from_static("buffer"),
+                HeaderValue::from_static(match self.windowed.get() {
+                    Some(()) => "window",
+                    None => "buffer",
+                }),
             );
         }
         for (name, value) in self.fields(success) {

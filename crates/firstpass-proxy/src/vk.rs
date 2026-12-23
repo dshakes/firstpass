@@ -1653,7 +1653,7 @@ impl Grant {
 
     /// The floor a call to `model` is recorded at (see [`Grant::dispatch`]); `None` for an
     /// unpriced observe model or poisoned state.
-    fn floor_of(&self, model: Option<&str>) -> Option<f64> {
+    pub(crate) fn floor_of(&self, model: Option<&str>) -> Option<f64> {
         let f = self.floors.lock().ok()?;
         let floor = match model {
             Some(m) => f
@@ -1698,7 +1698,10 @@ impl Grant {
                 .attempts
                 .iter()
                 .filter(|a| {
-                    a.in_tokens + a.out_tokens + a.cache_read_tokens + a.cache_write_tokens > 0
+                    // A cut window stream has no usage but is on the receipt at its worst case.
+                    a.cost_usd > 0.0
+                        || a.in_tokens + a.out_tokens + a.cache_read_tokens + a.cache_write_tokens
+                            > 0
                 })
                 .count(),
             _ => 0,
@@ -5015,6 +5018,79 @@ mod serving_tests {
             "debit equals the receipt's cost"
         );
         assert!(t.final_.total_cost_usd > 0.0);
+    }
+
+    /// `stream = "window"` (ADR 0021): concurrent streams cannot overdraw a key, and a stream cut
+    /// before its usage arrives is charged its worst case once, on the receipt and on the key.
+    #[tokio::test]
+    async fn b4_a_window_stream_is_held_to_its_keys_budget() {
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let mock = Mock {
+            hold: Some(Arc::clone(&hold)),
+            ..Mock::default()
+        };
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        // The mock's Anthropic stream has no text, so the gate must not need any.
+        let toml = enforce_toml(r#"["anthropic/claude-haiku-4-5"]"#, "stream = \"window\"\n");
+        let body = r#"{"model":"claude-haiku-4-5","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+        let floor = (body.len() as f64 + 16.0 * 5.0) / 1e6;
+        let mut h = harness(vk_config(&db, &upstream, Some(toml), &["anthropic"], &[])).await;
+        // Room for two worst cases, not three.
+        let spec = KeySpec {
+            daily: 2.5 * floor,
+            ..KeySpec::default()
+        };
+        let k = mk_key(&db, 100.0, &spec);
+        let send = || async {
+            let req = post("/v1/messages")
+                .header("x-api-key", k.plaintext())
+                .body(Body::from(body))
+                .unwrap();
+            app(h.state.clone()).unwrap().oneshot(req).await.unwrap()
+        };
+        let mut open = Vec::new();
+        for i in 0..4 {
+            let resp = send().await;
+            let want = if i < 2 {
+                StatusCode::OK
+            } else {
+                StatusCode::PAYMENT_REQUIRED
+            };
+            assert_eq!(resp.status(), want, "request {i}");
+            if i < 2 {
+                assert_eq!(resp.headers()["x-firstpass-stream-mode"], "window");
+                open.push(resp);
+            }
+        }
+        for _ in 0..200 {
+            if mock.hits().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // Let the proxy see the opening event, so both calls are streams and not just sent.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(mock.hits().len(), 2);
+        assert!((h.grants().key_usage(&k.key_id).1 - 2.0 * floor).abs() < 1e-12);
+
+        // Both clients leave. Each call is charged its floor, once.
+        open.clear();
+        for _ in 0..2 {
+            let t = h.trace().await;
+            assert_eq!(t.key_id.as_deref(), Some(k.key_id.as_str()));
+            assert!((t.final_.total_cost_usd - floor).abs() < 1e-12);
+            let outcome = t.stream_window.map(|w| w.outcome);
+            assert_eq!(
+                outcome,
+                Some(firstpass_core::WindowOutcome::ClientDisconnected)
+            );
+        }
+        let (spent, reserved, inflight) = h.grants().key_usage(&k.key_id);
+        assert!((spent - 2.0 * floor).abs() < 1e-12, "{spent} {floor}");
+        assert_eq!((reserved, inflight), (0.0, 0));
+        // The upstream only ever saw the operator's key.
+        assert!(mock.hits().iter().all(|h| !h.dump.contains(k.plaintext())));
     }
 
     // ── T10: cache hit ─────────────────────────────────────────────────────────────────────

@@ -53,7 +53,8 @@ No metric carries a tenant, session or prompt.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `firstpass_served_total` | counter | `served_from` | Requests by outcome: `attempt`, `best_attempt`, `cache` or `error`. |
+| `firstpass_served_total` | counter | `served_from` | Requests by outcome: `attempt`, `best_attempt`, `cache`, `error`, or `client_disconnected` (window streaming only). |
+| `firstpass_stream_window_total` | counter | `outcome` | Requests on a `stream = "window"` route: `completed`, `held` (failed with nothing sent), `failed_after_release` (part of a failed answer was shown), `upstream_cut`, `client_disconnected`, or `buffered` (a streaming request that could not be windowed). |
 | `firstpass_served_rung_total` | counter | `rung`, `model` | Answers by the rung and model that served them. |
 | `firstpass_escalations_total` | counter | | Rungs climbed. One request can add several. |
 | `firstpass_attempt_total` | counter | `provider`, `rung` | Model calls. |

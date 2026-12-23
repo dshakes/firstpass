@@ -187,6 +187,9 @@ pub struct Scorecard {
     pub gates: Vec<GateRow>,
     /// Wrong answers that got past the gates.
     pub served_failure: ServedFailure,
+    /// Window-streamed answers that failed a gate after part of them was sent (ADR 0021). Counted
+    /// in `served_failure` too, unless that is measured on the audit slice.
+    pub failed_after_release: u64,
     /// Input tokens read from the provider's cache, over the attempts that report it.
     pub cache_read_share: Option<f64>,
     /// Time this proxy adds beyond provider calls and gates; `null` if no receipt can say.
@@ -263,6 +266,7 @@ impl Scorecard {
                 })
                 .collect(),
             served_failure,
+            failed_after_release: evals.failed_after_release,
             cache_read_share,
             proxy_overhead: (overhead.n > 0).then_some(P50P95 {
                 p50_ms: overhead.p50_ms,
@@ -321,6 +325,12 @@ impl Scorecard {
         }
         if self.enforced > 0 {
             row("wrong answers served", failure_text(self.served_failure));
+            if self.failed_after_release > 0 {
+                row(
+                    "failed after part sent",
+                    format!("{} (stream = \"window\")", self.failed_after_release),
+                );
+            }
         }
         row(
             "prompt cache reads",
@@ -367,7 +377,9 @@ fn served_failure(e: &cli::EvalsSummary) -> ServedFailure {
             hi,
         }
     };
+    // An answer that failed after part of it was shown is a wrong answer served, no feedback needed.
     let (n, failed) = e.gate_passed_labelled;
+    let (n, failed) = (n + e.failed_after_release, failed + e.failed_after_release);
     match e.audit {
         Some(a) if a.labelled > 0 && a.labelled == a.sessions => {
             measured(Sample::RandomAudit, a.labelled, a.failed)
@@ -668,6 +680,7 @@ mod tests {
                 "cheapest_rung",
                 "enforced",
                 "escalated",
+                "failed_after_release",
                 "gates",
                 "proxy_overhead",
                 "requests",

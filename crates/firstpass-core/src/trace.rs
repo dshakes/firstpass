@@ -310,6 +310,61 @@ pub struct Trace {
     /// compatible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_pin: Option<SessionPinDecision>,
+    /// This answer was streamed to the client while it was being generated (ADR 0021): how much
+    /// left before the verdict, and how it ended. Absent unless the route is `stream = "window"`
+    /// and the upstream streamed, so earlier receipts re-derive the same hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_window: Option<WindowRecord>,
+}
+
+/// How a window-streamed answer ended (ADR 0021).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowOutcome {
+    /// The held tail was released and the client got the whole answer.
+    Completed,
+    /// The answer was not servable and none of it had left; the ladder went on as in buffered mode.
+    Held,
+    /// The answer was not servable and part of it had already left: a served failure.
+    FailedAfterRelease,
+    /// The upstream stream broke or ended without its final event.
+    UpstreamCut,
+    /// The client went away, so the upstream call was cancelled.
+    ClientDisconnected,
+}
+
+impl WindowOutcome {
+    /// The name as serialized.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Held => "held",
+            Self::FailedAfterRelease => "failed_after_release",
+            Self::UpstreamCut => "upstream_cut",
+            Self::ClientDisconnected => "client_disconnected",
+        }
+    }
+}
+
+/// The window-streaming part of a receipt (see [`Trace::stream_window`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowRecord {
+    /// The route's `stream_window_chars`.
+    pub hold_chars: u32,
+    /// Characters of answer text sent to the client before the verdict.
+    pub released_chars: u64,
+    /// How it ended.
+    pub outcome: WindowOutcome,
+    /// Why, for anything but `completed`: a fixed token, e.g. `gate_failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Milliseconds from the request reaching the proxy to the first text leaving it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_release_ms: Option<u64>,
+    /// The provider's usage never arrived, so the attempt's `cost_usd` is the call's worst case.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_estimated: bool,
 }
 
 /// A rung the request did not run on (see [`Trace::skipped_rungs`]).
@@ -658,6 +713,23 @@ fn is_zero(n: &u64) -> bool {
 }
 
 impl Trace {
+    /// Whether the client was shown part of an answer that then failed its gates: a served failure
+    /// whatever anyone reports later (ADR 0021).
+    #[must_use]
+    pub fn failed_after_release(&self) -> bool {
+        self.window_outcome() == Some(WindowOutcome::FailedAfterRelease)
+    }
+
+    /// Whether nothing was served because the client went away, which is no one's failure.
+    #[must_use]
+    pub fn client_disconnected(&self) -> bool {
+        self.window_outcome() == Some(WindowOutcome::ClientDisconnected)
+    }
+
+    fn window_outcome(&self) -> Option<WindowOutcome> {
+        self.stream_window.as_ref().map(|w| w.outcome)
+    }
+
     /// Milliseconds this proxy added on top of the work it actually dispatched — provider calls
     /// plus gates. The number a gateway is judged on, and the one Firstpass could not previously
     /// state about itself.
@@ -1064,6 +1136,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            stream_window: None,
             audit: None,
         };
         t.recompute_savings();
@@ -1114,6 +1187,33 @@ mod tests {
         let j = serde_json::to_string(&t).unwrap();
         let back: Trace = serde_json::from_str(&j).unwrap();
         assert_eq!(t, back);
+    }
+
+    /// Receipts written before `stream_window` existed. The hash was computed at commit e087294.
+    #[test]
+    fn stream_window_is_additive_and_old_receipts_hash_identically() {
+        let mut t = sample_trace(GENESIS_HASH, 1);
+        assert_eq!(
+            t.hash().unwrap(),
+            "f513037a5587f7f877143e0b55130110ca9a70ea3a19af4eb0a9d6d00a60172e"
+        );
+        t.stream_window = Some(WindowRecord {
+            hold_chars: 400,
+            released_chars: 12,
+            outcome: WindowOutcome::FailedAfterRelease,
+            reason: None,
+            first_release_ms: None,
+            cost_estimated: false,
+        });
+        let j = serde_json::to_string(&t).unwrap();
+        assert!(
+            j.contains(
+                r#""stream_window":{"hold_chars":400,"released_chars":12,"outcome":"failed_after_release"}"#
+            ),
+            "{j}"
+        );
+        assert!(t.failed_after_release());
+        assert_eq!(serde_json::from_str::<Trace>(&j).unwrap(), t);
     }
 
     /// A trace with no upstream provider recorded serializes without the key and hashes exactly as

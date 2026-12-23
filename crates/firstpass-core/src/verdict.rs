@@ -133,6 +133,8 @@ pub mod reason {
     /// to say the escalation was forced by **capacity**, not by a quality judgement, or the two get
     /// pooled in every statistic computed over gate outcomes.
     pub const CONTEXT_OVERFLOW: &str = "context_overflow";
+    /// The client went away before the answer was finished, so the call was cancelled.
+    pub const CLIENT_DISCONNECTED: &str = "client_disconnected";
     /// The rung was not called because no credential for its provider was available.
     pub const NO_CREDENTIAL: &str = "no_credential";
 }

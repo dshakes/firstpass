@@ -76,6 +76,6 @@ pub use trace::{
     Attempt, AuditRecord, BreakerAction, BreakerKind, BreakerTrip, BudgetCap, DeferredVerdict,
     ElasticAction, ElasticDecision, ExperimentRecord, FamilyRecord, FinalOutcome, LossDirection,
     LossEntry, LossKind, PinRule, PolicyRef, ProbeRegime, ProbeSignal, RequestInfo, ServedFrom,
-    SessionPinDecision, SkippedRung, SwitchArithmetic, Trace,
+    SessionPinDecision, SkippedRung, SwitchArithmetic, Trace, WindowOutcome, WindowRecord,
 };
 pub use verdict::{GateResult, Score, Verdict};

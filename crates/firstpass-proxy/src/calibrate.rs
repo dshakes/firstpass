@@ -122,7 +122,14 @@ fn attempt_score(attempt: &Attempt) -> f64 {
 /// Build a `(score, correct)` pair for one trace, if it has deferred feedback and a served
 /// attempt. `correct` is whether the MOST RECENT deferred verdict for the trace is `Pass` (later
 /// feedback supersedes earlier — e.g. a flaky CI run retried).
+///
+/// An answer that failed after part of it was shown (`stream = "window"`, ADR 0021) needs no
+/// feedback: it is a served failure that no threshold would have prevented, hence score 1.0, as
+/// the live controllers count it.
 fn trace_pair(trace: &Trace, deferred: &[DeferredVerdict]) -> Option<(f64, bool)> {
+    if trace.failed_after_release() {
+        return Some((1.0, false));
+    }
     let last = deferred.last()?;
     let served_rung = trace.final_.served_rung?;
     let attempt = trace.attempts.iter().find(|a| a.rung == served_rung)?;
@@ -459,10 +466,28 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            stream_window: None,
             audit: None,
         };
         trace.recompute_savings();
         trace
+    }
+
+    /// ADR 0021: no threshold would have kept the text back, so every threshold is charged, with
+    /// or without feedback, and later feedback cannot undo it.
+    #[test]
+    fn b7_an_answer_that_failed_after_release_charges_every_threshold() {
+        let mut t = trace_with_score(0.2);
+        assert_eq!(trace_pair(&t, &[]), None);
+        t.stream_window = Some(firstpass_core::WindowRecord {
+            hold_chars: 20,
+            released_chars: 40,
+            outcome: firstpass_core::WindowOutcome::FailedAfterRelease,
+            reason: None,
+            first_release_ms: None,
+            cost_estimated: false,
+        });
+        assert_eq!(trace_pair(&t, &[]), Some((1.0, false)));
     }
 
     #[test]

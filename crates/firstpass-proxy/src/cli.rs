@@ -565,6 +565,9 @@ pub struct EvalsSummary {
     /// Served, gate-passed answers that later got a downstream Pass/Fail (`/v1/feedback` or a
     /// deferred gate): `(labelled, failed)`. The only measure here the gate did not grade itself.
     pub gate_passed_labelled: (u64, u64),
+    /// Answers that failed after part of them was shown (`stream = "window"`, ADR 0021): served
+    /// failures that never passed, so not among the gate's false accepts above.
+    pub failed_after_release: u64,
     /// The same measure over the randomized audit slice (ADR 0019 §D). Absent when no audited
     /// session has a gate-passed answer.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -664,6 +667,7 @@ pub fn summarize_evals(traces: &[Trace]) -> EvalsSummary {
         gates: std::collections::BTreeMap::new(),
         served_by_rung: std::collections::BTreeMap::new(),
         gate_passed_labelled: (0, 0),
+        failed_after_release: 0,
         audit: None,
     };
     // Audited sessions with a gate-passed answer → the outcome of the first labelled one.
@@ -675,6 +679,7 @@ pub fn summarize_evals(traces: &[Trace]) -> EvalsSummary {
         }
         s.enforce_traces += 1;
         s.escalations += u64::from(t.final_.escalations);
+        s.failed_after_release += u64::from(t.failed_after_release());
         if let Some(rung) = t.final_.served_rung {
             *s.served_by_rung.entry(rung).or_insert(0) += 1;
             let gate_passed = t
@@ -788,6 +793,12 @@ pub fn format_evals(s: &EvalsSummary) -> String {
     out.push_str("served by rung:\n");
     for (rung, n) in &s.served_by_rung {
         out.push_str(&format!("  rung {rung:<2} {n:>6}\n"));
+    }
+    if s.failed_after_release > 0 {
+        out.push_str(&format!(
+            "failed after part was sent (stream = \"window\"): {}\n",
+            s.failed_after_release
+        ));
     }
     let (n, k) = s.gate_passed_labelled;
     if n == 0 {
@@ -2276,6 +2287,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            stream_window: None,
             audit: None,
         };
         let t0 = mk(GENESIS_HASH, "s0");
@@ -2361,6 +2373,44 @@ mod tests {
         );
         assert!(out.contains("not a random sample"), "{out}");
         assert!(format_evals(&summarize_evals(&traces[4..5])).contains("unmeasured"));
+    }
+
+    /// A window failure is a served failure, reported apart from the gate's false accepts.
+    #[test]
+    fn b7_evals_and_scorecard_count_an_answer_that_failed_after_release() {
+        let mut t = trace_with_timing(1, &[(1, 0)]);
+        t.attempts[0].verdict = firstpass_core::Verdict::Fail;
+        t.stream_window = Some(firstpass_core::WindowRecord {
+            hold_chars: 20,
+            released_chars: 40,
+            outcome: firstpass_core::WindowOutcome::FailedAfterRelease,
+            reason: Some("gate_failed".to_owned()),
+            first_release_ms: Some(1),
+            cost_estimated: false,
+        });
+        let s = summarize_evals(std::slice::from_ref(&t));
+        assert_eq!(
+            (s.gate_passed_labelled, s.failed_after_release),
+            ((0, 0), 1)
+        );
+        assert!(format_evals(&s).contains("failed after part was sent"));
+        let card = crate::scorecard::Scorecard::from_traces(
+            vec![t],
+            &crate::scorecard::Options::default(),
+        );
+        assert!(
+            matches!(
+                card.served_failure,
+                crate::scorecard::ServedFailure::Measured {
+                    n: 1,
+                    failed: 1,
+                    ..
+                }
+            ),
+            "{:?}",
+            card.served_failure
+        );
+        assert!(card.render().contains("failed after part sent"));
     }
 
     /// The audit slice is counted by session, only over marked receipts, and says what is missing.
@@ -2508,6 +2558,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            stream_window: None,
             audit: None,
         }
     }
@@ -2680,6 +2731,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            stream_window: None,
             audit: None,
         };
 
@@ -2800,6 +2852,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            stream_window: None,
             audit: None,
         };
         let ex = explain_trace(&t);

@@ -930,7 +930,9 @@ fn summary_between(
         "SELECT count(*),
                 total(json_extract(body, '$.final.total_cost_usd')),
                 total(json_extract(body, '$.final.counterfactual_baseline_usd')),
-                coalesce(sum(json_extract(body, '$.final.served_rung') = 0), 0),
+                coalesce(sum(json_extract(body, '$.final.served_rung') = 0
+                    and coalesce(json_extract(body, '$.stream_window.outcome'), '')
+                        <> 'failed_after_release'), 0),
                 coalesce(sum(json_extract(body, '$.final.escalations') > 0), 0)
          FROM traces WHERE tenant = ?1 AND seq > ?2 AND seq <= ?3",
         rusqlite::params![tenant, after, hi],
@@ -1680,6 +1682,7 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            stream_window: None,
             audit: None,
         };
         trace.recompute_savings();

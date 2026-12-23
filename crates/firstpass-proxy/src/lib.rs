@@ -81,6 +81,7 @@ pub(crate) mod translate;
 pub mod upstream;
 pub mod verified_cache;
 pub mod vk;
+pub mod window;
 pub(crate) mod wire;
 
 pub use config::ProxyConfig;

@@ -197,6 +197,10 @@ pub enum ProxyError {
     #[error("budget exceeded: {}", .0.as_str())]
     SpendCap(firstpass_core::BudgetCap),
 
+    /// A window-streamed answer (ADR 0021) could not be finished.
+    #[error("window stream ended: {}", .0.as_str())]
+    StreamEnded(firstpass_core::WindowOutcome),
+
     /// A `[breaker]` circuit breaker refused the request.
     #[error("breaker tripped: {}", .0.as_str())]
     BreakerTripped(firstpass_core::BreakerKind, u64),
@@ -224,6 +228,7 @@ impl ProxyError {
             ProxyError::Internal(_) => "internal_error",
             ProxyError::RateLimited | ProxyError::UpstreamRateLimited(_) => "rate_limited",
             ProxyError::BudgetExceeded | ProxyError::SpendCap(_) => "budget_exceeded",
+            ProxyError::StreamEnded(_) => "answer_withdrawn",
             ProxyError::BreakerTripped(..) => "breaker_tripped",
             ProxyError::ModelNotAllowed => "model_not_allowed",
             ProxyError::CredentialUnavailable => "upstream_credential_unavailable",
@@ -232,9 +237,10 @@ impl ProxyError {
 
     fn status(&self) -> StatusCode {
         match self {
-            ProxyError::Upstream(_) | ProxyError::UpstreamTooLarge(_) | ProxyError::Engine(_) => {
-                StatusCode::BAD_GATEWAY
-            }
+            ProxyError::Upstream(_)
+            | ProxyError::UpstreamTooLarge(_)
+            | ProxyError::Engine(_)
+            | ProxyError::StreamEnded(_) => StatusCode::BAD_GATEWAY,
             ProxyError::BadRequestBody | ProxyError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ProxyError::UpstreamRejected(r) => r.status(),
             ProxyError::NotFound(_) => StatusCode::NOT_FOUND,
@@ -282,6 +288,15 @@ impl ProxyError {
                  does not fit what it has left",
                 cap.as_str()
             ),
+            ProxyError::StreamEnded(firstpass_core::WindowOutcome::FailedAfterRelease) => {
+                "this answer failed its quality check after part of it was sent: discard what was \
+                 received"
+                    .to_owned()
+            }
+            ProxyError::StreamEnded(_) => {
+                "the model's answer was cut off before it finished: discard what was received"
+                    .to_owned()
+            }
             ProxyError::BreakerTripped(kind, limit) => format!(
                 "Stop and report to the user. Do not retry: a circuit breaker stopped this \
                  request. [breaker] {} (limit {limit}): {}.",
