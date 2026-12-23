@@ -2583,6 +2583,25 @@ pub struct VertexProvider {
     pub http: reqwest::Client,
 }
 
+impl VertexProvider {
+    /// The call with its headers: the operator's token, and the caller's `anthropic-beta` flags in
+    /// the header the Anthropic API takes them in. LIVE-UNVERIFIED, like the rest of this adapter.
+    /// ([`BedrockProvider`] is not passed them: Anthropic's SDK sends Bedrock a body field instead.)
+    fn request(
+        &self,
+        url: &str,
+        token: &str,
+        auth: &Auth,
+        body: &Value,
+    ) -> reqwest::RequestBuilder {
+        let mut call = self.http.post(url).bearer_auth(token).json(body);
+        if let Some(beta) = &auth.anthropic_beta {
+            call = call.header("anthropic-beta", beta);
+        }
+        call
+    }
+}
+
 #[async_trait]
 impl Provider for VertexProvider {
     fn id(&self) -> &str {
@@ -2596,7 +2615,7 @@ impl Provider for VertexProvider {
     async fn complete(
         &self,
         req: &ModelRequest,
-        _auth: &Auth,
+        auth: &Auth,
     ) -> Result<ModelResponse, ProviderError> {
         let region = self.region.as_deref().ok_or_else(|| {
             ProviderError::Transport("vertex provider requires a region".to_owned())
@@ -2619,13 +2638,7 @@ impl Provider for VertexProvider {
             .map_err(|e| ProviderError::Transport(format!("gcp_auth token: {e}")))?;
 
         let resp = self
-            .http
-            .post(url)
-            .header(
-                axum::http::header::AUTHORIZATION,
-                format!("Bearer {}", token.as_str()),
-            )
-            .json(&body)
+            .request(&url, token.as_str(), auth, &body)
             .send()
             .await
             .map_err(|e| ProviderError::Transport(e.to_string()))?;
@@ -2927,6 +2940,32 @@ mod tests {
         let auth = Auth::from_headers(&headers, firstpass_core::Dialect::Openai);
         assert_eq!(auth.openai_scope.len(), 3);
         assert!(auth.without_caller_keys().openai_scope.is_empty());
+    }
+
+    /// The request as it would be sent: a GCP token cannot be had in a test, so nothing here calls
+    /// `complete`.
+    #[test]
+    fn vertex_requests_carry_the_callers_beta_flags_and_only_the_operators_token() {
+        let vertex = VertexProvider {
+            id: "vertex".to_owned(),
+            region: None,
+            project: None,
+            http: reqwest::Client::new(),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", "caller".parse().unwrap());
+        for beta in [None, Some("flag-a,flag-b")] {
+            if let Some(beta) = beta {
+                headers.insert("anthropic-beta", beta.parse().unwrap());
+            }
+            let auth = Auth::from_headers(&headers, firstpass_core::Dialect::Anthropic);
+            let sent = vertex.request("http://127.0.0.1:1/x", "gcp", &auth, &Value::Null);
+            let sent = sent.build().unwrap();
+            let got = sent.headers().get("anthropic-beta");
+            assert_eq!(got.map(|v| v.to_str().unwrap()), beta);
+            assert_eq!(sent.headers()["authorization"], "Bearer gcp");
+            assert!(!sent.headers().contains_key("x-api-key"));
+        }
     }
 
     /// The pool's own rule, without the `OwnKeyOnly` wrapper the registry adds.
