@@ -261,6 +261,14 @@ async fn vk_auth(
         return ProxyError::RateLimited.into_response();
     }
     if class == RouteClass::Unmetered {
+        // No route at all: the same 404 as without a virtual key.
+        if req
+            .extensions()
+            .get::<axum::extract::MatchedPath>()
+            .is_none()
+        {
+            return axum::http::StatusCode::NOT_FOUND.into_response();
+        }
         return ProxyError::BadRequest(
             "this endpoint is not available with virtual keys".to_owned(),
         )

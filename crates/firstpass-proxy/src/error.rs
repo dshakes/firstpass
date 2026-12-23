@@ -213,6 +213,15 @@ pub enum ProxyError {
 }
 
 impl ProxyError {
+    /// The call failed before any of it reached the vendor, so there is nothing to bill.
+    pub(crate) fn never_sent(&self) -> bool {
+        match self {
+            ProxyError::Upstream(e) => e.is_connect() || e.is_builder(),
+            ProxyError::UpstreamTooLarge(_) => false,
+            _ => true,
+        }
+    }
+
     fn kind(&self) -> &'static str {
         match self {
             ProxyError::Upstream(_) | ProxyError::UpstreamTooLarge(_) => "upstream_error",

@@ -653,9 +653,9 @@ fn agent_ref(headers: &HeaderMap) -> Option<crate::budget::AgentRef> {
     })
 }
 
-/// How an observe passthrough is metered: the VK grant when there is one (VK requests skip
-/// `byok_gate`: the injected operator key is not a BYOK key), else the BYOK gate as before.
-/// Either is then wrapped in the `per_session_usd` hold when that cap is set.
+/// How an observe passthrough is metered: the VK grant when there is one (it has its own day caps;
+/// the injected operator key is not a BYOK key), else the caller's key. With `per_session_usd` or
+/// `per_day_usd` set, that is wrapped in a hold of the call's worst case; `Err` is the refusal.
 pub(crate) fn observe_meter(
     state: &AppState,
     vk: Option<Arc<crate::vk::Grant>>,
@@ -663,18 +663,22 @@ pub(crate) fn observe_meter(
     creds: &[&str],
     call: ObserveCall<'_>,
 ) -> Result<crate::vk::Meter, Box<Response>> {
+    let budget = state.config.routing.as_ref().map(|r| &r.budget);
+    let key = crate::byok::key_hash(headers, creds);
+    let day_key = (vk.is_none() && budget.is_some_and(|b| b.per_day_usd.is_some())).then(|| {
+        // No key: whatever the upstream makes of it, one bucket per tenant, as on enforce.
+        key.clone()
+            .unwrap_or_else(|| format!("anon:{}", call.tenant))
+    });
     let meter = match vk {
         Some(grant) => crate::vk::Meter::Vk(grant),
-        None => byok_gate(state, call.tenant, headers, creds)?
+        // The hold meters the key.
+        None if day_key.is_some() => crate::vk::Meter::None,
+        None => key
+            .and_then(|k| state.byok.admit(call.tenant, k, jiff::Timestamp::now()))
             .map_or(crate::vk::Meter::None, crate::vk::Meter::Byok),
     };
-    let Some(budget) = state
-        .config
-        .routing
-        .as_ref()
-        .map(|r| &r.budget)
-        .filter(|b| b.per_session_usd.is_some())
-    else {
+    let Some(budget) = budget.filter(|b| b.per_session_usd.is_some() || day_key.is_some()) else {
         return Ok(meter);
     };
     if call.session.is_none() {
@@ -682,7 +686,7 @@ pub(crate) fn observe_meter(
     }
     let models: Vec<String> = call
         .model
-        .map(|m| format!("{}/{m}", call.provider))
+        .map(|m| rung_of(call.provider, &m))
         .into_iter()
         .collect();
     let hold = crate::budget::Hold::new(
@@ -693,7 +697,7 @@ pub(crate) fn observe_meter(
         crate::budget::HoldRequest {
             tenant: call.tenant,
             session: call.session.as_deref(),
-            day_key: None,
+            day_key: day_key.clone(),
             models: &models,
             body: call.body,
         },
@@ -704,6 +708,10 @@ pub(crate) fn observe_meter(
     let model = models.first().map_or("", String::as_str);
     if let Err(cap) = hold.reserve(model, 0.0) {
         crate::budget::count_stop(cap);
+        if let (firstpass_core::BudgetCap::PerDayUsd, Some(key)) = (cap, &day_key) {
+            metrics::counter!("firstpass_byok_over_budget_total").increment(1);
+            tracing::warn!(target: "firstpass::byok", key_hash = %key, "byok over budget: blocked");
+        }
         let mut trace = build_error_trace(
             &state.config,
             call.body,
@@ -725,7 +733,13 @@ pub(crate) fn observe_meter(
         );
         return Err(Box::new(ProxyError::SpendCap(cap).into_response()));
     }
-    Ok(crate::vk::Meter::Session(Arc::new(hold), Box::new(meter)))
+    Ok(crate::vk::Meter::Capped(Arc::new(hold), Box::new(meter)))
+}
+
+/// `model` as the price table names it, whether or not the caller wrote the `{provider}/`.
+fn rung_of(provider: &str, model: &str) -> String {
+    let prefix = format!("{provider}/");
+    format!("{prefix}{}", model.strip_prefix(&prefix).unwrap_or(model))
 }
 
 /// What [`observe_meter`] needs to know about the call it is about to forward.
@@ -1142,6 +1156,8 @@ pub(crate) fn app_with_limit(
             post(gemini_generate_content),
         )
         .merge(crate::relay::routes())
+        // Only on the routes above, which call a vendor.
+        .layer(axum::middleware::from_fn(crate::detach::begin))
         .route("/v1/feedback", post(feedback))
         .route("/v1/capabilities", get(capabilities))
         .route("/v1/models", get(models))
@@ -1210,6 +1226,7 @@ pub(crate) fn app_with_limit(
         // Concurrency load-shed: cap in-flight requests under the cap rather than falling over.
         // Deliberately NOT a request timeout — that would sever in-flight SSE streams.
         .layer(limit)
+        .layer(axum::middleware::from_fn(crate::detach::detach))
         // After the limit, so outside it: a liveness probe that queues behind in-flight requests
         // gets a busy pod killed, and the restart drops them and zeroes every in-memory cap.
         .route("/healthz", get(healthz))
@@ -1417,6 +1434,7 @@ fn summary_json(s: &crate::store::ReceiptsSummary) -> serde_json::Value {
         "escalated": s.escalated,
         "gates": { "pass": pass, "fail": fail, "abstain": abstain },
         "truncated": s.truncated,
+        "cost_not_recorded": s.cost_not_recorded,
     })
 }
 
@@ -2008,6 +2026,8 @@ struct ShadowJob {
     tenant: String,
     session_id: String,
     api: &'static str,
+    /// Whose `per_day_usd` its calls count against ([`day_payer`]).
+    payer: String,
 }
 
 impl ShadowJob {
@@ -2159,6 +2179,17 @@ fn enforce_bypass(
         dialect,
         auth: scoped_auth(state, headers, dialect),
         features: features.clone(),
+        payer: state.config.routing.as_ref().map_or_else(
+            || format!("anon:{tenant}"),
+            |cfg| {
+                let creds = match dialect {
+                    Dialect::Anthropic => crate::byok::ANTHROPIC_CREDS,
+                    Dialect::Openai => crate::byok::OPENAI_CREDS,
+                    Dialect::Gemini => crate::byok::GEMINI_CREDS,
+                };
+                day_payer(cfg, &route.ladder, api, headers, creds, tenant)
+            },
+        ),
         tenant: tenant.to_owned(),
         session_id,
         api,
@@ -2230,6 +2261,7 @@ async fn evaluate_shadow(job: ShadowJob, actual_cost_usd: f64) -> ShadowSignal {
         .as_ref()
         .is_some_and(|r| r.escalation.prompt_cache);
     let (rate_limit_retries, rate_limit_max_wait) = rate_limit_policy(state);
+    let hold = measurement_hold(state, &job.tenant, &job.payer, &route.ladder, &job.body);
     let ctx = EnforceCtx {
         condense: routing_cfg_condense(state),
         ladder: &route.ladder,
@@ -2242,7 +2274,7 @@ async fn evaluate_shadow(job: ShadowJob, actual_cost_usd: f64) -> ShadowSignal {
         budget_per_request_usd: budget,
         on_exhausted: Default::default(),
         on_refusal: route.on_refusal,
-        hold: None,
+        hold: hold.as_ref(),
         max_rungs,
         rate_limit_retries,
         rate_limit_max_wait,
@@ -2264,6 +2296,12 @@ async fn evaluate_shadow(job: ShadowJob, actual_cost_usd: f64) -> ShadowSignal {
     let (outcome, trace) = route_enforce(ctx).await;
     let spent = trace.final_.total_cost_usd;
     state.shadow_ledger.debit(&job.tenant, route_ix, spent, now);
+    if let Some(hold) = &hold {
+        hold.settle_usd(spent);
+    }
+    if trace.final_.budget_stop == Some(firstpass_core::BudgetCap::PerDayUsd) {
+        return skipped("budget_exhausted");
+    }
 
     // The served rung is recorded on the trace's final outcome; read it there rather than
     // re-deriving it from the attempts, so shadow and enforce agree by construction.
@@ -2330,6 +2368,8 @@ fn spawn_paired_challenger(
     served_from: firstpass_core::ServedFrom,
     incumbent_cost_usd: f64,
     incumbent_trace_id: uuid::Uuid,
+    // Whose `per_day_usd` its calls count against ([`day_payer`]).
+    payer: String,
 ) {
     let Some(x_inc) = pair_outcome(served_from) else {
         return;
@@ -2445,6 +2485,7 @@ fn spawn_paired_challenger(
             .is_some_and(|r| r.escalation.prompt_cache);
 
         let (rate_limit_retries, rate_limit_max_wait) = rate_limit_policy(&state);
+        let hold = measurement_hold(&state, &tenant, &payer, &challenger.ladder, &body);
         let ctx = EnforceCtx {
             condense: routing_cfg_condense(&state),
             ladder: &challenger.ladder,
@@ -2457,7 +2498,7 @@ fn spawn_paired_challenger(
             budget_per_request_usd: budget,
             on_exhausted: Default::default(),
             on_refusal: route.on_refusal,
-            hold: None,
+            hold: hold.as_ref(),
             max_rungs,
             rate_limit_retries,
             rate_limit_max_wait,
@@ -2484,6 +2525,9 @@ fn spawn_paired_challenger(
         let pair_ts = jiff::Timestamp::now();
 
         let challenger_cost = ch_trace.final_.total_cost_usd;
+        if let Some(hold) = &hold {
+            hold.settle_usd(challenger_cost);
+        }
         let ch_errored = ch_trace.final_.served_from == firstpass_core::ServedFrom::Error;
         let ch_trunc = crate::experiment::truncated_attempts(&ch_trace);
 
@@ -2494,6 +2538,10 @@ fn spawn_paired_challenger(
         state
             .paired_ledger
             .debit(&tenant, slot, challenger_cost, pair_ts);
+        // The operator's cap, not a failure of this arm: like the ceiling above, no pair.
+        if ch_trace.final_.budget_stop == Some(firstpass_core::BudgetCap::PerDayUsd) {
+            return;
+        }
         state.experiments.observe_health(
             &tenant,
             slot,
@@ -4046,14 +4094,9 @@ async fn enforce_pipeline_inner(
     let (rate_limit_retries, rate_limit_max_wait) = rate_limit_policy(state);
     let hold = state.config.routing.as_ref().and_then(|cfg| {
         // A virtual key has its own day caps, as on observe passthrough.
-        let day_key = (cfg.budget.per_day_usd.is_some() && vk.is_none()).then(|| {
-            // Bucket by the caller's key only when that key is what pays. When an operator key
-            // pays, the header is free text: a new value per request would be a new cap each time.
-            Some(())
-                .filter(|()| ladder_spends_caller_key(&cfg.providers, ladder, api))
-                .and_then(|()| crate::byok::key_hash(headers, creds))
-                .unwrap_or_else(|| format!("anon:{tenant}"))
-        });
+        let day_key = vk
+            .is_none()
+            .then(|| day_payer(cfg, ladder, api, headers, creds, &tenant));
         crate::budget::Hold::new(
             &cfg.budget,
             &state.sessions,
@@ -4188,6 +4231,10 @@ async fn enforce_pipeline_inner(
             if rg.serve {
                 hit = Some((entry, Some((j, rg)), "similar"));
             } else {
+                // The gates were paid for, though the ladder's receipt will not show it.
+                if let Some(hold) = &hold {
+                    hold.charge(rg.gate_cost_usd);
+                }
                 metrics::counter!("firstpass_cache_regate_rejections_total").increment(1);
             }
         }
@@ -4392,7 +4439,20 @@ async fn enforce_pipeline_inner(
                 .and_then(|m| state.providers.get(&m.provider))
                 .filter(|p| crate::translate::refusal(&**p, &base_request).is_none());
 
-            if let Some(probe_provider) = probe_provider {
+            // Its k calls count against the day cap, and are not made if they do not fit.
+            let probe_hold = state.config.routing.as_ref().and_then(|cfg| {
+                let rung = std::slice::from_ref(&probe_model_str);
+                let payer = day_payer(cfg, rung, api, headers, creds, &trace.tenant_id);
+                measurement_hold(state, &trace.tenant_id, &payer, rung, body)
+            });
+            let worst = probe_hold
+                .as_ref()
+                .map_or(0.0, |h| h.estimate(&probe_model_str));
+            let fits = probe_hold
+                .as_ref()
+                .is_none_or(|h| h.reserve("", worst * f64::from(probe_cfg.k)).is_ok());
+
+            if let Some(probe_provider) = probe_provider.filter(|_| fits) {
                 // Spawn k model calls concurrently.
                 // ponytail: gate evals run sequentially after all calls complete — simple and correct.
                 let mut join_set = tokio::task::JoinSet::new();
@@ -4416,8 +4476,17 @@ async fn enforce_pipeline_inner(
                 let mut probe_cost_usd = 0.0f64;
 
                 while let Some(task_result) = join_set.join_next().await {
-                    let Ok(Ok(probe_resp)) = task_result else {
-                        continue; // provider error on a sample = not-passed; count honestly
+                    let probe_resp = match task_result {
+                        Ok(Ok(resp)) => resp,
+                        // provider error on a sample = not-passed; count honestly
+                        failed => {
+                            if let (Some(hold), Ok(Err(e))) = (&probe_hold, failed)
+                                && e.may_be_billed()
+                            {
+                                hold.charge(worst);
+                            }
+                            continue;
+                        }
                     };
                     // Cache-aware: k shadow samples of one prompt cache the same way consistency
                     // does, and probe cost is reported separately precisely so it can be trusted.
@@ -4441,6 +4510,10 @@ async fn enforce_pipeline_inner(
                     let probe_gate_results =
                         crate::gate::evaluate_all(&active, &probe_gate_req, &probe_resp).await;
 
+                    if let Some(hold) = &probe_hold {
+                        hold.charge(probe_gate_results.iter().map(|g| g.cost_usd).sum());
+                    }
+
                     let fail_closed_refs: std::collections::HashSet<&str> =
                         fail_closed_owned.iter().map(|s| s.as_str()).collect();
                     let verdict = aggregate_with_policy(&probe_gate_results, &fail_closed_refs);
@@ -4455,6 +4528,9 @@ async fn enforce_pipeline_inner(
                     }
                 }
 
+                if let Some(hold) = &probe_hold {
+                    hold.settle_usd(probe_cost_usd);
+                }
                 let regime = ProbeRegime::classify(gate_pass_count, probe_cfg.k);
                 let regime_label = match regime {
                     ProbeRegime::ConfidentPass => "confident_pass",
@@ -4553,6 +4629,13 @@ async fn enforce_pipeline_inner(
                 served_from,
                 incumbent_cost,
                 trace.trace_id,
+                state
+                    .config
+                    .routing
+                    .as_ref()
+                    .map_or_else(String::new, |cfg| {
+                        day_payer(cfg, &ch.ladder, api, headers, creds, &trace.tenant_id)
+                    }),
             );
         }
     }
@@ -5355,43 +5438,24 @@ async fn relay_anthropic(
     .await;
     let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
+    let answer = Answer::of(&result, &key);
+    // Built and recorded on a detached task so JSON parsing doesn't touch the response path
+    // (SPEC §7.1a). `Bytes` clones are cheap (refcounted).
+    spawn_trace(
+        &state,
+        body,
+        answer,
+        latency_ms,
+        session_header,
+        tenant,
+        "anthropic",
+        "anthropic.messages",
+        None,
+        key,
+    );
     match result {
-        Ok((status, resp_headers, resp_body)) => {
-            key.upstream_status(status); // a complete 4xx is proven free
-            // Non-2xx: record an error trace; we still relay the upstream response unchanged.
-            // 2xx: record token usage from the body.
-            // Build + record on a detached task so JSON parsing doesn't touch the response path
-            // (SPEC §7.1a). `Bytes` clones are cheap (refcounted).
-            let for_trace = status.is_success().then_some(resp_body.clone());
-            spawn_trace(
-                &state,
-                body,
-                for_trace,
-                latency_ms,
-                session_header,
-                tenant,
-                "anthropic",
-                "anthropic.messages",
-                None,
-                key.clone(),
-            );
-            (status, resp_headers, resp_body).into_response()
-        }
-        Err(err) => {
-            spawn_trace(
-                &state,
-                body,
-                None,
-                latency_ms,
-                session_header,
-                tenant,
-                "anthropic",
-                "anthropic.messages",
-                None,
-                key.clone(),
-            );
-            err.into_response()
-        }
+        Ok((status, resp_headers, resp_body)) => (status, resp_headers, resp_body).into_response(),
+        Err(err) => err.into_response(),
     }
 }
 
@@ -5446,14 +5510,14 @@ async fn observe_stream(
             spawn_trace(
                 &state,
                 body,
-                None,
+                Answer::lost(&err),
                 latency_ms,
                 session_header,
                 tenant,
                 "anthropic",
                 "anthropic.messages",
                 None,
-                key.clone(),
+                key,
             );
             err.into_response()
         }
@@ -5493,18 +5557,21 @@ fn stream_trace_callback(
     let request_note = note::current();
     let sessions = state.sessions.clone();
     move |usage: SseUsage, reason: SseEndReason| {
-        // A VK is charged its floor when a 2xx stream ends without final usage (finding 2c/3):
-        // dropped or cut before the terminal event, or terminal with no usage reported.
-        if let Some(grant) = key.vk() {
-            let reported = usage.in_tokens
-                + usage.out_tokens
-                + usage.cache_read_tokens
-                + usage.cache_write_tokens
+        // The caps are charged the worst case when a 2xx stream ends without final usage (finding
+        // 2c/3): dropped or cut before the terminal event, or terminal with no usage reported.
+        let reported =
+            usage.in_tokens + usage.out_tokens + usage.cache_read_tokens + usage.cache_write_tokens
                 > 0;
-            if upstream_success && !(usage.completed && reported) {
-                grant.mark_partial();
-            }
+        if upstream_success && !(usage.completed && reported) {
+            key.mark_partial();
         }
+        // What a virtual key is charged for it is added to its receipt by its grant.
+        let estimate =
+            (upstream_success && !reported && !background && key.vk().is_none()).then(|| {
+                let model = body_model(&req_body).or_else(|| model_hint.clone());
+                worst_case(&config, provider, model.as_deref(), &req_body)
+            });
+        let gone = reason == SseEndReason::Dropped && !usage.completed;
         let mut trace = if !upstream_success {
             // Non-2xx HTTP status: the upstream returned an error response (e.g. 429, 500).
             // No model call usage to record.
@@ -5587,9 +5654,15 @@ fn stream_trace_callback(
         // Stamp the resolved tenant identity — never the config default nor anything
         // request-borne.
         trace.tenant_id = tenant;
-        trace.ungated_reason = ungated_reason;
+        if let Some(usd) = estimate {
+            set_estimate(&mut trace, usd);
+        }
         if background {
             crate::relay::mark_background(&mut trace);
+        }
+        trace.ungated_reason = trace.ungated_reason.or(ungated_reason);
+        if gone {
+            mark_gone(&mut trace);
         }
         trace.skipped_rungs = passed_over;
         trace.final_.breaker = breaker;
@@ -5887,15 +5960,188 @@ fn process_sse_line(line: &[u8], usage: &mut SseUsage) {
     }
 }
 
+/// What came back from a relayed call, as far as its bill goes.
+pub(crate) enum Answer {
+    /// A 2xx body.
+    Body(Bytes),
+    /// The vendor refused or failed the call, or was never reached: $0.
+    Free,
+    /// The call was sent and its answer never read. The vendor may have billed it.
+    Lost,
+}
+
+/// The `ungated_reason` of a relayed call whose cost is its worst case, because its usage was
+/// never read.
+const COST_ESTIMATED: &str = "cost_estimated";
+/// The `ungated_reason` of a relayed call whose client hung up. Its cost is what was read.
+const CLIENT_DISCONNECTED: &str = "client_disconnected";
+/// Both of the above.
+const CLIENT_DISCONNECTED_ESTIMATED: &str = "client_disconnected_cost_estimated";
+
+impl Answer {
+    /// Also tells a virtual key's grant how the call ended.
+    fn of(
+        result: &Result<(axum::http::StatusCode, HeaderMap, Bytes), ProxyError>,
+        key: &crate::vk::Meter,
+    ) -> Self {
+        match result {
+            Ok((status, _, body)) => {
+                key.upstream_status(*status); // a complete 4xx is proven free
+                if status.is_success() {
+                    Self::Body(body.clone())
+                } else {
+                    Self::Free
+                }
+            }
+            Err(e) => Self::lost(e),
+        }
+    }
+
+    /// The call failed with `e` before its answer was read.
+    fn lost(e: &ProxyError) -> Self {
+        if e.never_sent() {
+            Self::Free
+        } else {
+            Self::Lost
+        }
+    }
+
+    /// The receipt of the call. One whose usage was never read costs its worst case, and says so,
+    /// unless it is `background` (its cost is not known) or on a virtual key (whose grant adds the
+    /// worst case itself).
+    #[allow(clippy::too_many_arguments)]
+    fn trace(
+        self,
+        config: &ProxyConfig,
+        body: &Bytes,
+        latency_ms: u64,
+        session: Option<&str>,
+        (provider, api): (&str, &str),
+        model_hint: Option<&str>,
+        key: &crate::vk::Meter,
+        background: bool,
+    ) -> Trace {
+        let estimate = || {
+            if background || key.vk().is_some() {
+                return 0.0;
+            }
+            let model = body_model(body).or_else(|| model_hint.map(str::to_owned));
+            worst_case(config, provider, model.as_deref(), body)
+        };
+        let mut trace = match self {
+            Self::Free => build_error_trace(config, body, latency_ms, session, provider, api),
+            Self::Body(resp) => {
+                let mut trace = build_trace(
+                    config, body, &resp, latency_ms, session, provider, api, model_hint,
+                );
+                if !reports_usage(&trace) {
+                    key.mark_partial();
+                    set_estimate(&mut trace, estimate());
+                }
+                trace
+            }
+            Self::Lost => {
+                key.mark_partial();
+                let usd = estimate();
+                if usd > 0.0 {
+                    let from = (provider, api);
+                    build_estimated_trace(
+                        config, body, latency_ms, session, from, model_hint, usd, false,
+                    )
+                } else {
+                    build_error_trace(config, body, latency_ms, session, provider, api)
+                }
+            }
+        };
+        if background {
+            crate::relay::mark_background(&mut trace);
+        }
+        trace
+    }
+}
+
+/// The receipt of a relayed call the vendor may have billed without saying how much: `cost_usd`
+/// and no tokens. `served` is whether the caller got the answer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_estimated_trace(
+    config: &ProxyConfig,
+    req_body: &Bytes,
+    latency_ms: u64,
+    session: Option<&str>,
+    (provider, api): (&str, &str),
+    model_hint: Option<&str>,
+    cost_usd: f64,
+    served: bool,
+) -> Trace {
+    let mut trace = build_stream_trace_from_usage(
+        config,
+        req_body,
+        latency_ms,
+        session,
+        SseUsage::default(),
+        provider,
+        if served {
+            StreamOutcome::Served
+        } else {
+            StreamOutcome::MidStreamError
+        },
+        api,
+        model_hint,
+    );
+    set_estimate(&mut trace, cost_usd);
+    trace
+}
+
+/// Whether the vendor's answer said how many tokens it billed.
+fn reports_usage(trace: &Trace) -> bool {
+    let used = |a: &Attempt| a.billable_input() + a.out_tokens > 0;
+    trace.attempts.iter().any(used)
+}
+
+/// The most one relayed call can cost, as the caps hold it ([`crate::vk::floors`]); 0 for a model
+/// with no price.
+fn worst_case(config: &ProxyConfig, provider: &str, model: Option<&str>, body: &[u8]) -> f64 {
+    let Some(rung) = model.map(|m| rung_of(provider, m)) else {
+        return 0.0;
+    };
+    crate::vk::floors(&config.prices, std::iter::once(rung.as_str()), body, 0)
+        .ok()
+        .and_then(|f| f.get(&rung).copied())
+        .unwrap_or(0.0)
+}
+
+/// Put the estimate `usd` on the receipt of a call whose usage was never read.
+fn set_estimate(trace: &mut Trace, usd: f64) {
+    if usd <= 0.0 {
+        return;
+    }
+    if let Some(a) = trace.attempts.first_mut() {
+        a.cost_usd = usd;
+    }
+    trace.final_.total_cost_usd = usd;
+    trace.final_.counterfactual_baseline_usd = usd;
+    trace.recompute_savings();
+    trace.ungated_reason = Some(COST_ESTIMATED.to_owned());
+}
+
+/// Say on a receipt that the client had gone, in place of why the call was not gated.
+fn mark_gone(trace: &mut Trace) {
+    let why = match trace.ungated_reason.as_deref() {
+        Some(COST_ESTIMATED) => CLIENT_DISCONNECTED_ESTIMATED,
+        Some(why) if crate::relay::is_about_cost(why) => return,
+        _ => CLIENT_DISCONNECTED,
+    };
+    trace.ungated_reason = Some(why.to_owned());
+}
+
 /// Construct the trace and enqueue it for the background writer, entirely off the response
 /// path. Fire-and-forget: if the writer has shut down we log rather than propagate — recording
-/// must never affect what the caller sees. `resp_body` is `Some` for a forwarded response and
-/// `None` when the upstream call failed outright.
+/// must never affect what the caller sees.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_trace(
     state: &AppState,
     req_body: Bytes,
-    resp_body: Option<Bytes>,
+    answer: Answer,
     latency_ms: u64,
     session_header: Option<String>,
     tenant: String,
@@ -5904,19 +6150,9 @@ pub(crate) fn spawn_trace(
     model_hint: Option<String>,
     key: crate::vk::Meter,
 ) {
-    let build = move |config: &ProxyConfig, req_body: &Bytes, session: Option<&str>| match resp_body
-    {
-        Some(resp) => build_trace(
-            config,
-            req_body,
-            &resp,
-            latency_ms,
-            session,
-            provider,
-            api,
-            model_hint.as_deref(),
-        ),
-        None => build_error_trace(config, req_body, latency_ms, session, provider, api),
+    let build = move |c: &ProxyConfig, b: &Bytes, s: Option<&str>, key: &crate::vk::Meter| {
+        let (from, hint) = ((provider, api), model_hint.as_deref());
+        answer.trace(c, b, latency_ms, s, from, hint, key, false)
     };
     spawn_receipt(state, req_body, session_header, tenant, key, build);
 }
@@ -5929,7 +6165,7 @@ pub(crate) fn spawn_receipt(
     session_header: Option<String>,
     tenant: String,
     key: crate::vk::Meter,
-    build: impl FnOnce(&ProxyConfig, &Bytes, Option<&str>) -> Trace + Send + 'static,
+    build: impl FnOnce(&ProxyConfig, &Bytes, Option<&str>, &crate::vk::Meter) -> Trace + Send + 'static,
 ) {
     let config = state.config.clone();
     let traces = state.traces.clone();
@@ -5942,10 +6178,13 @@ pub(crate) fn spawn_receipt(
     let request_note = note::current();
     let sessions = state.sessions.clone();
     tokio::spawn(async move {
-        let mut trace = build(&config, &req_body, session_header.as_deref());
+        let mut trace = build(&config, &req_body, session_header.as_deref(), &key);
         // Stamp the resolved tenant identity — never the config default nor anything request-borne.
         trace.tenant_id = tenant;
         trace.ungated_reason = trace.ungated_reason.or(ungated_reason);
+        if note::within(request_note.clone(), note::client_gone) {
+            mark_gone(&mut trace);
+        }
         trace.skipped_rungs = passed_over;
         trace.final_.breaker = breaker;
         wire.apply(&mut trace.request.features);
@@ -5984,19 +6223,49 @@ fn ladder_spends_caller_key(
             .all(|r| r.split_once('/').is_some_and(|(p, _)| p == native))
 }
 
-/// [`crate::byok::gate`] against this deployment's `[budget] per_day_usd`, applied per BYOK key.
-fn byok_gate(
-    state: &AppState,
-    tenant: &str,
+/// Whose `per_day_usd` a call down `ladder` counts against: the caller's key only when that key is
+/// what pays. When an operator key pays, the header is free text: a new value per request would be
+/// a new cap each time.
+fn day_payer(
+    cfg: &firstpass_core::config::Config,
+    ladder: &[String],
+    api: &str,
     headers: &HeaderMap,
     creds: &[&str],
-) -> Result<Option<crate::byok::Admit>, Box<Response>> {
-    let cap = state
-        .config
-        .routing
-        .as_ref()
-        .and_then(|r| r.budget.per_day_usd);
-    crate::byok::gate(&state.byok, tenant, cap, headers, creds)
+    tenant: &str,
+) -> String {
+    Some(())
+        .filter(|()| ladder_spends_caller_key(&cfg.providers, ladder, api))
+        .and_then(|()| crate::byok::key_hash(headers, creds))
+        .unwrap_or_else(|| format!("anon:{tenant}"))
+}
+
+/// The `per_day_usd` hold of model calls that serve nobody (shadow, probe, paired challenger):
+/// `payer` ([`day_payer`]) is billed for them like any other. `None` when no day cap is set.
+fn measurement_hold(
+    state: &AppState,
+    tenant: &str,
+    payer: &str,
+    models: &[String],
+    body: &[u8],
+) -> Option<crate::budget::Hold> {
+    let budget = firstpass_core::config::Budget {
+        per_day_usd: state.config.routing.as_ref()?.budget.per_day_usd,
+        ..Default::default()
+    };
+    crate::budget::Hold::new(
+        &budget,
+        &state.sessions,
+        &state.byok,
+        &state.config.prices,
+        crate::budget::HoldRequest {
+            tenant,
+            session: None,
+            day_key: Some(payer.to_owned()),
+            models,
+            body,
+        },
+    )
 }
 
 /// Session id for the trace: the caller-supplied header, or the trace's own id when absent.
@@ -6146,41 +6415,6 @@ fn billed_cost(
             .then(|| price(&req_model))
             .flatten()
     })
-}
-
-/// The receipt of a relayed call the vendor billed without saying how much: `cost_usd` and no
-/// tokens. `served` is whether the caller got the answer.
-pub(crate) fn build_estimated_trace(
-    config: &ProxyConfig,
-    req_body: &Bytes,
-    latency_ms: u64,
-    session: Option<&str>,
-    (provider, api): (&str, &str),
-    cost_usd: f64,
-    served: bool,
-) -> Trace {
-    let mut trace = build_stream_trace_from_usage(
-        config,
-        req_body,
-        latency_ms,
-        session,
-        SseUsage::default(),
-        provider,
-        if served {
-            StreamOutcome::Served
-        } else {
-            StreamOutcome::MidStreamError
-        },
-        api,
-        None,
-    );
-    for a in &mut trace.attempts {
-        a.cost_usd = cost_usd;
-    }
-    trace.final_.total_cost_usd = cost_usd;
-    trace.final_.counterfactual_baseline_usd = cost_usd;
-    trace.recompute_savings();
-    trace
 }
 
 /// Build the observe-mode trace for a request that was successfully forwarded and answered.
@@ -7400,30 +7634,21 @@ async fn relay_openai(
     )
     .await;
     let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let (status, for_trace) = match &result {
-        Ok((status, _, resp_body)) => {
-            key.upstream_status(*status); // a complete 4xx is proven free
-            (
-                Some(*status),
-                status.is_success().then(|| resp_body.clone()),
-            )
-        }
-        Err(_) => (None, None),
-    };
+    let answer = Answer::of(&result, &key);
     // Only a complete 4xx says nothing was created.
-    let created = background && !status.is_some_and(|s| s.is_client_error());
-    spawn_receipt(&state, body, session_header, tenant, key, move |c, b, s| {
-        const PROVIDER: &str = "openai";
-        const API: &str = "openai.chat_completions";
-        let mut trace = match for_trace {
-            Some(resp) => build_trace(c, b, &resp, latency_ms, s, PROVIDER, API, None),
-            None => build_error_trace(c, b, latency_ms, s, PROVIDER, API),
-        };
-        if created {
-            crate::relay::mark_background(&mut trace);
-        }
-        trace
-    });
+    let refused = matches!(&result, Ok((status, ..)) if status.is_client_error());
+    let created = background && !refused;
+    spawn_receipt(
+        &state,
+        body,
+        session_header,
+        tenant,
+        key,
+        move |c, b, s, key| {
+            const FROM: (&str, &str) = ("openai", "openai.chat_completions");
+            answer.trace(c, b, latency_ms, s, FROM, None, key, created)
+        },
+    );
     match result {
         Ok((status, resp_headers, resp_body)) => (status, resp_headers, resp_body).into_response(),
         Err(err) => err.into_response(),
@@ -7464,12 +7689,11 @@ async fn observe_stream_openai_path(
     // A VK chat stream always asks for the final usage chunk (finding 2b): without it the
     // stream reports no usage and is charged the fallback floor. The extra chunk (empty
     // `choices`, a `usage` object) reaches the caller; the relay stays byte-identical.
-    let body =
-        if matches!(key, crate::vk::Meter::Vk(_)) && path == crate::upstream::OPENAI_CHAT_PATH {
-            with_include_usage(body)
-        } else {
-            body
-        };
+    let body = if key.vk().is_some() && path == crate::upstream::OPENAI_CHAT_PATH {
+        with_include_usage(body)
+    } else {
+        body
+    };
     // A VK records this call (and its floor) before it is sent.
     if let Err(e) = key.dispatch() {
         return e.into_response();
@@ -7507,14 +7731,18 @@ async fn observe_stream_openai_path(
             (status, resp_headers, stream_body).into_response()
         }
         Err(err) => {
-            spawn_receipt(&state, body, session_header, tenant, key, move |c, b, s| {
-                let mut trace =
-                    build_error_trace(c, b, latency_ms, s, "openai", "openai.chat_completions");
-                if background {
-                    crate::relay::mark_background(&mut trace);
-                }
-                trace
-            });
+            let answer = Answer::lost(&err);
+            spawn_receipt(
+                &state,
+                body,
+                session_header,
+                tenant,
+                key,
+                move |c, b, s, key| {
+                    const FROM: (&str, &str) = ("openai", "openai.chat_completions");
+                    answer.trace(c, b, latency_ms, s, FROM, None, key, background)
+                },
+            );
             err.into_response()
         }
     }
@@ -8622,7 +8850,7 @@ async fn observe_passthrough_gemini(
                 spawn_trace(
                     &state,
                     body,
-                    None,
+                    Answer::lost(&err),
                     latency_ms,
                     session_header,
                     tenant,
@@ -8650,39 +8878,21 @@ async fn observe_passthrough_gemini(
     )
     .await;
     let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    spawn_trace(
+        &state,
+        body,
+        Answer::of(&result, &key),
+        latency_ms,
+        session_header,
+        tenant,
+        "google", // price-table prefix (google/gemini-*)
+        "gemini.generate_content",
+        model_hint,
+        key,
+    );
     match result {
-        Ok((status, resp_headers, resp_body)) => {
-            key.upstream_status(status); // a complete 4xx is proven free
-            let for_trace = status.is_success().then_some(resp_body.clone());
-            spawn_trace(
-                &state,
-                body,
-                for_trace,
-                latency_ms,
-                session_header,
-                tenant,
-                "google", // price-table prefix (google/gemini-*)
-                "gemini.generate_content",
-                model_hint,
-                key.clone(),
-            );
-            (status, resp_headers, resp_body).into_response()
-        }
-        Err(err) => {
-            spawn_trace(
-                &state,
-                body,
-                None,
-                latency_ms,
-                session_header,
-                tenant,
-                "google", // price-table prefix (google/gemini-*)
-                "gemini.generate_content",
-                model_hint,
-                key.clone(),
-            );
-            err.into_response()
-        }
+        Ok((status, resp_headers, resp_body)) => (status, resp_headers, resp_body).into_response(),
+        Err(err) => err.into_response(),
     }
 }
 
@@ -14271,6 +14481,7 @@ mod tests {
                 tenant: "t".to_owned(),
                 session_id: "s".to_owned(),
                 api: "anthropic.messages",
+                payer: "anon:t".to_owned(),
                 state,
             },
             0.0,
@@ -14444,7 +14655,16 @@ mod tests {
             escalated: 1,
             gates: [3, 1, 2],
             truncated: 4,
+            cost_not_recorded: 5,
         });
+        assert_eq!(s["cost_not_recorded"], 5);
+        // The panel says it in the words the reports use.
+        assert!(PANEL_HTML.contains("h_unrecorded(s.cost_not_recorded)"));
+        assert!(PANEL_HTML.contains("' batch or background submission' + "));
+        assert!(
+            crate::relay::cost_unknown_text(2)
+                .ends_with("batch or background submissions, cost not recorded")
+        );
         assert_eq!(s["requests"], 2);
         assert_eq!(s["truncated"], 4);
         assert_eq!(s["first_pass"], 1);
@@ -16984,7 +17204,7 @@ mod tests {
         let t = byok_trace(&config);
         assert!(t.final_.total_cost_usd > 0.0, "fixture must cost something");
         let rec = |k: &str| {
-            let admit = meter.admit("t", k.to_owned(), None, t.ts).unwrap().unwrap();
+            let admit = meter.admit("t", k.to_owned(), t.ts).unwrap();
             meter.record(&admit, &t).unwrap()
         };
 
@@ -17065,19 +17285,22 @@ mod tests {
         let config = ProxyConfig::from_lookup(|_| None).unwrap();
         let meter = crate::byok::ByokMeter::default();
         let mut t = byok_trace(&config);
-        let cap = Some(t.final_.total_cost_usd);
-        let admit = meter.admit("t", "ka".into(), cap, t.ts).unwrap().unwrap();
+        let cost = t.final_.total_cost_usd;
+        let fits = |key: &str, now| {
+            meter.hold(
+                &mut crate::byok::Admit::new("t", key.to_owned()),
+                0.0,
+                cost,
+                now,
+            )
+        };
+        let admit = meter.admit("t", "ka".into(), t.ts).unwrap();
         meter.record(&admit, &t).unwrap();
-        assert!(
-            meter.admit("t", "ka".into(), cap, t.ts).is_err(),
-            "cap reached"
-        );
-        assert!(meter.admit("t", "kb".into(), cap, t.ts).is_ok(), "per key");
+        assert!(!fits("ka", t.ts), "cap reached");
+        assert!(fits("kb", t.ts), "per key");
         let tomorrow = t.ts + jiff::SignedDuration::from_hours(24);
-        let admit = meter
-            .admit("t", "ka".into(), cap, tomorrow)
-            .unwrap()
-            .unwrap();
+        assert!(fits("ka", tomorrow));
+        let admit = meter.admit("t", "ka".into(), tomorrow).unwrap();
         t.ts = tomorrow;
         let r = meter.record(&admit, &t).unwrap();
         assert!(
@@ -17100,10 +17323,10 @@ mod tests {
         let yesterday = t.ts;
         let today = yesterday + jiff::SignedDuration::from_hours(24);
         t.ts = today;
-        let a = meter.admit("t", "ka".into(), None, today).unwrap().unwrap();
+        let a = meter.admit("t", "ka".into(), today).unwrap();
         meter.record(&a, &t).unwrap();
         // A stream admitted yesterday, recorded after midnight.
-        let late = meter.admit("t", "kb".into(), None, today).unwrap().unwrap();
+        let late = meter.admit("t", "kb".into(), today).unwrap();
         t.ts = yesterday;
         let r = meter.record(&late, &t).unwrap();
         assert_eq!(
@@ -17111,7 +17334,7 @@ mod tests {
             crate::shadow::day_of(today),
             "debited to the current day"
         );
-        let a = meter.admit("t", "ka".into(), None, today).unwrap().unwrap();
+        let a = meter.admit("t", "ka".into(), today).unwrap();
         t.ts = today;
         let r = meter.record(&a, &t).unwrap();
         assert!(
@@ -17653,13 +17876,26 @@ mod tests {
         }
     }
 
-    /// End to end through the real passthrough: a key under its `[budget] per_day_usd` is
-    /// forwarded and metered; once its spend reaches the cap it gets a 402 while another key is
-    /// still served.
+    /// End to end through the real passthrough: a call that fits its key's `[budget] per_day_usd`
+    /// is forwarded and metered; the next, which does not, gets a 402 and a receipt while another
+    /// key is still served. Calls with no key share a bucket.
     #[tokio::test]
     async fn byok_daily_budget_blocks_with_402_per_key() {
         use axum::http::StatusCode;
-        let (state, mut rx) = byok_state(0.000_001, std::time::Duration::ZERO).await;
+        let defaults = ProxyConfig::from_lookup(|_| None).unwrap();
+        let worst = worst_case(&defaults, "anthropic", Some(BUDGET_HAIKU), BYOK_REQ);
+        assert!(worst > 0.0);
+        let (state, mut rx) = byok_state(worst, std::time::Duration::ZERO).await;
+        let anon = || {
+            observe_passthrough(
+                state.clone(),
+                HeaderMap::new(),
+                Bytes::from_static(BYOK_REQ),
+                None,
+                "default".to_owned(),
+                None,
+            )
+        };
 
         assert_eq!(byok_send(&state, "key-a").await.status(), StatusCode::OK);
         // Metering runs before the trace is enqueued, so once it arrives key-a is debited.
@@ -17672,68 +17908,22 @@ mod tests {
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["error"]["type"], "budget_exceeded");
         assert!(!String::from_utf8_lossy(&body).contains("key-a"));
-        assert!(
-            rx.try_recv().is_err(),
-            "a blocked request is not forwarded or traced"
+        let refusal = rx.recv().await.expect("refusal receipt");
+        assert_eq!(
+            refusal.final_.budget_stop,
+            Some(firstpass_core::BudgetCap::PerDayUsd)
         );
+        assert!(refusal.attempts.is_empty());
 
         assert_eq!(
             byok_send(&state, "key-b").await.status(),
             StatusCode::OK,
             "budgets are per key"
         );
-        // No key, no attribution: never blocked by a per-key cap.
-        let anon = observe_passthrough(
-            state.clone(),
-            HeaderMap::new(),
-            Bytes::from_static(BYOK_REQ),
-            None,
-            "default".to_owned(),
-            None,
-        )
-        .await;
-        assert_eq!(anon.status(), StatusCode::OK);
-    }
-
-    /// Concurrent requests on one key are admitted against reservations, not just settled spend:
-    /// with one request's cost already spent and room for one more, a burst of five in flight at
-    /// once lets exactly one through, and the day's spend stays within the cap.
-    #[tokio::test]
-    async fn byok_concurrent_requests_cannot_overshoot_the_daily_cap() {
-        use axum::http::StatusCode;
-        let c = byok_trace(&ProxyConfig::from_lookup(|_| None).unwrap())
-            .final_
-            .total_cost_usd;
-        let cap = 2.5 * c;
-        let (state, mut rx) = byok_state(cap, std::time::Duration::from_millis(200)).await;
-        assert_eq!(byok_send(&state, "key-a").await.status(), StatusCode::OK);
-        rx.recv().await.expect("warm-up trace");
-
-        let burst: Vec<_> = (0..5)
-            .map(|_| tokio::spawn(byok_send(&state, "key-a")))
-            .collect();
-        let mut ok = 0;
-        for h in burst {
-            match h.await.unwrap().status() {
-                StatusCode::OK => ok += 1,
-                s => assert_eq!(s, StatusCode::PAYMENT_REQUIRED),
-            }
-        }
-        assert_eq!(
-            ok, 1,
-            "only the request that fits under the cap is admitted"
-        );
-        rx.recv().await.expect("trace of the admitted request");
-        let last = state.byok.admit(
-            "t",
-            firstpass_core::hashchain::sha256_hex(b"key-a"),
-            Some(cap),
-            jiff::Timestamp::now(),
-        );
-        assert!(
-            last.is_err(),
-            "spent 2c of a 2.5c cap: the next request does not fit"
-        );
+        rx.recv().await.expect("trace");
+        assert_eq!(anon().await.status(), StatusCode::OK);
+        rx.recv().await.expect("trace");
+        assert_eq!(anon().await.status(), StatusCode::PAYMENT_REQUIRED);
     }
 
     // ---- no silent routing: disclosure headers, ungated receipts, model pin ----------------

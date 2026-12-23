@@ -90,7 +90,7 @@ No metric carries a tenant, session or prompt.
 | `firstpass_spend_drain_alerts_total` | counter | | Sessions whose spend rate grew well past their own baseline. |
 | `firstpass_budget_stops_total` | counter | `budget` | Requests refused, or escalations stopped, by a spend cap. |
 | `firstpass_breaker_trips_total` | counter | `breaker`, `action` | Circuit breaker trips: `refuse` or `warn`. |
-| `firstpass_byok_over_budget_total` | counter | | Requests refused because the caller's own key used its daily cap. |
+| `firstpass_byok_over_budget_total` | counter | | Requests refused because their worst case did not fit the caller's daily cap. |
 | `firstpass_vk_over_budget_total` | counter | | Requests refused because a virtual key was over its cap. |
 | `firstpass_vk_verify_shed_total` | counter | | Requests answered 429 because too many key checks were running. |
 | `firstpass_vk_floor_surcharge_usd_total` | gauge | | USD charged to virtual keys above their receipts, for calls with unknown usage. |
