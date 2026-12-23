@@ -70,7 +70,7 @@
 <p class="subh">Two guarantees, not one</p>
 <p>Holding these separately avoids a common source of confusion:</p>
 <div class="cards g2">
-  <div class="card"><div class="step-n">I</div><h3>Delivery guarantee</h3><p>When a rung returned an answer, you get one, even if it failed its gates. Exceptions: a blocking guard gate, a budget cap or a breaker that you configured, or no rung returning an answer at all.</p></div>
+  <div class="card"><div class="step-n">I</div><h3>Delivery guarantee</h3><p>When a rung returned an answer, you get one, even if it failed its gates. Exceptions: a blocking guard gate, a budget cap or a breaker that you configured, no rung returning an answer at all, or <a href="#window">window streaming</a>.</p></div>
   <div class="card"><div class="step-n">II</div><h3>Quality bound</h3><p>A statistical upper bound on how often the served answer is wrong. Earned from calibration data, held live by adaptive conformal. Covered in the sections below.</p></div>
 </div>
 <div class="note"><span class="nt">Key idea</span> "Served-failure" in Firstpass means <em>a wrong model answer was served</em> — not that delivery failed. A served failure is a request where the model completed, the gate passed it, and the oracle later found it incorrect. The delivery guarantee and the quality bound are orthogonal: one says <em>something always arrives</em>, the other says <em>how often that something is correct</em>.</div>
@@ -201,6 +201,17 @@
 <div class="note info"><span class="nt">Under the hood</span> The Gibbs–Candès update is an online algorithm: it adjusts the threshold by a small step each time an outcome arrives, proportional to whether that outcome was a failure or a success. This keeps the time-averaged failure rate near <code>α</code> without reprocessing the full calibration holdout on each update.</div>
 <div class="note warn"><span class="nt">Common mistake</span> Reporting outcomes selectively — only posting feedback when an answer was wrong, or only when it was right. Adaptive conformal requires <em>representative</em> feedback: cherry-picking which outcomes you report shifts the threshold in the direction of your bias. Report all outcomes, or at minimum a random sample.</div>
 <div class="recap">Adaptive conformal tracks the target rate as traffic drifts, consuming each <code>/v1/feedback</code> post to nudge the threshold — no batch recalibration needed.</div>
+
+<h2 id="window">With <code>stream = "window"</code>, the promise is weaker<a class="anchor" href="#window" aria-label="Link to this section">#</a></h2>
+<p>By default no text of an enforced answer is sent before its gates have run. A route with <a href="configuration.html"><code>stream = "window"</code></a> sends text while it is generated and holds back only the last <code>stream_window_chars</code> characters. A gate judges a finished answer, so everything before that tail was sent unjudged and cannot be taken back.</p>
+<ul>
+  <li><b>A failed answer can be partly shown.</b> The stream then ends in an error event telling the client to discard it. This is an exception to the delivery guarantee: no other answer follows, although a higher rung might have had one.</li>
+  <li><b>It counts as a served failure, whatever its score.</b> No serve threshold could have prevented it, so adaptive conformal, the e-process, <code>firstpass calibrate</code> and the scorecard charge it against every threshold. The bound still covers what you serve, but for the same models and gates it is a looser one, and with many such failures no threshold is certified.</li>
+  <li><b>The count leans high.</b> These failures are always counted; other answers only when an outcome is reported.</li>
+  <li><b>The guardrail does not see them.</b> It acts on outcomes reported from outside, and its reaction would turn the gates off.</li>
+  <li><b>The tail is not a filter.</b> It holds back the end of the answer, not the part that is wrong. For text that must never leave, use a blocking guard gate, which needs <code>buffer</code>.</li>
+</ul>
+<p>An answer no longer than the window is never partly shown and behaves as in <code>buffer</code>. The receipt's <code>stream_window</code> says how many characters left before the verdict and how it ended. Tested against local mock upstreams, not against a live provider.</p>
 
 <h2 id="gauges">The two gauges<a class="anchor" href="#gauges" aria-label="Link to this section">#</a></h2>
 <div class="tldr">The guarantee is observable in Prometheus in real time: <code>firstpass_serve_threshold</code> tracks the live adaptive threshold, and <code>firstpass_realized_served_failure</code> is the measured failure rate from reported outcomes. Alert on the second approaching your target <code>α</code>.</div>

@@ -196,10 +196,10 @@ It is not a hosted service, a prompt-based classifier, or a multi-replica gatewa
 - Effort rungs on current Claude models against the live API.
 - The non-Anthropic provider adapters against live endpoints.
 - OpenTelemetry `gen_ai.*` attribute names against the conventions registry (export itself is checked against a real collector).
+- `stream = "window"` against a live provider. It sends text before the gates have run, so a client can see part of an answer that then fails: a [weaker promise](docs/guide/guarantee.html#window) than the default.
 - Proxy overhead against a real provider (there is a [mock-upstream benchmark](docs/benchmarks/proxy-overhead.md)).
 
 **Not built:**
-- Streaming while verifying. Enforced answers are buffered, checked, then sent; `stream = "window"` is rejected at parse.
 - Pruning the receipt store in place. Rotate the database file instead ([store runbook](docs/runbooks/store.md)).
 - Multiple replicas. A receipt store takes one writer.
 

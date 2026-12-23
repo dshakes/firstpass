@@ -211,6 +211,7 @@ Feedback API is what no predictive router has.
   - `enforce` mode: response is buffered, gated, then served (re-chunked as a stream if
     the client requested streaming). Only sane for non-interactive traffic (subagents,
     batch, CI) or fast inline gates. Config chooses per route.
+    `stream = "window"` sends text before the verdict, behind a held-back tail (§7.1a).
 - Single static binary. Runs as a sidecar, a laptop daemon, or a hosted endpoint.
 
 ### 6.2 The feedback API
@@ -505,11 +506,17 @@ A common and fair worry. The precise answer:
   always, plus, on the *escalating fraction only*, the earlier attempt's latency. This is why enforce
   is scoped to subagent/batch/CI traffic, not the interactive hot path. Streaming is preserved; a
   pre-serve gate buffers only when it genuinely needs the full response.
-- **Serving mode** is a route key, `stream = "buffer" | "window"`. `buffer` (default, and the
-  only one implemented) generates and gates the whole answer before sending it, and responses
-  carry `x-firstpass-stream-mode: buffer`. `window` (forward chunks behind a held-back tail) is
-  **not yet supported** and is rejected at config parse: enforce mode has no streaming upstream
-  call, and a route that asked for it is never silently buffered.
+- **Serving mode** is a route key, `stream = "buffer" | "window"`. `buffer` (default)
+  generates and gates the whole answer before sending it. `window` (ADR 0021) sends answer text while
+  it is generated, except the last `stream_window_chars` (default 400, 1 to 100,000), which are held
+  until the gates have run. **It is a weaker promise**: an answer whose prefix was sent and which then
+  fails is a served failure, whatever its score. That stream ends in the dialect's error event and no
+  other model's answer follows. A failure with nothing sent escalates as usual. A cut stream is never a
+  pass. It is rejected at parse on a route that runs a `[guard] block_on_fail` gate. Requests it cannot
+  serve (not streaming, tools, fields outside a known list, `/v1/responses`, Gemini, speculation) are
+  buffered, counted in `firstpass_stream_window_total{outcome="buffered"}` when they were streaming
+  Messages or Chat requests. `x-firstpass-stream-mode: window`
+  means text may be sent early; the receipt has `stream_window` only when the rung did stream.
 - **Receipt timings** (optional, omitted when absent): `attempts[].latency_ms` is the upstream
   call (including 429 retry waits; under speculation, only the time spent waiting on it),
   `attempts[].gate_ms` the gate wall time, `final.ttfb_ms` the time from the request reaching the
@@ -952,7 +959,8 @@ provider drift from workload change, **never changes routing**, and is per proce
     // fills the cache or was hit, so an auditor can match the two. Omitted otherwise.
     "features": { /* §9.2 */ }
   },
-  // Optional fields, omitted when absent (§9.4): "ungated_reason", "skipped_rungs", "session_pin".
+  // Optional fields, omitted when absent (§9.4): "ungated_reason", "skipped_rungs", "session_pin",
+  // "stream_window".
   "attempts": [
     {
       "rung": 0, "model": "claude-haiku-4-5", "provider": "anthropic",
@@ -1035,6 +1043,7 @@ All are optional and omitted when absent, so older receipts re-derive the same h
 | `ungated_reason` | why an answer on an enforce route was not gated, or `no_gate_ran` |
 | `skipped_rungs[]` | `{rung, model, reason}` for rungs not called: the request could not fit, could not be translated for the rung, or its provider had no credential; on a `translation_rejected` or `native_shape_unsupported` relay also rungs called and refused, `rejected_<status>` |
 | `session_pin` | `{rule, pinned_before, pinned_after, switch}` (§8.4) |
+| `stream_window` | `{hold_chars, released_chars, outcome, reason, first_release_ms, cost_estimated}` (§7.1a): the answer was streamed while being checked. `released_chars` left before the verdict |
 | `attempts[].losses[]` | loss ledger: `{kind, direction, count, detail?}`; fixed vocabulary, never content |
 | `attempts[].gate_ms`, `final.ttfb_ms` | latency split (§7.1a) |
 | `attempts[].rate_limit_retries` | 429s retried on that rung |

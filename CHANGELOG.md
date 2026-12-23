@@ -19,6 +19,17 @@
 - A rung whose model holds a `/` used to fail and pass the request to the next rung. It is now served,
   so traffic and spend can move to it.
 
+### Added
+- **Streaming while verifying: `stream = "window"`** on an enforce route (ADR 0021). A streaming
+  `/v1/messages` or `/v1/chat/completions` client gets the answer's text while it is generated, except
+  the last `stream_window_chars` characters (default 400), which wait for the gates. **This is a weaker
+  promise than the default**, which is unchanged: a client can be shown part of an answer that then
+  fails. That stream ends in an error, never in another model's answer, and is recorded and counted as a
+  served failure. An answer that fails before anything was sent escalates as before. Rejected at parse
+  on a route with a `[guard] block_on_fail` gate. Requests it cannot serve are buffered. New receipt
+  field `stream_window` and metric `firstpass_stream_window_total`. Tested against local mock
+  upstreams, not a live provider.
+
 ### Security
 - **A caller's key no longer reaches a custom provider.** A `[[provider]]` without `api_key_env` was
   sent the caller's credential for its dialect (or the server's ambient one), so a keyless local or
@@ -293,6 +304,8 @@
   on the old config; a refused file changes nothing. Logged and counted in `/metrics`.
 
 ### Changed
+- An enforced OpenAI Chat request no longer forwards `stream_options` to a rung it calls without
+  streaming; OpenAI documents the field as valid only with `stream: true`.
 
 - **`firstpass calibrate` defaults to `--method ltt`** (was `conformal`). On the held-out replays
   in `docs/benchmarks/scorecard.md` the exact-binomial method certifies a threshold where the
