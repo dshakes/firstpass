@@ -350,7 +350,8 @@ pub(crate) fn response(raw: &Value, api: &str) -> Vec<LossEntry> {
                 r == "content_filter"
             } else {
                 let chat = !(responses || gemini);
-                !matches!(r, "stop" | "length" | "tool_calls") && !(chat && r == "content_filter")
+                let kept = chat && r == "content_filter";
+                !(kept || matches!(r, "stop" | "length" | "tool_calls"))
             }
         });
         add(Kind::StopReasonMapped, usize::from(mapped), None);

@@ -17593,7 +17593,7 @@ mod tests {
         for (uri, body) in INBOUND {
             let state = progressive_state(30.0, None).await;
             let route = &state.config.routing.as_ref().unwrap().routes[0];
-            let rollout = route.rollout.clone().unwrap();
+            let rollout = route.rollout.unwrap();
             let mut arms = [0, 0];
             for i in 0..20 {
                 let session = format!("s{i}");
@@ -17799,6 +17799,19 @@ mod tests {
             let calls = hits.load(std::sync::atomic::Ordering::SeqCst);
             assert_eq!(calls, bodies.len(), "{uri}: one call each");
         }
+
+        // The route key reaches the engine: every rung is asked.
+        let toml = format!(
+            "[[route]]\nmode = \"enforce\"\nladder = [\"{HAIKU}\", \"{SONNET}\"]\n\
+             gates = [\"non-empty\"]\non_refusal = \"escalate\"\n"
+        );
+        let (mut state, _rx, hits) = canned_state(200, REFUSED).await;
+        let mut cfg = (*state.config).clone();
+        cfg.routing = Some(firstpass_core::Config::parse(&toml).unwrap());
+        state.config = Arc::new(cfg);
+        let resp = post(&state, "/v1/messages", &keys, ANTHROPIC_PLAIN).await;
+        assert_eq!(resp.status(), 200);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     /// Observe receipts name the stop too, on both of their builders.
