@@ -624,3 +624,68 @@ async fn feedback_goes_to_the_replica_that_wrote_the_receipt_and_views_name_thei
     assert!(text(&o).contains("replica fp-0 of 2 only"), "{}", text(&o));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A store keeps the identity its chain was written under: any other start would add a receipt that
+/// makes the chain MIXED for good. One that had none can be given one, and the number of replicas may
+/// change, which `verify` allows for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_does_not_change_hands() {
+    let dir = scratch();
+    write_config(&dir, "[budget]\nper_day_usd = 100.0\n");
+    let (upstream, _) = provider().await;
+    let named = |id, of| [("FIRSTPASS_REPLICA_ID", id), ("FIRSTPASS_REPLICAS", of)];
+    let mut n = 0;
+    for (env, warns) in [
+        (&[][..], false),
+        (&named("fp-0", "2"), true),
+        (&named("fp-0", "2"), false),
+        (&named("fp-0", "3"), true),
+        (&named("fp-0", "1"), true),
+    ] {
+        let mut r = Replica::start_with(&dir, "fp-0", &upstream, env).await;
+        assert_eq!(
+            r.logged().contains("number of replicas changed"),
+            warns,
+            "{env:?}"
+        );
+        assert_eq!(r.send(1).await.0, 1);
+        n += 1;
+        r.receipts(n).await;
+        r.stop("-INT");
+    }
+    let db = dir.join("fp-0.db");
+    for env in [
+        &[][..],
+        &named("fp-1", "2"),
+        &named("other-0", "2"),
+        &named("fp-1", "3"),
+    ] {
+        let mut proc = firstpass(
+            &["up"],
+            &[
+                ("FIRSTPASS_PROMPT_SALT", "test-salt"),
+                ("FIRSTPASS_DB", db.to_str().unwrap()),
+                ("FIRSTPASS_BIND", "127.0.0.1:0"),
+            ],
+        )
+        .envs(env.iter().copied())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        while proc.try_wait().unwrap().is_none() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = proc.kill();
+        let said = text(&proc.wait_with_output().unwrap());
+        assert!(said.contains("belongs to replica fp-0"), "{env:?}: {said}");
+        assert!(said.contains("FIRSTPASS_REPLICA_ID=fp-0"), "{said}");
+    }
+    let out = firstpass(&["verify"], &[("FIRSTPASS_DB", db.to_str().unwrap())]);
+    let out = { out }.output().unwrap();
+    // The chain is whole; only fp-1 and fp-2, which this store cannot have, are missing.
+    assert_eq!(out.status.code(), Some(5), "{}", text(&out));
+    assert!(!text(&out).contains("MIXED"), "{}", text(&out));
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -6,14 +6,18 @@
 # - a caller whose requests all reach one pod is refused at cap/replicaCount
 # - an audit needs every pod's export, also of pods scaled away (their volumes are kept)
 # - do not autoscale or `kubectl scale`: the caps and the receipts both depend on this number
-# - from 1 to more: the old volume is kept as a separate chain, and the new pods do not know what was
-#   already spent today
+# - change it at 00:00 UTC, or accept up to twice per_day_usd that day: pods do not know what others
+#   spent before. From 1 to more, the old volume is kept as a separate chain
 replicaCount: 1
 
 image:
   repository: ghcr.io/dshakes/firstpass
   # Defaults to "v<appVersion>", the tag the release workflow publishes.
+  # With replicaCount above 1 it must be a full version from v0.11.1 on, or end in @sha256:<digest>.
   tag: ""
+  # Your word that an image with any other tag (your own build, `latest`) is from v0.11.1 or later
+  # source. Older ones ignore the replica settings: every pod would enforce the whole of each cap.
+  supportsReplicas: false
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []

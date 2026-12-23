@@ -278,8 +278,14 @@ async fn vk_auth(
     // inspects it (no grant is taken for a body we would refuse).
     if let RouteClass::Model(_) = class {
         let (parts, body) = req.into_parts();
-        let Ok(bytes) = axum::body::to_bytes(body, crate::proxy::MAX_BODY_BYTES).await else {
-            return ProxyError::BadRequest("unreadable request body".to_owned()).into_response();
+        let read = axum::body::to_bytes(body, crate::proxy::MAX_BODY_BYTES);
+        let bytes = match tokio::time::timeout(state.config.body_timeout, read).await {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(_)) => {
+                return ProxyError::BadRequest("unreadable request body".to_owned())
+                    .into_response();
+            }
+            Err(_) => return ProxyError::BodyTimeout.into_response(),
         };
         if let Err(why) = crate::vk::unambiguous_object(&bytes) {
             return ProxyError::BadRequest(why.to_owned()).into_response();

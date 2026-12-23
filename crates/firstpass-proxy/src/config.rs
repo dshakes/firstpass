@@ -82,6 +82,9 @@ pub struct ProxyConfig {
     /// (`FIRSTPASS_DISCONNECT_GRACE_SECS`, default 30, at most 600). It holds a concurrency slot
     /// until then.
     pub disconnect_grace: Duration,
+    /// How long a client may take to send a request's whole body (`FIRSTPASS_BODY_TIMEOUT_SECS`,
+    /// default 60, 1 to 600). It holds a concurrency slot meanwhile; after that it gets a 408.
+    pub body_timeout: Duration,
     /// Per-tenant request rate limit, requests/sec (ADR 0004 §D6). `None` (the default) means
     /// unlimited — single-operator and existing deployments are unaffected. Set via
     /// `FIRSTPASS_TENANT_RATE_PER_SEC`; only enforced when configured.
@@ -146,6 +149,8 @@ impl std::fmt::Debug for OperatorKeys {
 const DEFAULT_MAX_CONCURRENCY: usize = 512;
 /// Default for [`ProxyConfig::disconnect_grace`].
 const DEFAULT_DISCONNECT_GRACE: Duration = Duration::from_secs(30);
+/// Default for [`ProxyConfig::body_timeout`].
+const DEFAULT_BODY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Errors that prevent the proxy from starting.
 #[derive(Debug, thiserror::Error)]
@@ -243,9 +248,11 @@ impl ProxyConfig {
             lookup("FIRSTPASS_UPSTREAM_GEMINI").unwrap_or_else(|| UNROUTABLE.to_owned());
         let db_path = lookup("FIRSTPASS_DB").unwrap_or_else(|| "firstpass.db".to_owned());
         let tenant_id = lookup("FIRSTPASS_TENANT").unwrap_or_else(|| "default".to_owned());
-        let prompt_salt = lookup("FIRSTPASS_PROMPT_SALT").unwrap_or_else(|| {
+        // Blank is unset: an empty Secret key must not leave hashes with no secret in them.
+        let salt = lookup("FIRSTPASS_PROMPT_SALT").filter(|s| !s.trim().is_empty());
+        let prompt_salt = salt.unwrap_or_else(|| {
             tracing::warn!(
-                "FIRSTPASS_PROMPT_SALT is unset — using the built-in dev default; \
+                "FIRSTPASS_PROMPT_SALT is unset or blank — using the built-in dev default; \
                  set a real secret before handling production traffic"
             );
             DEFAULT_PROMPT_SALT.to_owned()
@@ -270,18 +277,21 @@ impl ProxyConfig {
             })?,
             None => DEFAULT_MAX_CONCURRENCY,
         };
-        let disconnect_grace = match lookup("FIRSTPASS_DISCONNECT_GRACE_SECS") {
-            Some(s) => match s.trim().parse() {
-                Ok(secs @ 0..=600) => Duration::from_secs(secs),
-                _ => {
-                    return Err(ConfigError::Config(format!(
-                        "FIRSTPASS_DISCONNECT_GRACE_SECS={s:?}: a whole number of seconds from 0 \
-                         to 600"
-                    )));
-                }
+        let seconds = |name: &str, least: u64, default: Duration| match lookup(name) {
+            Some(s) => match s.trim().parse::<u64>() {
+                Ok(secs) if (least..=600).contains(&secs) => Ok(Duration::from_secs(secs)),
+                _ => Err(ConfigError::Config(format!(
+                    "{name}={s:?}: a whole number of seconds from {least} to 600"
+                ))),
             },
-            None => DEFAULT_DISCONNECT_GRACE,
+            None => Ok(default),
         };
+        let disconnect_grace = seconds(
+            "FIRSTPASS_DISCONNECT_GRACE_SECS",
+            0,
+            DEFAULT_DISCONNECT_GRACE,
+        )?;
+        let body_timeout = seconds("FIRSTPASS_BODY_TIMEOUT_SECS", 1, DEFAULT_BODY_TIMEOUT)?;
 
         // Multi-tenant auth (ADR 0004 §D1) — default OFF. Anything other than an explicit truthy
         // value leaves single-operator behavior byte-identical.
@@ -395,6 +405,7 @@ impl ProxyConfig {
             routing,
             max_concurrency,
             disconnect_grace,
+            body_timeout,
             tenant_rate_per_sec,
             receipts_mode,
             default_routing_mode,
@@ -578,6 +589,15 @@ mod tests {
         for bad in ["601", "-1", "1.5", "", "30s"] {
             assert!(grace(Some(bad)).is_err(), "{bad:?}");
         }
+        let body = |v: Option<&str>| {
+            ProxyConfig::from_lookup(|k| {
+                v.filter(|_| k == "FIRSTPASS_BODY_TIMEOUT_SECS")
+                    .map(str::to_owned)
+            })
+            .map(|c| c.body_timeout.as_secs())
+        };
+        assert_eq!((body(None).unwrap(), body(Some("5")).unwrap()), (60, 5));
+        assert!(body(Some("0")).is_err() && body(Some("601")).is_err());
     }
 
     #[test]
@@ -656,11 +676,7 @@ mod tests {
             ("FIRSTPASS_PROMPT_SALT", "s3cret"),
         ];
         let set: std::collections::HashMap<&str, &str> = base.iter().chain(env).copied().collect();
-        ProxyConfig::from_lookup(|k| {
-            set.get(k)
-                .filter(|v| !v.is_empty())
-                .map(|v| (*v).to_owned())
-        })
+        ProxyConfig::from_lookup(|k| set.get(k).map(|v| (*v).to_owned()))
     }
 
     const CAPPED: &str = "[budget]\nper_request_usd = 1.0\nper_session_usd = 6.0\n\
@@ -719,6 +735,7 @@ mod tests {
             (("FIRSTPASS_VIRTUAL_KEYS", "1"), "FIRSTPASS_VIRTUAL_KEYS"),
             (("FIRSTPASS_MCP_GATEWAY", "1"), "FIRSTPASS_MCP_GATEWAY"),
             (("FIRSTPASS_PROMPT_SALT", ""), "FIRSTPASS_PROMPT_SALT"),
+            (("FIRSTPASS_PROMPT_SALT", " \t\n"), "FIRSTPASS_PROMPT_SALT"),
             (
                 ("FIRSTPASS_PROMPT_SALT", DEFAULT_PROMPT_SALT),
                 "FIRSTPASS_PROMPT_SALT",
@@ -741,6 +758,17 @@ mod tests {
         let ok = of_two(&[("FIRSTPASS_CONFIG_TOML", &shared)]).unwrap();
         // Nor can a reload bring one in.
         assert!(ok.with_routing_toml(challenger).is_err());
+    }
+
+    /// An empty Secret key is not a secret: nothing may be hashed with it.
+    #[test]
+    fn a_blank_salt_is_no_salt() {
+        for (salt, want) in [("", None), ("  ", None), ("\n", None), (" s ", Some(" s "))] {
+            let c = ProxyConfig::from_lookup(|k| {
+                (k == "FIRSTPASS_PROMPT_SALT").then(|| salt.to_owned())
+            });
+            assert_eq!(c.unwrap().prompt_salt, want.unwrap_or(DEFAULT_PROMPT_SALT));
+        }
     }
 
     #[test]

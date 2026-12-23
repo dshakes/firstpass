@@ -56,6 +56,12 @@ keys or anything beyond the candidate + request metadata it needs.").
 
 ### 2. The on-disk SQLite trace store
 
+Beside receipts, the store holds `budget_day`: per UTC day, tenant and payer, the USD spent. The payer is
+`anon:{tenant}`, `nokey:{tenant}` or `key:<hash>`, a SHA-256 of `FIRSTPASS_PROMPT_SALT` and the caller's
+provider key. The key itself is never stored. Someone who reads the file but not the salt cannot check
+whether a key they hold was used; with the salt left unset they can, since the default is public. Rows of
+past days go when the next day's spend is written.
+
 Every decision is written as a link in a hash chain (`store.rs`): each row's
 hash is `H(prev_hash || trace fields)`, starting from `GENESIS_HASH`, so
 altering or deleting a row breaks every hash after it. The writer runs off a

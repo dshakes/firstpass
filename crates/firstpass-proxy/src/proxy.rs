@@ -675,7 +675,7 @@ pub(crate) fn observe_meter(
         ));
     }
     let budget = state.config.routing.as_ref().map(|r| &r.budget);
-    let key = crate::byok::key_hash(headers, creds);
+    let key = crate::byok::key_hash(&state.config.prompt_salt, headers, creds);
     let day_key = (vk.is_none() && budget.is_some_and(|b| b.per_day_usd.is_some())).then(|| {
         // No key: the vendor will refuse it, unless the upstream is a gateway that adds its own.
         // That spend is capped too, but in a bucket of its own: anyone can send such calls, so they
@@ -1144,7 +1144,8 @@ pub(crate) fn epsilon_propensity(chosen: u32, greedy: u32, epsilon: f64, k: usiz
 /// [`ProxyError::Internal`] if the Prometheus recorder fails to install (see
 /// [`crate::metrics::install`]).
 pub fn app(state: AppState) -> Result<Router, ProxyError> {
-    let slots = crate::slots::Slots::new(state.config.max_concurrency);
+    let slots =
+        crate::slots::Slots::new(state.config.max_concurrency, state.config.disconnect_grace);
     app_with_slots(state, slots)
 }
 
@@ -1191,6 +1192,10 @@ pub(crate) fn app_with_slots(
         .route("/v1/experiments", get(experiments))
         .route("/v1/spend", get(spend))
         .merge(crate::mcp_gateway::routes(&state))
+        .layer(axum::middleware::from_fn_with_state(
+            (slots.clone(), state.config.body_timeout),
+            crate::slots::arrive,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             tenant_rate_limit_middleware,
@@ -1317,7 +1322,7 @@ async fn healthz() -> impl IntoResponse {
 /// Kubernetes (and any other orchestrator) should use this for `readinessProbe`, not `/healthz`.
 /// Returns `200 {"status":"ready"}` only when the config is loaded (implicit: the server started)
 /// and the trace store is reachable with a quick read. Returns `503 {"status":"not-ready"}` when
-/// the store query fails, or when every request slot has been held for a minute without one being
+/// the store query fails, or when every request slot has been held for too long without one being
 /// given back ([`crate::slots`]): a request sent here now would only queue.
 ///
 /// The store check is a lightweight `SELECT 1` read-connection open, NOT a write — it must not
@@ -2268,7 +2273,15 @@ fn enforce_bypass(
                     Dialect::Openai => crate::byok::OPENAI_CREDS,
                     Dialect::Gemini => crate::byok::GEMINI_CREDS,
                 };
-                day_payer(cfg, &route.ladder, api, headers, creds, tenant)
+                day_payer(
+                    cfg,
+                    &route.ladder,
+                    api,
+                    &state.config.prompt_salt,
+                    headers,
+                    creds,
+                    tenant,
+                )
             },
         ),
         tenant: tenant.to_owned(),
@@ -4189,9 +4202,17 @@ async fn enforce_pipeline_inner(
     let (rate_limit_retries, rate_limit_max_wait) = rate_limit_policy(state);
     let hold = state.config.routing.as_ref().and_then(|cfg| {
         // A virtual key has its own day caps, as on observe passthrough.
-        let day_key = vk
-            .is_none()
-            .then(|| day_payer(cfg, ladder, api, headers, creds, &tenant));
+        let day_key = vk.is_none().then(|| {
+            day_payer(
+                cfg,
+                ladder,
+                api,
+                &state.config.prompt_salt,
+                headers,
+                creds,
+                &tenant,
+            )
+        });
         crate::budget::Hold::new(
             &cfg.budget,
             &state.sessions,
@@ -4562,7 +4583,15 @@ async fn enforce_pipeline_inner(
                 .filter(|_| probe_provider.is_some())
                 .and_then(|cfg| {
                     let rung = std::slice::from_ref(&probe_model_str);
-                    let payer = day_payer(cfg, rung, api, headers, creds, &trace.tenant_id);
+                    let payer = day_payer(
+                        cfg,
+                        rung,
+                        api,
+                        &state.config.prompt_salt,
+                        headers,
+                        creds,
+                        &trace.tenant_id,
+                    );
                     measurement_hold(state, &trace.tenant_id, &payer, rung, body)
                 });
             let worst = probe_hold
@@ -4768,7 +4797,15 @@ async fn enforce_pipeline_inner(
                     .routing
                     .as_ref()
                     .map_or_else(String::new, |cfg| {
-                        day_payer(cfg, &ch.ladder, api, headers, creds, &trace.tenant_id)
+                        day_payer(
+                            cfg,
+                            &ch.ladder,
+                            api,
+                            &state.config.prompt_salt,
+                            headers,
+                            creds,
+                            &trace.tenant_id,
+                        )
                     }),
             );
         }
@@ -6428,13 +6465,14 @@ fn day_payer(
     cfg: &firstpass_core::config::Config,
     ladder: &[String],
     api: &str,
+    salt: &str,
     headers: &HeaderMap,
     creds: &[&str],
     tenant: &str,
 ) -> String {
     Some(())
         .filter(|()| ladder_spends_caller_key(&cfg.providers, ladder, api))
-        .and_then(|()| crate::byok::key_hash(headers, creds))
+        .and_then(|()| crate::byok::key_hash(salt, headers, creds))
         .unwrap_or_else(|| format!("anon:{tenant}"))
 }
 
@@ -11076,7 +11114,7 @@ mod tests {
     #[tokio::test]
     async fn panel_is_public_markup_but_receipts_stay_behind_auth() {
         use tower::ServiceExt;
-        let (state, _rx) = enforce_state(
+        let (mut state, _rx) = enforce_state(
             &["anthropic/claude-haiku-4-5"],
             &["non-empty"],
             vec![(
@@ -11084,6 +11122,10 @@ mod tests {
                 Ok(model_resp("anthropic/claude-haiku-4-5", "hello")),
             )],
         );
+        let db = std::env::temp_dir().join(format!("fp-panel-{}.db", Uuid::now_v7()));
+        let mut config = (*state.config).clone();
+        config.db_path = db.to_string_lossy().into_owned();
+        state.config = Arc::new(config);
         let router = app(state).expect("prometheus recorder installs");
 
         let page = router

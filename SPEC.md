@@ -875,12 +875,13 @@ can pass a cap by its last attempt's gate cost; a model with no price is held an
 request that names no output cap is held at 32,768 output tokens; content sent by reference (an image
 URL, a file id, `previous_response_id`) is not in the estimate; the calls of a decision prior have no
 price. Caps are enforced per process: with `FIRSTPASS_REPLICAS` = N each
-replica enforces cap/N (§9.5). Settled day spend is stored per payer (the caller key's SHA-256,
+replica enforces cap/N (§9.5). Settled day spend is stored per payer (a hash of the caller's key,
+salted with `FIRSTPASS_PROMPT_SALT`,
 `anon:{tenant}` or `nokey:{tenant}`) and read back at boot; `per_session_usd` is re-seeded from today's receipts.
 Reservations are not stored: a call in flight when the process is killed is not counted, and the last
 few milliseconds of settled spend can be lost with it.
 
-On observe passthrough, `per_day_usd` applies per caller key (identified by a SHA-256 of the
+On observe passthrough, `per_day_usd` applies per caller key (identified by a salted hash of the
 credential that path forwards): a call whose worst case
 does not fit what the key has left gets HTTP 402 with `{"error":{"type":"budget_exceeded", ...}}` and a
 receipt. With a cap set, a new key beyond 10,000 distinct keys for its tenant in a day is refused the
@@ -912,8 +913,10 @@ beside the receipt (ADR 0017). On an enforced request a call lost in transit is 
 only, with a log line. Shadow and paired-challenger runs belong to no client and run to their end.
 
 **Request slots.** `FIRSTPASS_MAX_CONCURRENCY` bounds requests in flight. `/healthz`, `/readyz` and
-`/metrics` take no slot. `/readyz` answers 503 when every slot has been held for 60 s without one being
-given back. A buffered call on observe passthrough ends after 600 s, as on enforce.
+`/metrics` take no slot. `/readyz` answers 503 when every slot has been held for 60 s, or 30 s more than the
+disconnect grace if that is longer, without one being given back. A request whose body has not arrived
+holds a slot but does not count for this; it gets a 408 after `FIRSTPASS_BODY_TIMEOUT_SECS` (default 60,
+1 to 600). A buffered call on observe passthrough ends after 600 s, as on enforce.
 
 **Circuit breakers (`[breaker]`).** Deterministic, non-monetary limits that stop a runaway agent
 before a money cap does. No model is called and nothing is predicted. Every key is optional; an

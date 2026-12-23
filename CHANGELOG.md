@@ -18,10 +18,21 @@
   provider `qwen` with the model `qwen`, and a name that is no provider skips the gate with a warning.
 - **The receipt store moves to schema 2 on first start**, and an older binary then refuses to open it.
   The change only adds a table: to go back, stop the proxy and run
-  `sqlite3 firstpass.db 'PRAGMA user_version = 1'`.
+  `sqlite3 firstpass.db 'PRAGMA user_version = 1'`. What the older binary then spends is not in that
+  table, so going back and forward again on one day can pass `per_day_usd`.
 - **From one replica to more:** publish a checkpoint first. The old volume claim is kept, with its chain,
-  to archive and verify on its own. The new pods start new chains and do not know what was spent earlier
-  that day, so change `replicaCount` at 00:00 UTC if the caps matter.
+  to archive and verify on its own. The new pods start new chains.
+- **Change `replicaCount` at 00:00 UTC, up or down,** or accept up to twice `per_day_usd` that day: a
+  replica does not know what others spent before the change. It logs a warning when its own store shows it.
+- **A store that names a replica starts only as that replica.** Keep `FIRSTPASS_REPLICA_ID` set, with
+  `FIRSTPASS_REPLICAS=1` when it runs alone again.
+- **A blank `FIRSTPASS_PROMPT_SALT` is now the same as none.** It used to hash with no secret at all. If
+  yours was blank, prompt hashes and derived session ids change.
+- **The `byok receipt` log event names the caller's key by a salted hash,** `key:<hash>`, not by its plain
+  SHA-256. The day ledger does the same. A build of `main` from before this change stored plain hashes;
+  its caller-key rows for today are dropped on first start, so those keys start the day again.
+- **A client has 60 s to send its whole request body,** then gets a 408. `FIRSTPASS_BODY_TIMEOUT_SECS`
+  (1 to 600) changes it for slow links.
 - **Auditors upgrade before the proxy does.** An older `firstpass verify` drops fields it does not know
   before hashing, so it reports a chain with `replica`, `stream_window`, `client_gone` or
   `cost_estimated` in it as tampered. The last two need no new setting to appear.
@@ -79,7 +90,8 @@
   and checks the set: exit 5 names a replica whose chain is missing, and a chain given twice or mixing
   replicas exits 1. With neither variable set, receipts and their hashes do not change
   ([ADR 0022](docs/adr/0022-replica-chains.md)).
-- **More than one replica, with limits.** The Helm chart takes `replicaCount`. At 1 it renders what it
+- **More than one replica, with limits.** The Helm chart takes `replicaCount`. Above 1 it needs an image tag that is a full version from v0.11.1 on, a digest, or
+  `image.supportsReplicas=true` for your own build. At 1 it renders what it
   did before. Above 1 it is a StatefulSet with a volume per pod, kept on scale-down and uninstall. The
   replicas share no counter, so each enforces 1/N of the session, day and shadow caps and runs the risk
   controller at `delta`/N: together they stay under the cap, but a caller whose requests all reach one
@@ -328,7 +340,7 @@
 
 ### Fixed
 - **`per_day_usd` survives a restart.** The day's spend was in memory, so every restart lifted the cap
-  back to its full amount. It is now stored, for each caller key (by its SHA-256) and tenant, and read
+  back to its full amount. It is now stored, for each caller key (by a salted hash) and tenant, and read
   back at boot; if it cannot be read, the proxy does not start. A call in flight when
   the process is killed is not counted, though the vendor may bill it, and a killed process can lose
   the last few milliseconds of settled spend. Session caps were already re-seeded.
@@ -353,8 +365,10 @@
 - **Requests with no credential cannot refuse paid ones.** Relayed ones have a day bucket of their own,
   and an enforced rung whose provider has no key reserves nothing.
 - **Buffered observe calls end after 600 s.** They had no limit.
+- **A client that sends headers and never a body gives its request slot back** after
+  `FIRSTPASS_BODY_TIMEOUT_SECS`, and does not make `/readyz` fail.
 - **`/metrics` answers while every request slot is taken, and `/readyz` turns 503** when every slot has
-  been held for 60 s without one being given back. New gauges `firstpass_request_slots`,
+  been held for 60 s without one being given back (longer with a disconnect grace above 30 s). New gauges `firstpass_request_slots`,
   `firstpass_request_slots_in_use` and `firstpass_detached_calls`, and an alert rule.
 - **`n` and `candidateCount` count in the estimate**, and so do Gemini's fields in snake_case. A request
   for eight answers was held at the cost of one, also on virtual keys.

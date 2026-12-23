@@ -151,6 +151,10 @@ pub enum ProxyError {
     #[error("gave up waiting for the upstream")]
     Abandoned,
 
+    /// The client did not send its whole request within `FIRSTPASS_BODY_TIMEOUT_SECS`.
+    #[error("the request body took too long to arrive")]
+    BodyTimeout,
+
     /// The upstream's response is larger than this many bytes, the most this path will hold.
     #[error("upstream response is over {0} bytes")]
     UpstreamTooLarge(usize),
@@ -245,6 +249,7 @@ impl ProxyError {
             ProxyError::Internal(_) => "internal_error",
             ProxyError::RateLimited | ProxyError::UpstreamRateLimited(_) => "rate_limited",
             ProxyError::BudgetExceeded | ProxyError::SpendCap(..) => "budget_exceeded",
+            ProxyError::BodyTimeout => "request_timeout",
             ProxyError::StreamEnded(_) => "answer_withdrawn",
             ProxyError::BreakerTripped(..) => "breaker_tripped",
             ProxyError::ModelNotAllowed => "model_not_allowed",
@@ -258,7 +263,7 @@ impl ProxyError {
             | ProxyError::UpstreamTooLarge(_)
             | ProxyError::Engine(_)
             | ProxyError::StreamEnded(_) => StatusCode::BAD_GATEWAY,
-            ProxyError::Abandoned => StatusCode::REQUEST_TIMEOUT,
+            ProxyError::Abandoned | ProxyError::BodyTimeout => StatusCode::REQUEST_TIMEOUT,
             ProxyError::BadRequestBody | ProxyError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ProxyError::UpstreamRejected(r) => r.status(),
             ProxyError::NotFound(_) => StatusCode::NOT_FOUND,
@@ -284,6 +289,7 @@ impl ProxyError {
             ProxyError::BadRequest(m) | ProxyError::NotFound(m) => m.clone(),
             ProxyError::BadRequestBody => "failed to read request body".to_owned(),
             ProxyError::Upstream(_) | ProxyError::Abandoned => "upstream request failed".to_owned(),
+            ProxyError::BodyTimeout => self.to_string(),
             ProxyError::UpstreamTooLarge(max) => format!(
                 "the provider's response is over {max} bytes, the most this endpoint relays; ask \
                  for less in one request"

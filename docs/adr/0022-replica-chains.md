@@ -45,6 +45,13 @@ Details that follow from these:
 - A chain is named after its **first** receipt, so its name never changes as it grows. A store that ran
   alone and later became replica 0 keeps the name `traces`; its unlabelled receipts may only come first.
 - An export with no receipts cannot say whose it is. `--file fp-2=empty.jsonl` names it.
+- A store keeps its identity. The proxy refuses to start on a store whose newest receipt names another
+  replica, or names one when this process has no replica settings: one more receipt would make the chain
+  mixed, and receipts cannot be taken back. A store whose receipts name none may become a replica's.
+- The number of replicas may change under the same id, in either direction, because that is what scaling
+  does. The set check takes the highest `of` in any receipt of the supplied chains, so after going from
+  3 to 2, `fp-2` is still expected. It cannot tell a rightful change of N from a wrong setting, and it
+  does not say when N changed other than by the receipts' own `of`.
 - Exit codes: a missing chain is **5**. A chain given twice, or one that mixes replicas, is **1**: like a
   broken chain, it means these receipts are not what they are presented as.
 - `firstpass verify` on one replica's own store exits 5 when more than one was configured. That store is

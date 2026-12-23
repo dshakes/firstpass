@@ -94,7 +94,7 @@
     <tr><td><code>GET /v1/spend</code></td><td>The tenant's spend over its newest 2,000 receipts: <code>receipts</code>, <code>top_sessions</code>, <code>by_class</code>. No parameters; for other groupings use <a href="cli.html#spend">firstpass spend</a>. Behind auth.</td></tr>
     <tr><td><code>GET /panel</code></td><td>The operator dashboard: one self-contained page that fetches the two endpoints above. Serves no data itself, and is sent with a Content-Security-Policy that lets only its own script run and only talk to this origin.</td></tr>
     <tr><td><code>GET /healthz</code></td><td>Liveness: the process is up.</td></tr>
-    <tr><td><code>GET /readyz</code></td><td>Readiness: 503 when the receipt store cannot be read, or when every request slot has been held for 60 s without one being given back.</td></tr>
+    <tr><td><code>GET /readyz</code></td><td>Readiness: 503 when the receipt store cannot be read, or when every request slot has been held for 60 s (longer with a long <a href="configuration.html#env">disconnect grace</a>) without one being given back.</td></tr>
     <tr><td><code>GET /metrics</code></td><td>Prometheus exposition.</td></tr>
   </tbody>
 </table></div>

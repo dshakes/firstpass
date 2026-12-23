@@ -17,7 +17,7 @@
 //! | State                             | Survives restart? | Notes                                              |
 //! |-----------------------------------|-------------------|----------------------------------------------------|
 //! | Session per-USD spend             | Yes (re-seeded)   | Re-seeded from today's trace receipts at boot      |
-//! | Per-day spend, every bucket       | Yes (stored)      | `budget_day` table: caller key hash or anon tenant |
+//! | Per-day spend, every bucket       | Yes (stored)      | `budget_day` table: salted caller key hash, or `anon:`/`nokey:` tenant |
 //! | In-flight reservations            | No                | A call cut off by a crash is not counted           |
 //! | Per-request and per-agent counts  | No                | In-flight counters; always zero at startup         |
 //! | Cache warmth / breaker pins       | No                | In-memory only; re-warm on new traffic             |

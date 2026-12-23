@@ -559,7 +559,7 @@ async fn a_client_that_leaves_a_stream_leaves_a_receipt() {
     }
 }
 
-struct Chunks(mpsc::Receiver<Result<axum::body::Bytes, std::io::Error>>);
+pub(crate) struct Chunks(pub(crate) mpsc::Receiver<Result<axum::body::Bytes, std::io::Error>>);
 
 impl futures_core::Stream for Chunks {
     type Item = Result<axum::body::Bytes, std::io::Error>;
@@ -607,7 +607,7 @@ async fn a_client_that_leaves_the_queue_costs_nothing() {
     let mut config = (*state.config).clone();
     config.max_concurrency = 1;
     state.config = Arc::new(config);
-    let slots = crate::slots::Slots::new(1);
+    let slots = crate::slots::Slots::new(1, Duration::ZERO);
     let router = crate::proxy::app_with_slots(state, slots.clone()).unwrap();
     // Take the only slot.
     let mut slot = tower::Layer::layer(
@@ -884,7 +884,7 @@ fn with_grace(mut state: AppState, grace: Duration) -> AppState {
 
 /// A server for `state` with `slots` request slots.
 async fn serve(state: &AppState, slots: usize) -> std::net::SocketAddr {
-    let slots = crate::slots::Slots::new(slots);
+    let slots = crate::slots::Slots::new(slots, state.config.disconnect_grace);
     let router = crate::proxy::app_with_slots(state.clone(), slots).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1058,7 +1058,7 @@ async fn probes_and_metrics_answer_while_every_slot_is_taken() {
     let (url, _calls) = vendor(|_| std::future::pending()).await;
     let (mut state, _rx) = app_state(&url, &[HAIKU], "");
     remember(&mut state);
-    let slots = crate::slots::Slots::new(1);
+    let slots = crate::slots::Slots::new(1, Duration::ZERO);
     let router = crate::proxy::app_with_slots(state, slots).unwrap();
     let hung = axum::http::Request::post(MESSAGES)
         .header("x-api-key", "caller")
@@ -1606,4 +1606,63 @@ async fn a_task_that_panics_is_charged_its_worst_case() {
             "{dies}: {spent} {want}"
         );
     }
+}
+
+/// A client that sends its headers and never its body gives its slot back, and until it does the
+/// proxy does not call itself stuck: no vendor is involved.
+#[tokio::test]
+async fn a_client_that_never_sends_its_body_loses_its_slot() {
+    let (url, calls) = prompt_vendor(Messages, false, Duration::ZERO).await;
+    let (state, _rx) = app_state(&url, &[HAIKU], "");
+    let state = with_grace(state, Duration::from_secs(1));
+    let addr = serve(&state, 1).await;
+    let headers = |method: &str, uri: &str, more: &str| {
+        let head = format!("{method} {uri} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n{more}\r\n");
+        async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(head.as_bytes()).await.unwrap();
+            s
+        }
+    };
+    let slow = headers("POST", MESSAGES, "x-api-key: k\r\ncontent-length: 100\r\n").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
+    let ready = headers("GET", "/readyz", "").await;
+    assert_eq!(status(ready, Duration::from_secs(5)).await, 200);
+    assert_eq!(status(slow, Duration::from_secs(5)).await, 408);
+    let next = send(addr, MESSAGES, "x-api-key: k\r\n", &Messages.big(false)).await;
+    assert_eq!(status(next, Duration::from_secs(5)).await, 200);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// Who can read the store must not be able to check a guess at a caller's key against it.
+#[tokio::test]
+async fn the_day_ledger_does_not_confirm_a_guessed_key() {
+    let (url, _calls) = prompt_vendor(Messages, false, Duration::ZERO).await;
+    let (state, _rx) = app_state(&url, &[HAIKU], "[budget]\nper_day_usd = 100.0\n");
+    let mut state = with_grace(state, Duration::ZERO);
+    assert_eq!(
+        Messages.post(&state, false, &Messages.big(false)).await,
+        200
+    );
+    restart(&mut state).await;
+    let conn = crate::store::open_migrated(&state.config.db_path).unwrap();
+    let today = crate::shadow::day_of(jiff::Timestamp::now());
+    let rows = crate::store::day_spend(&conn, today).unwrap();
+    let (_, key) = Messages.key();
+    let plain = firstpass_core::hashchain::sha256_hex(key.as_bytes());
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].principal.starts_with("key:"), "{rows:?}");
+    assert!(!rows[0].principal.contains(&plain));
+    // What a build before this one stored that way is not kept.
+    let old = crate::store::DaySpend {
+        principal: plain,
+        ..rows[0].clone()
+    };
+    let mut conn = conn;
+    crate::store::save_day_spend(&mut conn, [&old].into_iter()).unwrap();
+    drop(stored_days(&state));
+    assert_eq!(crate::store::day_spend(&conn, today).unwrap(), rows);
 }

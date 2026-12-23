@@ -47,8 +47,12 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{- fail "replicaCount above 1 cannot use persistence.existingClaim: each replica needs its own volume, because a receipt store takes one writer" -}}
 {{- end -}}
 {{- $tag := .Values.image.tag | default .Chart.AppVersion -}}
-{{- if and (regexMatch "^v?[0-9]+[.][0-9]+[.][0-9]+" $tag) (semverCompare "<0.11.1-0" $tag) -}}
-{{- fail (printf "replicaCount above 1 needs image.tag v0.11.1 or later, and %s is %s. Releases up to v0.11.0 ignore the replica settings, so every pod would enforce the whole of each spend cap. Until a later release is out, build the image from this source and set image.repository and image.tag to it (a tag that is not a version number is accepted)" (not (empty .Values.image.tag) | ternary "the one set" "this chart's default") $tag) -}}
+{{- $name := regexReplaceAll "@sha256:[0-9a-f]{64}$" $tag "" -}}
+{{- if and (regexMatch "^v?(0|[1-9][0-9]*)([.](0|[1-9][0-9]*)){0,2}([-+].*)?$" $name) (semverCompare "<0.11.1-0" $name) -}}
+{{- fail (printf "replicaCount above 1 needs image.tag v0.11.1 or later, and %s is %s. Releases up to v0.11.0 ignore the replica settings, so every pod would enforce the whole of each spend cap. Until a later release is out, build the image from this source, give it a tag that is not a version number, and set image.repository, image.tag and image.supportsReplicas=true" (not (empty .Values.image.tag) | ternary "the one set" "this chart's default") $tag) -}}
+{{- end -}}
+{{- if not (or (ne $name $tag) (regexMatch "^v?[0-9]+[.][0-9]+[.][0-9]+([-+].*)?$" $tag) (eq (toString .Values.image.supportsReplicas) "true")) -}}
+{{- fail (printf "replicaCount above 1: image.tag %s does not say which release it is, and releases up to v0.11.0 ignore the replica settings, so every pod would enforce the whole of each spend cap. Set a full version (v0.11.1 or later), pin the image (<tag>@sha256:<digest>), or, for an image built from v0.11.1 or later source, set image.supportsReplicas=true" $tag) -}}
 {{- end -}}
 {{- if gt (len (include "firstpass.fullname" .)) 52 -}}
 {{- fail "replicaCount above 1 needs a release name of at most 52 characters: Kubernetes adds a suffix of its own to StatefulSet names. Set fullnameOverride" -}}

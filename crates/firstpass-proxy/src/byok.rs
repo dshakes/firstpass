@@ -1,6 +1,6 @@
 //! BYOK metering for observe passthrough (#284).
 //!
-//! A caller that brings its own provider key is attributed by a SHA-256 of the credential that
+//! A caller that brings its own provider key is attributed by a salted hash of the credential that
 //! path actually forwards upstream — the raw key is never stored or logged. Each metered response
 //! emits a receipt hash-chained to the previous receipt for the same key on the same UTC day.
 //! With `[budget] per_day_usd` set, a [`crate::budget::Hold`] reserves against this meter before
@@ -12,11 +12,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::http::HeaderMap;
 use firstpass_core::Trace;
-use firstpass_core::hashchain::{Chained, GENESIS_HASH, record_hash, sha256_hex};
+use firstpass_core::hashchain::{Chained, GENESIS_HASH, record_hash};
 use serde::Serialize;
 use tokio::task::JoinHandle;
 
-use crate::store::{DaySpend, StoreError, day_spend, save_day_spend};
+use crate::store::{DaySpend, StoreError, day_spend, drop_unsalted_days, save_day_spend};
 
 /// Credential headers per passthrough path, first present wins. Only headers that path forwards
 /// upstream count, so a stray header cannot move the request onto another key's budget.
@@ -31,11 +31,12 @@ pub const GEMINI_CREDS: &[&str] = &["x-goog-api-key"];
 /// (fail closed: evicting would hand the evicted key a fresh budget) and left unmetered otherwise.
 pub const MAX_KEYS_PER_DAY: usize = 10_000;
 
-/// Stable attribution id for the credential in the first present header of `creds`, or `None`
+/// Attribution id for the credential in the first present header of `creds`, or `None`
 /// when there is none. An RFC 6750 `Bearer` scheme is matched case-insensitively and surrounding
-/// whitespace is trimmed, so `bearer  tok` and `Bearer tok` are the same key.
+/// whitespace is trimmed, so `bearer  tok` and `Bearer tok` are the same key. `salt` is
+/// `FIRSTPASS_PROMPT_SALT`: without it, nobody who reads the id can check a guess at the key.
 #[must_use]
-pub fn key_hash(headers: &HeaderMap, creds: &[&str]) -> Option<String> {
+pub fn key_hash(salt: &str, headers: &HeaderMap, creds: &[&str]) -> Option<String> {
     let v = creds.iter().find_map(|h| headers.get(*h))?;
     let v = String::from_utf8_lossy(v.as_bytes());
     let v = v.trim();
@@ -44,7 +45,11 @@ pub fn key_hash(headers: &HeaderMap, creds: &[&str]) -> Option<String> {
         _ if v.eq_ignore_ascii_case("bearer") => "",
         _ => v,
     };
-    (!v.is_empty()).then(|| sha256_hex(v.as_bytes()))
+    // The label keeps it apart from the hash of a prompt that is just this key.
+    (!v.is_empty()).then(|| {
+        let id = crate::proxy::prompt_hash(salt, format!("caller key\0{v}").as_bytes());
+        format!("key:{id}")
+    })
 }
 
 /// One metered passthrough response for a key. Hash = `record_hash` over the canonical JSON of
@@ -52,7 +57,7 @@ pub fn key_hash(headers: &HeaderMap, creds: &[&str]) -> Option<String> {
 /// The chain is per `(key_hash, day)`: each key's first receipt of a UTC day links to genesis.
 #[derive(Debug, Clone, Serialize)]
 pub struct Receipt {
-    /// SHA-256 of the caller's key.
+    /// [`key_hash`] of the caller's key.
     pub key_hash: String,
     /// The audit trace this receipt meters.
     pub trace_id: String,
@@ -261,6 +266,7 @@ impl ByokMeter {
         // In WAL mode this skips the fsync per write. A killed process loses nothing by it; a power
         // cut can lose the last moments.
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        drop_unsalted_days(&conn)?;
         let meter = Self::default();
         for r in day_spend(&conn, crate::shadow::day_of(now))? {
             meter.seed(&r.principal, &r.tenant, r.spent, now);
@@ -411,7 +417,16 @@ mod tests {
 
     #[test]
     fn key_hash_normalizes_bearer_case_and_whitespace_and_never_echoes_the_key() {
-        let want = sha256_hex(b"sk-test-123");
+        let of =
+            |key: &str| key_hash("salt", &hdr(&[("x-api-key", key)]), ANTHROPIC_CREDS).unwrap();
+        let want = of("sk-test-123");
+        let other = key_hash(
+            "other",
+            &hdr(&[("x-api-key", "sk-test-123")]),
+            ANTHROPIC_CREDS,
+        );
+        assert_ne!(other.as_ref(), Some(&want), "not salted");
+        assert_ne!(of("sk-test-124"), want);
         for v in [
             "Bearer sk-test-123",
             "bearer sk-test-123",
@@ -420,29 +435,34 @@ mod tests {
             "  bearer\tsk-test-123",
         ] {
             assert_eq!(
-                key_hash(&hdr(&[("authorization", v)]), OPENAI_CREDS).as_deref(),
+                key_hash("salt", &hdr(&[("authorization", v)]), OPENAI_CREDS).as_deref(),
                 Some(want.as_str()),
                 "{v:?}"
             );
         }
-        let h = key_hash(&hdr(&[("x-api-key", "sk-test-123")]), ANTHROPIC_CREDS).unwrap();
+        let h = key_hash(
+            "salt",
+            &hdr(&[("x-api-key", "sk-test-123")]),
+            ANTHROPIC_CREDS,
+        )
+        .unwrap();
         assert_eq!(h, want);
         assert!(!h.contains("sk-test"));
-        assert!(key_hash(&HeaderMap::new(), ANTHROPIC_CREDS).is_none());
-        assert!(key_hash(&hdr(&[("authorization", "Bearer  ")]), OPENAI_CREDS).is_none());
+        assert!(key_hash("salt", &HeaderMap::new(), ANTHROPIC_CREDS).is_none());
+        assert!(key_hash("salt", &hdr(&[("authorization", "Bearer  ")]), OPENAI_CREDS).is_none());
     }
 
     #[test]
     fn a_stray_header_does_not_change_the_metered_key() {
-        let real = sha256_hex(b"real");
+        let real = key_hash("salt", &hdr(&[("x-api-key", "real")]), ANTHROPIC_CREDS).unwrap();
         // Gemini forwards only x-goog-api-key; OpenAI only Authorization.
         let h = hdr(&[("x-goog-api-key", "real"), ("x-api-key", "stray")]);
-        assert_eq!(key_hash(&h, GEMINI_CREDS), Some(real.clone()));
+        assert_eq!(key_hash("salt", &h, GEMINI_CREDS), Some(real.clone()));
         let h = hdr(&[("authorization", "Bearer real"), ("x-api-key", "stray")]);
-        assert_eq!(key_hash(&h, OPENAI_CREDS), Some(real.clone()));
+        assert_eq!(key_hash("salt", &h, OPENAI_CREDS), Some(real.clone()));
         // A stray credential the path does not forward is not a key at all.
-        assert!(key_hash(&hdr(&[("x-api-key", "stray")]), OPENAI_CREDS).is_none());
-        assert!(key_hash(&hdr(&[("authorization", "Bearer s")]), GEMINI_CREDS).is_none());
+        assert!(key_hash("salt", &hdr(&[("x-api-key", "stray")]), OPENAI_CREDS).is_none());
+        assert!(key_hash("salt", &hdr(&[("authorization", "Bearer s")]), GEMINI_CREDS).is_none());
     }
 
     /// Each bucket comes back with what was charged to it, however it was charged. Yesterday's rows
@@ -456,27 +476,27 @@ mod tests {
         let day = |hours| now + jiff::SignedDuration::from_hours(hours);
 
         let (meter, task) = open(day(-24));
-        meter.admit("t", "k".into(), day(-24)).unwrap();
-        meter.charge(&Admit::new("t", "k".into()), 9.0);
+        meter.admit("t", "key:k".into(), day(-24)).unwrap();
+        meter.charge(&Admit::new("t", "key:k".into()), 9.0);
         drop(meter);
         task.await.unwrap();
 
         let (meter, task) = open(now);
-        for (key, usd) in [("k", 0.6), ("anon:t", 0.2)] {
+        for (key, usd) in [("key:k", 0.6), ("anon:t", 0.2)] {
             let mut a = Admit::new("t", key.to_owned());
             assert!(meter.hold(&mut a, usd, 1.0, now), "yesterday counted");
             meter.settle(&a, usd);
             meter.charge(&a, 0.1);
         }
         // A reservation nobody settled is not spend.
-        assert!(meter.hold(&mut Admit::new("t", "k".into()), 0.2, 1.0, now));
+        assert!(meter.hold(&mut Admit::new("t", "key:k".into()), 0.2, 1.0, now));
         drop(meter);
         task.await.unwrap();
 
         let (meter, _task) = open(now);
         let fits = |key: &str, usd| meter.hold(&mut Admit::new("t", key.into()), usd, 1.0, now);
-        assert!(!fits("k", 0.31));
-        assert!(fits("k", 0.29));
+        assert!(!fits("key:k", 0.31));
+        assert!(fits("key:k", 0.29));
         assert!(!fits("anon:t", 0.71));
         assert!(fits("anon:t", 0.69));
         let conn = crate::store::open_migrated(&db).unwrap();
@@ -493,7 +513,7 @@ mod tests {
         let (meter, task) =
             ByokMeter::stored(crate::store::open_migrated(&db).unwrap(), now).unwrap();
         conn.execute_batch("DROP TABLE budget_day").unwrap();
-        let a = meter.admit("t", "k".into(), now).unwrap();
+        let a = meter.admit("t", "key:k".into(), now).unwrap();
         meter.charge(&a, 0.5);
         // Long enough for the write to be tried, and to fail.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;

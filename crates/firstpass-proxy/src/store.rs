@@ -85,6 +85,13 @@ pub enum StoreError {
          stop it before starting a second proxy against the same database"
     )]
     OtherWriter { pid: Option<u32> },
+    /// The store holds the chain of a replica this process is not (ADR 0022).
+    #[error(
+        "this store belongs to replica {id}: a receipt from any other process would break its chain \
+         for good. Set FIRSTPASS_REPLICA_ID={id} and FIRSTPASS_REPLICAS (last {of}; 1 if it now runs \
+         alone), or point FIRSTPASS_DB at another file"
+    )]
+    OtherReplica { id: String, of: u32 },
 }
 
 /// A shared, mutex-guarded handle to the spill file used in durable mode.
@@ -265,7 +272,8 @@ pub fn open_with_receipts(
 /// every receipt it stores, spilled ones included. `None` stamps nothing.
 ///
 /// # Errors
-/// As [`open_with_receipts`].
+/// As [`open_with_receipts`], and [`StoreError::OtherReplica`] when the store's receipts name another
+/// replica. One whose receipts name none can become a replica's; the number of replicas may change.
 pub fn open_as(
     db_path: impl AsRef<Path>,
     receipts_mode: ReceiptsMode,
@@ -278,6 +286,24 @@ pub fn open_as(
     let writer_lock = acquire_writer_lock(db_path)?;
     let conn = connect(db_path)?;
     migrate(&conn)?;
+    let last = last_replica(&conn)?;
+    if let Some(last) = &last
+        && replica.as_ref().is_none_or(|r| r.id != last.id)
+    {
+        let ReplicaRef { id, of } = last.clone();
+        return Err(StoreError::OtherReplica { id, of });
+    }
+    let of = |r: &Option<ReplicaRef>| r.as_ref().map_or(1, |r| r.of);
+    let (was, now) = (of(&last), of(&replica));
+    let today = crate::shadow::day_of(jiff::Timestamp::now());
+    if was != now && !day_spend(&conn, today)?.is_empty() {
+        tracing::warn!(
+            was,
+            now,
+            "the number of replicas changed on a day with spend: until 00:00 UTC, what was spent before \
+             can be spent again, so up to twice [budget] per_day_usd in all"
+        );
+    }
 
     let spill = if receipts_mode == ReceiptsMode::Durable {
         let path = spill_path(db_path);
@@ -536,7 +562,7 @@ pub fn session_spend_since(
 pub(crate) struct DaySpend {
     /// UTC day number (`unix_seconds / 86400`).
     pub(crate) day: i64,
-    /// The bucket charged: the SHA-256 of the caller's key, `anon:{tenant}` when the operator's keys
+    /// The bucket charged: [`crate::byok::key_hash`] of the caller's key, `anon:{tenant}` when the operator's keys
     /// pay, or `nokey:{tenant}` for a relayed call with no credential.
     pub(crate) principal: String,
     /// Tenant the principal was last charged for.
@@ -561,6 +587,16 @@ pub(crate) fn day_spend(conn: &Connection, day: i64) -> Result<Vec<DaySpend>, St
         })
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Drop rows whose principal is an unsalted hash of a caller's key, as builds after v0.11.0 and before
+/// the next release wrote them. Every principal has a `kind:` now.
+///
+/// # Errors
+/// [`StoreError::Sqlite`] on a database error.
+pub(crate) fn drop_unsalted_days(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute("DELETE FROM budget_day WHERE instr(principal, ':') = 0", [])?;
+    Ok(())
 }
 
 /// Store `rows` in one transaction, and drop days that are over: no cap reads them.
@@ -852,6 +888,20 @@ pub fn load_all_traces(db_path: impl AsRef<Path>) -> Result<Vec<Trace>, StoreErr
         traces.push(serde_json::from_str(&row?)?);
     }
     Ok(traces)
+}
+
+/// The replica named by the newest receipt. A chain never goes back to naming none, so this is enough
+/// to tell whose store it is, and unlike [`store_replica`] it reads one row.
+fn last_replica(conn: &Connection) -> Result<Option<ReplicaRef>, StoreError> {
+    let found: Option<Option<String>> = conn
+        .query_row(
+            "SELECT json_extract(body, '$.replica') FROM traces ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let found = found.flatten();
+    Ok(found.map(|j| serde_json::from_str(&j)).transpose()?)
 }
 
 /// The replica this store belongs to, from the receipt that names the most replicas (ADR 0022);

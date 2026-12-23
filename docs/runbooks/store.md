@@ -15,8 +15,13 @@ trace store schema version N is newer than this binary's schema version M; upgra
 ```
 
 Migrations are additive (new columns with defaults): opening an older version runs the migration
-and bumps the version. Version 2 adds the `budget_day` table: what each caller key (by its SHA-256) or
-tenant has spent today, so `per_day_usd` holds across restarts. It is not part of the hash chain.
+and bumps the version. Version 2 adds the `budget_day` table: what each caller key (by
+a hash salted with `FIRSTPASS_PROMPT_SALT`) or tenant has spent today, so `per_day_usd` holds across
+restarts. It is not part of the hash chain. A new salt starts every caller key's day again.
+
+**Going back to v0.11.0:** stop the proxy and run `sqlite3 firstpass.db 'PRAGMA user_version = 1'`. That
+version does not write `budget_day`, so what it spends is missing when you come forward again on the same
+day, and `per_day_usd` can be passed by that much. Come forward after 00:00 UTC if the cap matters.
 
 ## Exclusive writer lock
 
@@ -94,6 +99,15 @@ new set separately, since both hold a chain for the same replica.
 
 Without published checkpoints, a replica whose volume was lost cannot be told apart from one that you
 say had no traffic.
+
+**A store belongs to one replica.** The proxy refuses to start on a store written by another one, or
+when the replica settings are missing: `this store belongs to replica fp-0`. Set `FIRSTPASS_REPLICA_ID`
+to the id it names, and `FIRSTPASS_REPLICAS` to the present number, 1 if it now runs alone.
+
+**Change the number of replicas at 00:00 UTC,** in either direction, or accept that up to twice
+`per_day_usd` is spent that day: no replica knows what another spent before the change. The proxy logs a
+warning when it starts on a store that has spend today under another number. A pod on a new, empty volume
+cannot know, and does not warn.
 
 ## Rotation and retention
 

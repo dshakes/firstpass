@@ -72,7 +72,8 @@ impl Reloader {
     /// # Errors
     /// Whatever [`crate::app`] returns for `state`.
     pub fn new(state: AppState, path: PathBuf) -> Result<Self, ProxyError> {
-        let slots = crate::slots::Slots::new(state.config.max_concurrency);
+        let slots =
+            crate::slots::Slots::new(state.config.max_concurrency, state.config.disconnect_grace);
         let router = app_with_slots(state.clone(), slots.clone())?.with_state(());
         for result in ["ok", "error"] {
             metrics::counter!("firstpass_config_reloads_total", "result" => result).increment(0);

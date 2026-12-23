@@ -5917,6 +5917,30 @@ mod serving_tests {
         format!(r#"{{"contents":[{{"role":"user","parts":[{{"text":"hi"}}]}}]{extra}}}"#)
     }
 
+    /// The body of a virtual key's request is read before the handlers, under the same time limit.
+    #[tokio::test]
+    async fn a_virtual_key_has_to_send_its_body_too() {
+        use std::time::Duration;
+        let (h, mock, key) = vk_harness_all().await;
+        // Kept, and never written to: the body does not end.
+        let (_unsent, body) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(1);
+        let slow = post("/v1/messages")
+            .header("x-firstpass-key", &key.plaintext)
+            .body(Body::from_stream(crate::cap_tests::Chunks(body)))
+            .unwrap();
+        let answer = h.send(slow);
+        let clock = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(61)).await;
+            tokio::time::resume();
+        };
+        let both = async { tokio::join!(answer, clock).0 };
+        let answer = tokio::time::timeout(Duration::from_secs(90), both).await;
+        assert_eq!(answer.expect("no limit").0, StatusCode::REQUEST_TIMEOUT);
+        assert!(mock.hits().is_empty());
+    }
+
     /// Refused with 400 naming `field` and "not available with virtual keys"; nothing sent.
     async fn assert_refused(h: &Harness, mock: &Mock, vk: &str, cases: &[(&str, String, &str)]) {
         for (uri, body, field) in cases {

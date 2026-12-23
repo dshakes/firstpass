@@ -146,7 +146,9 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
         &config.db_path,
         config.receipts_mode,
         config.replica.clone(),
-    )?;
+    )
+    // `main` prints the Debug form, which drops the message.
+    .inspect_err(|err| tracing::error!("{err}"))?;
 
     // Row 4: re-seed session spend from today's receipts. This runs AFTER the writer opens (so
     // migrate() has set user_version) but BEFORE state is built, so the first live request sees

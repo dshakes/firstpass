@@ -67,7 +67,7 @@ kubectl wait --for=condition=ready pod/mock pod/client --timeout=180s
 
 step "install with 3 replicas"
 cat > "$work/values.yaml" <<YAML
-image: { repository: firstpass, tag: replicas-test, pullPolicy: Never }
+image: { repository: firstpass, tag: replicas-test, supportsReplicas: true, pullPolicy: Never }
 existingSecret: firstpass-keys
 env:
   - { name: FIRSTPASS_UPSTREAM_ANTHROPIC, value: "http://mock:8080" }
