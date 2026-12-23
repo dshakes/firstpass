@@ -1,0 +1,210 @@
+---
+# Source: firstpass/templates/serviceaccount.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: fp-firstpass
+  labels:
+    app.kubernetes.io/name: firstpass
+    app.kubernetes.io/instance: fp
+    app.kubernetes.io/version: "0.11.0"
+    app.kubernetes.io/managed-by: Helm
+    helm.sh/chart: firstpass-0.1.0
+  annotations:
+    a: b
+automountServiceAccountToken: false
+---
+# Source: firstpass/templates/configmap.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fp-firstpass
+  labels:
+    app.kubernetes.io/name: firstpass
+    app.kubernetes.io/instance: fp
+    app.kubernetes.io/version: "0.11.0"
+    app.kubernetes.io/managed-by: Helm
+    helm.sh/chart: firstpass-0.1.0
+data:
+  firstpass.toml: |
+    [[route]]
+    match = {}
+    mode = "observe"
+    ladder = ["anthropic/claude-haiku-4-5"]
+    gates = ["non-empty"]
+---
+# Source: firstpass/templates/pvc.yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: fp-firstpass
+  labels:
+    app.kubernetes.io/name: firstpass
+    app.kubernetes.io/instance: fp
+    app.kubernetes.io/version: "0.11.0"
+    app.kubernetes.io/managed-by: Helm
+    helm.sh/chart: firstpass-0.1.0
+  annotations:
+    # The receipts are an audit trail: `helm uninstall` must not delete them.
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: "fast"
+  resources:
+    requests:
+      storage: 5Gi
+---
+# Source: firstpass/templates/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: fp-firstpass
+  labels:
+    app.kubernetes.io/name: firstpass
+    app.kubernetes.io/instance: fp
+    app.kubernetes.io/version: "0.11.0"
+    app.kubernetes.io/managed-by: Helm
+    helm.sh/chart: firstpass-0.1.0
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: firstpass
+    app.kubernetes.io/instance: fp
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+# Source: firstpass/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fp-firstpass
+  labels:
+    app.kubernetes.io/name: firstpass
+    app.kubernetes.io/instance: fp
+    app.kubernetes.io/version: "0.11.0"
+    app.kubernetes.io/managed-by: Helm
+    helm.sh/chart: firstpass-0.1.0
+spec:
+  # SQLite receipt store: one writer, one chain. The old pod must release the volume first.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: firstpass
+      app.kubernetes.io/instance: fp
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: firstpass
+        app.kubernetes.io/instance: fp
+      annotations:
+        checksum/config: ea3cb27727768f2269ed95bebaa74017820a1b22757dc1f32f122b6bacbd2b9a
+        c: d
+    spec:
+      imagePullSecrets:
+        - name: pull
+      serviceAccountName: fp-firstpass
+      automountServiceAccountToken: false
+      # The image declares no user (it would run as root), so one is set here.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: firstpass
+          image: "ghcr.io/dshakes/firstpass:v0.11.0"
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: FIRSTPASS_BIND
+              value: "0.0.0.0:8080"
+            - name: FIRSTPASS_DB
+              value: /var/lib/firstpass/firstpass.db
+            - name: FIRSTPASS_CONFIG
+              value: /etc/firstpass/firstpass.toml
+            - name: FIRSTPASS_RECEIPTS
+              value: durable
+          envFrom:
+            - secretRef:
+                name: "firstpass-keys"
+          # /readyz checks config loaded + store writable. /healthz checks only that the process
+          # is alive. Use separate probes so a store hiccup triggers restart but not pod termination.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+          resources:
+            limits:
+              memory: 512Mi
+            requests:
+              cpu: 100m
+              memory: 128Mi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/firstpass
+            # SQLite spills large sorts to a temp file.
+            - name: tmp
+              mountPath: /tmp
+            # A directory mount, not subPath, so edits reach the file for SIGHUP reload.
+            - name: config
+              mountPath: /etc/firstpass
+              readOnly: true
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: fp-firstpass
+        - name: tmp
+          emptyDir: {}
+        - name: config
+          configMap:
+            name: fp-firstpass
+      nodeSelector:
+        disk: ssd
+      tolerations:
+        - key: k
+          operator: Exists
+      affinity:
+        podAntiAffinity: {}
+---
+# Source: firstpass/templates/servicemonitor.yaml
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: fp-firstpass
+  labels:
+    app.kubernetes.io/name: firstpass
+    app.kubernetes.io/instance: fp
+    app.kubernetes.io/version: "0.11.0"
+    app.kubernetes.io/managed-by: Helm
+    helm.sh/chart: firstpass-0.1.0
+    release: prom
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: firstpass
+      app.kubernetes.io/instance: fp
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 30s

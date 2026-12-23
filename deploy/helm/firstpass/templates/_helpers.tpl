@@ -31,3 +31,28 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{- default "default" .Values.serviceAccount.name }}
 {{- end }}
 {{- end }}
+
+{{- /* "true" when more than one replica is asked for. Refuses what cannot work with several. */ -}}
+{{- define "firstpass.many" -}}
+{{- /* Absent under `helm upgrade --reuse-values` from a chart that had no replicaCount. */ -}}
+{{- $n := kindIs "invalid" .Values.replicaCount | ternary "1" (toString .Values.replicaCount) -}}
+{{- if not (regexMatch "^([1-9][0-9]{0,2}|1000)$" $n) -}}
+{{- fail (printf "replicaCount must be a whole number from 1 to 1000, got %s" $n) -}}
+{{- end -}}
+{{- if ne $n "1" -}}
+{{- if not .Values.persistence.enabled -}}
+{{- fail "replicaCount above 1 needs persistence.enabled: each replica's volume holds its receipt chain, and losing one leaves the audited set incomplete" -}}
+{{- end -}}
+{{- if .Values.persistence.existingClaim -}}
+{{- fail "replicaCount above 1 cannot use persistence.existingClaim: each replica needs its own volume, because a receipt store takes one writer" -}}
+{{- end -}}
+{{- $tag := .Values.image.tag | default .Chart.AppVersion -}}
+{{- if and (regexMatch "^v?[0-9]+[.][0-9]+[.][0-9]+" $tag) (semverCompare "<0.11.1-0" $tag) -}}
+{{- fail (printf "replicaCount above 1 needs an image newer than v0.11.0, got %s: an older one ignores the replica settings, so every pod would enforce the whole of each spend cap" $tag) -}}
+{{- end -}}
+{{- if gt (len (include "firstpass.fullname" .)) 52 -}}
+{{- fail "replicaCount above 1 needs a release name of at most 52 characters: Kubernetes adds a suffix of its own to StatefulSet names. Set fullnameOverride" -}}
+{{- end -}}
+true
+{{- end -}}
+{{- end }}

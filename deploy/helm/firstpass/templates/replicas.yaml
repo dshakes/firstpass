@@ -1,0 +1,32 @@
+{{- if eq (include "firstpass.many" .) "true" }}
+# Per-pod addresses: feedback goes to the replica that wrote the receipt.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "firstpass.fullname" . }}-headless
+  labels:
+    # Not the common labels: the ServiceMonitor selects Services by them and would scrape twice.
+    app.kubernetes.io/component: headless
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "firstpass.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "firstpass.fullname" . }}
+  labels:
+    {{- include "firstpass.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "firstpass.selectorLabels" . | nindent 6 }}
+{{- end }}
