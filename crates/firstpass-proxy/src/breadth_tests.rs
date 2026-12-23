@@ -414,12 +414,14 @@ async fn a_model_name_with_slashes_is_served_priced_and_pinned() {
 /// Every TOML example in these pages is a config the binary loads, and no OpenAI-dialect base URL
 /// ends in the `/v1` the provider appends itself.
 #[test]
-fn the_toml_in_the_provider_agent_and_api_guides_parses() {
+fn the_toml_in_the_guides_that_show_config_parses() {
     let pages = [
         (include_str!("../../../docs/guide/providers.html"), 4),
         (include_str!("../../../docs/guide/agents.html"), 1),
         (include_str!("../../../docs/guide/api.html"), 1),
+        (include_str!("../../../docs/guide/configuration.html"), 18),
     ];
+    let mut bad = Vec::new();
     for (page, at_least) in pages {
         let page = page.replace("\r\n", "\n");
         let blocks: Vec<String> = page
@@ -444,10 +446,13 @@ fn the_toml_in_the_provider_agent_and_api_guides_parses() {
         assert!(blocks.len() >= at_least, "{} blocks", blocks.len());
         for toml in blocks {
             let config = firstpass_core::Config::parse(&toml);
-            let config = config.unwrap_or_else(|e| panic!("{e}\n{toml}"));
+            let Ok(config) = config.map_err(|e| bad.push(format!("{e}\n{toml}"))) else {
+                continue;
+            };
             for def in config.providers {
                 assert!(!def.base_url.ends_with("/v1"), "{toml}");
             }
         }
     }
+    assert!(bad.is_empty(), "{}", bad.join("\n---\n"));
 }
