@@ -191,7 +191,11 @@ Feedback API is what no predictive router has.
 - **Anthropic-compatible** `/v1/messages` and **OpenAI-compatible** `/v1/chat/completions`
   endpoints, plus `/v1/responses` (OpenAI Responses) and
   `/v1beta/models/{model}:generateContent` (Gemini). An experimental, default-off `POST /mcp/{server_id}`
-  (§6.5) forwards MCP tool calls; it is not a model endpoint. A harness adopts Firstpass by changing one base URL
+  (§6.5) forwards MCP tool calls; it is not a model endpoint. `/v1/embeddings`,
+  `/v1/responses/{id}` (with `/cancel` and `/input_items`) and `/v1/messages/batches` are relayed to
+  their vendor without a ladder or a gate. An `{id}` outside `[A-Za-z0-9_-]{1,128}` is a 400. Embeddings
+  are held to the session and day caps when their model is priced. Creating a batch is refused while a
+  `[budget]` cap is set. A call whose cost is not known is receipted `cost_unknown`. A harness adopts Firstpass by changing one base URL
   (`ANTHROPIC_BASE_URL=https://localhost:4130` or the hosted equivalent) — the same
   insertion pattern proven by compression/caching proxies.
 - Transparent pass-through of everything the policy doesn't touch: tool definitions,
@@ -322,10 +326,12 @@ every caller credential (`authorization`, `x-api-key`, `x-goog-api-key`, `x-firs
 model routes every query parameter except `alt`); inject the operator key for the inbound path
 (`ANTHROPIC_API_KEY` for `/v1/messages*`, `OPENAI_API_KEY` for `/v1/chat/completions` and
 `/v1/responses`, `GEMINI_API_KEY` for `/v1beta/models/*`); filter `anthropic-beta` to the allow-list;
+remove `openai-organization`, `openai-project` and `openai-beta`;
 admit against the key and team budgets. The tenant comes only from the key's stored row. With VKs on,
 model routes accept only VKs: a legacy tenant key gets 401 there and keeps working on the other
 routes. `/v1/messages/count_tokens` and Gemini `:countTokens` accept a VK and are not budgeted. A
-virtual key on `/mcp/*` gets the same opaque 401, before verification.
+virtual key on `/mcp/*` gets the same opaque 401, before verification. Any path not listed as one of
+these is refused for a VK (400), so a route added later is closed until it is listed.
 
 **Budgets and settlement.** Every key has a `daily_usd` cap, and its team (tenant) has a mandatory
 team cap set with `key team-budget`; a team with no budget row cannot get keys and its keys are
@@ -392,7 +398,7 @@ see the schema in section 9.1. It is not added to the `/v1/receipts` projection.
 
 **Startup rules (fail closed).** `FIRSTPASS_REQUIRE_AUTH` on; `FIRSTPASS_RECEIPTS=durable`; no
 `FIRSTPASS_TENANT_KEYS` tenant id starting with `vk_`; no store team sharing a name with a
-`FIRSTPASS_TENANT_KEYS` tenant; every `[[provider]]` with `auth = api_key` sets `api_key_env`; every
+`FIRSTPASS_TENANT_KEYS` tenant; every `[[provider]]` with `auth = api_key` sets `api_key_env` or `api_key_envs`; every
 rung of every route resolves to a present credential. At boot, today's spend is re-seeded from
 receipts. A warning states that budgets are per process.
 
@@ -1022,7 +1028,7 @@ All are optional and omitted when absent, so older receipts re-derive the same h
 
 | Field | Meaning |
 |---|---|
-| `ungated_reason` | why an answer on an enforce route was not gated, or `no_gate_ran` |
+| `ungated_reason` | why an answer on an enforce route was not gated, or `no_gate_ran`; `cost_unknown` on a relayed call whose cost could not be worked out, where `total_cost_usd` is 0 without being a price |
 | `skipped_rungs[]` | `{rung, model, reason}` for rungs not called: the request could not fit, could not be translated for the rung, or its provider had no credential; on a `translation_rejected` relay also rungs called and refused, `rejected_<status>` |
 | `session_pin` | `{rule, pinned_before, pinned_after, switch}` (§8.4) |
 | `attempts[].losses[]` | loss ledger: `{kind, direction, count, detail?}`; fixed vocabulary, never content |
@@ -1049,7 +1055,8 @@ deterministic mapping. The work is linear in the request, and a request with a n
 than 65,536 ids to replace, or more than 64 collisions with ids it already uses is a 400 before any
 upstream call. A caller's credential, on a rung or on a relay, reaches only the built-in
 provider of its own vendor, or a `[[provider]]` with `forward_caller_key = true`; a `[[provider]]` with
-no key of its own is sent no credential. The matrix and the full
+no key of its own is sent no credential. A provider with `api_key_envs` (2 to 8 keys, OpenAI dialect or
+Azure) is called at most once per key that is set, moving to the next only on a 429. The matrix and the full
 loss table are in `docs/guide/providers.html`.
 
 **Response headers.** `x-firstpass-served-model`, `-rung`, `-route`, `-reason`, `-gated`,

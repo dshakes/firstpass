@@ -50,6 +50,7 @@ logic applies: token counting is not a routable request.
 | `POST /v1/messages/count_tokens` | `count_tokens_passthrough` | **PASS** | No receipt; see above |
 | `POST /v1/chat/completions` | `chat_completions` | PASS | OpenAI Chat; aider, cline, cursor |
 | `POST /v1/responses` | `responses` | PASS | OpenAI Responses API (Codex) |
+| `POST /v1/embeddings`, `/v1/responses/{id}`…, `/v1/messages/batches`… | `relay.rs` | supported (corrected) | Relayed, not gated; covered by Rust tests with local mocks, not by this run |
 | `GET /v1/models` | `models` | PASS | Served from ladder config |
 | `GET /healthz` | `healthz` | PASS | Liveness |
 | Gemini `POST /v1beta/models/{m}:generateContent`, `:streamGenerateContent` | `gemini_generate_content` | supported (corrected) | Observe and enforce; covered by Rust tests with local mocks, not by this run |

@@ -366,3 +366,46 @@ async fn openai_scope_headers_are_relayed_to_openai_only_in_observe() {
         assert_eq!(call.header("openai-project"), want, "{uri}");
     }
 }
+
+// ── The provider, agent and API guides ───────────────────────────────────────
+
+/// Every TOML example in these pages is a config the binary loads, and no OpenAI-dialect base URL
+/// ends in the `/v1` the provider appends itself.
+#[test]
+fn the_toml_in_the_provider_agent_and_api_guides_parses() {
+    let pages = [
+        (include_str!("../../../docs/guide/providers.html"), 4),
+        (include_str!("../../../docs/guide/agents.html"), 1),
+        (include_str!("../../../docs/guide/api.html"), 1),
+    ];
+    for (page, at_least) in pages {
+        let page = page.replace("\r\n", "\n");
+        let blocks: Vec<String> = page
+            .split("<span>toml</span>")
+            .skip(1)
+            .map(|rest| {
+                let code = rest.split_once("<pre><code>").unwrap().1;
+                let code = code.split_once("</code></pre>").unwrap().0;
+                // Drop the highlighting tags, then the escapes.
+                let text = code.split('<').enumerate().map(|(i, part)| match i {
+                    0 => part,
+                    _ => part.split_once('>').unwrap().1,
+                });
+                let text: String = text.collect();
+                text.replace("&quot;", "\"")
+                    .replace("&#x27;", "'")
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&amp;", "&")
+            })
+            .collect();
+        assert!(blocks.len() >= at_least, "{} blocks", blocks.len());
+        for toml in blocks {
+            let config = firstpass_core::Config::parse(&toml);
+            let config = config.unwrap_or_else(|e| panic!("{e}\n{toml}"));
+            for def in config.providers {
+                assert!(!def.base_url.ends_with("/v1"), "{toml}");
+            }
+        }
+    }
+}

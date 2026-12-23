@@ -70,7 +70,7 @@
     <tr><td>Claude Code</td><td><code>export ANTHROPIC_BASE_URL=&quot;http://127.0.0.1:8080&quot;</code> or <code>firstpass launch claude</code></td><td><code>POST /v1/messages</code></td></tr>
     <tr><td>Codex</td><td><code>firstpass launch codex</code> (sets <code>OPENAI_BASE_URL</code>)</td><td><code>POST /v1/responses</code></td></tr>
     <tr><td>Gemini CLI</td><td><code>firstpass launch gemini</code> (sets <code>GOOGLE_GEMINI_BASE_URL</code>)</td><td><code>POST /v1beta/models/{m}:generateContent</code></td></tr>
-    <tr><td>aider</td><td><code>aider --openai-api-base=http://127.0.0.1:8080/v1 …</code></td><td><code>POST /v1/chat/completions</code></td></tr>
+    <tr><td>aider</td><td><code>firstpass launch aider</code> (sets <code>ANTHROPIC_BASE_URL</code> and <code>OPENAI_BASE_URL</code>), or <code>aider --openai-api-base=http://127.0.0.1:8080/v1 …</code></td><td><code>POST /v1/messages</code> or <code>POST /v1/chat/completions</code>, by model</td></tr>
     <tr><td>Cursor IDE</td><td>Override OpenAI Base URL to a <b>public, authenticated</b> tunnel; <a href="#cursor">steps and limits</a></td><td><code>POST /v1/chat/completions</code></td></tr>
   </tbody>
 </table></div>
@@ -129,7 +129,7 @@ firstpass launch claude</code></pre></div>
 
 <h2 id="config">4. A route for an agent<a class="anchor" href="#config" aria-label="Link to this section">#</a></h2>
 <div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[[route]]
-match  = {}                                    # every request; agent = &quot;claude-code&quot;/&quot;codex&quot;/&quot;gemini-cli&quot; is detected from User-Agent, others send x-firstpass-agent
+match  = {}                                    # every request; agent = &quot;claude-code&quot;/&quot;codex&quot;/&quot;gemini-cli&quot; is detected from User-Agent, others need x-firstpass-agent
 mode   = &quot;enforce&quot;
 ladder = [&quot;anthropic/claude-haiku-4-5&quot;, &quot;anthropic/claude-sonnet-5&quot;]
 gates  = [&quot;non-empty&quot;, &quot;json-valid&quot;, &quot;tool-args-valid&quot;]
@@ -171,13 +171,16 @@ FIRSTPASS_MODE=enforce FIRSTPASS_CONFIG=./firstpass.toml firstpass-proxy</code><
   <thead><tr><th>CLI</th><th>Result</th><th>Notes</th></tr></thead>
   <tbody>
     <tr><td>Claude Code 2.1.x</td><td>pass</td><td>Turn completed through <code>/v1/messages</code>.</td></tr>
-    <tr><td>aider</td><td>pass</td><td>Turn completed through <code>/v1/chat/completions</code>.</td></tr>
+    <tr><td>aider</td><td>pass</td><td>Turn completed through <code>/v1/chat/completions</code>, pointed there by flag. <code>firstpass launch aider</code> is tested only for the variables it sets.</td></tr>
     <tr><td>Codex</td><td>pass, fixture only</td><td>A <code>/v1/responses</code> request returned 200. The run had a shell alias, not the Codex binary.</td></tr>
     <tr><td>Gemini CLI 0.26.0</td><td>pass, fixture only</td><td><code>POST /v1beta/models/{m}:generateContent</code> returned 200. Tested via <code>firstpass launch gemini</code> against a fake local upstream. The Gemini binary was not available in CI.</td></tr>
     <tr><td>cline</td><td>skip</td><td>Needs interactive auth setup. Its <code>/v1/chat/completions</code> protocol is served.</td></tr>
     <tr><td>cursor-agent</td><td>skip</td><td>Bound to Cursor cloud OAuth. No base-URL override; see <a href="#cursor">Cursor</a>.</td></tr>
   </tbody>
 </table></div>
+
+<p><b>Any other client.</b> Any client that lets you set an Anthropic- or OpenAI-compatible base URL can point at Firstpass; not verified here (Cline, Continue, Zed, OpenCode and others).</p>
+<p>Other calls an SDK may make to the same base URL are relayed ungated: embeddings, stored Responses and Anthropic message batches (<a href="api.html#relays">what is and is not metered</a>).</p>
 
 <h2 id="cursor">7. Cursor<a class="anchor" href="#cursor" aria-label="Link to this section">#</a></h2>
 <p><b>cursor-agent (CLI)</b> has no base-URL override and is bound to Cursor's cloud login, so it cannot be pointed at Firstpass. <b>Cursor IDE</b> has one supported path: <i>Settings &rarr; Models &rarr; OpenAI API Key</i> plus <i>Override OpenAI Base URL</i>. Cursor does not call that URL from your machine. Your prompt goes to Cursor's servers (<code>api2.cursor.sh</code>), and they call the URL, so <code>127.0.0.1</code> and LAN addresses never see a request. The proxy must be reachable from the public internet (sources: <a href="https://ngrok.com/docs/gateway/examples/cursor-local-llm">ngrok</a>, <a href="https://dev.to/orchidfiles/why-localhost-doesnt-work-as-openai-base-url-in-cursor-and-how-to-fix-it-589e">community write-up</a>; third-party, not Cursor-documented).</p>

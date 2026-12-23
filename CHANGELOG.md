@@ -18,8 +18,12 @@
 - **Repairing tool-call ids takes bounded time.** A request could choose ids that made the repair
   quadratic and hold a worker thread. It is now linear, and a request with a non-string id, more than
   65,536 ids to replace, or more than 64 collisions is a 400 before any provider is called.
+- **A route nobody has listed is refused for virtual keys.** The default was to accept the key there
+  without metering it, so a route added later would have been open. `/v1/feedback`, `/v1/capabilities`, `/v1/models`, `/v1/receipts`,
+  `/v1/experiments` and `/v1/spend` work as before.
 
 ### Fixed
+- **The custom provider example in the docs had `/v1` in its base URL**, which sent calls to `/v1/v1/…`.
 - **A pinned request is never served by another model.** If the rung named by `x-firstpass-model`
   cannot run (no key, content it cannot carry, too small a window), the request is a 400 that says
   why and no other rung is called, also when `[escalation.condense]` is on.
@@ -40,6 +44,27 @@
   buckets the proxy does not export.
 
 ### Added
+- **`firstpass provider list`, `add` and `test`.** `add` prints the config blocks for Ollama, LM Studio,
+  vLLM, llama.cpp or Azure OpenAI and writes nothing; `test` asks a host for its model list and exits 1
+  if it does not answer. Only a provider of your config is sent a key, and only its own.
+- **Azure OpenAI** as `auth = "azure_api_key"` with a required `api_version`. A rung names the
+  deployment. Tested against a local mock, not against Azure.
+- **Several keys for one host:** `api_key_envs` (2 to 8) on an OpenAI-dialect or Azure `[[provider]]`.
+  The next key is used only on a 429, one request makes at most one call per key that is set, and the
+  usual 429 retries do not run on top.
+- **`OpenAI-Organization`, `OpenAI-Project` and `OpenAI-Beta`** go to the built-in `openai` provider
+  beside the caller's own key, and to the OpenAI relays. No other provider gets them, and they are
+  removed from virtual-key requests.
+- **Relays for calls that used to be a 404:** `POST /v1/embeddings`; `GET` and `DELETE
+  /v1/responses/{id}`, `/cancel` and `/input_items`; Anthropic message batches (create, get, cancel,
+  results). Not gated.
+  - Embeddings are held to `per_day_usd` and `per_session_usd` when the model has a `[[price]]`. Without
+    one the receipt says `ungated_reason = "cost_unknown"` and **no cap holds the spend**.
+  - Creating a batch is a 400 while any `[budget]` cap is set, since its cost is not known then.
+    Otherwise it is receipted as `cost_unknown`.
+- **`anthropic-beta` is passed to Vertex.** It is not passed to Bedrock. Tested on the request that is
+  built, not against Vertex.
+- **`firstpass launch aider`** sets `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL`.
 - **Tool turns and images on mixed-vendor ladders:** each rung is sent the request in its own
   dialect, so a Claude Code turn can be gated on OpenAI-compatible, local or Gemini rungs and
   escalate to Anthropic within one request, and OpenAI-inbound tool turns can be gated on a mixed
