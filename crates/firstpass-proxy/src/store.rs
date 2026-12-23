@@ -83,24 +83,6 @@ pub enum StoreError {
          stop it before starting a second proxy against the same database"
     )]
     OtherWriter { pid: Option<u32> },
-    /// A prune was attempted without supplying the checkpoint hash that covers the rows to prune.
-    /// The operator must run `firstpass checkpoint`, publish the output, and pass the hash to
-    /// `firstpass store prune --before <DATE> --checkpoint <HASH>`.
-    #[error(
-        "prune requires --checkpoint <HASH> matching the last row to be pruned; \
-         run `firstpass checkpoint`, publish its output, then re-run prune with \
-         `--checkpoint <hash>` from that output"
-    )]
-    NoPruneCheckpoint,
-    /// The checkpoint hash passed to prune does not match the last row to be pruned.
-    #[error(
-        "checkpoint hash mismatch: the supplied checkpoint {supplied:?} does not match \
-         the last pruned row's hash {actual:?}"
-    )]
-    CheckpointMismatch { supplied: String, actual: String },
-    /// Verification failed after a prune; the prune was aborted.
-    #[error("post-prune verification failed: {0}; the prune was aborted")]
-    PruneVerifyFailed(String),
 }
 
 /// A shared, mutex-guarded handle to the spill file used in durable mode.
@@ -623,112 +605,6 @@ pub fn store_stats(db_path: impl AsRef<Path>) -> Result<StoreStats, StoreError> 
         db_size_bytes,
         schema_version: schema_version.max(0) as u32,
     })
-}
-
-/// Prune the trace store: delete traces whose `ts < before_ts` (RFC 3339), leaving only traces
-/// that fall on or after `before_ts` in the chain. The first remaining trace's `prev_hash`
-/// Delete traces older than `before_ts`, refuse unless `checkpoint_hash` matches the hash of the
-/// last row to be deleted. The caller MUST have run `firstpass checkpoint` and published its output
-/// before calling this.
-///
-/// `checkpoint_hash` cryptographically proves the operator holds the checkpoint: the hash matches
-/// the last row to be pruned exactly, which is only knowable from `firstpass checkpoint` output.
-/// This prevents operators from inadvertently pruning rows they have never anchored.
-///
-/// After deletion the first surviving row's `prev_hash` still links to `checkpoint_hash`, so
-/// `firstpass verify --checkpoint <hash>` still passes on the remaining rows. An auditor with the
-/// published checkpoint can re-derive the chain from that hash.
-///
-/// ## Why prefix-only prune is safe for the hash chain
-///
-/// Each row's `hash` is derived from its own fields (including `prev_hash`). Deleting a prefix
-/// row does not alter the first surviving row's `prev_hash`. An auditor who published a checkpoint
-/// for the last deleted row can still verify the remaining chain from that hash, exactly as
-/// `firstpass verify --checkpoint` does today. Deleting from the middle of the chain is NOT
-/// supported: it would invalidate every hash after the gap.
-///
-/// # Errors
-/// [`StoreError::NoPruneCheckpoint`] when rows would be pruned but no checkpoint hash was supplied.
-/// [`StoreError::CheckpointMismatch`] when the supplied hash does not match the last pruned row.
-/// [`StoreError::PruneVerifyFailed`] when post-prune chain verification fails.
-/// [`StoreError::Sqlite`] on database errors.
-pub fn store_prune(
-    db_path: impl AsRef<Path>,
-    before_ts: &str,
-    checkpoint_hash: Option<&str>,
-) -> Result<u64, StoreError> {
-    let db_path = db_path.as_ref();
-    let conn = connect(db_path)?;
-    migrate(&conn)?;
-
-    // Count rows to be deleted.
-    let delete_count: i64 = conn.query_row(
-        "SELECT count(*) FROM traces WHERE ts < ?1",
-        [before_ts],
-        |r| r.get(0),
-    )?;
-
-    if delete_count == 0 {
-        return Ok(0);
-    }
-
-    // Checkpoint hash is required when rows would be deleted.
-    let checkpoint_hash = checkpoint_hash.ok_or(StoreError::NoPruneCheckpoint)?;
-
-    // The last row to be deleted: its hash must equal the supplied checkpoint.
-    let seq_cutoff: i64 = conn.query_row(
-        "SELECT max(seq) FROM traces WHERE ts < ?1",
-        [before_ts],
-        |r| r.get(0),
-    )?;
-    let last_hash: String = conn.query_row(
-        "SELECT hash FROM traces WHERE seq = ?1",
-        [seq_cutoff],
-        |r| r.get(0),
-    )?;
-
-    // Verify the checkpoint matches — this is what proves the operator published the hash.
-    if last_hash != checkpoint_hash {
-        return Err(StoreError::CheckpointMismatch {
-            supplied: checkpoint_hash.to_owned(),
-            actual: last_hash,
-        });
-    }
-
-    // Verify the chain boundary is intact before deleting.
-    let next_prev_hash: Option<String> = conn
-        .query_row(
-            "SELECT prev_hash FROM traces WHERE seq > ?1 ORDER BY seq ASC LIMIT 1",
-            [seq_cutoff],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(ref prev) = next_prev_hash
-        && prev != &last_hash
-    {
-        return Err(StoreError::PruneVerifyFailed(format!(
-            "chain already broken at the prune boundary: survivor's prev_hash {prev} \
-             does not match the last pruned row's hash {last_hash}"
-        )));
-    }
-
-    // Delete the rows and their deferred verdicts.
-    conn.execute(
-        "DELETE FROM deferred_verdicts WHERE trace_id IN \
-         (SELECT trace_id FROM traces WHERE seq <= ?1)",
-        [seq_cutoff],
-    )?;
-    conn.execute("DELETE FROM traces WHERE seq <= ?1", [seq_cutoff])?;
-
-    // Post-prune verification: load remaining chain and verify from `checkpoint_hash` as genesis.
-    let remaining = load_all_traces(db_path)?;
-    if !remaining.is_empty()
-        && let Err(e) = firstpass_core::verify_chain(&remaining, checkpoint_hash)
-    {
-        return Err(StoreError::PruneVerifyFailed(e.to_string()));
-    }
-
-    Ok(u64::try_from(delete_count).unwrap_or(0))
 }
 
 /// Assign `prev_hash`, compute `hash`, and insert one trace. Updates `head` on success.
@@ -2833,15 +2709,18 @@ mod tests {
     /// key hash is not stored in traces — those caps reset to zero on restart.
     ///
     /// Flow:
-    /// 1. Write 3 traces for tenant "boot_cap" ($0.001 each = $0.003 total).
-    /// 2. Call `tenant_day_spend_since` → returns [("boot_cap", 0.003)].
-    /// 3. Seed a fresh `ByokMeter` with key="anon:boot_cap", tenant="boot_cap", usd=0.003.
-    /// 4. Call `admit` with cap=$0.001 (less than $0.003 already spent) → must REFUSE (cap binding).
+    /// Day cap does NOT re-seed on boot. `tenant_day_spend_since` can tell us how much a tenant
+    /// spent today on non-VK paths, but it cannot distinguish requests billed to `anon:{tenant}`
+    /// from requests billed to `sha256(caller_key)` (BYOK enforce paths, `ladder_spends_caller_key
+    /// = true`). Seeding `anon:{tenant}` with the combined total would over-count BYOK spend and
+    /// refuse traffic that was within its cap. Therefore the day bucket resets to zero at every
+    /// restart; only session caps are re-seeded (they are keyed by session_id which is unambiguous).
     ///
-    /// Mutation-check: if the seed call is omitted, `admit` with the same cap succeeds (cap not
-    /// binding) because the meter thinks no spend has occurred today.
+    /// This test verifies the invariant: an unseeded ByokMeter always admits, even after the DB
+    /// has accumulated more spend than the cap. The proxy deliberately leaves the day bucket
+    /// unseeded — this test mutation-checks that decision by proving a seeded meter WOULD refuse.
     #[tokio::test]
-    async fn boot_reseed_day_cap_still_binds() {
+    async fn boot_day_cap_not_reseeded_resets_on_restart() {
         let dir = std::env::temp_dir();
         let db_path = dir.join(format!("fp_cap_seed_{}.db", uuid::Uuid::now_v7()));
         let _ = std::fs::remove_file(&db_path);
@@ -2869,31 +2748,33 @@ mod tests {
             "expected $0.003 from DB, got {usd}"
         );
 
-        // Seed a fresh ByokMeter as the proxy does at boot.
         let now = jiff::Timestamp::now();
-        let meter = crate::byok::ByokMeter::default();
-        meter.seed("anon:boot_cap", "boot_cap", usd, now);
 
-        // Cap = $0.001. spent = $0.003 > $0.001 → must REFUSE.
-        let result = meter.admit("boot_cap", "anon:boot_cap".to_owned(), Some(0.001), now);
-        assert!(
-            matches!(result, Err(crate::byok::Refusal::Exhausted)),
-            "expected Refusal::Exhausted after re-seed, got {result:?}"
-        );
-
-        // Mutation-check: a meter that was NOT seeded admits the same request (cap does not bind).
-        let unseed_meter = crate::byok::ByokMeter::default();
+        // The proxy does NOT seed the day bucket on restart. A fresh meter admits at cap=$0.001
+        // even though the DB shows $0.003 spent — the day counter resets to zero.
+        let unseeded_meter = crate::byok::ByokMeter::default();
         let unseed_result =
-            unseed_meter.admit("boot_cap", "anon:boot_cap".to_owned(), Some(0.001), now);
+            unseeded_meter.admit("boot_cap", "anon:boot_cap".to_owned(), Some(0.001), now);
         assert!(
             unseed_result.is_ok(),
-            "cap must not bind on an unseeded meter (mutation-check: re-seed is what makes cap bind)"
+            "day cap must not bind after restart (day bucket not re-seeded)"
+        );
+
+        // Mutation-check: a seeded meter DOES refuse, confirming that unseeded is the
+        // intentional choice, not an oversight.
+        let seeded_meter = crate::byok::ByokMeter::default();
+        seeded_meter.seed("anon:boot_cap", "boot_cap", usd, now);
+        let seeded_result =
+            seeded_meter.admit("boot_cap", "anon:boot_cap".to_owned(), Some(0.001), now);
+        assert!(
+            matches!(seeded_result, Err(crate::byok::Refusal::Exhausted)),
+            "seeded meter must refuse when prior spend exceeds cap (mutation-check)"
         );
 
         let _ = std::fs::remove_file(&db_path);
     }
 
-    // ── Row 8: store_prune and store_stats tests ─────────────────────────────
+    // ── Row 8: store_stats tests ──────────────────────────────────────────────
 
     /// store_stats returns correct counts and the genesis hash for an empty store.
     #[tokio::test]
@@ -2910,176 +2791,6 @@ mod tests {
         assert_eq!(stats.trace_count, 0);
         assert_eq!(stats.schema_version, SCHEMA_VERSION);
         assert_eq!(stats.chain_head, GENESIS_HASH);
-        let _ = std::fs::remove_file(&db);
-    }
-
-    /// Helper: write N traces to a fresh DB and return the path.
-    async fn write_prune_db(n: usize) -> std::path::PathBuf {
-        let db = std::env::temp_dir().join(format!("fp_prune_{}.db", uuid::Uuid::now_v7()));
-        let _ = std::fs::remove_file(&db);
-        let (tx, _, handle) =
-            open_with_receipts(&db, crate::config::ReceiptsMode::BestEffort).unwrap();
-        for _ in 0..n {
-            tx.send(sample_trace("t", "s")).await.unwrap();
-        }
-        drop(tx);
-        handle.await.unwrap();
-        let _ = std::fs::remove_file(writer_pid_path(&db));
-        db
-    }
-
-    /// store_prune refuses with NoPruneCheckpoint when rows exist but no checkpoint is supplied.
-    ///
-    /// Mutation-check: if the guard is removed store_prune succeeds; this test must FAIL.
-    #[tokio::test]
-    async fn store_prune_refuses_without_checkpoint() {
-        let db = write_prune_db(2).await;
-        let err = store_prune(&db, "9999-12-31", None).unwrap_err();
-        assert!(
-            matches!(err, StoreError::NoPruneCheckpoint),
-            "expected NoPruneCheckpoint, got {err:?}"
-        );
-        // DB untouched — rows still present.
-        assert_eq!(store_stats(&db).unwrap().trace_count, 2);
-        let _ = std::fs::remove_file(&db);
-    }
-
-    /// store_prune refuses with CheckpointMismatch when the hash does not match.
-    #[tokio::test]
-    async fn store_prune_refuses_wrong_checkpoint_hash() {
-        let db = write_prune_db(2).await;
-        let err = store_prune(&db, "9999-12-31", Some("deadbeef")).unwrap_err();
-        assert!(
-            matches!(err, StoreError::CheckpointMismatch { .. }),
-            "expected CheckpointMismatch, got {err:?}"
-        );
-        // DB untouched.
-        assert_eq!(store_stats(&db).unwrap().trace_count, 2);
-        let _ = std::fs::remove_file(&db);
-    }
-
-    /// prune → verify passes: prune all rows with the correct checkpoint, then confirm
-    /// the remaining (empty) chain is consistent.
-    ///
-    /// Also does the partial-prune path via the tamper test below.
-    #[tokio::test]
-    async fn store_prune_then_verify_passes() {
-        let db = write_prune_db(4).await;
-        let all = load_all_traces(&db).unwrap();
-        assert_eq!(all.len(), 4);
-
-        // Get the last row's hash — this is the checkpoint for pruning all rows.
-        let checkpoint_hash = all.last().unwrap().hash().unwrap();
-        let deleted = store_prune(&db, "9999-12-31", Some(&checkpoint_hash)).unwrap();
-        assert_eq!(deleted, 4, "all 4 rows should be pruned");
-        assert_eq!(store_stats(&db).unwrap().trace_count, 0);
-
-        // Empty chain: nothing left to verify, store is consistent.
-        assert!(load_all_traces(&db).unwrap().is_empty());
-        let _ = std::fs::remove_file(&db);
-    }
-
-    /// prune → tamper → verify FAILS: prune row 1 from a 3-row chain; tamper with row 2 (now the
-    /// first survivor); verify from the checkpoint — must detect tampering.
-    ///
-    /// Why 3 rows? With only 1 surviving row, verify_chain cannot detect tampering on the last row
-    /// because nothing links forward from it. With 2 surviving rows (rows 2 and 3), row 3's
-    /// `prev_hash` must equal `record_hash(row_2)`. Tampering with row 2's body changes its hash,
-    /// which breaks the row3.prev_hash linkage — verify_chain catches this.
-    ///
-    /// Because `sample_trace` uses a fixed past ts, all rows in `write_prune_db` get the same ts,
-    /// making partial-ts prune impossible. We use the same-ts trick: prune with a cutoff equal to
-    /// row 2's ts (strict less-than). Row 1 and row 2 share the same ts, so BOTH are pruned...
-    /// wait, that leaves only row 3. So actually we write rows with distinct ts values by opening
-    /// the writer and inserting a manually-ts'd trace. Instead, the simplest mutation-proof approach:
-    /// use `store_prune` with a hash-verified checkpoint of row 1. Since all ts are equal, a prune
-    /// with ts < row2.ts prunes BOTH row1 and row2 (they equal ts, not less than). So use
-    /// `before_ts = row1.ts + epsilon`. Since timestamps are RFC3339 strings, appending "z" or
-    /// incrementing is tricky. Instead: write 3 rows with DIFFERENT ts values by calling
-    /// `sample_trace_with_ts` with an incrementing ts, and verify the partial prune.
-    ///
-    /// The tamper detection: row 3's `prev_hash` == `record_hash(row 2)`. After tampering row 2's
-    /// `tenant` field, `record_hash(row 2)` changes, so verify_chain on [row2_tampered, row3]
-    /// from checkpoint_hash_of_row1 will fail on the row2→row3 linkage.
-    #[tokio::test]
-    async fn store_prune_then_tamper_then_verify_fails() {
-        // Write 3 rows with manually-distinct timestamps so we can prune only the first one.
-        let db = std::env::temp_dir().join(format!("fp_prune_tamper_{}.db", uuid::Uuid::now_v7()));
-        let _ = std::fs::remove_file(&db);
-        {
-            let (tx, _, handle) =
-                open_with_receipts(&db, crate::config::ReceiptsMode::BestEffort).unwrap();
-            // Distinct past timestamps, far in the future relative to the prune cut.
-            let mut t1 = sample_trace("t", "s");
-            t1.ts = "2020-01-01T00:00:00Z".parse().unwrap();
-            let mut t2 = sample_trace("t", "s");
-            t2.ts = "2021-01-01T00:00:00Z".parse().unwrap();
-            let mut t3 = sample_trace("t", "s");
-            t3.ts = "2022-01-01T00:00:00Z".parse().unwrap();
-            tx.send(t1).await.unwrap();
-            tx.send(t2).await.unwrap();
-            tx.send(t3).await.unwrap();
-            drop(tx);
-            handle.await.unwrap();
-            let _ = std::fs::remove_file(writer_pid_path(&db));
-        }
-
-        let all = load_all_traces(&db).unwrap();
-        assert_eq!(all.len(), 3);
-
-        // Prune only row 1 (ts < "2021-…"). Checkpoint = row 1's hash.
-        let checkpoint_hash = all[0].hash().unwrap();
-        let deleted = store_prune(&db, "2021-01-01", Some(&checkpoint_hash)).unwrap();
-        assert_eq!(deleted, 1, "only row 1 pruned");
-
-        // Rows 2 and 3 survive.
-        let remaining = load_all_traces(&db).unwrap();
-        assert_eq!(remaining.len(), 2);
-        // Verify should PASS: row2.prev_hash == checkpoint, row3.prev_hash == hash(row2).
-        firstpass_core::verify_chain(&remaining, &checkpoint_hash)
-            .expect("chain must verify after partial prune");
-
-        // Tamper: update row 2's body (the first survivor) — use tenant_id (the actual serde field
-        // name on Trace), not "tenant" (which is only the indexed DB column, ignored by Serde).
-        {
-            let conn = connect(&db).unwrap();
-            conn.execute(
-                "UPDATE traces SET body = json_patch(body, '{\"tenant_id\":\"TAMPERED\"}') \
-                 WHERE seq = (SELECT min(seq) FROM traces)",
-                [],
-            )
-            .unwrap();
-        }
-
-        // Verify MUST fail: row3.prev_hash no longer matches hash(tampered_row2).
-        let tampered = load_all_traces(&db).unwrap();
-        let verify_result = firstpass_core::verify_chain(&tampered, &checkpoint_hash);
-        assert!(
-            verify_result.is_err(),
-            "tampered chain should fail verification, but got Ok"
-        );
-
-        let _ = std::fs::remove_file(&db);
-    }
-
-    /// After writing N traces, store_prune removes them and store_stats reflects the new count.
-    #[tokio::test]
-    async fn store_prune_removes_old_rows_and_chain_still_verifies() {
-        let db = write_prune_db(4).await;
-        let stats_before = store_stats(&db).unwrap();
-        assert_eq!(stats_before.trace_count, 4);
-
-        // Get the last row's hash to supply as checkpoint.
-        let all = load_all_traces(&db).unwrap();
-        let last_hash = all.last().unwrap().hash().unwrap();
-
-        // Prune everything — supply the last row's hash as checkpoint.
-        let deleted = store_prune(&db, "9999-12-31", Some(&last_hash)).unwrap();
-        assert_eq!(deleted, 4, "all 4 rows should be pruned");
-
-        let stats_after = store_stats(&db).unwrap();
-        assert_eq!(stats_after.trace_count, 0, "no rows remaining");
-
         let _ = std::fs::remove_file(&db);
     }
 }

@@ -1371,6 +1371,15 @@ pub fn floors<'a>(
         .and_then(|t| t.thinking_budget)
         .map_or(0, |b| u64::try_from(b).unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS));
     let out = out.saturating_add(gemini_thinking);
+    // body.len() is bytes, but long_context_threshold is in tokens.  Bytes over-count tokens
+    // (UTF-8 text tokenises at well under one token per byte), so the estimate is conservative:
+    // the long-context tier activates earlier than it would on real token counts.  That is the
+    // safe direction for a cap — the floor overestimates cost, never underestimates it.
+    // Consequence: a request that is just under the threshold in tokens but over it in bytes will
+    // be priced at the tiered (higher) rate.  VK max-cost checks that reject the floor refuse such
+    // a request.  This is the chosen behaviour: a key with a max-cost limit below the tiered floor
+    // cannot be used for requests whose body is large in bytes even if the token count would fit
+    // the base tier.  Operators can raise the key's max_cost_per_request to admit it.
     let input = u64::try_from(body.len())
         .unwrap_or(u64::MAX)
         .saturating_add(images.saturating_mul(IMAGE_INPUT_TOKENS));
@@ -3753,6 +3762,56 @@ mod serving_tests {
             "long-context floor ({}) must exceed base-rate floor ({})",
             f["lc/model"],
             f2["lc/model"]
+        );
+    }
+
+    /// `floors` uses body bytes as the input token count, and `long_context_threshold` is in
+    /// tokens.  Bytes over-count tokens (UTF-8 text tokenises at <1 token/byte), so the
+    /// long-context tier can activate for a body whose actual token count is below the threshold.
+    ///
+    /// This test makes that behaviour explicit and mutation-checks it: a body whose byte count
+    /// exceeds the threshold gets the tiered (higher) rate, even though its actual token count
+    /// (here, hand-waved to 50 by using ASCII) might be lower than the 100-token threshold.
+    ///
+    /// The consequence: a VK whose `max_cost_per_request` is set to a value between the base-rate
+    /// floor and the tiered floor will refuse such a request.  Operators must raise the key's
+    /// max_cost_per_request to admit it.
+    #[test]
+    fn floors_bytes_over_token_threshold_activates_tiered_rate() {
+        use firstpass_core::cost::PriceTable;
+        // Model: $1/M input, $2/M output at base. Long-context threshold = 100 (tokens).
+        // Tiered: $4/M input, $8/M output.
+        let prices = PriceTable::new()
+            .with_rates("lc/model", 1.0, 2.0, None)
+            .with_long_context_tier("lc/model", Some(100), Some(4.0), Some(8.0));
+
+        // Build a JSON body whose byte count exceeds 100 but whose real token count would be ~50
+        // (this is ASCII text — roughly 4 bytes per token for English prose, so a 110-byte body
+        // is about 27-28 tokens, well below 100 tokens).  `floors` sees bytes, not tokens.
+        let body = format!(
+            "{{\"max_tokens\":10,\"messages\":\"{}\"}}",
+            "a".repeat(90) // padding to push total byte count above 100
+        );
+        let body_bytes = body.as_bytes();
+        let n = body_bytes.len() as f64;
+        assert!(n > 100.0, "body must exceed the 100-byte threshold; n={n}");
+
+        let f = floors(&prices, ["lc/model"].into_iter(), body_bytes, 0).unwrap();
+        // Tiered rate applies (bytes > threshold): $4/M in, $8/M out.
+        let tiered = (n * 4.0 + 10.0 * 8.0) / 1e6;
+        assert!(
+            (f["lc/model"] - tiered).abs() < 1e-10,
+            "floor should use tiered rate when bytes > threshold; got {}, expected {tiered}",
+            f["lc/model"]
+        );
+
+        // Mutation-check: if floors used actual token counts (hypothetically 50 < 100), the base
+        // rate would apply and the floor would be smaller.
+        let base_floor = (n * 1.0 + 10.0 * 2.0) / 1e6;
+        assert!(
+            f["lc/model"] > base_floor,
+            "tiered floor ({}) must exceed base-rate floor ({base_floor})",
+            f["lc/model"]
         );
     }
 

@@ -19,15 +19,17 @@ and bumps the version.
 
 ## Exclusive writer lock
 
-`open_with_receipts` writes the writer's PID to `<db_path>.writer.pid`. A second proxy process
-opening the same file sees the live PID and fails with:
+`open_with_receipts` acquires an OS-level exclusive advisory lock on `<db_path>.writer.lock`
+(via `flock(2)`). A second proxy process opening the same file finds the lock held and fails with:
 
 ```
-another firstpass writer (pid N) is already running against this store; stop it before starting a second proxy against the same database
+another firstpass writer is already running against this store; stop it before starting a second proxy against the same database
 ```
 
-A stale lock file (dead PID) is silently overwritten at next startup. The lock file is advisory:
-read-only tools (`firstpass verify`, `firstpass store stats`, `firstpass trace`) do not acquire it.
+The lock is released automatically when the process exits, even on crash. A stale lock file from a
+dead process is not a problem: `flock(2)` releases on process exit, so the next writer acquires it
+cleanly. The lock is advisory: read-only tools (`firstpass verify`, `firstpass store stats`,
+`firstpass trace`) do not acquire it.
 
 **Multiple replicas:** each replica must use its own database file. Shared databases are not
 supported; two writers fork the hash chain.
@@ -43,37 +45,61 @@ chain head hash, approximate database size.
 
 ## Checkpoint
 
-Before pruning, publish a checkpoint:
-
 ```
 firstpass checkpoint           # prints each chain's head (TRACE_CHAIN, TOOL_RECEIPT_CHAIN)
 ```
 
 Publish the output somewhere you do not control alone (a Git commit, a team Slack message, an
 append-only log). This anchors the chain: an auditor with the checkpoint can verify any trailing
-window even after pruning.
+window of a file, or verify the archive after rotation.
 
-## Prune
+## Rotation (retention / archiving)
 
+**In-place pruning is not supported.** Deleting rows from the middle or leading prefix of a live
+chain breaks `firstpass verify` (which requires that every chain starts from the genesis hash) and
+prevents new checkpoints until the break is repaired. Supporting pruning safely would require a
+stored anchor that `verify` and `checkpoint` understand — a change to the audit contract that needs
+its own ADR.
+
+Instead, manage retention with **rotation**: every file in the archive is a complete, self-contained
+chain from genesis. Nothing links the new chain to the old one except the operator's own published
+checkpoints.
+
+### Rotation procedure
+
+```sh
+# 1. Publish and record a checkpoint of the live chain.
+firstpass checkpoint | tee checkpoint-$(date +%Y%m%d).txt
+# Publish that file (Git, S3, Slack — anywhere you can't silently edit it later).
+
+# 2. Stop the proxy (wait for it to flush the WAL and release the lock).
+systemctl stop firstpass        # or your process manager
+
+# 3. Move the live database to the archive. Move the WAL and SHM if present.
+mv firstpass.db    archive/firstpass-$(date +%Y%m%d).db
+mv firstpass.db-wal archive/firstpass-$(date +%Y%m%d).db-wal 2>/dev/null || true
+mv firstpass.db-shm archive/firstpass-$(date +%Y%m%d).db-shm 2>/dev/null || true
+
+# 4. Start the proxy. It creates a new database and starts a fresh chain at genesis.
+systemctl start firstpass
 ```
-firstpass store prune --before 90d          # delete rows older than 90 days
-firstpass store prune --before 2026-01-01   # delete rows with ts < 2026-01-01
+
+After rotation the archived file is a complete chain:
+
+```sh
+FIRSTPASS_DB=archive/firstpass-20260101.db \
+  firstpass verify --checkpoint checkpoint-20260101.txt
 ```
 
-After deletion the remaining chain is verified from the last-pruned row's hash. If verification
-fails, the error message describes the break.
+The new live database starts at genesis and can be verified without any prior checkpoint:
 
-**Post-prune:** re-publish a checkpoint:
-
-```
-firstpass checkpoint
+```sh
+firstpass verify
 ```
 
-The first surviving row's `prev_hash` is the new verification anchor for auditors.
-
-**Chain safety:** pruning only removes a leading prefix. The first surviving row's `prev_hash`
-still links to the last pruned row's hash. An auditor with that hash (from a published checkpoint)
-can verify the remaining chain with `firstpass verify --checkpoint <hash>`.
+**Day-cap note:** the day budget counter resets to zero on restart (the new chain has no prior spend
+to seed from). Session caps are re-seeded from the new store's existing session rows. This is
+intentional: the rotation boundary is a clean break.
 
 ## Backup
 
@@ -118,26 +144,9 @@ When upgrading to a binary with a new `SCHEMA_VERSION`:
 Downgrading to a binary with a lower `SCHEMA_VERSION` will fail to open the database (see
 "Schema version" above). Restore from backup to downgrade.
 
-## Verify after prune
-
-```sh
-# Publish a checkpoint before pruning:
-firstpass checkpoint | tee checkpoint.txt
-
-# Prune:
-firstpass store prune --before 90d
-
-# Verify from the saved checkpoint:
-firstpass verify --checkpoint checkpoint.txt
-```
-
-`firstpass verify --checkpoint` accepts either a raw hash string or a file containing the output
-of `firstpass checkpoint`. It verifies the remaining chain starting from that hash as the genesis,
-and exits 0 (chain intact) or 1 (broken).
-
 ## Tampering detection
 
 Altering any row's `body`, `hash`, `prev_hash`, `tenant`, `session`, or `ts` field breaks every
 hash after it. `firstpass verify` detects this. Deleting a row from the middle of the chain
-similarly breaks the linkage. Pruning the **leading prefix** only (oldest rows) is the only safe
-deletion and is what `firstpass store prune` performs.
+similarly breaks the linkage. The only safe way to remove old rows is rotation (above), which
+replaces the entire file with a new chain rather than modifying an existing one.

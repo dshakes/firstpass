@@ -144,26 +144,22 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
     let mcp_gateway = crate::mcp_gateway::from_env(&config)?;
     let (traces, spill, writer) = store::open_with_receipts(&config.db_path, config.receipts_mode)?;
 
-    // Row 4: re-seed session spend and tenant day-cap spend from today's receipts. This runs AFTER
-    // the writer opens (so migrate() has set user_version) but BEFORE state is built, so the first
-    // live request sees the correct per-session and per-day totals.
+    // Row 4: re-seed session spend from today's receipts. This runs AFTER the writer opens (so
+    // migrate() has set user_version) but BEFORE state is built, so the first live request sees
+    // the correct per-session totals.
+    //
+    // Day caps are intentionally NOT re-seeded. `tenant_day_spend_since` returns all non-VK traces
+    // but cannot distinguish requests billed to `anon:{tenant}` from requests billed to
+    // `sha256(caller_key)` on BYOK enforce paths (`ladder_spends_caller_key = true`). Seeding
+    // `anon:{tenant}` with the combined total would over-count BYOK spend and refuse traffic that
+    // was within its cap. The day counter resets to zero on restart; this is documented in the
+    // runbook's rotation section as the known trade-off.
     let now = jiff::Timestamp::now();
     let today = crate::vk::utc_day(now); // "YYYY-MM-DD" for SQLite ts >= prefix comparison
     let byok: Arc<crate::byok::ByokMeter> = Default::default();
     let sessions: Arc<crate::budget::SessionMeter> = Default::default();
     if let Ok(conn) = store::open_migrated(&config.db_path) {
-        // Tenant day caps (operator-keyed, non-VK paths). Per-caller-key caps cannot be re-seeded
-        // (the key hash is not in the trace); those reset on restart.
-        match store::tenant_day_spend_since(&conn, &today) {
-            Ok(rows) => {
-                for (tenant, usd) in rows {
-                    byok.seed(&format!("anon:{tenant}"), &tenant, usd, now);
-                    tracing::debug!(%tenant, usd, "boot: re-seeded tenant day-cap spend");
-                }
-            }
-            Err(e) => tracing::warn!(err = %e, "boot: could not re-seed tenant day caps"),
-        }
-        // Session spend.
+        // Session spend only — session_id is unambiguous, no BYOK vs anon ambiguity.
         match store::session_spend_since(&conn, &today) {
             Ok(rows) => {
                 let n = rows.len();

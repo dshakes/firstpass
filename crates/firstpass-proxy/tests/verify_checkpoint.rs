@@ -157,3 +157,79 @@ fn checkpoint_does_not_create_a_missing_store() {
     assert!(!run(&db, &["checkpoint"]).status.success());
     assert!(!db.exists());
 }
+
+/// Store rotation: archive the live DB, start a fresh chain at genesis, verify each independently.
+///
+/// This proves the rotation runbook procedure:
+///  1. Write receipts and checkpoint the live chain.
+///  2. Move the DB to an archive path (simulating `mv firstpass.db archive/firstpass-DATE.db`).
+///  3. Write more receipts to a NEW database at the original path (new chain, starts at genesis).
+///  4. `verify --checkpoint <line>` on the ARCHIVE passes (complete chain, checkpoint matches).
+///  5. Plain `verify` on the NEW store passes (genesis chain).
+///
+/// Nothing links the new chain to the old one — that is correct. An auditor with the published
+/// checkpoint can verify the archive; they cannot cross-verify between the two stores.
+#[tokio::test]
+async fn rotation_archive_verifies_independently_of_new_store() {
+    // --- Phase 1: write to the live DB and checkpoint it ---
+    let live = std::env::temp_dir().join(format!("fp-rotate-live-{}.db", uuid::Uuid::now_v7()));
+    append(&live, &["r1", "r2", "r3"]).await;
+    let live_checkpoint = checkpoint(&live);
+    assert!(
+        live_checkpoint.starts_with("firstpass-checkpoint v1 traces 3 "),
+        "unexpected checkpoint format: {live_checkpoint}"
+    );
+
+    // --- Phase 2: rotate — move the live DB to the archive path ---
+    let archive = live.with_extension("archive.db");
+    std::fs::rename(&live, &archive).expect("rename to archive failed");
+    // WAL/SHM files should not exist after a clean writer shutdown (store::open drains), but
+    // move them if present so the archive is self-contained.
+    for ext in ["-wal", "-shm"] {
+        let src = {
+            let mut p = live.clone();
+            p.set_extension(format!("db{ext}"));
+            p
+        };
+        let dst = {
+            let mut p = archive.clone();
+            p.set_extension(format!("archive.db{ext}"));
+            p
+        };
+        let _ = std::fs::rename(&src, &dst); // ok if absent
+    }
+
+    // --- Phase 3: start a fresh chain at the original path ---
+    // `live` no longer exists; writing to it creates a new DB from genesis.
+    append(&live, &["n1", "n2"]).await;
+
+    // --- Phase 4: `verify --checkpoint` on the archive passes ---
+    let o = verify(&archive, &live_checkpoint);
+    assert!(
+        o.status.success(),
+        "archive verify --checkpoint failed:\n{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    assert!(
+        stdout(&o).contains("OK: checkpoint holds for traces record 3"),
+        "expected checkpoint-holds message in: {}",
+        stdout(&o)
+    );
+
+    // --- Phase 5: plain `verify` on the new store passes (genesis chain) ---
+    let o_new = run(&live, &["verify"]);
+    assert!(
+        o_new.status.success(),
+        "new store verify failed:\n{}",
+        String::from_utf8_lossy(&o_new.stdout)
+    );
+
+    // The two stores are independent: the archive's checkpoint does NOT validate the new store
+    // (the new store started at genesis, so its record count and head hash differ).
+    let o_cross = verify(&live, &live_checkpoint);
+    assert_ne!(
+        o_cross.status.code(),
+        Some(0),
+        "cross-store checkpoint should NOT pass"
+    );
+}
