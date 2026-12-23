@@ -2,7 +2,10 @@
 //! audit trail. Every subcommand reads the same environment as the server, so onboarding is one
 //! `base_url` swap and offboarding is one `unset`.
 
-use firstpass_core::{Checkpoint, CheckpointStatus, RoutingMode, TOOL_RECEIPT_CHAIN, TRACE_CHAIN};
+use firstpass_core::{
+    Checkpoint, CheckpointStatus, ReplicaChain, ReplicaRef, RoutingMode, SetProblem,
+    TOOL_RECEIPT_CHAIN, check_replica_set, split_replica_id, trace_chain_name,
+};
 use firstpass_proxy::calibrate::{
     calibrate_from_store, calibrate_from_store_eprocess, calibrate_from_store_ltt,
 };
@@ -64,7 +67,7 @@ SEE:
 
 PROVE:
     firstpass checkpoint [--json]  print each chain's head (publish somewhere you don't control alone)
-    firstpass verify [--file F] [--json] [--checkpoint LINE|FILE]...
+    firstpass verify [--file [ID=]F]... [--json] [--checkpoint LINE|FILE]...
                                    re-derive the receipt hash chain; exit 1 broken, 2 bad input
     firstpass export [--out F] [--format rl]  sealed receipt log as JSONL, or RL training rows
     firstpass calibrate [--method ltt|conformal|eprocess] [--alpha A] [--delta D] [--min-n N]
@@ -168,10 +171,14 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
              --session alone prints that session's agent tree.",
         ),
         "verify" => Some(
-            "firstpass verify [--file F] [--json] [--checkpoint LINE|FILE]...\n\
+            "firstpass verify [--file [ID=]F]... [--json] [--checkpoint LINE|FILE]...\n\
              \n\
              Re-derive the receipt hash chain independently. Exit codes:\n\
-             0 OK · 1 chain broken · 2 bad input · 3 truncated · 4 rewritten since checkpoint",
+             0 OK · 1 chain broken, or one replica's chain given twice or mixed with another's\n\
+             2 bad input · 3 truncated · 4 rewritten since checkpoint · 5 a replica's chain missing\n\
+             \n\
+             With replicas, give --file once per replica's export and --checkpoint a file with one\n\
+             line per replica. An export with no receipts needs a name: --file fp-2=empty.jsonl",
         ),
         "checkpoint" => Some(
             "firstpass checkpoint [--json]\n\
@@ -988,6 +995,48 @@ fn tenant_arg(args: &[String], config: &ProxyConfig) -> String {
         .unwrap_or_else(|| config.tenant_id.clone())
 }
 
+/// Which replica of several this store belongs to, or `None`: from its receipts, else from the
+/// environment (a store with no traffic yet).
+fn one_of_several(
+    db: &std::path::Path,
+    config: &ProxyConfig,
+) -> Result<Option<ReplicaRef>, store::StoreError> {
+    Ok(store::store_replica(db)?
+        .or_else(|| config.replica.clone())
+        .filter(|r| r.of > 1))
+}
+
+/// Print a report that reads one store. When that store is one replica's of several, say so: in the
+/// text, and as a `replica` key of a JSON object. Otherwise the output is exactly the report.
+fn print_report<T: serde::Serialize>(
+    args: &[String],
+    config: &ProxyConfig,
+    report: &T,
+    text: impl FnOnce(&T) -> String,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let json = args.iter().any(|a| a == "--json");
+    let replica = one_of_several(std::path::Path::new(&config.db_path), config)?;
+    let mut value = match (json, &replica) {
+        (true, None) => {
+            println!("{}", serde_json::to_string_pretty(report)?);
+            return Ok(());
+        }
+        (true, Some(_)) => serde_json::to_value(report)?,
+        (false, _) => {
+            if let Some(r) = &replica {
+                println!("{}", cli::only_replica(r));
+            }
+            println!("{}", text(report));
+            return Ok(());
+        }
+    };
+    if let (Some(r), Some(obj)) = (&replica, value.as_object_mut()) {
+        obj.insert("replica".to_owned(), serde_json::to_value(r)?);
+    }
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
+}
+
 /// `firstpass trace [--limit N] [--tenant ID]` — read recent audit records, scoped to one tenant.
 fn cmd_trace(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let limit = args
@@ -1014,12 +1063,7 @@ fn cmd_latency(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let traces = store::load_tenant_traces(std::path::Path::new(&config.db_path), &tenant)
         .unwrap_or_default();
     let summary = cli::summarize_overhead(&traces);
-    if args.iter().any(|a| a == "--json") {
-        println!("{}", serde_json::to_string_pretty(&summary)?);
-    } else {
-        println!("{}", cli::format_overhead(&summary));
-    }
-    Ok(())
+    print_report(args, &config, &summary, cli::format_overhead)
 }
 
 fn cmd_savings(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -1028,12 +1072,7 @@ fn cmd_savings(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let traces = store::load_tenant_traces(std::path::Path::new(&config.db_path), &tenant)
         .unwrap_or_default();
     let summary = cli::summarize_savings(&traces);
-    if args.iter().any(|a| a == "--json") {
-        println!("{}", serde_json::to_string_pretty(&summary)?);
-    } else {
-        println!("{}", cli::format_savings(&summary));
-    }
-    Ok(())
+    print_report(args, &config, &summary, cli::format_savings)
 }
 
 /// `firstpass spend …` — spend attribution from the trace store. Usage errors exit 2.
@@ -1055,12 +1094,7 @@ fn cmd_spend(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         Vec::new()
     };
     let report = firstpass_proxy::spend::report(traces, &opts);
-    if opts.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        println!("{}", firstpass_proxy::spend::format(&report));
-    }
-    Ok(())
+    print_report(args, &config, &report, firstpass_proxy::spend::format)
 }
 
 /// `firstpass evals [--json] [--tenant ID]` — the live eval suite computed from receipts:
@@ -1072,12 +1106,7 @@ fn cmd_evals(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let traces = store::load_tenant_trace_views(std::path::Path::new(&config.db_path), &tenant)
         .unwrap_or_default();
     let summary = cli::summarize_evals(&traces);
-    if args.iter().any(|a| a == "--json") {
-        println!("{}", serde_json::to_string_pretty(&summary)?);
-    } else {
-        println!("{}", cli::format_evals(&summary));
-    }
-    Ok(())
+    print_report(args, &config, &summary, cli::format_evals)
 }
 
 /// `firstpass scorecard …`: one screen over the receipts and outcomes. Usage errors exit 2.
@@ -1100,12 +1129,7 @@ fn cmd_scorecard(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         Vec::new()
     };
     let card = Scorecard::from_traces(traces, &opts);
-    if opts.json {
-        println!("{}", serde_json::to_string_pretty(&card)?);
-    } else {
-        println!("{}", card.render());
-    }
-    Ok(())
+    print_report(args, &config, &card, Scorecard::render)
 }
 
 /// `firstpass predictor-eval [--json] [--lr L] [--l2 R] [--tenant ID]` — prequential AUC +
@@ -1126,18 +1150,15 @@ fn cmd_predictor_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     let traces = store::load_tenant_traces(std::path::Path::new(&config.db_path), &tenant)
         .unwrap_or_default();
     let eval = cli::evaluate_predictor(&traces, lr, l2);
-    if args.iter().any(|a| a == "--json") {
-        println!("{}", serde_json::to_string_pretty(&eval)?);
-    } else {
+    print_report(args, &config, &eval, |eval| {
         let auc = eval
             .auc
             .map_or("n/a (one class)".to_owned(), |a| format!("{a:.3}"));
-        println!(
+        format!(
             "predictor-eval: n={} auc={} brier={:.4} (lr={lr} l2={l2})\n  AUC 0.5=no signal, >0.65 usable; Brier 0.25=coin-flip baseline, lower is better",
             eval.n, auc, eval.brier
-        );
-    }
-    Ok(())
+        )
+    })
 }
 
 /// `firstpass explain <trace-id> [--json] [--tenant ID]` — explain a single routing decision
@@ -1241,7 +1262,7 @@ fn cmd_checkpoint(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     let tools: Vec<_> = tools.into_iter().map(|(r, _)| r).collect();
     let mut out = Vec::new();
-    if let Some(cp) = Checkpoint::of(TRACE_CHAIN, &traces)? {
+    if let Some(cp) = Checkpoint::of(&trace_chain_name(&traces), &traces)? {
         let head = traces.last();
         out.push((
             cp,
@@ -1307,95 +1328,197 @@ fn checkpoint_args(args: &[String]) -> Result<Vec<Checkpoint>, String> {
     Ok(out)
 }
 
+/// A trace chain given to `verify`: where it came from, the replica named on the command line, and
+/// its receipts.
+struct VerifyInput {
+    source: String,
+    named: Option<String>,
+    traces: Vec<firstpass_core::Trace>,
+}
+
+/// Every `--file [ID=]PATH`, read and parsed. `ID` is recognised only if it is a replica id
+/// (`fp-2=export.jsonl`); a path that looks like one can be written `./fp-2=export.jsonl`.
+fn verify_files(args: &[String]) -> Result<Vec<VerifyInput>, Box<dyn std::error::Error>> {
+    let mut out = Vec::new();
+    for (i, _) in args.iter().enumerate().filter(|(_, a)| *a == "--file") {
+        let Some(value) = args.get(i + 1) else {
+            eprintln!("--file needs a path");
+            std::process::exit(2);
+        };
+        let (named, path) = match value.split_once('=') {
+            Some((id, path)) if split_replica_id(id).is_some() => (Some(id.to_owned()), path),
+            _ => (None, value.as_str()),
+        };
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        out.push(VerifyInput {
+            source: path.to_owned(),
+            named,
+            traces: cli::parse_receipt_jsonl(&text).map_err(|e| format!("{path}: {e}"))?,
+        });
+    }
+    Ok(out)
+}
+
+/// `cp` against the chains it can be about. More than one can only mean several chains whose first
+/// receipt names no replica, and one that holds it is the one it was taken from. `None`: no such
+/// chain was given, which [`check_replica_set`] reports as missing.
+fn check_against(
+    cp: &Checkpoint,
+    chains: &[ReplicaChain<'_>],
+) -> firstpass_core::Result<Option<CheckpointStatus>> {
+    let mut worst = None;
+    for chain in chains.iter().filter(|c| c.matches(&cp.chain)) {
+        let status = cp.check(chain.traces)?;
+        if status == CheckpointStatus::Holds {
+            return Ok(Some(status));
+        }
+        worst = worst.or(Some(status));
+    }
+    Ok(worst)
+}
+
 // ponytail: `--file` verifies a trace export only; MCP tool receipts are verified from the DB.
 // Add a tool-receipt export + `--file` support when the gateway serves traffic.
-/// `firstpass verify [--file FILE] [--json] [--checkpoint LINE|FILE]...` — independently re-derive the receipt hash chain
-/// from genesis and report whether it is intact. With `--file` it verifies an exported JSONL
-/// log (the auditor's path: no proxy, no database, no trust); without it, the local store.
-/// **Exits 1 if the chain is broken** so it drops straight into CI / compliance gates. Against
-/// checkpoints it also exits 3 (truncated) or 4 (rewritten); 2 means it could not check.
+/// `firstpass verify [--file [ID=]FILE]... [--json] [--checkpoint LINE|FILE]...` — independently
+/// re-derive the receipt hash chain from genesis and report whether it is intact. With `--file` it
+/// verifies an exported JSONL log (the auditor's path: no proxy, no database, no trust); without
+/// it, the local store. **Exits 1 if the chain is broken** so it drops straight into CI /
+/// compliance gates. Against checkpoints it also exits 3 (truncated) or 4 (rewritten); 2 means it
+/// could not check.
+///
+/// When receipts name a replica (ADR 0022) the unit of audit is the set of chains: a chain given
+/// twice or mixing replicas exits 1, and one that receipts or checkpoints say exists but was not
+/// given exits 5. One replica's own store therefore exits 5: it is one chain of several.
 fn cmd_verify(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let checkpoints = checkpoint_args(args).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(2);
     });
-    let from_file = args.iter().any(|a| a == "--file");
-    if from_file && checkpoints.iter().any(|c| c.chain == TOOL_RECEIPT_CHAIN) {
+    let mut inputs = verify_files(args)?;
+    if !inputs.is_empty() && checkpoints.iter().any(|c| c.chain == TOOL_RECEIPT_CHAIN) {
         eprintln!("--file holds only the traces chain; cannot check a tool-receipts checkpoint");
         std::process::exit(2);
     }
     let mut tool_rows = Vec::new();
-    let traces = match args
-        .iter()
-        .position(|a| a == "--file")
-        .and_then(|i| args.get(i + 1))
-    {
-        Some(path) => {
-            let text = std::fs::read_to_string(path)?;
-            cli::parse_receipt_jsonl(&text).map_err(|e| format!("{path}: {e}"))?
-        }
-        None => {
-            let config = ProxyConfig::from_env()?;
-            let db = std::path::Path::new(&config.db_path);
-            // MCP tool receipts (ADR 0018 D6) are their own chain; an absent table is just empty.
-            tool_rows = store::load_all_tool_receipts(db)
-                .map_err(|e| format!("tool receipts unreadable: {e}"))?;
-            match store::load_all_traces(db) {
-                Ok(t) => t,
-                // Against a checkpoint, "could not read" must not look like an empty chain.
-                Err(e) if !checkpoints.is_empty() => {
-                    eprintln!("trace store unreadable: {e}");
-                    std::process::exit(2);
-                }
-                Err(_) => Vec::new(),
+    if inputs.is_empty() {
+        let config = ProxyConfig::from_env()?;
+        let db = std::path::Path::new(&config.db_path);
+        // MCP tool receipts (ADR 0018 D6) are their own chain; an absent table is just empty.
+        tool_rows = store::load_all_tool_receipts(db)
+            .map_err(|e| format!("tool receipts unreadable: {e}"))?;
+        let traces = match store::load_all_traces(db) {
+            Ok(t) => t,
+            // Against a checkpoint, "could not read" must not look like an empty chain.
+            Err(e) if !checkpoints.is_empty() => {
+                eprintln!("trace store unreadable: {e}");
+                std::process::exit(2);
             }
-        }
-    };
-    let report = cli::verify_receipts(&traces);
+            Err(_) => Vec::new(),
+        };
+        inputs.push(VerifyInput {
+            source: config.db_path,
+            named: config.replica.map(|r| r.id),
+            traces,
+        });
+    }
+    let chains: Vec<ReplicaChain<'_>> = inputs
+        .iter()
+        .map(|i| ReplicaChain {
+            named: i.named.as_deref(),
+            traces: &i.traces,
+        })
+        .collect();
+    let reports: Vec<_> = inputs
+        .iter()
+        .map(|i| cli::verify_receipts(&i.traces))
+        .collect();
+    let expected: Vec<&str> = checkpoints.iter().map(|c| c.chain.as_str()).collect();
+    let problems = check_replica_set(&chains, &expected);
     let tool_receipts: Vec<_> = tool_rows.iter().map(|(r, _)| r.clone()).collect();
     let mut checks = Vec::new();
     for cp in &checkpoints {
-        let status = if cp.chain == TRACE_CHAIN {
-            cp.check(&traces)?
+        let status = if cp.chain == TOOL_RECEIPT_CHAIN {
+            Some(cp.check(&tool_receipts)?)
         } else {
-            cp.check(&tool_receipts)?
+            check_against(cp, &chains)?
         };
-        checks.push((cp, status));
+        checks.extend(status.map(|s| (cp, s)));
     }
     // Reported only when tool receipts exist, so output is unchanged for anyone not using the gateway.
     let tool_report = (!tool_rows.is_empty()).then(|| cli::verify_tool_receipts(&tool_rows));
+    let all_valid = reports.iter().all(|r| r.valid);
     if args.iter().any(|a| a == "--json") {
-        let mut v = serde_json::to_value(&report)?;
-        if let (Some(t), Some(obj)) = (&tool_report, v.as_object_mut()) {
-            obj.insert("tool_receipts".to_owned(), serde_json::to_value(t)?);
+        let mut each = Vec::new();
+        for ((input, chain), report) in inputs.iter().zip(&chains).zip(&reports) {
+            let mut v = serde_json::to_value(report)?;
+            if let Some(obj) = v.as_object_mut() {
+                if let Some(id) = chain.replica() {
+                    obj.insert("replica".to_owned(), id.into());
+                }
+                if inputs.len() > 1 {
+                    obj.insert("source".to_owned(), input.source.as_str().into());
+                }
+            }
+            each.push(v);
         }
-        if let (false, Some(obj)) = (checks.is_empty(), v.as_object_mut()) {
-            let list: Vec<_> = checks
-                .iter()
-                .map(|(cp, status)| {
-                    let status = match status {
-                        CheckpointStatus::Holds => "holds",
-                        CheckpointStatus::Truncated { .. } => "truncated",
-                        CheckpointStatus::Rewritten { .. } => "rewritten",
-                    };
-                    serde_json::json!({ "line": cp.to_string(), "status": status })
-                })
-                .collect();
-            obj.insert("checkpoints".to_owned(), list.into());
+        // One chain keeps the shape it always had; several are listed under `chains`.
+        let mut v = match each.len() {
+            1 => each.remove(0),
+            _ => serde_json::json!({
+                "receipts": reports.iter().map(|r| r.receipts).sum::<usize>(),
+                "valid": all_valid,
+                "chains": each,
+            }),
+        };
+        if let Some(obj) = v.as_object_mut() {
+            if let Some(t) = &tool_report {
+                obj.insert("tool_receipts".to_owned(), serde_json::to_value(t)?);
+            }
+            if !checks.is_empty() {
+                let list: Vec<_> = checks
+                    .iter()
+                    .map(|(cp, status)| {
+                        let status = match status {
+                            CheckpointStatus::Holds => "holds",
+                            CheckpointStatus::Truncated { .. } => "truncated",
+                            CheckpointStatus::Rewritten { .. } => "rewritten",
+                        };
+                        serde_json::json!({ "line": cp.to_string(), "status": status })
+                    })
+                    .collect();
+                obj.insert("checkpoints".to_owned(), list.into());
+            }
+            if !problems.is_empty() {
+                let list: Vec<_> = problems
+                    .iter()
+                    .map(|p| {
+                        let (kind, detail) = describe_problem(p, &inputs);
+                        serde_json::json!({ "problem": kind, "detail": detail })
+                    })
+                    .collect();
+                obj.insert("set".to_owned(), list.into());
+            }
         }
         println!("{}", serde_json::to_string_pretty(&v)?);
     } else {
-        if report.valid {
-            println!(
-                "OK: {} receipts, hash chain intact from genesis",
-                report.receipts
-            );
-        } else {
-            println!(
-                "TAMPERED: chain broke at receipt {} — {}",
-                report.broken_at.map_or("?".to_owned(), |i| i.to_string()),
-                report.detail.as_deref().unwrap_or("unknown")
-            );
+        for ((input, chain), report) in inputs.iter().zip(&chains).zip(&reports) {
+            let whose = match chain.replica() {
+                Some(id) => format!("{id}: "),
+                None if inputs.len() > 1 => format!("{}: ", input.source),
+                None => String::new(),
+            };
+            if report.valid {
+                println!(
+                    "OK: {whose}{} receipts, hash chain intact from genesis",
+                    report.receipts
+                );
+            } else {
+                println!(
+                    "TAMPERED: {whose}chain broke at receipt {} — {}",
+                    report.broken_at.map_or("?".to_owned(), |i| i.to_string()),
+                    report.detail.as_deref().unwrap_or("unknown")
+                );
+            }
         }
         if let Some(t) = &tool_report {
             if t.valid {
@@ -1411,9 +1534,7 @@ fn cmd_verify(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
-    }
-    // Text results go to stdout; with --json the document above already carries them.
-    if !args.iter().any(|a| a == "--json") {
+        // Text results go to stdout; with --json the document above already carries them.
         for (cp, status) in &checks {
             let (chain, n) = (&cp.chain, cp.records);
             match status {
@@ -1429,20 +1550,71 @@ fn cmd_verify(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 ),
             }
         }
+        for p in &problems {
+            let (kind, detail) = describe_problem(p, &inputs);
+            println!("{}: {detail}", kind.to_uppercase());
+        }
     }
-    if !report.valid || tool_report.as_ref().is_some_and(|t| !t.valid) {
-        std::process::exit(1);
-    }
-    if checks
-        .iter()
-        .any(|(_, s)| matches!(s, CheckpointStatus::Truncated { .. }))
+    let truncated = |s: &CheckpointStatus| matches!(s, CheckpointStatus::Truncated { .. });
+    let missing = |p: &SetProblem| matches!(p, SetProblem::Missing { .. });
+    let code = if !all_valid
+        || tool_report.as_ref().is_some_and(|t| !t.valid)
+        || problems.iter().any(|p| !missing(p))
     {
-        std::process::exit(3);
+        1
+    } else if checks.iter().any(|(_, s)| truncated(s)) {
+        3
+    } else if checks.iter().any(|(_, s)| *s != CheckpointStatus::Holds) {
+        4
+    } else if !problems.is_empty() {
+        5
+    } else {
+        return Ok(());
+    };
+    std::process::exit(code);
+}
+
+/// A set problem as `(kind, sentence)`.
+fn describe_problem(p: &SetProblem, inputs: &[VerifyInput]) -> (&'static str, String) {
+    let source = |at: usize| inputs.get(at).map_or("?", |i| i.source.as_str());
+    match p {
+        SetProblem::Missing { chain } if split_replica_id(chain).is_some() => (
+            "missing",
+            format!(
+                "no chain given for replica {chain}. Pass its export with --file (or \
+                 --file {chain}=PATH if it has no receipts)"
+            ),
+        ),
+        SetProblem::Missing { chain } => (
+            "missing",
+            format!(
+                "a checkpoint names the chain `{chain}`, but no chain without a replica was given"
+            ),
+        ),
+        SetProblem::Duplicate { chain, at } => {
+            let files: Vec<&str> = at.iter().map(|i| source(*i)).collect();
+            let whose = match split_replica_id(chain) {
+                Some(_) => format!("replica {chain}"),
+                None => "the chain that names no replica".to_owned(),
+            };
+            (
+                "duplicate",
+                format!(
+                    "{} chains claim to be {whose}: {}",
+                    at.len(),
+                    files.join(", ")
+                ),
+            )
+        }
+        SetProblem::Mixed {
+            at,
+            receipt,
+            detail,
+        } => (
+            "mixed",
+            format!("{} receipt {receipt}: {detail}", source(*at)),
+        ),
     }
-    if checks.iter().any(|(_, s)| *s != CheckpointStatus::Holds) {
-        std::process::exit(4);
-    }
-    Ok(())
 }
 
 /// `firstpass calibrate [--alpha A] [--delta D] [--min-n N] [--method conformal|ltt]` —
@@ -1480,6 +1652,17 @@ fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     let config = ProxyConfig::from_env()?;
     let tenant = tenant_arg(args, &config);
+    // Sessions stick to a replica, so one replica's traffic is not a random sample of the
+    // deployment's, and a threshold calibrated on it need not hold on the others.
+    if let Some(r) = one_of_several(std::path::Path::new(&config.db_path), &config)? {
+        eprintln!(
+            "firstpass calibrate: this store holds the receipts of replica {} of {} only. A \
+             threshold calibrated on one replica's traffic need not hold for the others, so none is \
+             given. Calibrate on a store written by a single replica.",
+            r.id, r.of
+        );
+        std::process::exit(2);
+    }
 
     // Infeasible is a valid finding (not enough clean feedback yet, or a weak gate) — the
     // report says `feasible: false`. Only a store read error bubbles up as non-zero exit.
@@ -1557,6 +1740,9 @@ fn cmd_experiment(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let reports = experiment::experiments_from_traces(&traces, &deferred, &pairs, routing);
     let views = experiment::views(reports, routing);
     // Always to stderr (also with --json, whose stdout stays machine-readable).
+    if let Some(r) = one_of_several(db, &config)? {
+        eprintln!("Note: {}", cli::only_replica(&r));
+    }
     if has_shared_log {
         eprintln!(
             "Note: a shared experiment log is configured. This is a single-replica snapshot: it\n\
@@ -1596,6 +1782,10 @@ fn cmd_ope(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .cloned()
         .unwrap_or_else(|| env_config.db_path.clone());
     let tenant = tenant_arg(args, &env_config);
+    // To stderr, so `--json` stays machine-readable.
+    if let Some(r) = one_of_several(std::path::Path::new(&db_path), &env_config)? {
+        eprintln!("Note: {}", cli::only_replica(&r));
+    }
 
     // --start-rung N: IPS/SNIPS path (takes precedence over --config when both given).
     if let Some(n_str) = args

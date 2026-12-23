@@ -13,12 +13,11 @@ use std::sync::{Arc, PoisonError, RwLock};
 use axum::Router;
 use axum::extract::Request;
 use firstpass_core::config::Config;
-use tower::limit::GlobalConcurrencyLimitLayer;
 
 use crate::config::ConfigError;
 use crate::error::ProxyError;
 use crate::provider::ProviderRegistry;
-use crate::proxy::app_with_limit;
+use crate::proxy::app_with_slots;
 use crate::{AppState, ProxyConfig, run};
 
 /// Why a reload was refused. The previous config keeps serving in every case.
@@ -52,7 +51,7 @@ struct Live {
 struct Shared {
     live: RwLock<Live>,
     path: PathBuf,
-    limit: GlobalConcurrencyLimitLayer,
+    slots: Arc<crate::slots::Slots>,
 }
 
 /// Owns the live config and swaps it on [`reload`](Reloader::reload). Cheap to clone.
@@ -73,8 +72,9 @@ impl Reloader {
     /// # Errors
     /// Whatever [`crate::app`] returns for `state`.
     pub fn new(state: AppState, path: PathBuf) -> Result<Self, ProxyError> {
-        let limit = GlobalConcurrencyLimitLayer::new(state.config.max_concurrency);
-        let router = app_with_limit(state.clone(), limit.clone())?.with_state(());
+        let slots =
+            crate::slots::Slots::new(state.config.max_concurrency, state.config.disconnect_grace);
+        let router = app_with_slots(state.clone(), slots.clone())?.with_state(());
         for result in ["ok", "error"] {
             metrics::counter!("firstpass_config_reloads_total", "result" => result).increment(0);
         }
@@ -82,7 +82,7 @@ impl Reloader {
         Ok(Self(Arc::new(Shared {
             live: RwLock::new(Live { state, router }),
             path,
-            limit,
+            slots,
         })))
     }
 
@@ -185,7 +185,7 @@ impl Reloader {
         let previous = old.config.clone();
         let (state, reset) = rebuild(old, config).await?;
         let applied = state.config.clone();
-        let router = app_with_limit(state.clone(), self.0.limit.clone())
+        let router = app_with_slots(state.clone(), self.0.slots.clone())
             .map_err(|e| ReloadError::Build(e.to_string()))?
             .with_state(());
         *self.0.live.write().unwrap_or_else(PoisonError::into_inner) = Live { state, router };
@@ -267,9 +267,14 @@ async fn rebuild(
     };
     check_reloadable(was, now)?;
 
-    // What a rung index or a "passed" means. If it changes, state learned under it is void.
+    // What a rung index, a "passed" or a "served" means. If it changes, state learned under it is
+    // void: `stream = "window"` serves text the gates have not seen.
     let meaning = |c: &Config| {
-        let routes: Vec<_> = c.routes.iter().map(|r| (&r.ladder, &r.gates)).collect();
+        let routes: Vec<_> = c
+            .routes
+            .iter()
+            .map(|r| (&r.ladder, &r.gates, r.window_chars()))
+            .collect();
         format!(
             "{routes:?}{:?}{:?}{:?}",
             c.gate_defs, c.providers, c.escalation.serve_threshold
@@ -585,6 +590,58 @@ mod tests {
         let s = scrape(router).await;
         let info = |h: &str| metric(&s, &format!("firstpass_config_info{{sha256=\"{h}\"}}"));
         assert_eq!((info(&old_hash), info(&new_hash)), (0.0, 1.0), "{s}");
+    }
+
+    /// A certificate says how often answers served *this way* are wrong. `window` serves another.
+    #[tokio::test]
+    async fn s2_changing_the_stream_mode_voids_the_certificate() {
+        let route = |stream: &str| {
+            let all = toml(
+                &["m-a"],
+                "[escalation.eprocess]\nalpha = 0.1\ndelta = 0.05\n",
+            );
+            all.replacen("[[route]]\n", &format!("[[route]]\n{stream}"), 1)
+        };
+        let window = "stream = \"window\"\n";
+        let longer = "stream = \"window\"\nstream_window_chars = 9\n";
+        for (was, now, kept) in [
+            ("", window, false),
+            (window, "", false),
+            (window, longer, false),
+            (
+                window,
+                "stream = \"window\"\nstream_window_chars = 400\n",
+                true,
+            ),
+        ] {
+            let h = harness(&route(was)).await;
+            // As the boot path builds it.
+            std::fs::write(&h.path, route(was) + "\n# same\n").unwrap();
+            let mut state = h.reloader.state();
+            state.eprocess = run::build_eprocess(&state.config);
+            let e = state.eprocess.clone().expect("configured");
+            for _ in 0..500 {
+                e.lock().unwrap().observe_served(1.0, true);
+            }
+            assert!(e.lock().unwrap().certified_threshold().is_some());
+            let config = ProxyConfig::from_lookup(|k| match k {
+                "FIRSTPASS_CONFIG_TOML" => Some(route(now)),
+                "FIRSTPASS_DB" => Some(state.config.db_path.clone()),
+                _ => None,
+            })
+            .unwrap();
+            let (new, reset) = rebuild(state, config).await.unwrap();
+            let certified = new
+                .eprocess
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .certified_threshold()
+                .is_some();
+            assert_eq!(certified, kept, "{was:?} -> {now:?}");
+            assert_eq!(reset.contains(&"eprocess"), !kept);
+        }
     }
 
     #[tokio::test]

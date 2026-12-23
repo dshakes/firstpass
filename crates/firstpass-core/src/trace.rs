@@ -310,6 +310,141 @@ pub struct Trace {
     /// compatible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_pin: Option<SessionPinDecision>,
+    /// Which replica wrote this receipt, and how many there were (ADR 0022). Absent unless
+    /// `FIRSTPASS_REPLICA_ID` is set — byte-identical to earlier traces and hash-chain compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replica: Option<ReplicaRef>,
+    /// This answer was streamed to the client while it was being generated (ADR 0021): how much
+    /// left before the verdict, and how it ended. Absent unless the route is `stream = "window"`
+    /// and the upstream streamed, so earlier receipts re-derive the same hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_window: Option<WindowRecord>,
+    /// The client hung up before its response was complete. Absent otherwise, so earlier receipts
+    /// re-derive the same hash.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub client_gone: bool,
+    /// `total_cost_usd` holds an estimate, because the vendor never said what a call used: the
+    /// call's worst case, or the input it reported plus the request's output cap. Absent
+    /// otherwise, so earlier receipts re-derive the same hash.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_estimated: bool,
+}
+
+/// Most replicas one deployment may be configured with. Also bounds what an auditor's tool will
+/// enumerate for a `replica.of` read from an untrusted export.
+pub const MAX_REPLICAS: u32 = 1000;
+
+/// The replica that wrote a receipt, and the number configured at the time (ADR 0022). Each replica
+/// keeps its own hash chain; `of` commits, inside every receipt, to how many chains exist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicaRef {
+    /// A stable name ending in `-<ordinal>`, e.g. the StatefulSet pod name `fp-1`.
+    pub id: String,
+    /// How many replicas were configured.
+    pub of: u32,
+}
+
+impl ReplicaRef {
+    /// A validated reference.
+    ///
+    /// # Errors
+    /// [`crate::Error::BadReplica`] if `id` is not a DNS label ending in `-<ordinal>`, `of` is not
+    /// in `1..=`[`MAX_REPLICAS`], or the ordinal is not below `of`.
+    pub fn new(id: &str, of: u32) -> Result<Self> {
+        let r = Self {
+            id: id.to_owned(),
+            of,
+        };
+        r.check().map(|()| r)
+    }
+
+    /// The rules of [`Self::new`], for a reference read from a stored receipt.
+    ///
+    /// # Errors
+    /// As [`Self::new`].
+    pub fn check(&self) -> Result<()> {
+        let bad = |why: &str| {
+            crate::Error::BadReplica(format!("replica {:?} of {}: {why}", self.id, self.of))
+        };
+        let (_, ordinal) = split_replica_id(&self.id)
+            .ok_or_else(|| bad("the id must be a DNS label ending in `-<ordinal>`, like `fp-0`"))?;
+        if !(1..=MAX_REPLICAS).contains(&self.of) {
+            return Err(bad("the number of replicas must be from 1 to 1000"));
+        }
+        if ordinal >= self.of {
+            return Err(bad(
+                "ordinals start at 0, so this one must be below the number of replicas",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Split a replica id into its name and ordinal: `fp-1` is `("fp", 1)`. `None` for anything that
+/// is not a DNS label ending in `-<ordinal>` (no leading zeros, so an ordinal has one spelling).
+#[must_use]
+pub fn split_replica_id(id: &str) -> Option<(&str, u32)> {
+    let (name, ordinal) = id.rsplit_once('-')?;
+    let label = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+    let canonical = ordinal.bytes().all(|b| b.is_ascii_digit())
+        && (ordinal.len() == 1 || !ordinal.starts_with('0'));
+    if id.len() > 63 || name.is_empty() || name.starts_with('-') || !id.bytes().all(label) {
+        return None;
+    }
+    canonical
+        .then(|| ordinal.parse().ok())
+        .flatten()
+        .map(|n| (name, n))
+}
+
+/// How a window-streamed answer ended (ADR 0021).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowOutcome {
+    /// The held tail was released and the client got the whole answer.
+    Completed,
+    /// The answer was not servable and none of it had left; the ladder went on as in buffered mode.
+    Held,
+    /// The answer was not servable and part of it had already left: a served failure.
+    FailedAfterRelease,
+    /// The upstream stream broke or ended without its final event.
+    UpstreamCut,
+    /// The client went away, so the upstream call was cancelled.
+    ClientDisconnected,
+}
+
+impl WindowOutcome {
+    /// The name as serialized.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Held => "held",
+            Self::FailedAfterRelease => "failed_after_release",
+            Self::UpstreamCut => "upstream_cut",
+            Self::ClientDisconnected => "client_disconnected",
+        }
+    }
+}
+
+/// The window-streaming part of a receipt (see [`Trace::stream_window`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowRecord {
+    /// The route's `stream_window_chars`.
+    pub hold_chars: u32,
+    /// Characters of answer text sent to the client before the verdict.
+    pub released_chars: u64,
+    /// How it ended.
+    pub outcome: WindowOutcome,
+    /// Why, for anything but `completed`: a fixed token, e.g. `gate_failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Milliseconds from the request reaching the proxy to the first text leaving it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_release_ms: Option<u64>,
+    /// The provider's usage never arrived, so the attempt's `cost_usd` is the call's worst case.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_estimated: bool,
 }
 
 /// A rung the request did not run on (see [`Trace::skipped_rungs`]).
@@ -658,6 +793,49 @@ fn is_zero(n: &u64) -> bool {
 }
 
 impl Trace {
+    /// Whether the client was shown part of an answer that then failed its gates: a served failure
+    /// whatever anyone reports later (ADR 0021).
+    #[must_use]
+    pub fn failed_after_release(&self) -> bool {
+        self.window_outcome() == Some(WindowOutcome::FailedAfterRelease)
+    }
+
+    /// Whether nothing was served because the client went away, which is no provider's failure.
+    #[must_use]
+    pub fn client_disconnected(&self) -> bool {
+        if self.client_gone && self.final_.served_from == ServedFrom::Error {
+            return true;
+        }
+        // Read off the attempt: there is no `stream_window` when the upstream had not answered yet.
+        let gone = Some(crate::verdict::reason::CLIENT_DISCONNECTED);
+        let mut gates = self.attempts.iter().flat_map(|a| &a.gates);
+        gates.any(|g| g.reason.as_deref() == gone)
+    }
+
+    /// Whether the client was sent part of an answer that no gate ever judged: it left, or the
+    /// upstream broke off.
+    #[must_use]
+    pub fn shown_unjudged(&self) -> bool {
+        self.stream_window.as_ref().is_some_and(|w| {
+            w.released_chars > 0
+                && matches!(
+                    w.outcome,
+                    WindowOutcome::ClientDisconnected | WindowOutcome::UpstreamCut
+                )
+        })
+    }
+
+    /// Whether this is charged as a served failure without waiting for feedback (ADR 0021): text
+    /// was shown, and the answer then failed or was never judged. No threshold prevents either.
+    #[must_use]
+    pub fn charged_as_shown(&self) -> bool {
+        self.failed_after_release() || self.shown_unjudged()
+    }
+
+    fn window_outcome(&self) -> Option<WindowOutcome> {
+        self.stream_window.as_ref().map(|w| w.outcome)
+    }
+
     /// Milliseconds this proxy added on top of the work it actually dispatched — provider calls
     /// plus gates. The number a gateway is judged on, and the one Firstpass could not previously
     /// state about itself.
@@ -1064,6 +1242,10 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            replica: None,
+            stream_window: None,
+            client_gone: false,
+            cost_estimated: false,
             audit: None,
         };
         t.recompute_savings();
@@ -1114,6 +1296,69 @@ mod tests {
         let j = serde_json::to_string(&t).unwrap();
         let back: Trace = serde_json::from_str(&j).unwrap();
         assert_eq!(t, back);
+    }
+
+    /// Three receipts written by the binary built before `replica` existed (commit 5172655). Each
+    /// must re-serialize to the same canonical text and hash as that binary stored.
+    #[test]
+    fn receipts_from_before_replicas_keep_their_hashes() {
+        let stored = include_str!("../tests/fixtures/receipts-before-replicas.jsonl");
+        let hashes = [
+            "97ea3a3904e83a7bf7e51dde1ada81cc4dac86efe51e86664e888a6e5328b5eb",
+            "09f44a99b34ea5292c9cfa59b65e5ba47a73f56dc134c12edbd022895385ad65",
+            "11eec5bbf1094b853ae5025b061c43f72e2dbc3a144272a7cb1cca36032b0983",
+        ];
+        let traces: Vec<Trace> = stored
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(traces.len(), hashes.len());
+        for (t, want) in traces.iter().zip(hashes) {
+            assert_eq!(t.hash().unwrap(), want);
+        }
+        assert!(verify_chain(&traces, GENESIS_HASH).is_ok());
+    }
+
+    /// Without a replica the key is absent; with one it is inside the hash.
+    #[test]
+    fn replica_is_absent_when_unset_and_hashed_when_set() {
+        let t = sample_trace(GENESIS_HASH, 1);
+        let j = serde_json::to_string(&t).unwrap();
+        assert!(!j.contains("\"replica\""), "{j}");
+        let mut set = t.clone();
+        set.replica = Some(ReplicaRef::new("fp-1", 3).unwrap());
+        assert_ne!(set.hash().unwrap(), t.hash().unwrap());
+        let j = serde_json::to_string(&set).unwrap();
+        assert!(j.contains(r#""replica":{"id":"fp-1","of":3}"#), "{j}");
+        let back: Trace = serde_json::from_str(&j).unwrap();
+        assert_eq!(back.hash().unwrap(), set.hash().unwrap());
+    }
+
+    /// Receipts written before `stream_window` existed. The hash was computed at commit e087294.
+    #[test]
+    fn stream_window_is_additive_and_old_receipts_hash_identically() {
+        let mut t = sample_trace(GENESIS_HASH, 1);
+        assert_eq!(
+            t.hash().unwrap(),
+            "f513037a5587f7f877143e0b55130110ca9a70ea3a19af4eb0a9d6d00a60172e"
+        );
+        t.stream_window = Some(WindowRecord {
+            hold_chars: 400,
+            released_chars: 12,
+            outcome: WindowOutcome::FailedAfterRelease,
+            reason: None,
+            first_release_ms: None,
+            cost_estimated: false,
+        });
+        let j = serde_json::to_string(&t).unwrap();
+        assert!(
+            j.contains(
+                r#""stream_window":{"hold_chars":400,"released_chars":12,"outcome":"failed_after_release"}"#
+            ),
+            "{j}"
+        );
+        assert!(t.failed_after_release());
+        assert_eq!(serde_json::from_str::<Trace>(&j).unwrap(), t);
     }
 
     /// A trace with no upstream provider recorded serializes without the key and hashes exactly as

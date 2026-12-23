@@ -70,7 +70,7 @@
 <p class="subh">Two guarantees, not one</p>
 <p>Holding these separately avoids a common source of confusion:</p>
 <div class="cards g2">
-  <div class="card"><div class="step-n">I</div><h3>Delivery guarantee</h3><p>When a rung returned an answer, you get one, even if it failed its gates. Exceptions: a blocking guard gate, a budget cap or a breaker that you configured, or no rung returning an answer at all.</p></div>
+  <div class="card"><div class="step-n">I</div><h3>Delivery guarantee</h3><p>When a rung returned an answer, you get one, even if it failed its gates. Exceptions: a blocking guard gate, a budget cap or a breaker that you configured, no rung returning an answer at all, or <a href="#window">window streaming</a>.</p></div>
   <div class="card"><div class="step-n">II</div><h3>Quality bound</h3><p>A statistical upper bound on how often the served answer is wrong. Earned from calibration data, held live by adaptive conformal. Covered in the sections below.</p></div>
 </div>
 <div class="note"><span class="nt">Key idea</span> "Served-failure" in Firstpass means <em>a wrong model answer was served</em> — not that delivery failed. A served failure is a request where the model completed, the gate passed it, and the oracle later found it incorrect. The delivery guarantee and the quality bound are orthogonal: one says <em>something always arrives</em>, the other says <em>how often that something is correct</em>.</div>
@@ -202,6 +202,19 @@
 <div class="note warn"><span class="nt">Common mistake</span> Reporting outcomes selectively — only posting feedback when an answer was wrong, or only when it was right. Adaptive conformal requires <em>representative</em> feedback: cherry-picking which outcomes you report shifts the threshold in the direction of your bias. Report all outcomes, or at minimum a random sample.</div>
 <div class="recap">Adaptive conformal tracks the target rate as traffic drifts, consuming each <code>/v1/feedback</code> post to nudge the threshold — no batch recalibration needed.</div>
 
+<h2 id="window">With <code>stream = "window"</code>, the promise is weaker<a class="anchor" href="#window" aria-label="Link to this section">#</a></h2>
+<p>By default no text of an enforced answer is sent before its gates have run. A route with <a href="configuration.html"><code>stream = "window"</code></a> sends text while it is generated and holds back only the last <code>stream_window_chars</code> characters. A gate judges a finished answer, so everything before that tail was sent unjudged and cannot be taken back.</p>
+<ul>
+  <li><b>A failed answer can be partly shown.</b> The stream then ends in an error event telling the client to discard it. This is an exception to the delivery guarantee: no other answer follows, although a higher rung might have had one.</li>
+  <li><b>It counts as a served failure, whatever its score.</b> No serve threshold could have prevented it, so the e-process and <code>firstpass calibrate</code> charge it against every threshold, and the scorecard counts it. With many such failures no threshold is certified.</li>
+  <li><b>Shown, then abandoned, is charged as a failure too.</b> If the client leaves or the provider breaks off after some text was sent, no gate ever judges that answer. Nobody knows whether it was wrong, and people leave more often when it is, so the e-process and <code>calibrate</code> charge it. <code>evals</code> and the scorecard show the number (<code>shown_unjudged</code>) beside the failure rate, not inside it.</li>
+  <li><b>What the bound covers.</b> Answers that passed and were reported wrong, answers shown and then failed, and answers shown and then abandoned. It is a looser bound than <code>buffer</code> gives for the same models and gates. The last two are always counted, the first only when an outcome is reported.</li>
+  <li><b>Adaptive conformal does not learn from either.</b> It would raise the threshold, which cannot prevent these failures and causes more of them. It still learns from reported outcomes on other answers.</li>
+  <li><b>The guardrail does not see them.</b> It acts on outcomes reported from outside, and its reaction would turn the gates off.</li>
+  <li><b>The tail is not a filter.</b> It holds back the end of the answer, not the part that is wrong. For text that must never leave, use a blocking guard gate, which needs <code>buffer</code>.</li>
+</ul>
+<p>An answer no longer than the window is never partly shown and behaves as in <code>buffer</code>. The receipt's <code>stream_window</code> says how many characters left before the verdict and how it ended. Tested against local mock upstreams, not against a live provider.</p>
+
 <h2 id="gauges">The two gauges<a class="anchor" href="#gauges" aria-label="Link to this section">#</a></h2>
 <div class="tldr">The guarantee is observable in Prometheus in real time: <code>firstpass_serve_threshold</code> tracks the live adaptive threshold, and <code>firstpass_realized_served_failure</code> is the measured failure rate from reported outcomes. Alert on the second approaching your target <code>α</code>.</div>
 <p class="subh">What to watch</p>
@@ -220,6 +233,7 @@
   over the answers that got an outcome, which is not a random sample of all answers</code></pre>
 <p>With no outcomes it prints <code>unmeasured</code>, never zero. The interval (Clopper-Pearson) is valid for the labelled answers, which are not a random sample.</p>
 <p class="subh">A random sample: the audit slice</p>
+<p>On a <a href="#window">window</a> route the slice also counts answers shown before a verdict: one that then failed is a failure, one never judged has no outcome.</p>
 <p>To estimate the rate for all gated traffic, let Firstpass draw the sample. It marks a random share of sessions on their receipts, by salted hash of the session id, and serves them exactly like the rest.</p>
 <pre><code>[escalation.audit]
 rate = 0.01   # 1% of sessions; absent = off</code></pre>

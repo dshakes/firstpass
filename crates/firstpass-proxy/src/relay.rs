@@ -14,23 +14,24 @@ use serde_json::{Value, json};
 
 use crate::error::ProxyError;
 use crate::note;
-use crate::proxy::{self, AppState};
+use crate::proxy::{self, Answer, AppState};
 use crate::tenant_auth::TenantId;
 use crate::upstream::{self, Vendor};
+use crate::vk::Meter;
 
 /// Most of an embeddings answer held in memory: it is read whole to find its usage. For scale,
 /// 2,048 vectors of 3,072 32-bit floats are about 34 MB in base64.
-const MAX_EMBEDDINGS_BYTES: usize = 64 * 1024 * 1024;
+const MAX_EMBEDDINGS_BYTES: usize = upstream::MAX_ANSWER_BYTES;
 
 const EMBEDDINGS: &str = "/v1/embeddings";
 const BATCHES: &str = "/v1/messages/batches";
 
 /// The `ungated_reason` of a batch that was, or may have been, created. Its receipt's
 /// `total_cost_usd` is 0 because the field is a number, not because the batch was free.
-const BATCH_COST_UNKNOWN: &str = "batch_cost_unknown";
+pub(crate) const BATCH_COST_UNKNOWN: &str = "batch_cost_unknown";
 
 /// [`BATCH_COST_UNKNOWN`] for a background response.
-const BACKGROUND_COST_UNKNOWN: &str = "background_cost_unknown";
+pub(crate) const BACKGROUND_COST_UNKNOWN: &str = "background_cost_unknown";
 
 /// The `ungated_reason` of an embeddings call whose cost is the estimate its caps were checked
 /// with, because the answer's own usage could not be read.
@@ -197,6 +198,12 @@ fn estimate(
         ));
     };
     let rung = format!("openai/{}", model.strip_prefix("openai/").unwrap_or(model));
+    if firstpass_core::cost::split_rung(&rung) != (rung.as_str(), None, false) {
+        return Err(ProxyError::BadRequest(format!(
+            "embeddings model {model:?} ends in a ladder suffix (`@low`, `@medium`, `@high`, \
+             `@batch`), which only a ladder rung may have. Nothing was sent"
+        )));
+    }
     let input = u64::try_from(body.len()).unwrap_or(u64::MAX);
     let use_ = firstpass_core::TokenUse {
         input,
@@ -264,6 +271,9 @@ async fn embeddings(
     };
     note::passthrough(PROVIDER, model.as_deref());
     let path = query.map_or_else(|| EMBEDDINGS.to_owned(), |q| format!("{EMBEDDINGS}?{q}"));
+    if let Err(e) = meter.dispatch() {
+        return e.into_response();
+    }
     let start = Instant::now();
     let answer = async {
         let sent = send(
@@ -275,10 +285,12 @@ async fn embeddings(
             body.clone(),
         );
         let (status, headers, response) = sent.await?;
-        let bytes = upstream::read_bounded(response, MAX_EMBEDDINGS_BYTES).await;
-        Ok::<_, ProxyError>((status, headers, bytes))
-    }
-    .await;
+        let read = upstream::read_bounded(response, MAX_EMBEDDINGS_BYTES);
+        let bytes = crate::detach::within_grace(read).await;
+        Ok((status, headers, bytes.unwrap_or(Err(ProxyError::Abandoned))))
+    };
+    let answer = tokio::time::timeout(upstream::CALL_TIMEOUT, answer).await;
+    let answer = answer.unwrap_or(Err(ProxyError::Abandoned));
     let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     let ok = matches!(&answer, Ok((status, _, _)) if status.is_success());
     let mut usage = None;
@@ -294,21 +306,23 @@ async fn embeddings(
             .filter(|u| u["prompt_tokens"].as_u64().is_some_and(|n| n > 0))
             .map(|u| Bytes::from(json!({ "usage": u }).to_string()));
     }
-    if ok && usage.is_none() {
-        tracing::warn!("no readable usage in an embeddings answer; charged the estimate");
+    let lost = matches!(&answer, Err(e) if !e.never_sent());
+    if lost || (ok && usage.is_none()) {
+        tracing::warn!("no readable usage from an embeddings call; charged the estimate");
         let served = matches!(&answer, Ok((_, _, Ok(_))));
-        let build = move |config: &crate::ProxyConfig, body: &Bytes, session: Option<&str>| {
+        let build = move |c: &crate::ProxyConfig, b: &Bytes, s: Option<&str>, key: &Meter| {
+            key.mark_partial();
             let from = (PROVIDER, API);
-            let mut trace = proxy::build_estimated_trace(
-                config, body, latency_ms, session, from, estimate, served,
-            );
+            let mut trace =
+                proxy::build_estimated_trace(c, b, latency_ms, s, from, None, estimate, served);
             trace.ungated_reason = Some(EMBEDDINGS_COST_ESTIMATED.to_owned());
             trace
         };
         proxy::spawn_receipt(&state, body, session, tenant, meter, build);
     } else {
+        let answer = usage.map_or(Answer::Free, Answer::Body);
         proxy::spawn_trace(
-            &state, body, usage, latency_ms, session, tenant, PROVIDER, API, None, meter,
+            &state, body, answer, latency_ms, session, tenant, PROVIDER, API, None, meter,
         );
     }
     match answer {
@@ -346,22 +360,27 @@ async fn create_batch(
     .await;
     let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     let status = answer.as_ref().ok().map(|(status, _, _)| *status);
-    // Only a complete 4xx says nothing was created.
-    if !status.is_some_and(|s| s.is_client_error()) {
+    // Only a complete 4xx, or never reaching the vendor, says nothing was created.
+    let refused = status.is_some_and(|s| s.is_client_error());
+    if !refused && !answer.as_ref().is_err_and(ProxyError::never_sent) {
         note::ungated(BATCH_COST_UNKNOWN);
     }
     let created = status.is_some_and(|s| s.is_success());
     proxy::spawn_trace(
         &state,
         body,
-        created.then(|| Bytes::from_static(b"{}")),
+        if created {
+            Answer::Body(Bytes::from_static(b"{}"))
+        } else {
+            Answer::Free
+        },
         latency_ms,
         session,
         tenant,
         PROVIDER,
         "anthropic.message_batches",
         None,
-        crate::vk::Meter::None,
+        Meter::None,
     );
     match answer {
         Ok((status, headers, response)) => {
@@ -614,6 +633,14 @@ mod tests {
             let (status, text) = post_json(&state, EMBEDDINGS, &[], &body).await;
             assert_eq!(status, 400, "{text}");
             assert!(text.contains("name of an embeddings model"), "{text}");
+        }
+        // A ladder suffix would be priced as a rung (`@batch` at half) and sent as a name.
+        let (priced, _rx) = app_state(&url, &[SONNET], EMBEDDINGS_PRICE);
+        for suffix in ["@batch", "@low", "@high@batch"] {
+            let body = json!({"model": format!("text-embedding-3-small{suffix}"), "input": "a"});
+            let (status, text) = post_json(&priced, EMBEDDINGS, &[], &body).await;
+            assert_eq!(status, 400, "{text}");
+            assert!(text.contains("ladder suffix"), "{text}");
         }
         assert!(calls.lock().unwrap().is_empty());
         // Refused before it was a call, so there is no receipt either.

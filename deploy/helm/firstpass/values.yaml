@@ -1,10 +1,23 @@
-# There is deliberately no replica count: the receipt store is SQLite and each replica would keep its
-# own hash chain, so the chart always runs one pod.
+# 1: a Deployment with one pod. Above 1: a StatefulSet. Each pod keeps its own receipt chain on its own
+# volume and enforces an equal share of every [budget] and shadow cap (ADR 0022). Read "More than one
+# replica" in the quickstart guide before raising it. In short:
+# - set FIRSTPASS_PROMPT_SALT in `existingSecret`; virtual keys, the MCP gateway and a challenger
+#   without redis_url stop the pods from starting
+# - a caller whose requests all reach one pod is refused at cap/replicaCount
+# - an audit needs every pod's export, also of pods scaled away (their volumes are kept)
+# - do not autoscale or `kubectl scale`: the caps and the receipts both depend on this number
+# - change it at 00:00 UTC, or accept up to twice per_day_usd that day: pods do not know what others
+#   spent before. From 1 to more, the old volume is kept as a separate chain
+replicaCount: 1
 
 image:
   repository: ghcr.io/dshakes/firstpass
   # Defaults to "v<appVersion>", the tag the release workflow publishes.
+  # With replicaCount above 1 it must be a full version from v0.11.1 on, or end in @sha256:<digest>.
   tag: ""
+  # Your word that an image with any other tag (your own build, `latest`) is from v0.11.1 or later
+  # source. Older ones ignore the replica settings: every pod would enforce the whole of each cap.
+  supportsReplicas: false
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []

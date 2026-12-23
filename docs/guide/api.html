@@ -89,11 +89,12 @@
     <tr><td><code>GET /v1/models</code></td><td>OpenAI-shaped model discovery: the distinct ladder rungs across configured routes, each with its per-1M-token price. Behind auth.</td></tr>
     <tr><td><code>POST /v1/feedback</code></td><td>Report a deferred outcome for a past request — drives adaptive calibration.</td></tr>
     <tr><td><code>GET /v1/capabilities</code></td><td>What this instance supports — providers, gates, modes.</td></tr>
-    <tr><td><code>GET /v1/receipts?limit=N</code></td><td>The tenant's newest receipts (1 to 200) plus all-time <code>summary</code> totals, including <code>truncated</code>: attempts whose answer stopped at the output-token limit (unknown, so not counted, for observe-mode streamed responses, which are relayed unbuffered). Feeds the panel; behind auth.</td></tr>
+    <tr><td><code>GET /v1/receipts?limit=N</code></td><td>The tenant's newest receipts (1 to 200) plus all-time <code>summary</code> totals, including <code>truncated</code>: attempts whose answer stopped at the output-token limit (unknown, so not counted, for observe-mode streamed responses, which are relayed unbuffered), and <code>cost_not_recorded</code>: batch and background submissions, whose cost the totals leave out. Feeds the panel; behind auth.</td></tr>
     <tr><td><code>GET /v1/experiments</code></td><td>The tenant's certified-selection experiments (<a href="#experiments">below</a>). Behind auth.</td></tr>
     <tr><td><code>GET /v1/spend</code></td><td>The tenant's spend over its newest 2,000 receipts: <code>receipts</code>, <code>top_sessions</code>, <code>by_class</code>. No parameters; for other groupings use <a href="cli.html#spend">firstpass spend</a>. Behind auth.</td></tr>
     <tr><td><code>GET /panel</code></td><td>The operator dashboard: one self-contained page that fetches the two endpoints above. Serves no data itself, and is sent with a Content-Security-Policy that lets only its own script run and only talk to this origin.</td></tr>
-    <tr><td><code>GET /healthz</code></td><td>Liveness / readiness.</td></tr>
+    <tr><td><code>GET /healthz</code></td><td>Liveness: the process is up.</td></tr>
+    <tr><td><code>GET /readyz</code></td><td>Readiness: 503 when the receipt store cannot be read, or when every request slot has been held for 60 s (longer with a long <a href="configuration.html#env">disconnect grace</a>) without one being given back.</td></tr>
     <tr><td><code>GET /metrics</code></td><td>Prometheus exposition.</td></tr>
   </tbody>
 </table></div>
@@ -126,11 +127,11 @@
 <div class="recap"><code>POST /v1/feedback</code> ties a deferred real-world outcome to a past <code>request_id</code> and lets the <b>serve threshold self-tune</b> toward your workload.</div>
 
 <h2 id="caps">Capabilities &amp; health<a class="anchor" href="#caps" aria-label="Link to this section">#</a></h2>
-<div class="tldr"><code>GET /v1/capabilities</code> returns what this instance supports — configured providers, available gates, and enabled modes. <code>GET /healthz</code> returns <code>200</code> when the instance is ready to serve.</div>
+<div class="tldr"><code>GET /v1/capabilities</code> returns what this instance supports — configured providers, available gates, and enabled modes. <code>GET /healthz</code> returns <code>200</code> when the process is up.</div>
 <div class="codeblock"><div class="cb-head"><span>bash</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>curl http://localhost:8080/v1/capabilities   # providers, gates, modes
-curl http://localhost:8080/healthz           # 200 when ready</code></pre></div>
-<div class="note info"><span class="nt">Under the hood</span> Capabilities reflects the <em>resolved</em> configuration — what is actually active at runtime, not just what is configured. Use it to confirm that the providers and gates you expect are wired up before running a workload. <code>/healthz</code> is a liveness probe. For readiness use <code>GET /readyz</code>, which returns 503 when the trace store cannot be read.</div>
-<div class="recap"><code>/v1/capabilities</code> shows resolved runtime config; <code>/healthz</code> is the liveness probe — returns <b>200</b> when ready.</div>
+curl http://localhost:8080/healthz           # 200 when up</code></pre></div>
+<div class="note info"><span class="nt">Under the hood</span> Capabilities reflects the <em>resolved</em> configuration — what is actually active at runtime, not just what is configured. Use it to confirm that the providers and gates you expect are wired up before running a workload. <code>/healthz</code> is a liveness probe. For readiness use <code>GET /readyz</code>, which returns 503 when the trace store cannot be read or the request slots are stuck.</div>
+<div class="recap"><code>/v1/capabilities</code> shows resolved runtime config; <code>/healthz</code> is the liveness probe, <code>/readyz</code> the readiness probe.</div>
 
 <h2 id="metrics">Metrics<a class="anchor" href="#metrics" aria-label="Link to this section">#</a></h2>
 <div class="tldr"><code>GET /metrics</code> is standard Prometheus exposition. The two key gauges make the served-failure <b>guarantee observable</b>: the current serve threshold and the measured served-failure rate from reported outcomes. Alert on the latter.</div>
@@ -152,7 +153,7 @@ curl http://localhost:8080/healthz           # 200 when ready</code></pre></div>
 </div>
 <p>One counter covers per-key budgets (<a href="configuration.html#byok">details</a>):</p>
 <div class="defs">
-  <div class="row"><div class="k">firstpass_byok_over_budget_total</div><div class="v">Passthrough requests refused with HTTP 402 because the caller's key was over its daily budget, or because too many distinct keys were already metered that day.</div></div>
+  <div class="row"><div class="k">firstpass_byok_over_budget_total</div><div class="v">Passthrough requests refused with HTTP 402 because their worst case did not fit the caller's daily budget, or because too many distinct keys were already metered that day.</div></div>
 </div>
 <div class="note warn"><span class="nt">Common mistake</span> Watching only <code>firstpass_serve_threshold</code> and assuming it means the guarantee is holding. The threshold is the <em>target</em>; <code>firstpass_realized_served_failure</code> is the <em>measured outcome</em>. They diverge when the gate is mis-calibrated or feedback volume is low. Alert on the realized rate, not the threshold.</div>
 <div class="recap"><code>GET /metrics</code> is Prometheus; alert on <b>firstpass_realized_served_failure</b> — that is the actual served-failure rate from outcomes you reported, not just the target threshold.</div>
@@ -176,12 +177,12 @@ curl http://localhost:8080/healthz           # 200 when ready</code></pre></div>
   <thead><tr><th>Header</th><th>Meaning</th></tr></thead>
   <tbody>
     <tr><td><code>x-firstpass-served-model</code>, <code>-rung</code>, <code>-route</code></td><td>The model, ladder rung and route index that served.</td></tr>
-    <tr><td><code>x-firstpass-reason</code></td><td><code>first_pass</code>, <code>escalated_gate_fail</code>, <code>escalated_provider_error</code>, <code>pinned</code>, <code>passthrough</code>, <code>cache_hit</code>, <code>best_attempt</code>, <code>budget_stop</code>, <code>error</code>; <code>breaker</code> on a breaker refusal.</td></tr>
+    <tr><td><code>x-firstpass-reason</code></td><td><code>first_pass</code>, <code>escalated_gate_fail</code>, <code>escalated_provider_error</code>, <code>pinned</code>, <code>passthrough</code>, <code>cache_hit</code>, <code>best_attempt</code>, <code>budget_stop</code>, <code>failed_after_release</code>, <code>error</code>; <code>breaker</code> on a breaker refusal.</td></tr>
     <tr><td><code>x-firstpass-gated</code></td><td><code>true</code> or <code>false</code>.</td></tr>
     <tr><td><code>x-firstpass-ungated-reason</code></td><td>Present when an enforce route was bypassed or no gate reached a verdict.</td></tr>
     <tr><td><code>x-firstpass-losses</code></td><td><code>kind=count,kind=count</code> when translation dropped, rewrote or added something (<a href="providers.html#loss">table</a>).</td></tr>
     <tr><td><code>x-firstpass-model-sunset</code></td><td>The served model's configured <code>sunset</code> date, once inside the warning horizon (<a href="configuration.html#model-alias">config</a>).</td></tr>
-    <tr><td><code>x-firstpass-stream-mode</code></td><td><code>buffer</code> on enforced responses: the whole answer is gated before it is sent.</td></tr>
+    <tr><td><code>x-firstpass-stream-mode</code></td><td><code>buffer</code> on enforced responses: the whole answer is gated before it is sent. <code>window</code>: text may be sent before the gates have run (<a href="guarantee.html#window">what that means</a>).</td></tr>
   </tbody>
 </table></div>
 <p class="subh" id="errors">Errors on the model endpoints</p>
@@ -254,20 +255,20 @@ curl http://localhost:8080/healthz           # 200 when ready</code></pre></div>
   <tbody>
     <tr><td>Embeddings, model priced</td><td>yes, with its cost</td><td><code>per_day_usd</code> and <code>per_session_usd</code>, and <code>[breaker]</code></td></tr>
     <tr><td>Embeddings, no price for the model</td><td>no: refused (400), nothing is sent</td><td>not applicable</td></tr>
-    <tr><td>Embeddings, no usable <code>usage</code> in the answer</td><td>yes, with an estimated cost and <code>ungated_reason = "embeddings_cost_estimated"</code></td><td>the estimate counts against both caps</td></tr>
+    <tr><td>Embeddings, no usable <code>usage</code> in the answer, or the connection lost after the request was sent</td><td>yes, with an estimated cost and <code>ungated_reason = "embeddings_cost_estimated"</code></td><td>the estimate counts against both caps</td></tr>
     <tr><td>Create a batch</td><td>yes, with <code>ungated_reason = "batch_cost_unknown"</code></td><td>refused (400) while any <code>[budget]</code> cap is set. Otherwise nothing holds it, <code>[breaker]</code> included</td></tr>
     <tr><td><code>POST /v1/responses</code> with <code>background: true</code></td><td>yes, with <code>ungated_reason = "background_cost_unknown"</code></td><td>refused (400) while any <code>[budget]</code> cap is set. Otherwise only <code>[breaker]</code> applies</td></tr>
     <tr><td>Read, cancel or delete by id</td><td>no</td><td>not applicable</td></tr>
   </tbody>
 </table></div>
-<div class="note warn"><span class="nt">A batch or background receipt shows 0</span> Its <code>total_cost_usd</code> is <code>0</code> because that field is always a number, not because the call was free. <code>firstpass spend</code>, <code>savings</code> and <code>scorecard</code> count these apart (&ldquo;2 batch or background submissions, cost not recorded&rdquo;; <code>cost_not_recorded</code> in <code>--json</code>). The panel and <code>GET /v1/receipts</code> do not: there they add 0. A background response streamed to its end reports its usage, and is receipted at its cost like any other.</div>
+<div class="note warn"><span class="nt">A batch or background receipt shows 0</span> Its <code>total_cost_usd</code> is <code>0</code> because that field is always a number, not because the call was free. <code>firstpass spend</code>, <code>savings</code>, <code>scorecard</code> and the panel count these apart (&ldquo;2 batch or background submissions, cost not recorded&rdquo;; <code>cost_not_recorded</code> in <code>--json</code> and in the <code>summary</code> of <code>GET /v1/receipts</code>). A background response streamed to its end reports its usage, and is receipted at its cost like any other.</div>
 <p>Every embeddings model needs a price, since none is built in. The 400 prints the block to add. Declare <code>0.0</code> only for a model you host yourself:</p>
 <div class="codeblock"><div class="cb-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>[[price]]
 model = &quot;openai/text-embedding-3-small&quot;
 input_per_mtok = 0.02     # an example: use your provider&#x27;s rate
 output_per_mtok = 0.0</code></pre></div>
 <ul>
-  <li>Embeddings are billed at the price of the model asked for.</li>
+  <li>Embeddings are billed at the price of the model asked for. A name ending in a ladder suffix (<code>@low</code>, <code>@medium</code>, <code>@high</code>, <code>@batch</code>) is a 400.</li>
   <li>An embeddings answer over 64 MB is a 502, though the vendor has billed it. Ask for <code>encoding_format: "base64"</code> or fewer inputs per call. If the answer is too large, breaks off or reports no input tokens, the receipt and the caps are charged the estimate the session cap is checked with: every byte of the request as one input token. That is usually well above the real cost.</li>
   <li>Batch results and stored responses are streamed, whatever their size.</li>
   <li>A batch's <code>results_url</code> is Anthropic's own address; it is passed back unchanged. Listing and deleting batches are not relayed.</li>
@@ -320,7 +321,7 @@ output_per_mtok = 0.0</code></pre></div>
   <div class="row"><div class="k">firstpass_vk_verify_shed_total</div><div class="v">Requests answered <code>429</code> because the 64 verification slots stayed busy for 50 ms.</div></div>
   <div class="row"><div class="k">firstpass_vk_floor_surcharge_usd_total</div><div class="v">Gauge, USD, no labels: how far the daily ledger exceeds the receipts because of floor surcharges. Reconciles ledger and receipts (<a href="receipts.html#key-id">details</a>).</div></div>
 </div>
-<div class="note warn"><span class="nt">Limits</span> Budgets are per process, so each replica enforces the cap separately. A restart forgets floor surcharges and in-flight reservations, and a process abort loses dispatched-but-unreceipted calls. Failed key lookups have no rate limit beyond the verification queue. Shadow, probe and paired-challenger evaluations are skipped for virtual-key requests. See <a href="configuration.html#virtual-keys">Configuration</a> for the full list.</div>
+<div class="note warn"><span class="nt">Limits</span> Budgets are per process, so virtual keys need one replica: with <code>FIRSTPASS_REPLICAS</code> above 1 the proxy does not start. A restart forgets floor surcharges and in-flight reservations, and a process abort loses dispatched-but-unreceipted calls. Failed key lookups have no rate limit beyond the verification queue. Shadow, probe and paired-challenger evaluations are skipped for virtual-key requests. See <a href="configuration.html#virtual-keys">Configuration</a> for the full list.</div>
 <div class="recap">Virtual keys are an experimental, default-off, strict mode: refuse what is not reviewed, cap what is. The 402 is the budget, the 400 is the compatibility cost.</div>
 
 <h2 id="mcp">MCP server tools<a class="anchor" href="#mcp" aria-label="Link to this section">#</a></h2>

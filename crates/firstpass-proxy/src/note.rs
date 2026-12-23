@@ -41,6 +41,8 @@ pub(crate) struct Note {
     /// Set when the enforce pipeline takes the request, before it has an outcome (streaming).
     engaged: OnceLock<bool>,
     served: OnceLock<Served>,
+    /// Set when the answer may be window-streamed (`stream = "window"`).
+    windowed: OnceLock<()>,
     /// A `[breaker]` in warn mode tripped: stamped on this request's receipt.
     breaker: OnceLock<firstpass_core::BreakerTrip>,
     /// What inbound translation lost, for every rung sent the translated form.
@@ -55,6 +57,17 @@ pub(crate) struct Note {
     otel: Option<(crate::otel::Exporter, Option<crate::otel::TraceParent>)>,
     /// When the request reached the proxy.
     started: Option<Instant>,
+    /// Whether its client is still connected.
+    client: Option<Arc<crate::detach::Client>>,
+}
+
+impl Note {
+    /// The client stopped reading a response that was still being made.
+    pub(crate) fn client_left(&self) {
+        if let Some(client) = &self.client {
+            client.leave();
+        }
+    }
 }
 
 tokio::task_local! {
@@ -78,6 +91,7 @@ pub(crate) async fn disclose(
         wire: crate::wire::WireSignals::from_headers(request.headers()),
         otel,
         started: Some(Instant::now()),
+        client: request.extensions().get().cloned(),
         config: Some(config),
         ..Note::default()
     });
@@ -154,6 +168,16 @@ pub(crate) fn elapsed_ms() -> Option<u64> {
     Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
 }
 
+/// Whether the client hung up before its response was complete.
+pub(crate) fn client_gone() -> bool {
+    client().is_some_and(|c| c.is_gone())
+}
+
+/// The client this request is for; `None` for work no client waits on.
+pub(crate) fn client() -> Option<Arc<crate::detach::Client>> {
+    NOTE.try_with(|n| n.client.clone()).ok().flatten()
+}
+
 pub(crate) fn wire() -> crate::wire::WireSignals {
     NOTE.try_with(|n| n.wire.clone()).unwrap_or_default()
 }
@@ -171,6 +195,12 @@ pub(crate) fn passthrough(provider: &str, model: Option<&str>) {
 pub(crate) fn engaged(route_has_gates: bool) {
     with(|n| {
         let _ = n.engaged.set(route_has_gates);
+    });
+}
+
+pub(crate) fn windowed() {
+    with(|n| {
+        let _ = n.windowed.set(());
     });
 }
 
@@ -338,14 +368,15 @@ impl Note {
     }
 
     fn stamp(&self, headers: &mut HeaderMap, success: bool) {
-        // Every request the enforce pipeline takes is buffered: `stream = "window"` is rejected
-        // at config parse until there is a streaming enforce path.
         if self.passthrough.get().is_none()
             && (self.served.get().is_some() || (success && self.engaged.get().is_some()))
         {
             headers.insert(
                 HeaderName::from_static("x-firstpass-stream-mode"),
-                HeaderValue::from_static("buffer"),
+                HeaderValue::from_static(match self.windowed.get() {
+                    Some(()) => "window",
+                    None => "buffer",
+                }),
             );
         }
         for (name, value) in self.fields(success) {

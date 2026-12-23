@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use firstpass_core::tool_receipt::ToolCallReceipt;
-use firstpass_core::{DeferredVerdict, GENESIS_HASH, Score, Trace, Verdict};
+use firstpass_core::{DeferredVerdict, GENESIS_HASH, ReplicaRef, Score, Trace, Verdict};
 use rusqlite::{Connection, OptionalExtension as _};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -44,7 +44,9 @@ use crate::config::ReceiptsMode;
 /// Schema version written by this binary into `PRAGMA user_version`. Increment when the schema
 /// gains a new required (non-additive) change. A database with a *higher* version refuses to open:
 /// the operator must upgrade the binary before the writer can proceed.
-pub const SCHEMA_VERSION: u32 = 1;
+///
+/// 2: `budget_day`.
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Open a connection with WAL + a busy timeout, so the background writer and short-lived
 /// feedback/read connections can share the file without "database is locked" errors.
@@ -83,6 +85,13 @@ pub enum StoreError {
          stop it before starting a second proxy against the same database"
     )]
     OtherWriter { pid: Option<u32> },
+    /// The store holds the chain of a replica this process is not (ADR 0022).
+    #[error(
+        "this store belongs to replica {id}: a receipt from any other process would break its chain \
+         for good. Set FIRSTPASS_REPLICA_ID={id} and FIRSTPASS_REPLICAS (last {of}; 1 if it now runs \
+         alone), or point FIRSTPASS_DB at another file"
+    )]
+    OtherReplica { id: String, of: u32 },
 }
 
 /// A shared, mutex-guarded handle to the spill file used in durable mode.
@@ -256,6 +265,20 @@ pub fn open_with_receipts(
     db_path: impl AsRef<Path>,
     receipts_mode: ReceiptsMode,
 ) -> Result<(TraceSender, Option<SpillHandle>, JoinHandle<()>), StoreError> {
+    open_as(db_path, receipts_mode, None)
+}
+
+/// [`open_with_receipts`] for one replica of several (ADR 0022): the writer stamps `replica` on
+/// every receipt it stores, spilled ones included. `None` stamps nothing.
+///
+/// # Errors
+/// As [`open_with_receipts`], and [`StoreError::OtherReplica`] when the store's receipts name another
+/// replica. One whose receipts name none can become a replica's; the number of replicas may change.
+pub fn open_as(
+    db_path: impl AsRef<Path>,
+    receipts_mode: ReceiptsMode,
+    replica: Option<ReplicaRef>,
+) -> Result<(TraceSender, Option<SpillHandle>, JoinHandle<()>), StoreError> {
     let db_path = db_path.as_ref();
     // Acquire the writer lock before connecting: fail fast if another writer is alive.
     // The lock is moved into the writer task so it is held for the task's lifetime and
@@ -263,6 +286,24 @@ pub fn open_with_receipts(
     let writer_lock = acquire_writer_lock(db_path)?;
     let conn = connect(db_path)?;
     migrate(&conn)?;
+    let last = last_replica(&conn)?;
+    if let Some(last) = &last
+        && replica.as_ref().is_none_or(|r| r.id != last.id)
+    {
+        let ReplicaRef { id, of } = last.clone();
+        return Err(StoreError::OtherReplica { id, of });
+    }
+    let of = |r: &Option<ReplicaRef>| r.as_ref().map_or(1, |r| r.of);
+    let (was, now) = (of(&last), of(&replica));
+    let today = crate::shadow::day_of(jiff::Timestamp::now());
+    if was != now && !day_spend(&conn, today)?.is_empty() {
+        tracing::warn!(
+            was,
+            now,
+            "the number of replicas changed on a day with spend: until 00:00 UTC, what was spent before \
+             can be spent again, so up to twice [budget] per_day_usd in all"
+        );
+    }
 
     let spill = if receipts_mode == ReceiptsMode::Durable {
         let path = spill_path(db_path);
@@ -280,7 +321,7 @@ pub fn open_with_receipts(
     let spill_writer = spill.clone();
     let handle = tokio::task::spawn_blocking(move || {
         let _lock = writer_lock; // hold for writer's lifetime; released on task exit
-        writer_loop(conn, rx, spill_writer)
+        writer_loop(conn, rx, spill_writer, replica.as_ref())
     });
     Ok((tx, spill, handle))
 }
@@ -292,14 +333,14 @@ pub async fn drain_writer(writer: JoinHandle<()>, limit: std::time::Duration) ->
     match tokio::time::timeout(limit, writer).await {
         Ok(Ok(())) => true,
         Ok(Err(err)) => {
-            tracing::error!(%err, "trace writer failed; queued receipts may be lost");
+            tracing::error!(%err, "trace writer failed; queued receipts or spend may be lost");
             false
         }
         Err(_) => {
             tracing::warn!(
                 limit_secs = limit.as_secs_f64(),
-                "trace writer still busy at shutdown; receipts not yet stored may be lost if the \
-                 process is killed"
+                "trace writer still busy at shutdown; receipts or spend not yet stored may be lost \
+                 if the process is killed"
             );
             false
         }
@@ -374,6 +415,13 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
         -- MCP tool-call receipts (ADR 0018 D6): their OWN global hash chain, separate from
         -- `traces` so the trace chain and `firstpass verify` stay byte-identical. Append-only;
         -- `body` is the canonical record an auditor re-hashes, `hash` is a convenience.
+        CREATE TABLE IF NOT EXISTS budget_day (
+            day       INTEGER NOT NULL,
+            principal TEXT NOT NULL,
+            tenant    TEXT NOT NULL,
+            spent     REAL NOT NULL,
+            PRIMARY KEY (day, principal)
+        ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS tool_call_receipts (
             seq INTEGER PRIMARY KEY AUTOINCREMENT,
             receipt_id TEXT NOT NULL,
@@ -509,31 +557,68 @@ pub fn session_spend_since(
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-/// Per-`tenant` spend on or after UTC day `day` for **non-virtual-key** (operator-keyed) enforce
-/// paths — boot re-seed for the `anon:{tenant}` day-cap principal in `ByokMeter`.
-///
-/// Traces that carry a `key_id` are excluded: they are credited against the VK meter instead.
-/// Traces from BYOK observe-passthrough paths do not carry a `key_id` either, so this sum
-/// includes both enforce and observe spend. That is conservative (may cause the cap to bind
-/// slightly earlier post-restart), but correct: it never lets spend past the cap.
-///
-/// Per-caller-key day caps (when `ladder_spends_caller_key` is true for enforce routes) cannot be
-/// re-seeded because the key hash is not stored in the trace. Those caps reset on restart; the
-/// comment in `crate::budget` documents this explicitly.
+/// What one principal of [`crate::byok::ByokMeter`] has spent on one UTC day.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DaySpend {
+    /// UTC day number (`unix_seconds / 86400`).
+    pub(crate) day: i64,
+    /// The bucket charged: [`crate::byok::key_hash`] of the caller's key, `anon:{tenant}` when the operator's keys
+    /// pay, or `nokey:{tenant}` for a relayed call with no credential.
+    pub(crate) principal: String,
+    /// Tenant the principal was last charged for.
+    pub(crate) tenant: String,
+    /// Total USD so far, not an increment.
+    pub(crate) spent: f64,
+}
+
+/// Every principal's spend on `day`: what the day cap starts from after a restart.
 ///
 /// # Errors
 /// [`StoreError::Sqlite`] on a database error.
-pub fn tenant_day_spend_since(
-    conn: &Connection,
-    day: &str,
-) -> Result<Vec<(String, f64)>, StoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT tenant, total(json_extract(body,'$.final.total_cost_usd'))
-         FROM traces WHERE ts >= ?1 AND key_id IS NULL
-         GROUP BY tenant",
-    )?;
-    let rows = stmt.query_map([day], |r| Ok((r.get(0)?, r.get(1)?)))?;
+pub(crate) fn day_spend(conn: &Connection, day: i64) -> Result<Vec<DaySpend>, StoreError> {
+    let mut stmt =
+        conn.prepare("SELECT principal, tenant, spent FROM budget_day WHERE day = ?1")?;
+    let rows = stmt.query_map([day], |r| {
+        Ok(DaySpend {
+            day,
+            principal: r.get(0)?,
+            tenant: r.get(1)?,
+            spent: r.get(2)?,
+        })
+    })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Drop rows whose principal is an unsalted hash of a caller's key, as builds after v0.11.0 and before
+/// the next release wrote them. Every principal has a `kind:` now.
+///
+/// # Errors
+/// [`StoreError::Sqlite`] on a database error.
+pub(crate) fn drop_unsalted_days(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute("DELETE FROM budget_day WHERE instr(principal, ':') = 0", [])?;
+    Ok(())
+}
+
+/// Store `rows` in one transaction, and drop days that are over: no cap reads them.
+///
+/// # Errors
+/// [`StoreError::Sqlite`] on a database error; nothing is stored.
+pub(crate) fn save_day_spend<'a>(
+    conn: &mut Connection,
+    rows: impl Iterator<Item = &'a DaySpend>,
+) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    for r in rows {
+        tx.execute("DELETE FROM budget_day WHERE day < ?1", [r.day])?;
+        // A total only grows within a day, so an older one must not replace a newer one.
+        tx.execute(
+            "INSERT INTO budget_day (day, principal, tenant, spent) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (day, principal)
+             DO UPDATE SET tenant = excluded.tenant, spent = max(spent, excluded.spent)",
+            rusqlite::params![r.day, r.principal, r.tenant, r.spent],
+        )?;
+    }
+    Ok(tx.commit()?)
 }
 
 /// Open (creating and migrating if needed) the database for operator tooling that needs no
@@ -607,9 +692,15 @@ pub fn store_stats(db_path: impl AsRef<Path>) -> Result<StoreStats, StoreError> 
     })
 }
 
-/// Assign `prev_hash`, compute `hash`, and insert one trace. Updates `head` on success.
+/// Stamp the replica, assign `prev_hash`, compute `hash`, and insert one trace. Updates `head` on success.
 /// Logs and skips on hash or insert failure — one bad record must not wedge the pipeline.
-pub(crate) fn write_trace(conn: &Connection, trace: &mut Trace, head: &mut String) {
+pub(crate) fn write_trace(
+    conn: &Connection,
+    trace: &mut Trace,
+    head: &mut String,
+    replica: Option<&ReplicaRef>,
+) {
+    trace.replica = replica.cloned();
     trace.prev_hash = head.clone();
     let hash = match trace.hash() {
         Ok(h) => h,
@@ -633,7 +724,12 @@ pub(crate) fn write_trace(conn: &Connection, trace: &mut Trace, head: &mut Strin
 ///
 /// ponytail: reads the entire file into memory; the spill file is bounded by the channel size
 /// and trace sizes, so this is fine in practice. Stream-parse if traces grow very large.
-fn drain_spill(conn: &Connection, spill: &SpillHandle, head: &mut String) {
+fn drain_spill(
+    conn: &Connection,
+    spill: &SpillHandle,
+    head: &mut String,
+    replica: Option<&ReplicaRef>,
+) {
     // Hold the lock for the entire drain: prevents concurrent spill writers from appending
     // new lines mid-drain, which would corrupt ordering.
     let mut guard = spill.lock().unwrap_or_else(|e| e.into_inner());
@@ -674,7 +770,7 @@ fn drain_spill(conn: &Connection, spill: &SpillHandle, head: &mut String) {
                 continue;
             }
         };
-        write_trace(conn, &mut trace, head);
+        write_trace(conn, &mut trace, head, replica);
     }
     tracing::info!(drained = n, "spill file drained into trace store");
 
@@ -694,7 +790,12 @@ fn drain_spill(conn: &Connection, spill: &SpillHandle, head: &mut String) {
 ///
 /// In durable mode (`spill` is `Some`): drains the spill file at startup and whenever the
 /// channel empties, so spilled traces always land BEFORE later channel traces in the chain.
-fn writer_loop(conn: Connection, mut rx: mpsc::Receiver<Trace>, spill: Option<SpillHandle>) {
+fn writer_loop(
+    conn: Connection,
+    mut rx: mpsc::Receiver<Trace>,
+    spill: Option<SpillHandle>,
+    replica: Option<&ReplicaRef>,
+) {
     let mut head = match current_head(&conn) {
         Ok(h) => h,
         Err(err) => {
@@ -705,23 +806,23 @@ fn writer_loop(conn: Connection, mut rx: mpsc::Receiver<Trace>, spill: Option<Sp
 
     // Startup drain: recover any traces spilled during a previous run's backpressure.
     if let Some(ref s) = spill {
-        drain_spill(&conn, s, &mut head);
+        drain_spill(&conn, s, &mut head, replica);
     }
 
     loop {
         let Some(mut trace) = rx.blocking_recv() else {
             break;
         };
-        write_trace(&conn, &mut trace, &mut head);
+        write_trace(&conn, &mut trace, &mut head, replica);
 
         // Fast-drain: pull any immediately available channel items, then drain spill when
         // the channel is momentarily empty so spilled traces land before the next wave.
         loop {
             match rx.try_recv() {
-                Ok(mut t) => write_trace(&conn, &mut t, &mut head),
+                Ok(mut t) => write_trace(&conn, &mut t, &mut head, replica),
                 Err(mpsc::error::TryRecvError::Empty) => {
                     if let Some(ref s) = spill {
-                        drain_spill(&conn, s, &mut head);
+                        drain_spill(&conn, s, &mut head, replica);
                     }
                     break;
                 }
@@ -733,7 +834,7 @@ fn writer_loop(conn: Connection, mut rx: mpsc::Receiver<Trace>, spill: Option<Sp
 
     // Channel closed: one final spill drain to capture any last-moment spills.
     if let Some(ref s) = spill {
-        drain_spill(&conn, s, &mut head);
+        drain_spill(&conn, s, &mut head, replica);
     }
 }
 
@@ -787,6 +888,41 @@ pub fn load_all_traces(db_path: impl AsRef<Path>) -> Result<Vec<Trace>, StoreErr
         traces.push(serde_json::from_str(&row?)?);
     }
     Ok(traces)
+}
+
+/// The replica named by the newest receipt. A chain never goes back to naming none, so this is enough
+/// to tell whose store it is, and unlike [`store_replica`] it reads one row.
+fn last_replica(conn: &Connection) -> Result<Option<ReplicaRef>, StoreError> {
+    let found: Option<Option<String>> = conn
+        .query_row(
+            "SELECT json_extract(body, '$.replica') FROM traces ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let found = found.flatten();
+    Ok(found.map(|j| serde_json::from_str(&j)).transpose()?)
+}
+
+/// The replica this store belongs to, from the receipt that names the most replicas (ADR 0022);
+/// `None` when no receipt names one, or there is no store. Never creates the file.
+///
+/// # Errors
+/// [`StoreError::Sqlite`] on a database error, [`StoreError::Json`] on a malformed receipt.
+pub fn store_replica(db_path: impl AsRef<Path>) -> Result<Option<ReplicaRef>, StoreError> {
+    if !db_path.as_ref().exists() {
+        return Ok(None);
+    }
+    let found: Option<String> = connect(db_path)?
+        .query_row(
+            "SELECT json_extract(body, '$.replica') FROM traces
+             WHERE json_extract(body, '$.replica.of') IS NOT NULL
+             ORDER BY json_extract(body, '$.replica.of') DESC, seq DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.map(|j| serde_json::from_str(&j)).transpose()?)
 }
 
 /// **Tenant-scoped** read: only traces owned by `tenant`, in `seq` order (ADR 0004 §D3). Tenant A
@@ -852,6 +988,8 @@ pub struct ReceiptsSummary {
     pub gates: [u64; 3],
     /// Attempts whose answer stopped at the output-token limit.
     pub truncated: u64,
+    /// Batch and background submissions, whose cost `spent_usd` does not have.
+    pub cost_not_recorded: u64,
 }
 
 impl ReceiptsSummary {
@@ -868,6 +1006,7 @@ impl ReceiptsSummary {
                 self.gates[2] + d.gates[2],
             ],
             truncated: self.truncated + d.truncated,
+            cost_not_recorded: self.cost_not_recorded + d.cost_not_recorded,
         }
     }
 }
@@ -930,10 +1069,19 @@ fn summary_between(
         "SELECT count(*),
                 total(json_extract(body, '$.final.total_cost_usd')),
                 total(json_extract(body, '$.final.counterfactual_baseline_usd')),
-                coalesce(sum(json_extract(body, '$.final.served_rung') = 0), 0),
-                coalesce(sum(json_extract(body, '$.final.escalations') > 0), 0)
+                coalesce(sum(json_extract(body, '$.final.served_rung') = 0
+                    and coalesce(json_extract(body, '$.stream_window.outcome'), '')
+                        <> 'failed_after_release'), 0),
+                coalesce(sum(json_extract(body, '$.final.escalations') > 0), 0),
+                coalesce(sum(json_extract(body, '$.ungated_reason') IN (?4, ?5)), 0)
          FROM traces WHERE tenant = ?1 AND seq > ?2 AND seq <= ?3",
-        rusqlite::params![tenant, after, hi],
+        rusqlite::params![
+            tenant,
+            after,
+            hi,
+            crate::relay::BATCH_COST_UNKNOWN,
+            crate::relay::BACKGROUND_COST_UNKNOWN
+        ],
         |r| {
             Ok(ReceiptsSummary {
                 requests: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
@@ -943,6 +1091,7 @@ fn summary_between(
                 escalated: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
                 gates: [0; 3],
                 truncated: 0,
+                cost_not_recorded: u64::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
             })
         },
     )?;
@@ -1680,6 +1829,10 @@ mod tests {
             ungated_reason: None,
             skipped_rungs: Vec::new(),
             session_pin: None,
+            replica: None,
+            stream_window: None,
+            client_gone: false,
+            cost_estimated: false,
             audit: None,
         };
         trace.recompute_savings();
@@ -1719,6 +1872,13 @@ mod tests {
                 })
                 .collect();
             t.attempts[0].truncated = i % 3 == 0;
+            t.ungated_reason = [
+                Some("batch_cost_unknown"),
+                Some("background_cost_unknown"),
+                Some("cost_estimated"),
+                None,
+            ][i as usize % 4]
+                .map(str::to_owned);
             if i % 2 == 0 {
                 let mut second = t.attempts[0].clone();
                 second.rung = 1;
@@ -1751,6 +1911,7 @@ mod tests {
             want.baseline_usd += t.final_.counterfactual_baseline_usd;
             want.first_pass += u64::from(t.final_.served_rung == Some(0));
             want.escalated += u64::from(t.final_.escalations > 0);
+            want.cost_not_recorded += u64::from(crate::relay::is_cost_unknown(t));
             want.truncated += t.attempts.iter().filter(|a| a.truncated).count() as u64;
             for g in t.attempts.iter().flat_map(|a| &a.gates) {
                 want.gates[match g.verdict {
@@ -1765,6 +1926,8 @@ mod tests {
         assert_eq!(got.first_pass, want.first_pass);
         assert_eq!(got.escalated, want.escalated);
         assert_eq!(got.gates, want.gates);
+        assert_eq!(got.cost_not_recorded, want.cost_not_recorded);
+        assert_eq!(want.cost_not_recorded, 12);
         assert_eq!(
             got.truncated, want.truncated,
             "only this tenant's cut-off attempts"
@@ -1792,6 +1955,7 @@ mod tests {
             let mut t = sample_trace("tenant-a", "late");
             t.final_.served_rung = Some(0);
             t.attempts[0].gates = vec![gate(Verdict::Abstain)];
+            t.ungated_reason = None;
             tx.send(t).await.unwrap();
         }
         drop(tx);
@@ -1799,6 +1963,7 @@ mod tests {
         let again = tenant_receipts_summary(&db_path, "tenant-a").unwrap();
         assert_eq!(again.requests, want.requests + 4);
         assert_eq!(again.first_pass, want.first_pass + 4);
+        assert_eq!(again.cost_not_recorded, want.cost_not_recorded);
         assert_eq!(
             again.gates,
             [want.gates[0], want.gates[1], want.gates[2] + 4]
@@ -2107,7 +2272,9 @@ mod tests {
         }
 
         // Open in durable mode: startup drain inserts the spilled trace first.
-        let (tx, _spill, handle) = open_with_receipts(&db_path, ReceiptsMode::Durable).unwrap();
+        let me = ReplicaRef::new("fp-1", 2).unwrap();
+        let (tx, _spill, handle) =
+            open_as(&db_path, ReceiptsMode::Durable, Some(me.clone())).unwrap();
         // Send a new channel trace after the store is open (arrives after startup drain).
         let channel_trace = sample_trace("t", "channel");
         tx.try_send(channel_trace.clone()).unwrap();
@@ -2125,6 +2292,8 @@ mod tests {
             traces[1].trace_id, channel_trace.trace_id,
             "channel trace must follow spilled trace"
         );
+        // Both carry this replica, including the one spilled before it had a chance to.
+        assert!(traces.iter().all(|t| t.replica.as_ref() == Some(&me)));
         verify_chain(&traces, GENESIS_HASH).unwrap();
 
         let _ = std::fs::remove_file(&db_path);
@@ -2672,106 +2841,35 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
     }
 
-    /// tenant_day_spend_since excludes VK traces (key_id IS NOT NULL) and sums the rest.
+    /// A store from before the day ledger (schema 1) opens, keeps its chain, and goes on with it.
     #[tokio::test]
-    async fn tenant_day_spend_since_excludes_vk_rows() {
-        let dir = std::env::temp_dir();
-        let db_path = dir.join(format!("fp_tenant_seed_{}.db", uuid::Uuid::now_v7()));
-        let _ = std::fs::remove_file(&db_path);
-        let (tx, _, handle) =
-            open_with_receipts(&db_path, crate::config::ReceiptsMode::BestEffort).unwrap();
-        // One normal trace and one with a key_id (simulates a VK trace).
-        let t_normal = sample_trace("ten1", "s1");
-        tx.send(t_normal).await.unwrap();
-        let mut t_vk = sample_trace("ten1", "s2");
-        t_vk.key_id = Some("vk-key-hash".to_owned());
-        tx.send(t_vk).await.unwrap();
+    async fn a_version_1_store_migrates_and_keeps_its_chain() {
+        let db = std::env::temp_dir().join(format!("fp_v1_{}.db", uuid::Uuid::now_v7()));
+        let v1 = Connection::open(&db).unwrap();
+        v1.execute_batch(include_str!("../tests/fixtures/store-v1.sql"))
+            .unwrap();
+        let version = |c: &Connection| -> u32 {
+            c.pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(version(&v1), 1);
+        drop(v1);
+        let before = load_all_traces(&db).unwrap();
+        assert_eq!(before.len(), 3);
+
+        let (tx, writer) = open(&db).unwrap();
+        tx.send(sample_trace("t", "s")).await.unwrap();
         drop(tx);
-        handle.await.unwrap();
-        let _ = std::fs::remove_file(writer_pid_path(&db_path));
-        let conn = open_migrated(&db_path).unwrap();
-        let today = crate::vk::utc_day(jiff::Timestamp::now());
-        let rows = tenant_day_spend_since(&conn, &today).unwrap();
-        // Only the non-VK trace is counted.
-        let ten1 = rows.iter().find(|(t, _)| t == "ten1").map(|(_, u)| *u);
-        assert!(
-            ten1.is_some_and(|u| (u - 0.001).abs() < 1e-9),
-            "expected $0.001, got {ten1:?}"
-        );
-        let _ = std::fs::remove_file(&db_path);
-    }
+        writer.await.unwrap();
 
-    /// Boot re-seed binds the day cap: write receipts, rebuild state from the same DB, verify the
-    /// cap refuses new spend.
-    ///
-    /// This test covers the anon bucket path only (no caller-key hash on receipts). Key limitation:
-    /// per-caller-key day caps (VK traces with `key_id` set) cannot be re-seeded because the raw
-    /// key hash is not stored in traces — those caps reset to zero on restart.
-    ///
-    /// Flow:
-    /// Day cap does NOT re-seed on boot. `tenant_day_spend_since` can tell us how much a tenant
-    /// spent today on non-VK paths, but it cannot distinguish requests billed to `anon:{tenant}`
-    /// from requests billed to `sha256(caller_key)` (BYOK enforce paths, `ladder_spends_caller_key
-    /// = true`). Seeding `anon:{tenant}` with the combined total would over-count BYOK spend and
-    /// refuse traffic that was within its cap. Therefore the day bucket resets to zero at every
-    /// restart; only session caps are re-seeded (they are keyed by session_id which is unambiguous).
-    ///
-    /// This test verifies the invariant: an unseeded ByokMeter always admits, even after the DB
-    /// has accumulated more spend than the cap. The proxy deliberately leaves the day bucket
-    /// unseeded — this test mutation-checks that decision by proving a seeded meter WOULD refuse.
-    #[tokio::test]
-    async fn boot_day_cap_not_reseeded_resets_on_restart() {
-        let dir = std::env::temp_dir();
-        let db_path = dir.join(format!("fp_cap_seed_{}.db", uuid::Uuid::now_v7()));
-        let _ = std::fs::remove_file(&db_path);
-        let (tx, _, handle) =
-            open_with_receipts(&db_path, crate::config::ReceiptsMode::BestEffort).unwrap();
-        // Write 3 traces for tenant "boot_cap" ($0.001 each = $0.003 total).
-        for _ in 0..3 {
-            tx.send(sample_trace("boot_cap", "sess_bc")).await.unwrap();
-        }
-        drop(tx);
-        handle.await.unwrap();
-        let _ = std::fs::remove_file(writer_pid_path(&db_path));
-
-        let conn = open_migrated(&db_path).unwrap();
-        let today = crate::vk::utc_day(jiff::Timestamp::now());
-        let rows = tenant_day_spend_since(&conn, &today).unwrap();
-        let usd = rows
-            .iter()
-            .find(|(t, _)| t == "boot_cap")
-            .map(|(_, u)| *u)
-            .unwrap_or(0.0);
-        // 3 × $0.001 = $0.003
-        assert!(
-            (usd - 0.003).abs() < 1e-9,
-            "expected $0.003 from DB, got {usd}"
-        );
-
-        let now = jiff::Timestamp::now();
-
-        // The proxy does NOT seed the day bucket on restart. A fresh meter admits at cap=$0.001
-        // even though the DB shows $0.003 spent — the day counter resets to zero.
-        let unseeded_meter = crate::byok::ByokMeter::default();
-        let unseed_result =
-            unseeded_meter.admit("boot_cap", "anon:boot_cap".to_owned(), Some(0.001), now);
-        assert!(
-            unseed_result.is_ok(),
-            "day cap must not bind after restart (day bucket not re-seeded)"
-        );
-
-        // Mutation-check: a seeded meter DOES refuse, confirming that unseeded is the
-        // intentional choice, not an oversight.
-        let seeded_meter = crate::byok::ByokMeter::default();
-        seeded_meter.seed("anon:boot_cap", "boot_cap", usd, now);
-        let seeded_result =
-            seeded_meter.admit("boot_cap", "anon:boot_cap".to_owned(), Some(0.001), now);
-        assert!(
-            matches!(seeded_result, Err(crate::byok::Refusal::Exhausted)),
-            "seeded meter must refuse when prior spend exceeds cap (mutation-check)"
-        );
-
-        let _ = std::fs::remove_file(&db_path);
+        let conn = open_migrated(&db).unwrap();
+        assert_eq!(version(&conn), 2);
+        assert!(day_spend(&conn, 0).unwrap().is_empty());
+        let after = load_all_traces(&db).unwrap();
+        assert_eq!(after[..3], before[..]);
+        assert_eq!(after.len(), 4);
+        firstpass_core::verify_chain(&after, GENESIS_HASH).unwrap();
+        let _ = std::fs::remove_file(&db);
     }
 
     // ── Row 8: store_stats tests ──────────────────────────────────────────────

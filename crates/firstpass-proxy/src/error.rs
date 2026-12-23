@@ -146,6 +146,15 @@ pub enum ProxyError {
     #[error("upstream request failed: {0}")]
     Upstream(#[from] reqwest::Error),
 
+    /// The call was sent and given up on: its client left and the grace period ran out, or it
+    /// took longer than any call may.
+    #[error("gave up waiting for the upstream")]
+    Abandoned,
+
+    /// The client did not send its whole request within `FIRSTPASS_BODY_TIMEOUT_SECS`.
+    #[error("the request body took too long to arrive")]
+    BodyTimeout,
+
     /// The upstream's response is larger than this many bytes, the most this path will hold.
     #[error("upstream response is over {0} bytes")]
     UpstreamTooLarge(usize),
@@ -193,9 +202,14 @@ pub enum ProxyError {
     #[error("budget exceeded")]
     BudgetExceeded,
 
-    /// A `[budget]` cap refused the request.
+    /// A `[budget]` cap refused the request. The second field is how many replicas the cap is
+    /// divided between, when there is more than one ([`crate::ProxyConfig::shares`]).
     #[error("budget exceeded: {}", .0.as_str())]
-    SpendCap(firstpass_core::BudgetCap),
+    SpendCap(firstpass_core::BudgetCap, Option<u32>),
+
+    /// A window-streamed answer (ADR 0021) could not be finished.
+    #[error("window stream ended: {}", .0.as_str())]
+    StreamEnded(firstpass_core::WindowOutcome),
 
     /// A `[breaker]` circuit breaker refused the request.
     #[error("breaker tripped: {}", .0.as_str())]
@@ -213,9 +227,20 @@ pub enum ProxyError {
 }
 
 impl ProxyError {
+    /// The vendor never had the whole request, so there is nothing to bill.
+    pub(crate) fn never_sent(&self) -> bool {
+        match self {
+            ProxyError::Upstream(e) => crate::upstream::never_sent(e),
+            ProxyError::UpstreamTooLarge(_) | ProxyError::Abandoned => false,
+            _ => true,
+        }
+    }
+
     fn kind(&self) -> &'static str {
         match self {
-            ProxyError::Upstream(_) | ProxyError::UpstreamTooLarge(_) => "upstream_error",
+            ProxyError::Upstream(_) | ProxyError::UpstreamTooLarge(_) | ProxyError::Abandoned => {
+                "upstream_error"
+            }
             ProxyError::BadRequestBody | ProxyError::BadRequest(_) => "bad_request",
             ProxyError::Engine(_) => "engine_error",
             ProxyError::UpstreamRejected(r) => r.anthropic_type(),
@@ -223,7 +248,9 @@ impl ProxyError {
             ProxyError::Unauthorized => "unauthorized",
             ProxyError::Internal(_) => "internal_error",
             ProxyError::RateLimited | ProxyError::UpstreamRateLimited(_) => "rate_limited",
-            ProxyError::BudgetExceeded | ProxyError::SpendCap(_) => "budget_exceeded",
+            ProxyError::BudgetExceeded | ProxyError::SpendCap(..) => "budget_exceeded",
+            ProxyError::BodyTimeout => "request_timeout",
+            ProxyError::StreamEnded(_) => "answer_withdrawn",
             ProxyError::BreakerTripped(..) => "breaker_tripped",
             ProxyError::ModelNotAllowed => "model_not_allowed",
             ProxyError::CredentialUnavailable => "upstream_credential_unavailable",
@@ -232,9 +259,11 @@ impl ProxyError {
 
     fn status(&self) -> StatusCode {
         match self {
-            ProxyError::Upstream(_) | ProxyError::UpstreamTooLarge(_) | ProxyError::Engine(_) => {
-                StatusCode::BAD_GATEWAY
-            }
+            ProxyError::Upstream(_)
+            | ProxyError::UpstreamTooLarge(_)
+            | ProxyError::Engine(_)
+            | ProxyError::StreamEnded(_) => StatusCode::BAD_GATEWAY,
+            ProxyError::Abandoned | ProxyError::BodyTimeout => StatusCode::REQUEST_TIMEOUT,
             ProxyError::BadRequestBody | ProxyError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ProxyError::UpstreamRejected(r) => r.status(),
             ProxyError::NotFound(_) => StatusCode::NOT_FOUND,
@@ -244,7 +273,7 @@ impl ProxyError {
                 StatusCode::TOO_MANY_REQUESTS
             }
             ProxyError::BudgetExceeded
-            | ProxyError::SpendCap(_)
+            | ProxyError::SpendCap(..)
             | ProxyError::BreakerTripped(..) => StatusCode::PAYMENT_REQUIRED,
             ProxyError::ModelNotAllowed => StatusCode::FORBIDDEN,
             ProxyError::CredentialUnavailable => StatusCode::SERVICE_UNAVAILABLE,
@@ -259,7 +288,8 @@ impl ProxyError {
         match self {
             ProxyError::BadRequest(m) | ProxyError::NotFound(m) => m.clone(),
             ProxyError::BadRequestBody => "failed to read request body".to_owned(),
-            ProxyError::Upstream(_) => "upstream request failed".to_owned(),
+            ProxyError::Upstream(_) | ProxyError::Abandoned => "upstream request failed".to_owned(),
+            ProxyError::BodyTimeout => self.to_string(),
             ProxyError::UpstreamTooLarge(max) => format!(
                 "the provider's response is over {max} bytes, the most this endpoint relays; ask \
                  for less in one request"
@@ -277,11 +307,28 @@ impl ProxyError {
                  00:00 UTC"
                     .to_owned()
             }
-            ProxyError::SpendCap(cap) => format!(
-                "[budget] {} is reached, or this request's worst case (body size plus max_tokens) \
-                 does not fit what it has left",
-                cap.as_str()
-            ),
+            ProxyError::SpendCap(cap, replicas) => {
+                let share = match replicas {
+                    Some(n) if *cap != firstpass_core::BudgetCap::PerRequestUsd => {
+                        format!(" (this replica's share: 1/{n} of the configured cap)")
+                    }
+                    _ => String::new(),
+                };
+                format!(
+                    "[budget] {}{share} is reached, or this request's worst case (body size plus \
+                     max_tokens) does not fit what it has left",
+                    cap.as_str()
+                )
+            }
+            ProxyError::StreamEnded(firstpass_core::WindowOutcome::FailedAfterRelease) => {
+                "this answer failed its quality check after part of it was sent: discard what was \
+                 received"
+                    .to_owned()
+            }
+            ProxyError::StreamEnded(_) => {
+                "the model's answer was cut off before it finished: discard what was received"
+                    .to_owned()
+            }
             ProxyError::BreakerTripped(kind, limit) => format!(
                 "Stop and report to the user. Do not retry: a circuit breaker stopped this \
                  request. [breaker] {} (limit {limit}): {}.",

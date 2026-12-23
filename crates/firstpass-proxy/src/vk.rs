@@ -1328,7 +1328,8 @@ pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 32_768;
 /// is billed inside `max_tokens` (the larger of the two is used, covering interleaved thinking
 /// where the budget may exceed it); Gemini's `thinkingConfig.thinkingBudget` is added on top
 /// (`-1`, dynamic, adds [`DEFAULT_MAX_OUTPUT_TOKENS`]), since the repo cannot show that Gemini
-/// counts thoughts inside `maxOutputTokens`.
+/// counts thoughts inside `maxOutputTokens`. All of it once per answer asked for (`n`,
+/// `candidateCount`).
 ///
 /// # Errors
 /// Fails closed (finding B), naming the reason: an output cap that is not a non-negative integer,
@@ -1340,50 +1341,7 @@ pub fn floors<'a>(
     body: &[u8],
     images: u64,
 ) -> Result<HashMap<String, f64>, String> {
-    #[derive(serde::Deserialize)]
-    struct Caps {
-        max_tokens: Option<u64>,
-        max_completion_tokens: Option<u64>,
-        max_output_tokens: Option<u64>,
-        thinking: Option<Thinking>,
-        #[serde(rename = "generationConfig")]
-        generation_config: Option<GenCfg>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Thinking {
-        budget_tokens: Option<u64>,
-    }
-    #[derive(serde::Deserialize)]
-    struct GenCfg {
-        #[serde(rename = "maxOutputTokens")]
-        max_output_tokens: Option<u64>,
-        #[serde(rename = "thinkingConfig")]
-        thinking_config: Option<ThinkingCfg>,
-    }
-    #[derive(serde::Deserialize)]
-    struct ThinkingCfg {
-        #[serde(rename = "thinkingBudget")]
-        thinking_budget: Option<i64>,
-    }
-    let c: Caps = serde_json::from_slice(body)
-        .map_err(|_| "an output or thinking token cap that is not an integer".to_owned())?;
-    let gemini_cfg = c.generation_config.as_ref();
-    let out = [
-        c.max_tokens,
-        c.max_completion_tokens,
-        c.max_output_tokens,
-        gemini_cfg.and_then(|g| g.max_output_tokens),
-    ]
-    .into_iter()
-    .flatten()
-    .max()
-    .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
-    let out = out.max(c.thinking.and_then(|t| t.budget_tokens).unwrap_or(0));
-    let gemini_thinking = gemini_cfg
-        .and_then(|g| g.thinking_config.as_ref())
-        .and_then(|t| t.thinking_budget)
-        .map_or(0, |b| u64::try_from(b).unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS));
-    let out = out.saturating_add(gemini_thinking);
+    let out = output_cap(body)?;
     // body.len() is bytes, but long_context_threshold is in tokens.  Bytes over-count tokens
     // (UTF-8 text tokenises at well under one token per byte), so the estimate is conservative:
     // the long-context tier activates earlier than it would on real token counts.  That is the
@@ -1413,6 +1371,66 @@ pub fn floors<'a>(
             })
         })
         .collect())
+}
+
+/// The most output tokens `body` lets a vendor bill, over every answer it asks for (see [`floors`]).
+/// Gemini's fields are read in both spellings its API takes; a body with both is unreadable.
+///
+/// # Errors
+/// As [`floors`].
+pub(crate) fn output_cap(body: &[u8]) -> Result<u64, String> {
+    #[derive(serde::Deserialize)]
+    struct Caps {
+        max_tokens: Option<u64>,
+        max_completion_tokens: Option<u64>,
+        max_output_tokens: Option<u64>,
+        n: Option<u64>,
+        thinking: Option<Thinking>,
+        #[serde(rename = "generationConfig", alias = "generation_config")]
+        generation_config: Option<GenCfg>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Thinking {
+        budget_tokens: Option<u64>,
+    }
+    #[derive(serde::Deserialize)]
+    struct GenCfg {
+        #[serde(rename = "maxOutputTokens", alias = "max_output_tokens")]
+        max_output_tokens: Option<u64>,
+        #[serde(rename = "candidateCount", alias = "candidate_count")]
+        candidate_count: Option<u64>,
+        #[serde(rename = "thinkingConfig", alias = "thinking_config")]
+        thinking_config: Option<ThinkingCfg>,
+    }
+    #[derive(serde::Deserialize)]
+    struct ThinkingCfg {
+        #[serde(rename = "thinkingBudget", alias = "thinking_budget")]
+        thinking_budget: Option<i64>,
+    }
+    let c: Caps = serde_json::from_slice(body)
+        .map_err(|_| "an output or thinking token cap that is not an integer".to_owned())?;
+    let gemini_cfg = c.generation_config.as_ref();
+    let out = [
+        c.max_tokens,
+        c.max_completion_tokens,
+        c.max_output_tokens,
+        gemini_cfg.and_then(|g| g.max_output_tokens),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
+    let out = out.max(c.thinking.and_then(|t| t.budget_tokens).unwrap_or(0));
+    let gemini_thinking = gemini_cfg
+        .and_then(|g| g.thinking_config.as_ref())
+        .and_then(|t| t.thinking_budget)
+        .map_or(0, |b| u64::try_from(b).unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS));
+    // Each of several answers may use the whole cap.
+    let answers =
+        c.n.max(gemini_cfg.and_then(|g| g.candidate_count))
+            .unwrap_or(1)
+            .max(1);
+    Ok(out.saturating_add(gemini_thinking).saturating_mul(answers))
 }
 
 /// Per-key and per-team spend for the current UTC day, plus per-key in-flight counts (D4).
@@ -1653,7 +1671,7 @@ impl Grant {
 
     /// The floor a call to `model` is recorded at (see [`Grant::dispatch`]); `None` for an
     /// unpriced observe model or poisoned state.
-    fn floor_of(&self, model: Option<&str>) -> Option<f64> {
+    pub(crate) fn floor_of(&self, model: Option<&str>) -> Option<f64> {
         let f = self.floors.lock().ok()?;
         let floor = match model {
             Some(m) => f
@@ -1698,7 +1716,10 @@ impl Grant {
                 .attempts
                 .iter()
                 .filter(|a| {
-                    a.in_tokens + a.out_tokens + a.cache_read_tokens + a.cache_write_tokens > 0
+                    // A cut window stream has no usage but is on the receipt at its worst case.
+                    a.cost_usd > 0.0
+                        || a.in_tokens + a.out_tokens + a.cache_read_tokens + a.cache_write_tokens
+                            > 0
                 })
                 .count(),
             _ => 0,
@@ -1770,12 +1791,12 @@ impl Drop for Grant {
 pub enum Meter {
     /// Not metered.
     None,
-    /// Observe-mode BYOK key (#284).
+    /// Observe-mode BYOK key (#284), with no cap on it.
     Byok(crate::byok::Admit),
     /// A virtual key.
     Vk(Arc<Grant>),
-    /// Any of the above, also capped by `[budget] per_session_usd`.
-    Session(Arc<crate::budget::Hold>, Box<Meter>),
+    /// Any of the above, also capped by `[budget] per_session_usd` or `per_day_usd`.
+    Capped(Arc<crate::budget::Hold>, Box<Meter>),
 }
 
 impl Meter {
@@ -1785,7 +1806,7 @@ impl Meter {
             Meter::None => {}
             Meter::Byok(admit) => crate::byok::meter(byok, admit, trace),
             Meter::Vk(grant) => grant.debit(trace),
-            Meter::Session(hold, inner) => {
+            Meter::Capped(hold, inner) => {
                 inner.record(byok, trace);
                 hold.settle(trace);
             }
@@ -1796,8 +1817,19 @@ impl Meter {
     pub(crate) fn vk(&self) -> Option<&Arc<Grant>> {
         match self {
             Meter::Vk(grant) => Some(grant),
-            Meter::Session(_, inner) => inner.vk(),
+            Meter::Capped(_, inner) => inner.vk(),
             Meter::None | Meter::Byok(_) => None,
+        }
+    }
+
+    /// The answer ended without usable final usage, so what it cost is not known: the caps are
+    /// charged the call's worst case.
+    pub(crate) fn mark_partial(&self) {
+        if let Meter::Capped(hold, _) = self {
+            hold.unproven();
+        }
+        if let Some(grant) = self.vk() {
+            grant.mark_partial();
         }
     }
 
@@ -1810,12 +1842,15 @@ impl Meter {
         }
     }
 
-    /// Record the observe upstream call just before it is sent (a VK only).
+    /// Record the observe upstream call just before it is sent.
     ///
     /// # Errors
     /// [`ProxyError::BadRequest`] for a VK whose inbound model has no price (finding F): the
     /// call must not be sent.
     pub(crate) fn dispatch(&self) -> Result<(), ProxyError> {
+        if let Meter::Capped(hold, _) = self {
+            hold.sent();
+        }
         match self.vk() {
             Some(grant) if !grant.dispatch(None) => Err(ProxyError::BadRequest(
                 "this model has no price: not available with virtual keys".to_owned(),
@@ -2454,6 +2489,8 @@ mod serving_tests {
         hold: Option<Arc<tokio::sync::Notify>>,
         /// Streams never report usage (as an upstream that ignores `include_usage`).
         no_usage: bool,
+        /// Text deltas an Anthropic stream sends after its opening event.
+        deltas: usize,
         /// Answer every request with `307` to this URL.
         redirect_to: Option<String>,
         /// Answer every request with this status and a complete JSON error body.
@@ -2607,6 +2644,7 @@ mod serving_tests {
         if path == "/v1/messages" && v["stream"] == true {
             let (tx, rx) = mpsc::channel(4);
             let hold = m.hold.clone();
+            let deltas = m.deltas;
             tokio::spawn(async move {
                 let start = json!({ "type": "message_start", "message": {
                     "id": "m1", "type": "message", "role": "assistant",
@@ -2615,6 +2653,16 @@ mod serving_tests {
                 let _ = tx.send(sse("message_start", &start)).await;
                 if let Some(h) = hold {
                     h.notified().await;
+                }
+                if deltas > 0 {
+                    let block = json!({ "type": "content_block_start", "index": 0,
+                        "content_block": { "type": "text", "text": "" } });
+                    let _ = tx.send(sse("content_block_start", &block)).await;
+                }
+                for _ in 0..deltas {
+                    let text = json!({ "type": "content_block_delta", "index": 0,
+                        "delta": { "type": "text_delta", "text": "ab" } });
+                    let _ = tx.send(sse("content_block_delta", &text)).await;
                 }
                 let delta = json!({ "type": "message_delta",
                     "delta": { "stop_reason": "end_turn" }, "usage": { "output_tokens": 500 } });
@@ -3551,6 +3599,17 @@ mod serving_tests {
         no_usage: bool,
         drop_early: bool,
     ) -> (f64, Trace) {
+        stream_spend_with(PRICES, uri, body, no_usage, drop_early).await
+    }
+
+    /// [`stream_spend`] under the config `toml`.
+    async fn stream_spend_with(
+        toml: &str,
+        uri: &str,
+        body: &'static str,
+        no_usage: bool,
+        drop_early: bool,
+    ) -> (f64, Trace) {
         let hold = Arc::new(tokio::sync::Notify::new());
         let mock = Mock {
             hold: drop_early.then(|| Arc::clone(&hold)),
@@ -3562,7 +3621,7 @@ mod serving_tests {
         let mut h = harness(vk_config(
             &db,
             &upstream,
-            Some(PRICES.to_owned()),
+            Some(toml.to_owned()),
             &["openai", "gemini"],
             &[],
         ))
@@ -3593,9 +3652,14 @@ mod serving_tests {
     /// not the floor.
     #[tokio::test]
     async fn chat_stream_without_include_usage_is_debited_true_cost() {
-        let (spent, t) = stream_spend("/v1/chat/completions", CHAT_STREAM, false, false).await;
-        assert!((spent - 0.00045).abs() < 1e-12, "spent {spent}");
-        assert!((t.final_.total_cost_usd - 0.00045).abs() < 1e-12);
+        // A session cap wraps the key's own meter, and changes neither.
+        for cap in ["", "[budget]\nper_session_usd = 100.0\n"] {
+            let toml = format!("{PRICES}\n{cap}");
+            let (spent, t) =
+                stream_spend_with(&toml, "/v1/chat/completions", CHAT_STREAM, false, false).await;
+            assert!((spent - 0.00045).abs() < 1e-12, "spent {spent} {cap}");
+            assert!((t.final_.total_cost_usd - 0.00045).abs() < 1e-12);
+        }
     }
 
     /// Finding 2a: a Responses stream is priced from `response.completed`'s usage, receipt and
@@ -3702,6 +3766,14 @@ mod serving_tests {
         close(floor(b, 0), b.len() as f64, 9000.0);
         let b = br#"{"generationConfig":{"maxOutputTokens":100,"thinkingConfig":{"thinkingBudget":500}}}"#;
         close(floor(b, 0), b.len() as f64, 600.0);
+        // The spelling `camel_case_only` keeps from virtual keys, and that Gemini also takes.
+        let b = br#"{"generation_config":{"max_output_tokens":100,"candidate_count":2,"thinking_config":{"thinking_budget":500}}}"#;
+        close(floor(b, 0), b.len() as f64, 1200.0);
+        let both = br#"{"generationConfig":{"maxOutputTokens":1},"generation_config":{"max_output_tokens":9}}"#;
+        assert!(
+            output_cap(both).is_err(),
+            "which one counts is not ours to guess"
+        );
         let b = br#"{"generationConfig":{"maxOutputTokens":100,"thinkingConfig":{"thinkingBudget":-1}}}"#;
         close(
             floor(b, 0),
@@ -4185,6 +4257,16 @@ mod serving_tests {
             }
         }
         assert_eq!(ran.load(Ordering::SeqCst), 0);
+        // A path with no route is a 404, as without virtual keys, once the key is good.
+        for (key, want) in [
+            (k.plaintext(), StatusCode::NOT_FOUND),
+            ("vk_zz.nope", StatusCode::UNAUTHORIZED),
+        ] {
+            let nowhere = axum::http::Request::get("/v1/no-such").header("x-firstpass-key", key);
+            let nowhere = nowhere.body(Body::empty()).unwrap();
+            let got = router.clone().oneshot(nowhere).await.unwrap().status();
+            assert_eq!(got, want);
+        }
         assert!(mock.hits().is_empty());
         // The listed ones still answer.
         let listed = axum::http::Request::get("/v1/spend").header("x-firstpass-key", k.plaintext());
@@ -5017,6 +5099,120 @@ mod serving_tests {
         assert!(t.final_.total_cost_usd > 0.0);
     }
 
+    /// `stream = "window"` (ADR 0021): concurrent streams cannot overdraw a key, and a stream cut
+    /// before its usage arrives is charged its worst case once, on the receipt and on the key.
+    #[tokio::test]
+    async fn b4_a_window_stream_is_held_to_its_keys_budget() {
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let mock = Mock {
+            hold: Some(Arc::clone(&hold)),
+            ..Mock::default()
+        };
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        // The mock's Anthropic stream has no text, so the gate must not need any.
+        let toml = enforce_toml(r#"["anthropic/claude-haiku-4-5"]"#, "stream = \"window\"\n");
+        let body = r#"{"model":"claude-haiku-4-5","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+        let floor = (body.len() as f64 + 16.0 * 5.0) / 1e6;
+        let mut h = harness(vk_config(&db, &upstream, Some(toml), &["anthropic"], &[])).await;
+        // Room for two worst cases, not three.
+        let spec = KeySpec {
+            daily: 2.5 * floor,
+            ..KeySpec::default()
+        };
+        let k = mk_key(&db, 100.0, &spec);
+        let send = || async {
+            let req = post("/v1/messages")
+                .header("x-api-key", k.plaintext())
+                .body(Body::from(body))
+                .unwrap();
+            app(h.state.clone()).unwrap().oneshot(req).await.unwrap()
+        };
+        let mut open = Vec::new();
+        for i in 0..4 {
+            let resp = send().await;
+            let want = if i < 2 {
+                StatusCode::OK
+            } else {
+                StatusCode::PAYMENT_REQUIRED
+            };
+            assert_eq!(resp.status(), want, "request {i}");
+            if i < 2 {
+                assert_eq!(resp.headers()["x-firstpass-stream-mode"], "window");
+                open.push(resp);
+            }
+        }
+        for _ in 0..200 {
+            if mock.hits().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // Let the proxy see the opening event, so both calls are streams and not just sent.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(mock.hits().len(), 2);
+        assert!((h.grants().key_usage(&k.key_id).1 - 2.0 * floor).abs() < 1e-12);
+
+        // Both clients leave. Each call is charged its floor, once.
+        open.clear();
+        for _ in 0..2 {
+            let t = h.trace().await;
+            assert_eq!(t.key_id.as_deref(), Some(k.key_id.as_str()));
+            assert!((t.final_.total_cost_usd - floor).abs() < 1e-12);
+            let outcome = t.stream_window.map(|w| w.outcome);
+            assert_eq!(
+                outcome,
+                Some(firstpass_core::WindowOutcome::ClientDisconnected)
+            );
+        }
+        let (spent, reserved, inflight) = h.grants().key_usage(&k.key_id);
+        assert!((spent - 2.0 * floor).abs() < 1e-12, "{spent} {floor}");
+        assert_eq!((reserved, inflight), (0.0, 0));
+        // The upstream only ever saw the operator's key.
+        assert!(mock.hits().iter().all(|h| !h.dump.contains(k.plaintext())));
+    }
+
+    /// A client that stops reading with the queue full gives its key's slot back after the stall
+    /// limit, though its connection stays open.
+    #[tokio::test]
+    async fn a_stalled_window_client_does_not_keep_its_keys_slot() {
+        let mock = Mock {
+            // One is held back, the rest fill the queue, so only the end of the answer waits.
+            deltas: 33,
+            ..Mock::default()
+        };
+        let upstream = spawn_mock(mock).await;
+        let db = temp_db();
+        let toml = enforce_toml(
+            r#"["anthropic/claude-haiku-4-5"]"#,
+            "stream = \"window\"\nstream_window_chars = 1\n",
+        );
+        let mut h = harness(vk_config(
+            &db,
+            &upstream,
+            Some(toml),
+            &["anthropic", "openai"],
+            &[],
+        ))
+        .await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        for uri in ["/v1/messages", "/v1/chat/completions"] {
+            let body = r#"{"model":"claude-haiku-4-5","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+            let req = post(uri)
+                .header("x-api-key", k.plaintext())
+                .body(Body::from(body))
+                .unwrap();
+            let unread = app(h.state.clone()).unwrap().oneshot(req).await.unwrap();
+            let t = h.trace().await;
+            assert_eq!(t.stream_window.unwrap().released_chars, 64);
+            tokio::time::pause();
+            tokio::time::sleep(std::time::Duration::from_secs(61)).await;
+            tokio::time::resume();
+            assert_eq!(h.grants().key_usage(&k.key_id).2, 0, "{uri}");
+            drop(unread);
+        }
+    }
+
     // ── T10: cache hit ─────────────────────────────────────────────────────────────────────
 
     /// T10: a verified-cache hit is admitted, debited its ($0) cost, and stamped with `key_id`.
@@ -5719,6 +5915,30 @@ mod serving_tests {
 
     fn gem_body(extra: &str) -> String {
         format!(r#"{{"contents":[{{"role":"user","parts":[{{"text":"hi"}}]}}]{extra}}}"#)
+    }
+
+    /// The body of a virtual key's request is read before the handlers, under the same time limit.
+    #[tokio::test]
+    async fn a_virtual_key_has_to_send_its_body_too() {
+        use std::time::Duration;
+        let (h, mock, key) = vk_harness_all().await;
+        // Kept, and never written to: the body does not end.
+        let (_unsent, body) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(1);
+        let slow = post("/v1/messages")
+            .header("x-firstpass-key", &key.plaintext)
+            .body(Body::from_stream(crate::cap_tests::Chunks(body)))
+            .unwrap();
+        let answer = h.send(slow);
+        let clock = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(61)).await;
+            tokio::time::resume();
+        };
+        let both = async { tokio::join!(answer, clock).0 };
+        let answer = tokio::time::timeout(Duration::from_secs(90), both).await;
+        assert_eq!(answer.expect("no limit").0, StatusCode::REQUEST_TIMEOUT);
+        assert!(mock.hits().is_empty());
     }
 
     /// Refused with 400 naming `field` and "not available with virtual keys"; nothing sent.

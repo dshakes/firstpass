@@ -80,6 +80,15 @@ jobs:
           promtool check rules firstpass-alerts.yml
           promtool test rules firstpass-alerts.test.yml
 
+  helm:
+    name: helm chart (one replica renders as before)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          deploy/helm/tests/check.sh
+          shellcheck deploy/helm/tests/*.sh
+
   deny:
     name: cargo-deny (licenses + advisories)
     runs-on: ubuntu-latest

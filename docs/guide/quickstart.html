@@ -320,7 +320,7 @@ on_trip                  = "warn"
 <p>Measure with <code>firstpass spend</code> and <code>firstpass savings</code>; certify a change with <a href="experiments.html">a challenger</a>. Undo with <code>unset ANTHROPIC_BASE_URL</code> (<code>OPENAI_BASE_URL</code> for Codex) or <code>firstpass offboard</code>.</p>
 
 <h2 id="kubernetes">Deploying on Kubernetes<a class="anchor" href="#kubernetes" aria-label="Link to this section">#</a></h2>
-<div class="figure"><img src="../assets/diagrams/deployment.svg" alt="Clients call the Firstpass proxy, which calls providers, stores receipts and exports telemetry." style="width:100%;height:auto" loading="lazy"><figcaption>Deployment view. The chart runs one replica.</figcaption></div>
+<div class="figure"><img src="../assets/diagrams/deployment.svg" alt="Clients call the Firstpass proxy, which calls providers, stores receipts and exports telemetry." style="width:100%;height:auto" loading="lazy"><figcaption>Deployment view, with one replica.</figcaption></div>
 <p>A Helm chart lives in <a href="https://github.com/dshakes/firstpass/tree/main/deploy/helm/firstpass" rel="noopener"><code>deploy/helm/firstpass</code></a> (install it from a checkout). With no values it runs in observe mode and keeps receipts on a 5&nbsp;Gi volume. Create the Secret yourself; the chart only references it by name.</p>
 <div class="codeblock"><div class="cb-head"><span>bash</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>kubectl create secret generic firstpass-keys \
   --from-literal=ANTHROPIC_API_KEY=... --from-literal=FIRSTPASS_PROMPT_SALT=...
@@ -329,7 +329,7 @@ helm install fp deploy/helm/firstpass \
   --set-file config=firstpass.toml
 # agents then use http://fp-firstpass:8080</code></pre></div>
 <ul>
-  <li><strong>One replica.</strong> The receipt store is SQLite and each replica would keep its own hash chain. Updates recreate the pod, so expect a short outage.</li>
+  <li><strong>One replica by default.</strong> Updates recreate the pod, so expect a short outage. For more, see <a href="#replicas">below</a>.</li>
   <li><strong>Who can spend your key.</strong> A provider key in the Secret is used for requests that bring none. Keep the Service cluster-internal, restrict it with a NetworkPolicy, or turn on tenant auth.</li>
   <li><strong>Termination.</strong> SIGTERM starts a graceful shutdown. A stream still open when the grace period ends is cut off. Once requests finish, the proxy waits up to 5 seconds for queued receipts to reach the store and logs a warning if they have not.</li>
   <li><strong>Uninstall keeps the receipts.</strong> The volume claim is not deleted by <code>helm uninstall</code>.</li>
@@ -337,6 +337,19 @@ helm install fp deploy/helm/firstpass \
 </ul>
 <p>Changing <code>config</code> rolls the pod. To hot-reload instead, set <code>rollOnConfigChange=false</code>, wait for the mounted file to update (about a minute), and send SIGHUP. The image has no shell, so use an ephemeral container:</p>
 <div class="codeblock"><div class="cb-head"><span>bash</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>kubectl debug POD --image=busybox --target=firstpass -- kill -HUP 1</code></pre></div>
+
+<h3 id="replicas">More than one replica<a class="anchor" href="#replicas" aria-label="Link to this section">#</a></h3>
+<p>Set <code>replicaCount</code> above 1 and the chart runs a StatefulSet: each pod keeps its own receipt chain on its own volume. This needs <code>FIRSTPASS_PROMPT_SALT</code> in the Secret and an image of v0.11.1 or later. Until that is released, build the image from source and set <code>image.repository</code>, <code>image.tag</code> and <code>image.supportsReplicas=true</code>. The chart refuses an older version, which would enforce the whole of each cap on every pod, and a tag that does not say its version (<code>latest</code>, <code>v0.11</code>) unless it ends in a digest or you set that value. It is tested as local processes and has <strong>not been run on a cluster</strong>; <a href="https://github.com/dshakes/firstpass/blob/main/deploy/helm/tests/kind-replicas.sh" rel="noopener"><code>kind-replicas.sh</code></a> is a script that would.</p>
+<ul>
+  <li><strong>Caps are shared out.</strong> The replicas share no counter, so each of N enforces 1/N of <code>per_session_usd</code>, <code>per_day_usd</code> and a shadow's <code>max_usd_per_day</code>. Together they stay under the cap. A caller whose requests all reach one pod is refused at cap/N, with a 402 that says so. <code>per_request_usd</code> is not divided.</li>
+  <li><strong>Some features need one replica.</strong> With virtual keys, the MCP gateway, or a challenger without <code>redis_url</code>, the pods do not start and the log says why. <code>redis_url</code> needs a build with the <code>redis-cache</code> feature.</li>
+  <li><strong>Counted per replica:</strong> session <a href="configuration.html#breaker">breakers</a>, the tenant request rate, guardrail demotion and gate health. The proxy warns at startup. The live risk controller runs at <code>delta</code>/N on each, so it certifies more slowly.</li>
+  <li><strong>Audit every pod.</strong> Collect one export per pod, also of pods you scaled away, and <a href="receipts.html#replicas">verify the set</a>. The volumes are kept on scale-down and on uninstall.</li>
+  <li><strong>Reports cover one replica</strong> and say which. <code>firstpass calibrate</code> refuses such a store. Feedback goes to the pod that wrote the receipt: <code>http://fp-firstpass-0.fp-firstpass-headless:8080</code>.</li>
+  <li><strong>Do not autoscale</strong> or use <code>kubectl scale</code>. Change <code>replicaCount</code>, so that every pod knows the number.</li>
+</ul>
+<p>Going from 1 to more starts new chains on new volumes. First <a href="receipts.html#checkpoints">publish a checkpoint</a>. The old volume claim is kept: archive its chain and verify it on its own. </p>
+<p><strong>Change the number at 00:00 UTC</strong>, up or down, if the caps matter. Pods do not know what others spent earlier that day, so up to twice <code>per_day_usd</code> can be spent on the day of the change.</p>
 
 <h2 id="next">Where to go next<a class="anchor" href="#next" aria-label="Link to this section">#</a></h2>
 <ul>
@@ -348,7 +361,7 @@ helm install fp deploy/helm/firstpass \
 
 <nav class="pager" aria-label="Pagination"><a class="prev" href="index.html"><span class="dir">← Previous</span><span class="t">Overview</span></a><a class="next" href="requests-101.html"><span class="dir">Next →</span><span class="t">Requests 101</span></a></nav>
 </main>
-<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#demo" class="">See it prove one decision</a><a href="#receipt" class="">Read the receipt</a><a href="#what-happened" class="">What just happened</a><a href="#your-agent" class="">Point your own agent at it</a><a href="#agent-interface" class="">Driving setup from an agent</a><a href="#coding-agent" class="">Coding agents in one command</a><a href="#kubernetes" class="">Deploying on Kubernetes</a><a href="#next" class="">Where to go next</a></nav>
+<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#demo" class="">See it prove one decision</a><a href="#receipt" class="">Read the receipt</a><a href="#what-happened" class="">What just happened</a><a href="#your-agent" class="">Point your own agent at it</a><a href="#agent-interface" class="">Driving setup from an agent</a><a href="#coding-agent" class="">Coding agents in one command</a><a href="#kubernetes" class="">Deploying on Kubernetes</a><a href="#replicas" class="">More than one replica</a><a href="#next" class="">Where to go next</a></nav>
 </div>
 <footer class="foot"><div class="wrap">
   <div class="cols">

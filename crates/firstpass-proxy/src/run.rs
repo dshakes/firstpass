@@ -142,21 +142,24 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
     // MCP gateway (ADR 0018), default-off. First, so its startup refusals (open relay, bad
     // `auth_header`, missing credential, forbidden upstream address) fire before anything binds.
     let mcp_gateway = crate::mcp_gateway::from_env(&config)?;
-    let (traces, spill, writer) = store::open_with_receipts(&config.db_path, config.receipts_mode)?;
+    let (traces, spill, writer) = store::open_as(
+        &config.db_path,
+        config.receipts_mode,
+        config.replica.clone(),
+    )
+    // `main` prints the Debug form, which drops the message.
+    .inspect_err(|err| tracing::error!("{err}"))?;
 
     // Row 4: re-seed session spend from today's receipts. This runs AFTER the writer opens (so
     // migrate() has set user_version) but BEFORE state is built, so the first live request sees
     // the correct per-session totals.
     //
-    // Day caps are intentionally NOT re-seeded. `tenant_day_spend_since` returns all non-VK traces
-    // but cannot distinguish requests billed to `anon:{tenant}` from requests billed to
-    // `sha256(caller_key)` on BYOK enforce paths (`ladder_spends_caller_key = true`). Seeding
-    // `anon:{tenant}` with the combined total would over-count BYOK spend and refuse traffic that
-    // was within its cap. The day counter resets to zero on restart; this is documented in the
-    // runbook's rotation section as the known trade-off.
+    // Day spend has its own table: a receipt does not say which bucket (the caller's key,
+    // `anon:{tenant}` or `nokey:{tenant}`) its cost was charged to.
     let now = jiff::Timestamp::now();
     let today = crate::vk::utc_day(now); // "YYYY-MM-DD" for SQLite ts >= prefix comparison
-    let byok: Arc<crate::byok::ByokMeter> = Default::default();
+    let (byok, day_writer) =
+        crate::byok::ByokMeter::stored(store::open_migrated(&config.db_path)?, now)?;
     let sessions: Arc<crate::budget::SessionMeter> = Default::default();
     if let Ok(conn) = store::open_migrated(&config.db_path) {
         // Session spend only — session_id is unambiguous, no BYOK vs anon ambiguity.
@@ -172,6 +175,8 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
             Err(e) => tracing::warn!(err = %e, "boot: could not re-seed session spend"),
         }
     }
+
+    warn_weaker_per_replica(&config);
 
     let bind = config.bind.clone();
     let db_path = config.db_path.clone();
@@ -313,7 +318,7 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
         providers,
         gate_health: Arc::new(gate_health),
         shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
-        byok,
+        byok: Arc::new(byok),
         sessions,
         mcp_gateway,
         paired_ledger,
@@ -376,16 +381,59 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
         worker.shutdown(std::time::Duration::from_secs(3)).await;
     }
 
-    // The writer exits when the last sender is dropped. The server's went with the router; the
+    // Both writers exit when the last sender is dropped. The server's went with the router; the
     // SIGHUP listener holds another, and detached work (receipts being built, shadow and paired
     // calls) may hold more for a moment, hence the bounded wait.
     if let Some(task) = sighup.take() {
         task.abort();
     }
-    store::drain_writer(writer, WRITER_DRAIN).await;
+    tokio::join!(
+        store::drain_writer(writer, WRITER_DRAIN),
+        store::drain_writer(day_writer, WRITER_DRAIN),
+    );
     // Release the writer lock so the next process can start immediately without a stale PID.
     store::release_writer_lock(std::path::Path::new(&db_path));
     Ok(())
+}
+
+/// What several replicas do correctly but less strictly than one (ADR 0022), said once at startup.
+fn warn_weaker_per_replica(config: &ProxyConfig) {
+    let Some((n, r)) = config.shares().zip(config.replica.as_ref()) else {
+        return;
+    };
+    tracing::info!(
+        replica = %r.id,
+        of = n,
+        "one of several replicas: spend caps and the live risk controller's delta are divided by \
+         the number of replicas"
+    );
+    let routing = config.routing.as_ref();
+    for (set, what) in [
+        (
+            routing.is_some_and(|c| c.breaker.session_scoped()),
+            "session [breaker] limits are counted per replica, so a session spread over several can \
+             pass them up to that many times over",
+        ),
+        (
+            config.tenant_rate_per_sec.is_some(),
+            "FIRSTPASS_TENANT_RATE_PER_SEC is enforced per replica: tenants can reach that many \
+             times the rate",
+        ),
+        (
+            routing.is_some_and(|c| c.guardrail.is_some()),
+            "[guardrail] demotes on one replica's outcomes: the others keep enforcing until they \
+             see enough of their own",
+        ),
+        (
+            routing.is_some_and(|c| c.routes.iter().any(|r| !r.gates.is_empty())),
+            "a gate that keeps abstaining is switched off per replica; each receipt shows which \
+             gates ran",
+        ),
+    ] {
+        if set {
+            tracing::warn!(replicas = n, "{what}");
+        }
+    }
 }
 
 /// How long shutdown waits for queued receipts to reach the store. Under the 10 s `docker stop`

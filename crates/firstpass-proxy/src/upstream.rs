@@ -56,9 +56,10 @@ pub(crate) async fn relay(
         Vendor::Anthropic => ANTHROPIC_REQUEST_HEADERS,
         Vendor::Openai => OPENAI_REQUEST_HEADERS,
     };
-    let response = with_method(client, method, base, path, allowed, headers, body)
-        .send()
-        .await?;
+    let response = send(with_method(
+        client, method, base, path, allowed, headers, body,
+    ))
+    .await?;
     let status = response.status();
     let out_headers = passthrough_headers(&response);
     Ok((status, out_headers, response))
@@ -163,15 +164,14 @@ pub async fn forward_anthropic_streaming(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, HeaderMap, reqwest::Response), ProxyError> {
-    let response = build_request(
+    let response = send(build_request(
         client,
         base,
         "/v1/messages",
         ANTHROPIC_REQUEST_HEADERS,
         headers,
         body,
-    )
-    .send()
+    ))
     .await?;
     let status = response.status();
     let out_headers = passthrough_headers(&response);
@@ -192,12 +192,14 @@ pub async fn forward_anthropic_path(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, HeaderMap, Bytes), ProxyError> {
-    let response = build_request(client, base, path, ANTHROPIC_REQUEST_HEADERS, headers, body)
-        .send()
-        .await?;
+    let response = send(
+        build_request(client, base, path, ANTHROPIC_REQUEST_HEADERS, headers, body)
+            .timeout(CALL_TIMEOUT),
+    )
+    .await?;
     let status = response.status();
     let out_headers = passthrough_headers(&response);
-    let body = response.bytes().await?;
+    let body = read(response).await?;
     Ok((status, out_headers, body))
 }
 
@@ -282,12 +284,14 @@ pub async fn forward_gemini_path(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, HeaderMap, Bytes), ProxyError> {
-    let response = build_gemini_request(client, base, model_action, query, headers, body)?
-        .send()
-        .await?;
+    let response = send(
+        build_gemini_request(client, base, model_action, query, headers, body)?
+            .timeout(CALL_TIMEOUT),
+    )
+    .await?;
     let status = response.status();
     let out_headers = passthrough_headers_gemini(&response);
-    let body = response.bytes().await?;
+    let body = read(response).await?;
     Ok((status, out_headers, body))
 }
 
@@ -304,12 +308,47 @@ pub async fn forward_gemini_streaming_path(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, HeaderMap, reqwest::Response), ProxyError> {
-    let response = build_gemini_request(client, base, model_action, query, headers, body)?
-        .send()
-        .await?;
+    let response = send(build_gemini_request(
+        client,
+        base,
+        model_action,
+        query,
+        headers,
+        body,
+    )?)
+    .await?;
     let status = response.status();
     let out_headers = passthrough_headers_gemini(&response);
     Ok((status, out_headers, response))
+}
+
+/// Most time one buffered vendor call may take, whoever is waiting for it.
+pub(crate) const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Send a relayed request, for as long as its client is worth waiting for.
+async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response, ProxyError> {
+    let sent = crate::detach::within_grace(request.send()).await;
+    Ok(sent.ok_or(ProxyError::Abandoned)??)
+}
+
+/// The whole body of `response`, on the same terms as [`send`].
+async fn read(response: reqwest::Response) -> Result<Bytes, ProxyError> {
+    let body = crate::detach::within_grace(response.bytes()).await;
+    Ok(body.ok_or(ProxyError::Abandoned)??)
+}
+
+/// Whether a request that failed with `e` cannot have been billed: the vendor was not reached, or
+/// the transport says the upload itself broke. Anything else is charged as a lost call. That
+/// includes a reset part-way through an upload that surfaces as a plain connection reset (Linux
+/// does this), which cannot be told from a reset after the vendor had the whole request.
+pub(crate) fn never_sent(e: &reqwest::Error) -> bool {
+    // hyper's name for a failed write of the body. Reworded, the call would be charged again.
+    let broke_off = |e: &(dyn std::error::Error + 'static)| {
+        e.to_string() == "error writing a body to connection"
+    };
+    e.is_connect()
+        || e.is_builder()
+        || std::iter::successors(std::error::Error::source(e), |e| e.source()).any(broke_off)
 }
 
 /// The base of every provider-facing HTTP client (observe relay and enforce providers): a connect
@@ -326,6 +365,9 @@ pub fn client_builder() -> reqwest::ClientBuilder {
         .no_proxy();
     builder
 }
+
+/// Largest answer read from an upstream where the size is bounded.
+pub(crate) const MAX_ANSWER_BYTES: usize = 64 * 1024 * 1024;
 
 /// A response body of at most `max` bytes. A larger one is an error: reading it whole would let an
 /// upstream choose how much memory this process uses.
@@ -386,12 +428,14 @@ pub async fn forward_openai_path(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, HeaderMap, Bytes), ProxyError> {
-    let response = build_request(client, base, path, OPENAI_REQUEST_HEADERS, headers, body)
-        .send()
-        .await?;
+    let response = send(
+        build_request(client, base, path, OPENAI_REQUEST_HEADERS, headers, body)
+            .timeout(CALL_TIMEOUT),
+    )
+    .await?;
     let status = response.status();
     let out_headers = passthrough_headers(&response);
-    let body = response.bytes().await?;
+    let body = read(response).await?;
     Ok((status, out_headers, body))
 }
 
@@ -407,9 +451,15 @@ pub async fn forward_openai_streaming_path(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, HeaderMap, reqwest::Response), ProxyError> {
-    let response = build_request(client, base, path, OPENAI_REQUEST_HEADERS, headers, body)
-        .send()
-        .await?;
+    let response = send(build_request(
+        client,
+        base,
+        path,
+        OPENAI_REQUEST_HEADERS,
+        headers,
+        body,
+    ))
+    .await?;
     let status = response.status();
     let out_headers = passthrough_headers(&response);
     Ok((status, out_headers, response))

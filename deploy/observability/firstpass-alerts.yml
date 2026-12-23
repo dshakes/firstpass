@@ -134,6 +134,18 @@ groups:
 
   - name: firstpass-operational
     rules:
+      # Every slot taken: requests queue. /readyz answers 503 once none has been given back for 60 s.
+      - alert: FirstpassRequestSlotsFull
+        expr: firstpass_request_slots_in_use >= firstpass_request_slots
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "All {{ $value }} request slots are in use and requests are queueing"
+          description: >-
+            A slow or hung provider, or FIRSTPASS_MAX_CONCURRENCY too low for the traffic.
+            firstpass_detached_calls says how many belong to clients that have already left.
+
       # A forwarded request that fails can leave no attempt behind; "or" keeps that provider visible.
       - alert: FirstpassUpstreamFailures
         expr: |

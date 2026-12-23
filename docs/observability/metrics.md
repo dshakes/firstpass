@@ -53,7 +53,8 @@ No metric carries a tenant, session or prompt.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `firstpass_served_total` | counter | `served_from` | Requests by outcome: `attempt`, `best_attempt`, `cache` or `error`. |
+| `firstpass_served_total` | counter | `served_from` | Requests by outcome: `attempt`, `best_attempt`, `cache`, `error`, or `client_disconnected` (window streaming only). |
+| `firstpass_stream_window_total` | counter | `outcome` | Requests on a `stream = "window"` route: `completed`, `held` (failed with nothing sent), `failed_after_release` (part of a failed answer was shown), `upstream_cut`, `client_disconnected`, or `buffered` (a streaming request that could not be windowed). |
 | `firstpass_served_rung_total` | counter | `rung`, `model` | Answers by the rung and model that served them. |
 | `firstpass_escalations_total` | counter | | Rungs climbed. One request can add several. |
 | `firstpass_attempt_total` | counter | `provider`, `rung` | Model calls. |
@@ -90,12 +91,20 @@ No metric carries a tenant, session or prompt.
 | `firstpass_spend_drain_alerts_total` | counter | | Sessions whose spend rate grew well past their own baseline. |
 | `firstpass_budget_stops_total` | counter | `budget` | Requests refused, or escalations stopped, by a spend cap. |
 | `firstpass_breaker_trips_total` | counter | `breaker`, `action` | Circuit breaker trips: `refuse` or `warn`. |
-| `firstpass_byok_over_budget_total` | counter | | Requests refused because the caller's own key used its daily cap. |
+| `firstpass_byok_over_budget_total` | counter | | Requests refused because their worst case did not fit the caller's daily cap. |
 | `firstpass_vk_over_budget_total` | counter | | Requests refused because a virtual key was over its cap. |
 | `firstpass_vk_verify_shed_total` | counter | | Requests answered 429 because too many key checks were running. |
 | `firstpass_vk_floor_surcharge_usd_total` | gauge | | USD charged to virtual keys above their receipts, for calls with unknown usage. |
 | `firstpass_switch_penalty_estimated_usd_total` | gauge | | Estimated prompt-cache cost of switching models mid-session. |
 | `firstpass_switch_penalty_billed_usd_total` | gauge | | The same, from billed tokens where known. |
+
+## Capacity
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `firstpass_request_slots` | gauge | | `FIRSTPASS_MAX_CONCURRENCY`. Probes and `/metrics` take none. |
+| `firstpass_request_slots_in_use` | gauge | | Requests holding a slot. When it stays equal to the limit, others are queueing. |
+| `firstpass_detached_calls` | gauge | | Requests still running after their client left. Each ends within `FIRSTPASS_DISCONNECT_GRACE_SECS`. |
 
 ## Upstream
 

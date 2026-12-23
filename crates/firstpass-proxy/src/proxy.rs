@@ -43,6 +43,7 @@ use crate::router::{EnforceCtx, EngineOutcome, route_enforce};
 use crate::store;
 use crate::tenant_auth::{TenantId, auth_middleware};
 use crate::upstream::{forward_anthropic, forward_anthropic_streaming};
+use crate::window::{self, Window};
 use firstpass_core::Route;
 use firstpass_core::trace::{RiskCertificate, ShadowSignal, ThresholdSource};
 
@@ -228,6 +229,10 @@ fn cache_hit_trace(
         ungated_reason: None,
         skipped_rungs: Vec::new(),
         session_pin: None,
+        replica: None,
+        stream_window: None,
+        client_gone: false,
+        cost_estimated: false,
         audit: None,
     }
 }
@@ -653,9 +658,9 @@ fn agent_ref(headers: &HeaderMap) -> Option<crate::budget::AgentRef> {
     })
 }
 
-/// How an observe passthrough is metered: the VK grant when there is one (VK requests skip
-/// `byok_gate`: the injected operator key is not a BYOK key), else the BYOK gate as before.
-/// Either is then wrapped in the `per_session_usd` hold when that cap is set.
+/// How an observe passthrough is metered: the VK grant when there is one (it has its own day caps;
+/// the injected operator key is not a BYOK key), else the caller's key. With `per_session_usd` or
+/// `per_day_usd` set, that is wrapped in a hold of the call's worst case; `Err` is the refusal.
 pub(crate) fn observe_meter(
     state: &AppState,
     vk: Option<Arc<crate::vk::Grant>>,
@@ -663,18 +668,30 @@ pub(crate) fn observe_meter(
     creds: &[&str],
     call: ObserveCall<'_>,
 ) -> Result<crate::vk::Meter, Box<Response>> {
+    if note::client_gone() {
+        // A relay that would follow a failed ladder: nothing new for a client that has left.
+        return Err(Box::new(
+            axum::http::StatusCode::REQUEST_TIMEOUT.into_response(),
+        ));
+    }
+    let budget = state.config.routing.as_ref().map(|r| &r.budget);
+    let key = crate::byok::key_hash(&state.config.prompt_salt, headers, creds);
+    let day_key = (vk.is_none() && budget.is_some_and(|b| b.per_day_usd.is_some())).then(|| {
+        // No key: the vendor will refuse it, unless the upstream is a gateway that adds its own.
+        // That spend is capped too, but in a bucket of its own: anyone can send such calls, so they
+        // must not use up what operator-paid traffic ([`day_payer`]) reserves from.
+        key.clone()
+            .unwrap_or_else(|| format!("nokey:{}", call.tenant))
+    });
     let meter = match vk {
         Some(grant) => crate::vk::Meter::Vk(grant),
-        None => byok_gate(state, call.tenant, headers, creds)?
+        // The hold meters the key.
+        None if day_key.is_some() => crate::vk::Meter::None,
+        None => key
+            .and_then(|k| state.byok.admit(call.tenant, k, jiff::Timestamp::now()))
             .map_or(crate::vk::Meter::None, crate::vk::Meter::Byok),
     };
-    let Some(budget) = state
-        .config
-        .routing
-        .as_ref()
-        .map(|r| &r.budget)
-        .filter(|b| b.per_session_usd.is_some())
-    else {
+    let Some(budget) = budget.filter(|b| b.per_session_usd.is_some() || day_key.is_some()) else {
         return Ok(meter);
     };
     if call.session.is_none() {
@@ -682,7 +699,7 @@ pub(crate) fn observe_meter(
     }
     let models: Vec<String> = call
         .model
-        .map(|m| format!("{}/{m}", call.provider))
+        .map(|m| rung_of(call.provider, &m))
         .into_iter()
         .collect();
     let hold = crate::budget::Hold::new(
@@ -693,7 +710,7 @@ pub(crate) fn observe_meter(
         crate::budget::HoldRequest {
             tenant: call.tenant,
             session: call.session.as_deref(),
-            day_key: None,
+            day_key: day_key.clone(),
             models: &models,
             body: call.body,
         },
@@ -704,6 +721,10 @@ pub(crate) fn observe_meter(
     let model = models.first().map_or("", String::as_str);
     if let Err(cap) = hold.reserve(model, 0.0) {
         crate::budget::count_stop(cap);
+        if let (firstpass_core::BudgetCap::PerDayUsd, Some(key)) = (cap, &day_key) {
+            metrics::counter!("firstpass_byok_over_budget_total").increment(1);
+            tracing::warn!(target: "firstpass::byok", key_hash = %key, "byok over budget: blocked");
+        }
         let mut trace = build_error_trace(
             &state.config,
             call.body,
@@ -723,9 +744,17 @@ pub(crate) fn observe_meter(
             &meter,
             trace,
         );
-        return Err(Box::new(ProxyError::SpendCap(cap).into_response()));
+        return Err(Box::new(
+            ProxyError::SpendCap(cap, state.config.shares()).into_response(),
+        ));
     }
-    Ok(crate::vk::Meter::Session(Arc::new(hold), Box::new(meter)))
+    Ok(crate::vk::Meter::Capped(Arc::new(hold), Box::new(meter)))
+}
+
+/// `model` as the price table names it, whether or not the caller wrote the `{provider}/`.
+fn rung_of(provider: &str, model: &str) -> String {
+    let prefix = format!("{provider}/");
+    format!("{prefix}{}", model.strip_prefix(&prefix).unwrap_or(model))
 }
 
 /// What [`observe_meter`] needs to know about the call it is about to forward.
@@ -935,7 +964,13 @@ fn record_trace_metrics(trace: &Trace) {
                 .increment(u64::from(trace.final_.escalations));
         }
     }
+    if let Some(w) = &trace.stream_window {
+        metrics::counter!("firstpass_stream_window_total", "outcome" => w.outcome.as_str())
+            .increment(1);
+    }
     let served_from = match trace.final_.served_from {
+        // No one's failure: the client hung up.
+        ServedFrom::Error if trace.client_disconnected() => "client_disconnected",
         ServedFrom::Attempt => "attempt",
         ServedFrom::BestAttempt => "best_attempt",
         ServedFrom::Error => "error",
@@ -945,7 +980,7 @@ fn record_trace_metrics(trace: &Trace) {
         ServedFrom::Cache => "cache",
     };
     metrics::counter!("firstpass_served_total", "served_from" => served_from).increment(1);
-    if trace.final_.served_from == ServedFrom::Error {
+    if trace.final_.served_from == ServedFrom::Error && !trace.client_disconnected() {
         // Labeled by the provider that actually failed — an undimensioned failure count says
         // something broke but not which upstream, which is the first question during an incident.
         // The last attempt is the one that gave up. `sum(...)` over the label reproduces the old
@@ -1109,16 +1144,19 @@ pub(crate) fn epsilon_propensity(chosen: u32, greedy: u32, epsilon: f64, k: usiz
 /// [`ProxyError::Internal`] if the Prometheus recorder fails to install (see
 /// [`crate::metrics::install`]).
 pub fn app(state: AppState) -> Result<Router, ProxyError> {
-    let limit = tower::limit::GlobalConcurrencyLimitLayer::new(state.config.max_concurrency);
-    app_with_limit(state, limit)
+    let slots =
+        crate::slots::Slots::new(state.config.max_concurrency, state.config.disconnect_grace);
+    app_with_slots(state, slots)
 }
 
-/// [`app`] with a caller-owned concurrency limit, so routers rebuilt by a config reload share one.
-pub(crate) fn app_with_limit(
+/// [`app`] with caller-owned request slots, so routers rebuilt by a config reload share them.
+pub(crate) fn app_with_slots(
     state: AppState,
-    limit: tower::limit::GlobalConcurrencyLimitLayer,
+    slots: Arc<crate::slots::Slots>,
 ) -> Result<Router, ProxyError> {
     crate::metrics::install()?;
+    slots.publish();
+    let grace = state.config.disconnect_grace;
 
     // Tenant-facing business routes: every one runs the auth middleware, which injects the resolved
     // `TenantId` into request extensions (the authenticated tenant when `require_auth` is on, the
@@ -1142,6 +1180,8 @@ pub(crate) fn app_with_limit(
             post(gemini_generate_content),
         )
         .merge(crate::relay::routes())
+        // Only on the routes above, which call a vendor.
+        .layer(axum::middleware::from_fn(crate::detach::begin))
         .route("/v1/feedback", post(feedback))
         .route("/v1/capabilities", get(capabilities))
         .route("/v1/models", get(models))
@@ -1152,6 +1192,10 @@ pub(crate) fn app_with_limit(
         .route("/v1/experiments", get(experiments))
         .route("/v1/spend", get(spend))
         .merge(crate::mcp_gateway::routes(&state))
+        .layer(axum::middleware::from_fn_with_state(
+            (slots.clone(), state.config.body_timeout),
+            crate::slots::arrive,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             tenant_rate_limit_middleware,
@@ -1169,25 +1213,6 @@ pub(crate) fn app_with_limit(
 
     Ok(Router::new()
         .merge(business)
-        .route(
-            "/metrics",
-            get(
-                |State(state): State<AppState>, headers: HeaderMap| async move {
-                    // Optional auth guard: `FIRSTPASS_REQUIRE_METRICS_AUTH=true` restricts scraping to
-                    // callers that can supply a valid tenant key. Default: open (no auth required).
-                    if state.config.require_metrics_auth
-                        && let Err(r) = check_operator_auth(&state, &headers).await
-                    {
-                        return r.into_response();
-                    }
-                    // Recomputed per scrape: "days remaining" moves without a reload.
-                    if let Some(routing) = state.config.routing.as_ref() {
-                        crate::sunset::publish(routing, crate::sunset::today());
-                    }
-                    crate::metrics::handler().await.into_response()
-                },
-            ),
-        )
         // Static markup only — it carries no receipt data of its own, it fetches `/v1/receipts`,
         // which stays behind auth. So serving the page unauthenticated leaks nothing.
         // Optional auth guard: `FIRSTPASS_REQUIRE_PANEL_AUTH=true` restricts the panel HTML to
@@ -1209,13 +1234,43 @@ pub(crate) fn app_with_limit(
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         // Concurrency load-shed: cap in-flight requests under the cap rather than falling over.
         // Deliberately NOT a request timeout — that would sever in-flight SSE streams.
-        .layer(limit)
+        .layer(axum::middleware::from_fn_with_state(
+            slots.clone(),
+            crate::slots::occupy,
+        ))
+        .layer(slots.limit.clone())
+        .layer(axum::middleware::from_fn_with_state(
+            grace,
+            crate::detach::detach,
+        ))
         // After the limit, so outside it: a liveness probe that queues behind in-flight requests
         // gets a busy pod killed, and the restart drops them and zeroes every in-memory cap.
         .route("/healthz", get(healthz))
         // Readiness probe: separate from liveness. Only reports ready when the store is writable
         // and config is loaded. Kubernetes should wire readinessProbe here, livenessProbe to /healthz.
-        .route("/readyz", get(readyz))
+        .route("/readyz", get(readyz).layer(Extension(slots)))
+        // Outside it too: what fills the slots has to stay visible while they are full.
+        .route(
+            "/metrics",
+            get(
+                |State(state): State<AppState>, headers: HeaderMap| async move {
+                    // Optional auth guard: `FIRSTPASS_REQUIRE_METRICS_AUTH=true` restricts scraping to
+                    // callers that can supply a valid tenant key. Default: open (no auth required).
+                    if state.config.require_metrics_auth
+                        && let Err(r) = check_operator_auth(&state, &headers).await
+                    {
+                        return r.into_response();
+                    }
+                    // Recomputed per scrape: "days remaining" moves without a reload.
+                    if let Some(routing) = state.config.routing.as_ref() {
+                        crate::sunset::publish(routing, crate::sunset::today());
+                    }
+                    crate::metrics::handler().await.into_response()
+                },
+            )
+            // Its key check costs memory and CPU, so it still has a limit, of its own.
+            .layer(tower::limit::GlobalConcurrencyLimitLayer::new(4)),
+        )
         .with_state(state))
 }
 
@@ -1267,12 +1322,16 @@ async fn healthz() -> impl IntoResponse {
 /// Kubernetes (and any other orchestrator) should use this for `readinessProbe`, not `/healthz`.
 /// Returns `200 {"status":"ready"}` only when the config is loaded (implicit: the server started)
 /// and the trace store is reachable with a quick read. Returns `503 {"status":"not-ready"}` when
-/// the store query fails.
+/// the store query fails, or when every request slot has been held for too long without one being
+/// given back ([`crate::slots`]): a request sent here now would only queue.
 ///
 /// The store check is a lightweight `SELECT 1` read-connection open, NOT a write — it must not
 /// race with the background writer. It runs in a `spawn_blocking` block so it never blocks the
 /// async executor.
-async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
+async fn readyz(
+    State(state): State<AppState>,
+    Extension(slots): Extension<Arc<crate::slots::Slots>>,
+) -> impl IntoResponse {
     let db_path = state.config.db_path.clone();
     let store_ok = tokio::task::spawn_blocking(move || {
         crate::store::open_migrated(&db_path)
@@ -1285,24 +1344,24 @@ async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
     .await
     .unwrap_or(false);
 
-    if store_ok {
-        (
+    let reason = if !store_ok {
+        "trace store unreachable"
+    } else if slots.stuck() {
+        "every request slot is held and none is being given back"
+    } else {
+        return (
             axum::http::StatusCode::OK,
             Json(serde_json::json!({
                 "status": "ready",
                 "service": "firstpass",
                 "version": env!("CARGO_PKG_VERSION"),
             })),
-        )
-    } else {
-        (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "status": "not-ready",
-                "reason": "trace store unreachable",
-            })),
-        )
-    }
+        );
+    };
+    (
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({ "status": "not-ready", "reason": reason })),
+    )
 }
 
 /// `GET /v1/capabilities` — agent-first discovery (SPEC §0.2, §7.4): what this proxy speaks,
@@ -1399,7 +1458,17 @@ async fn receipts(
             })
         })
         .collect();
-    axum::Json(serde_json::json!({ "receipts": items, "summary": summary })).into_response()
+    let body = serde_json::json!({ "receipts": items, "summary": summary });
+    axum::Json(with_replica(&state, body)).into_response()
+}
+
+/// `body` with a top-level `replica` when this process is one of several: these endpoints read one
+/// replica's store, so what they return is that replica's and not the deployment's.
+fn with_replica(state: &AppState, mut body: serde_json::Value) -> serde_json::Value {
+    if let (Some(r), Some(obj)) = (state.config.replica.as_ref(), body.as_object_mut()) {
+        obj.insert("replica".to_owned(), serde_json::json!(r));
+    }
+    body
 }
 
 /// Totals over EVERY receipt the tenant has (not just the page returned), so the panel's overview
@@ -1417,6 +1486,7 @@ fn summary_json(s: &crate::store::ReceiptsSummary) -> serde_json::Value {
         "escalated": s.escalated,
         "gates": { "pass": pass, "fail": fail, "abstain": abstain },
         "truncated": s.truncated,
+        "cost_not_recorded": s.cost_not_recorded,
     })
 }
 
@@ -1433,8 +1503,8 @@ async fn experiments(
     Extension(TenantId(tenant)): Extension<TenantId>,
 ) -> Response {
     let Some(routing) = state.config.routing.as_ref() else {
-        return axum::Json(serde_json::json!({ "experiments": [], "configured": [] }))
-            .into_response();
+        let body = serde_json::json!({ "experiments": [], "configured": [] });
+        return axum::Json(with_replica(&state, body)).into_response();
     };
     let snaps: Vec<_> = state
         .experiments
@@ -1482,8 +1552,8 @@ async fn experiments(
             }))
         })
         .collect();
-    axum::Json(serde_json::json!({ "experiments": views, "configured": configured }))
-        .into_response()
+    let body = serde_json::json!({ "experiments": views, "configured": configured });
+    axum::Json(with_replica(&state, body)).into_response()
 }
 
 /// Receipts the panel's spend tables cover. Bounded so a poll never reads a whole long-lived store.
@@ -1504,7 +1574,11 @@ async fn spend(
     })
     .await;
     match report {
-        Ok(r) => axum::Json(r).into_response(),
+        Ok(r) if state.config.replica.is_none() => axum::Json(r).into_response(),
+        Ok(r) => match serde_json::to_value(r) {
+            Ok(v) => axum::Json(with_replica(&state, v)).into_response(),
+            Err(e) => ProxyError::Internal(e.to_string()).into_response(),
+        },
         Err(e) => ProxyError::Internal(e.to_string()).into_response(),
     }
 }
@@ -1610,7 +1684,7 @@ async fn capabilities(State(state): State<AppState>) -> impl IntoResponse {
             })
         })
         .collect();
-    Json(serde_json::json!({
+    let body = serde_json::json!({
         "service": "firstpass",
         "version": env!("CARGO_PKG_VERSION"),
         "feature_version": FEATURE_VERSION,
@@ -1621,7 +1695,8 @@ async fn capabilities(State(state): State<AppState>) -> impl IntoResponse {
         "gates": gates,
         "feedback_api": "POST /v1/feedback",
         "offboarding": "unset ANTHROPIC_BASE_URL (or OPENAI_BASE_URL for OpenAI clients, GOOGLE_GEMINI_BASE_URL for Gemini CLI)",
-    }))
+    });
+    Json(with_replica(&state, body))
 }
 
 /// `GET /v1/models` — OpenAI-shaped model discovery. Agent CLIs (and the OpenAI SDK's
@@ -1687,6 +1762,30 @@ struct FeedbackRequest {
     reporter: String,
 }
 
+/// Tell adaptive conformal whether a served answer was right. Reported outcomes only: a window
+/// failure must not reach it (ADR 0021). It raises the threshold on every failure, a higher
+/// threshold fails more windowed answers, and it is shared by every route.
+fn observe_adaptive(state: &AppState, correct: bool) {
+    if let Some(a) = state.adaptive.as_ref()
+        && let Ok(mut g) = a.lock()
+    {
+        g.observe_served(correct);
+        metrics::gauge!("firstpass_serve_threshold").set(g.threshold());
+        metrics::gauge!("firstpass_realized_served_failure").set(g.realized_served_failure());
+        metrics::gauge!("firstpass_served_failure_target").set(g.alpha());
+    }
+}
+
+/// Tell the e-process whether an answer served at `score` was right.
+fn observe_eprocess(state: &AppState, score: f64, correct: bool) {
+    if let Some(e) = state.eprocess.as_ref()
+        && let Ok(mut g) = e.lock()
+    {
+        g.observe_served(score, correct);
+        metrics::counter!("firstpass_eprocess_rounds_total").increment(1);
+    }
+}
+
 /// `POST /v1/feedback` — attach a downstream outcome (deferred verdict) to a past trace, closing
 /// the outcome-feedback loop (SPEC §8.3.4). The verdict is stored in a **separate** table keyed
 /// by `trace_id`; the sealed, hashed trace is never mutated, so the audit chain stays verifiable.
@@ -1735,7 +1834,16 @@ async fn feedback(
     {
         Ok(Ok(true)) => {}
         Ok(Ok(false)) => {
-            return ProxyError::NotFound(format!("unknown trace_id {:?}", req.trace_id))
+            // Said of every unknown id, so it does not reveal that another tenant has one.
+            let elsewhere = match state.config.replica.as_ref().filter(|r| r.of > 1) {
+                Some(r) => format!(
+                    ". This is replica {} of {}, and only the replica that wrote a receipt accepts \
+                     feedback on it: send it to the replica named in that receipt",
+                    r.id, r.of
+                ),
+                None => String::new(),
+            };
+            return ProxyError::NotFound(format!("unknown trace_id {:?}{elsewhere}", req.trace_id))
                 .into_response();
         }
         Ok(Err(e)) => {
@@ -1802,16 +1910,7 @@ async fn feedback(
     {
         Ok(Ok(())) => {
             // Close the reactive loop: nudge the live serve threshold toward the target.
-            if let (Some(a), Some(correct)) = (state.adaptive.as_ref(), feedback_signal)
-                && let Ok(mut g) = a.lock()
-            {
-                g.observe_served(correct);
-                metrics::gauge!("firstpass_serve_threshold").set(g.threshold());
-                metrics::gauge!("firstpass_realized_served_failure")
-                    .set(g.realized_served_failure());
-                metrics::gauge!("firstpass_served_failure_target").set(g.alpha());
-            }
-
+            //
             // The same outcome also feeds the anytime-valid controller (ADR 0011). It needs the
             // served SCORE as well as correctness, because it maintains one e-process per candidate
             // threshold and only those that WOULD have served this item may be updated — a
@@ -1834,27 +1933,32 @@ async fn feedback(
             // `calibrate::trace_pair` has always derived it this way for offline calibration; the
             // live path now agrees with it, so online and offline calibrate against the same
             // definition of "the score".
-            if let (Some(e), Some(correct)) = (state.eprocess.as_ref(), feedback_signal) {
+            if let Some(correct) =
+                feedback_signal.filter(|_| state.adaptive.is_some() || state.eprocess.is_some())
+            {
                 let db_s = state.config.db_path.clone();
                 let (tenant_s, tid_s) = (tenant.clone(), trace_id.clone());
-                let served = tokio::task::spawn_blocking(move || {
+                let decision = tokio::task::spawn_blocking(move || {
                     store::load_trace_view(&db_s, &tenant_s, &tid_s)
                         .ok()
                         .flatten()
-                        .and_then(|t| {
-                            let rung = t.final_.served_rung?;
-                            let a = t.attempts.iter().find(|a| a.rung == rung)?;
-                            Some(crate::calibrate::gate_score(&a.gates, a.verdict))
-                        })
                 })
                 .await
                 .ok()
                 .flatten();
                 // No served attempt means there is nothing to attribute the outcome to. Skipping is
                 // the only safe move: a guessed score corrupts every threshold at once.
-                if let (Some(sc), Ok(mut g)) = (served, e.lock()) {
-                    g.observe_served(sc, correct);
-                    metrics::counter!("firstpass_eprocess_rounds_total").increment(1);
+                let score = decision.as_ref().and_then(|t| {
+                    let rung = t.final_.served_rung?;
+                    let a = t.attempts.iter().find(|a| a.rung == rung)?;
+                    Some(crate::calibrate::gate_score(&a.gates, a.verdict))
+                });
+                // A window failure was counted when it was served (ADR 0021).
+                if !decision.is_some_and(|t| t.charged_as_shown()) {
+                    observe_adaptive(&state, correct);
+                    if let Some(score) = score {
+                        observe_eprocess(&state, score, correct);
+                    }
                 }
             }
 
@@ -2008,6 +2112,8 @@ struct ShadowJob {
     tenant: String,
     session_id: String,
     api: &'static str,
+    /// Whose `per_day_usd` its calls count against ([`day_payer`]).
+    payer: String,
 }
 
 impl ShadowJob {
@@ -2159,6 +2265,25 @@ fn enforce_bypass(
         dialect,
         auth: scoped_auth(state, headers, dialect),
         features: features.clone(),
+        payer: state.config.routing.as_ref().map_or_else(
+            || format!("anon:{tenant}"),
+            |cfg| {
+                let creds = match dialect {
+                    Dialect::Anthropic => crate::byok::ANTHROPIC_CREDS,
+                    Dialect::Openai => crate::byok::OPENAI_CREDS,
+                    Dialect::Gemini => crate::byok::GEMINI_CREDS,
+                };
+                day_payer(
+                    cfg,
+                    &route.ladder,
+                    api,
+                    &state.config.prompt_salt,
+                    headers,
+                    creds,
+                    tenant,
+                )
+            },
+        ),
         tenant: tenant.to_owned(),
         session_id,
         api,
@@ -2230,6 +2355,7 @@ async fn evaluate_shadow(job: ShadowJob, actual_cost_usd: f64) -> ShadowSignal {
         .as_ref()
         .is_some_and(|r| r.escalation.prompt_cache);
     let (rate_limit_retries, rate_limit_max_wait) = rate_limit_policy(state);
+    let hold = measurement_hold(state, &job.tenant, &job.payer, &route.ladder, &job.body);
     let ctx = EnforceCtx {
         condense: routing_cfg_condense(state),
         ladder: &route.ladder,
@@ -2242,7 +2368,7 @@ async fn evaluate_shadow(job: ShadowJob, actual_cost_usd: f64) -> ShadowSignal {
         budget_per_request_usd: budget,
         on_exhausted: Default::default(),
         on_refusal: route.on_refusal,
-        hold: None,
+        hold: hold.as_ref(),
         max_rungs,
         rate_limit_retries,
         rate_limit_max_wait,
@@ -2251,6 +2377,7 @@ async fn evaluate_shadow(job: ShadowJob, actual_cost_usd: f64) -> ShadowSignal {
         speculation: 0,
         serve_threshold: None,
         elastic: None,
+        window: None,
         features: job.features,
         start_rung: 0,
         pinned: false,
@@ -2264,6 +2391,12 @@ async fn evaluate_shadow(job: ShadowJob, actual_cost_usd: f64) -> ShadowSignal {
     let (outcome, trace) = route_enforce(ctx).await;
     let spent = trace.final_.total_cost_usd;
     state.shadow_ledger.debit(&job.tenant, route_ix, spent, now);
+    if let Some(hold) = &hold {
+        hold.settle_usd(spent);
+    }
+    if trace.final_.budget_stop == Some(firstpass_core::BudgetCap::PerDayUsd) {
+        return skipped("budget_exhausted");
+    }
 
     // The served rung is recorded on the trace's final outcome; read it there rather than
     // re-deriving it from the attempts, so shadow and enforce agree by construction.
@@ -2330,6 +2463,8 @@ fn spawn_paired_challenger(
     served_from: firstpass_core::ServedFrom,
     incumbent_cost_usd: f64,
     incumbent_trace_id: uuid::Uuid,
+    // Whose `per_day_usd` its calls count against ([`day_payer`]).
+    payer: String,
 ) {
     let Some(x_inc) = pair_outcome(served_from) else {
         return;
@@ -2445,6 +2580,7 @@ fn spawn_paired_challenger(
             .is_some_and(|r| r.escalation.prompt_cache);
 
         let (rate_limit_retries, rate_limit_max_wait) = rate_limit_policy(&state);
+        let hold = measurement_hold(&state, &tenant, &payer, &challenger.ladder, &body);
         let ctx = EnforceCtx {
             condense: routing_cfg_condense(&state),
             ladder: &challenger.ladder,
@@ -2457,13 +2593,14 @@ fn spawn_paired_challenger(
             budget_per_request_usd: budget,
             on_exhausted: Default::default(),
             on_refusal: route.on_refusal,
-            hold: None,
+            hold: hold.as_ref(),
             max_rungs,
             rate_limit_retries,
             rate_limit_max_wait,
             speculation: 0,
             serve_threshold: None,
             elastic: None,
+            window: None,
             features,
             start_rung: 0,
             pinned: false,
@@ -2484,6 +2621,9 @@ fn spawn_paired_challenger(
         let pair_ts = jiff::Timestamp::now();
 
         let challenger_cost = ch_trace.final_.total_cost_usd;
+        if let Some(hold) = &hold {
+            hold.settle_usd(challenger_cost);
+        }
         let ch_errored = ch_trace.final_.served_from == firstpass_core::ServedFrom::Error;
         let ch_trunc = crate::experiment::truncated_attempts(&ch_trace);
 
@@ -2494,6 +2634,10 @@ fn spawn_paired_challenger(
         state
             .paired_ledger
             .debit(&tenant, slot, challenger_cost, pair_ts);
+        // The operator's cap, not a failure of this arm: like the ceiling above, no pair.
+        if ch_trace.final_.budget_stop == Some(firstpass_core::BudgetCap::PerDayUsd) {
+            return;
+        }
         state.experiments.observe_health(
             &tenant,
             slot,
@@ -3068,6 +3212,7 @@ fn served_note(trace: &Trace, budget: Option<f64>, rungs: usize) -> note::Served
                     "first_pass"
                 }
             }
+            _ if trace.failed_after_release() => "failed_after_release",
             _ if budget_stop => "budget_stop",
             (ServedFrom::BestAttempt, _) => "best_attempt",
             (ServedFrom::Cache, _) => "cache_hit",
@@ -3555,6 +3700,7 @@ async fn handle_enforce(
         vk.clone(),
     );
     if is_stream_request(body) {
+        let (window, client) = open_window(state, body, route, Dialect::Anthropic).unzip();
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<Value, ProxyError>>();
         let (state_c, headers_c, body_c, route_c) =
             (state.clone(), headers.clone(), body.clone(), route.clone());
@@ -3570,6 +3716,7 @@ async fn handle_enforce(
                 tenant,
                 routing_mode,
                 vk,
+                window.as_ref(),
             )
             .await;
             let out = match out {
@@ -3587,8 +3734,14 @@ async fn handle_enforce(
                 }
                 out => out,
             };
-            let _ = tx.send(out);
+            match window {
+                Some(w) => w.finish(out, false, sse_note()).await,
+                None => drop(tx.send(out)),
+            }
         }));
+        if let Some(client) = client {
+            return sse_response(client);
+        }
         return sse_keepalive_response(rx, Box::new(anthropic_sse_from_message), sse_error_event);
     }
     match enforce_pipeline(
@@ -3602,6 +3755,7 @@ async fn handle_enforce(
         tenant,
         routing_mode,
         vk,
+        None,
     )
     .await
     {
@@ -3634,6 +3788,8 @@ async fn enforce_pipeline_inner(
     vk: Option<Arc<crate::vk::Grant>>,
     // The caller's headers and which of them this path forwards as credentials (`per_day_usd`).
     (headers, creds): (&HeaderMap, &[&str]),
+    // Where to stream the first rung's text; `None` = buffered (ADR 0021).
+    window: Option<&Window>,
 ) -> Result<ModelResponse, ProxyError> {
     let gate_defs = state
         .config
@@ -4046,13 +4202,16 @@ async fn enforce_pipeline_inner(
     let (rate_limit_retries, rate_limit_max_wait) = rate_limit_policy(state);
     let hold = state.config.routing.as_ref().and_then(|cfg| {
         // A virtual key has its own day caps, as on observe passthrough.
-        let day_key = (cfg.budget.per_day_usd.is_some() && vk.is_none()).then(|| {
-            // Bucket by the caller's key only when that key is what pays. When an operator key
-            // pays, the header is free text: a new value per request would be a new cap each time.
-            Some(())
-                .filter(|()| ladder_spends_caller_key(&cfg.providers, ladder, api))
-                .and_then(|()| crate::byok::key_hash(headers, creds))
-                .unwrap_or_else(|| format!("anon:{tenant}"))
+        let day_key = vk.is_none().then(|| {
+            day_payer(
+                cfg,
+                ladder,
+                api,
+                &state.config.prompt_salt,
+                headers,
+                creds,
+                &tenant,
+            )
         });
         crate::budget::Hold::new(
             &cfg.budget,
@@ -4092,6 +4251,7 @@ async fn enforce_pipeline_inner(
         speculation,
         serve_threshold,
         elastic,
+        window,
         features,
         start_rung,
         pinned: pin.is_some(),
@@ -4188,6 +4348,10 @@ async fn enforce_pipeline_inner(
             if rg.serve {
                 hit = Some((entry, Some((j, rg)), "similar"));
             } else {
+                // The gates were paid for, though the ladder's receipt will not show it.
+                if let Some(hold) = &hold {
+                    hold.charge(rg.gate_cost_usd);
+                }
                 metrics::counter!("firstpass_cache_regate_rejections_total").increment(1);
             }
         }
@@ -4264,6 +4428,7 @@ async fn enforce_pipeline_inner(
     if let Some(cap) = budget_stop {
         crate::budget::count_stop(cap);
     }
+    trace.client_gone = note::client_gone();
 
     // One count per withheld attempt per gate: an attempt that failed a blocking gate was never
     // served. A later clean rung may still serve the request, so this is not a count of 502s.
@@ -4310,7 +4475,9 @@ async fn enforce_pipeline_inner(
             rec,
             trace.final_.total_cost_usd,
             // A budget refusal is the operator's cap, not an arm failure.
-            trace.final_.served_from == firstpass_core::ServedFrom::Error && budget_stop.is_none(),
+            trace.final_.served_from == firstpass_core::ServedFrom::Error
+                && budget_stop.is_none()
+                && !trace.client_disconnected(),
             crate::experiment::truncated_attempts(&trace),
         );
         trace.experiment = Some(rec.clone());
@@ -4327,13 +4494,30 @@ async fn enforce_pipeline_inner(
         }
     }
 
+    // A window-streamed answer that failed after part of it was shown, or was shown and never
+    // judged, is charged as a served failure now (ADR 0021). Score 1.0 charges every candidate
+    // threshold: none of them would have kept the text back. Only the e-process: it can withdraw a
+    // certificate but never raise a threshold past its evidence. Adaptive conformal would ratchet
+    // (see `observe_adaptive`), and the guardrail's reaction is to turn the gates off.
+    let window_failed = trace.failed_after_release();
+    if trace.charged_as_shown() {
+        observe_eprocess(state, 1.0, false);
+    }
+    // Where the ladder ended up, for session learning. After a window failure that is the rung
+    // buffered mode would have climbed to: a client that retries must not start at the one that
+    // just failed.
+    let landed = trace.final_.served_rung.map(|r| {
+        let top = u32::try_from(ladder.len().saturating_sub(1)).unwrap_or(u32::MAX);
+        if window_failed { (r + 1).min(top) } else { r }
+    });
+
     // Session promotion bookkeeping: record which rung actually served and whether the ladder had
     // to climb to get there. "Escalated" is judged against where this request *started*, not
     // against rung 0 — a promoted request that served at its promoted rung did not escalate, and
     // counting it as one would ratchet the promotion upward on every turn.
     if let Some(promoter) = state.promoter.as_ref()
         && let Some((tenant_key, session_key)) = promo_key.as_ref()
-        && let Some(served) = trace.final_.served_rung
+        && let Some(served) = landed
     {
         promoter
             .record_async(
@@ -4381,6 +4565,7 @@ async fn enforce_pipeline_inner(
         // Finding E: a VK request never triggers the probe's k extra, undebited model calls.
         && auth.grant.is_none()
         && budget_stop.is_none()
+        && !trace.client_gone
         && pin.is_none()
         && u01(Uuid::now_v7().as_u128()) < probe_cfg.sample_rate
     {
@@ -4392,7 +4577,34 @@ async fn enforce_pipeline_inner(
                 .and_then(|m| state.providers.get(&m.provider))
                 .filter(|p| crate::translate::refusal(&**p, &base_request).is_none());
 
-            if let Some(probe_provider) = probe_provider {
+            // Its k calls count against the day cap, and are not made if they do not fit.
+            let routing = state.config.routing.as_ref();
+            let probe_hold = routing
+                .filter(|_| probe_provider.is_some())
+                .and_then(|cfg| {
+                    let rung = std::slice::from_ref(&probe_model_str);
+                    let payer = day_payer(
+                        cfg,
+                        rung,
+                        api,
+                        &state.config.prompt_salt,
+                        headers,
+                        creds,
+                        &trace.tenant_id,
+                    );
+                    measurement_hold(state, &trace.tenant_id, &payer, rung, body)
+                });
+            let worst = probe_hold
+                .as_ref()
+                .map_or(0.0, |h| h.estimate(&probe_model_str));
+            let fits = probe_hold
+                .as_ref()
+                .is_none_or(|h| h.reserve("", worst * f64::from(probe_cfg.k)).is_ok());
+
+            if let Some(probe_provider) = probe_provider.filter(|_| fits) {
+                if let Some(hold) = &probe_hold {
+                    hold.sent();
+                }
                 // Spawn k model calls concurrently.
                 // ponytail: gate evals run sequentially after all calls complete — simple and correct.
                 let mut join_set = tokio::task::JoinSet::new();
@@ -4415,9 +4627,28 @@ async fn enforce_pipeline_inner(
                 let mut gate_pass_count = 0u32;
                 let mut probe_cost_usd = 0.0f64;
 
-                while let Some(task_result) = join_set.join_next().await {
-                    let Ok(Ok(probe_resp)) = task_result else {
-                        continue; // provider error on a sample = not-passed; count honestly
+                loop {
+                    let joined = crate::detach::within_grace(join_set.join_next()).await;
+                    let Some(joined) = joined else {
+                        // The client left; what is still running is cancelled with the set.
+                        if let Some(hold) = &probe_hold {
+                            hold.lost(worst * join_set.len() as f64);
+                        }
+                        break;
+                    };
+                    let probe_resp = match joined {
+                        None => break,
+                        Some(Ok(Ok(resp))) => resp,
+                        // provider error on a sample = not-passed; count honestly
+                        Some(failed) => {
+                            // A task that panicked may have sent its call.
+                            let billed =
+                                failed.map_or(true, |r| r.is_err_and(|e| e.may_be_billed()));
+                            if let Some(hold) = probe_hold.as_ref().filter(|_| billed) {
+                                hold.lost(worst);
+                            }
+                            continue;
+                        }
                     };
                     // Cache-aware: k shadow samples of one prompt cache the same way consistency
                     // does, and probe cost is reported separately precisely so it can be trusted.
@@ -4441,6 +4672,10 @@ async fn enforce_pipeline_inner(
                     let probe_gate_results =
                         crate::gate::evaluate_all(&active, &probe_gate_req, &probe_resp).await;
 
+                    if let Some(hold) = &probe_hold {
+                        hold.charge(probe_gate_results.iter().map(|g| g.cost_usd).sum());
+                    }
+
                     let fail_closed_refs: std::collections::HashSet<&str> =
                         fail_closed_owned.iter().map(|s| s.as_str()).collect();
                     let verdict = aggregate_with_policy(&probe_gate_results, &fail_closed_refs);
@@ -4455,6 +4690,9 @@ async fn enforce_pipeline_inner(
                     }
                 }
 
+                if let Some(hold) = &probe_hold {
+                    hold.settle_usd(probe_cost_usd);
+                }
                 let regime = ProbeRegime::classify(gate_pass_count, probe_cfg.k);
                 let regime_label = match regime {
                     ProbeRegime::ConfidentPass => "confident_pass",
@@ -4527,6 +4765,7 @@ async fn enforce_pipeline_inner(
         // Finding E: no detached, undebited challenger calls for a VK request.
         && auth.grant.is_none()
         && budget_stop.is_none()
+        && !trace.client_gone
     {
         let trace_id_str = trace.trace_id.to_string();
         for (ch, fingerprint) in route.challenger.iter().zip(rec.fingerprints()) {
@@ -4553,6 +4792,21 @@ async fn enforce_pipeline_inner(
                 served_from,
                 incumbent_cost,
                 trace.trace_id,
+                state
+                    .config
+                    .routing
+                    .as_ref()
+                    .map_or_else(String::new, |cfg| {
+                        day_payer(
+                            cfg,
+                            &ch.ladder,
+                            api,
+                            &state.config.prompt_salt,
+                            headers,
+                            creds,
+                            &trace.tenant_id,
+                        )
+                    }),
             );
         }
     }
@@ -4564,6 +4818,8 @@ async fn enforce_pipeline_inner(
     // A pinned request never falls back, so its failure is recorded here like any other.
     // Likewise a request translated for every rung and rejected by all of them.
     let shape_fallback = match &outcome {
+        // No relay follows, so the receipt is this one.
+        _ if note::client_gone() => false,
         EngineOutcome::Rejected(UpstreamRejection::Shape) => may_serve_unchecked(state, route),
         EngineOutcome::Rejected(UpstreamRejection::Translation) => {
             api == "anthropic.messages" && may_relay(state, route, auth.latency.is_some())
@@ -4609,6 +4865,7 @@ async fn enforce_pipeline_inner(
                 .served_rung
                 .and_then(|r| trace.attempts.iter().find(|a| a.rung == r));
             let (written, in_tokens, out_tokens) = served_attempt
+                .filter(|_| !window_failed)
                 .map(|a| {
                     let written = firstpass_core::TokenUse {
                         cache_write: a.cache_write_tokens,
@@ -4621,15 +4878,12 @@ async fn enforce_pipeline_inner(
             let pin_decision = crate::session_pinner::update_after_serve(
                 &state.sessions,
                 ctx,
-                trace.final_.served_rung,
-                trace
-                    .final_
-                    .served_rung
+                landed,
+                landed
                     .and_then(|r| ladder.get(r as usize))
                     .map(String::as_str),
                 trace.attempts.iter().any(|a| {
-                    a.verdict == firstpass_core::Verdict::Fail
-                        && trace.final_.served_rung.is_some_and(|r| a.rung < r)
+                    a.verdict == firstpass_core::Verdict::Fail && landed.is_some_and(|r| a.rung < r)
                 }),
                 written,
                 in_tokens,
@@ -4652,7 +4906,8 @@ async fn enforce_pipeline_inner(
             ProxyError::BadRequest(pin_unusable(&why))
         })),
         EngineOutcome::Rejected(r) => Err(ProxyError::UpstreamRejected(r)),
-        EngineOutcome::OverBudget(cap) => Err(ProxyError::SpendCap(cap)),
+        EngineOutcome::OverBudget(cap) => Err(ProxyError::SpendCap(cap, state.config.shares())),
+        EngineOutcome::StreamEnded(how) => Err(ProxyError::StreamEnded(how)),
     }
 }
 
@@ -4685,6 +4940,7 @@ async fn enforce_pipeline(
     tenant: String,
     routing_mode: RoutingMode,
     vk: Option<Arc<crate::vk::Grant>>,
+    window: Option<&Window>,
 ) -> Result<Value, ProxyError> {
     let Some(base_request) = parse_model_request(body) else {
         return Err(ProxyError::BadRequest(
@@ -4706,6 +4962,7 @@ async fn enforce_pipeline(
         route_ix,
         vk.clone(),
         (headers, crate::byok::ANTHROPIC_CREDS),
+        window,
     )
     .await?;
     Ok(anthropic_response_json(&resp))
@@ -4725,6 +4982,7 @@ async fn enforce_pipeline_openai(
     tenant: String,
     routing_mode: RoutingMode,
     vk: Option<Arc<crate::vk::Grant>>,
+    window: Option<&Window>,
 ) -> Result<Value, ProxyError> {
     enforce_pipeline_openai_as(
         state,
@@ -4739,6 +4997,7 @@ async fn enforce_pipeline_openai(
         tenant,
         routing_mode,
         vk.clone(),
+        window,
     )
     .await
 }
@@ -4765,6 +5024,7 @@ async fn enforce_pipeline_openai_as(
     tenant: String,
     routing_mode: RoutingMode,
     vk: Option<Arc<crate::vk::Grant>>,
+    window: Option<&Window>,
 ) -> Result<Value, ProxyError> {
     let Some(base_request) = parse_openai_request(body, true) else {
         return Err(ProxyError::BadRequest(
@@ -4786,13 +5046,14 @@ async fn enforce_pipeline_openai_as(
         route_ix,
         vk.clone(),
         (headers, crate::byok::OPENAI_CREDS),
+        window,
     )
     .await?;
     Ok(openai_response_json(&resp))
 }
 
 /// Interval between SSE comment keepalives while the enforce pipeline is still routing.
-const SSE_KEEPALIVE_EVERY: Duration = Duration::from_secs(5);
+pub(crate) const SSE_KEEPALIVE_EVERY: Duration = Duration::from_secs(5);
 
 /// A 200 `text/event-stream` response whose body emits comment keepalives until `rx` resolves,
 /// then the gated result formatted by `format_message` (or an SSE `error` event on failure).
@@ -4811,13 +5072,50 @@ fn sse_keepalive_response(
     let mut ticks = tokio::time::interval(SSE_KEEPALIVE_EVERY);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticks.reset(); // skip the immediate first tick — the first keepalive fires after one period
-    let stream = KeepaliveStream {
+    sse_response(KeepaliveStream {
         rx: Some(rx),
         ticks,
         format_message,
         format_error,
         note: note::current(),
+    })
+}
+
+/// The disclosure comment for a stream whose headers left before the outcome existed.
+fn sse_note() -> String {
+    note::current().map(|n| n.sse_comment()).unwrap_or_default()
+}
+
+/// The window this streaming request's answer goes through (ADR 0021), or `None` to buffer it: the
+/// route is not `stream = "window"`, or the request is not one that can be ([`window::eligible`]).
+fn open_window(
+    state: &AppState,
+    body: &Bytes,
+    route: &Route,
+    dialect: Dialect,
+) -> Option<(Window, window::ClientBody)> {
+    let hold = route.window_chars()?;
+    // `Config::parse` rejects a blocking gate here. This is the boundary it protects, so check.
+    let blocking = block_on_fail(state).iter().any(|g| route.gates.contains(g));
+    // Without a readable output cap there is no worst case to record for a cut stream.
+    let ladders = route.challenger.iter().map(|c| &c.ladder);
+    let models = std::iter::once(&route.ladder).chain(ladders).flatten();
+    let worst = crate::vk::floors(&state.config.prices, models.map(String::as_str), body, 0);
+    let worst = worst
+        .ok()
+        .filter(|_| !blocking && window::eligible(dialect, body));
+    let Some(worst) = worst else {
+        metrics::counter!("firstpass_stream_window_total", "outcome" => "buffered").increment(1);
+        return None;
     };
+    note::windowed();
+    Some(window::open(dialect, hold, worst))
+}
+
+/// A 200 event-stream response.
+fn sse_response(
+    stream: impl Stream<Item = Result<Bytes, std::convert::Infallible>> + Send + 'static,
+) -> Response {
     (
         axum::http::StatusCode::OK,
         [(
@@ -4841,6 +5139,17 @@ struct KeepaliveStream {
     format_error: fn(&ProxyError) -> String,
     /// Emitted as a comment ahead of the final frame: the headers left before the outcome existed.
     note: Option<Arc<note::Note>>,
+}
+
+impl Drop for KeepaliveStream {
+    fn drop(&mut self) {
+        // The answer was never taken.
+        if self.rx.is_some()
+            && let Some(note) = &self.note
+        {
+            note.client_left();
+        }
+    }
 }
 
 impl futures_core::Stream for KeepaliveStream {
@@ -4875,7 +5184,7 @@ impl futures_core::Stream for KeepaliveStream {
 
 /// Render a pipeline error as the Anthropic SSE `error` event (client-safe message only —
 /// internal detail is logged by the error type, never sent).
-fn sse_error_event(e: &ProxyError) -> String {
+pub(crate) fn sse_error_event(e: &ProxyError) -> String {
     let mut out = String::new();
     sse_event(
         &mut out,
@@ -4894,7 +5203,7 @@ fn sse_error_event(e: &ProxyError) -> String {
 }
 
 /// A failed Chat Completions stream: a data frame with the `error` object OpenAI's SDKs raise on.
-fn openai_sse_error(e: &ProxyError) -> String {
+pub(crate) fn openai_sse_error(e: &ProxyError) -> String {
     format!("data: {}\n\n", e.body(Dialect::Openai))
 }
 
@@ -5044,7 +5353,7 @@ fn gemini_finish_reason_to_anthropic(reason: &str) -> &str {
 /// Stop-reason mapping covers Anthropic, OpenAI (`finish_reason`), and Gemini (`finishReason`).
 /// `stop_reason = "tool_use"` is only emitted when the content array actually contains a
 /// `tool_use` block — a clean tool-call check that guards against OpenAI malformed responses.
-fn anthropic_response_json(resp: &ModelResponse) -> Value {
+pub(crate) fn anthropic_response_json(resp: &ModelResponse) -> Value {
     // Build content, detecting raw shape by key presence.
     let content = if let Some(c) = resp.raw.get("content").filter(|c| c.is_array()) {
         c.clone()
@@ -5123,7 +5432,7 @@ fn anthropic_response_json(resp: &ModelResponse) -> Value {
 }
 
 /// Append one `event: <type>\ndata: <json>\n\n` SSE frame.
-fn sse_event(out: &mut String, event: &str, data: &Value) {
+pub(crate) fn sse_event(out: &mut String, event: &str, data: &Value) {
     out.push_str("event: ");
     out.push_str(event);
     out.push_str("\ndata: ");
@@ -5138,6 +5447,15 @@ fn sse_event(out: &mut String, event: &str, data: &Value) {
 /// their `input` is streamed as one `input_json_delta` (invariant I2), so the caller reconstructs
 /// the exact tool call.
 fn anthropic_sse_from_message(message: &Value) -> String {
+    let out_tokens = message
+        .pointer("/usage/output_tokens")
+        .cloned()
+        .unwrap_or_else(|| Value::from(0));
+    anthropic_sse(message, serde_json::json!({ "output_tokens": out_tokens }))
+}
+
+/// [`anthropic_sse_from_message`] with the usage to put on `message_delta`.
+pub(crate) fn anthropic_sse(message: &Value, final_usage: Value) -> String {
     let mut out = String::new();
 
     // message_start carries the envelope with content emptied.
@@ -5266,10 +5584,6 @@ fn anthropic_sse_from_message(message: &Value) -> String {
         );
     }
 
-    let out_tokens = message
-        .pointer("/usage/output_tokens")
-        .cloned()
-        .unwrap_or_else(|| Value::from(0));
     // Use the real stop_reason carried through from the upstream response (never hardcode "end_turn").
     let stop_reason = message
         .get("stop_reason")
@@ -5285,7 +5599,7 @@ fn anthropic_sse_from_message(message: &Value) -> String {
         &mut out,
         "message_delta",
         &serde_json::json!({ "type": "message_delta", "delta": message_delta_delta,
-            "usage": { "output_tokens": out_tokens } }),
+            "usage": final_usage }),
     );
     sse_event(
         &mut out,
@@ -5355,43 +5669,24 @@ async fn relay_anthropic(
     .await;
     let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
+    let answer = Answer::of(&result, &key);
+    // Built and recorded on a detached task so JSON parsing doesn't touch the response path
+    // (SPEC §7.1a). `Bytes` clones are cheap (refcounted).
+    spawn_trace(
+        &state,
+        body,
+        answer,
+        latency_ms,
+        session_header,
+        tenant,
+        "anthropic",
+        "anthropic.messages",
+        None,
+        key,
+    );
     match result {
-        Ok((status, resp_headers, resp_body)) => {
-            key.upstream_status(status); // a complete 4xx is proven free
-            // Non-2xx: record an error trace; we still relay the upstream response unchanged.
-            // 2xx: record token usage from the body.
-            // Build + record on a detached task so JSON parsing doesn't touch the response path
-            // (SPEC §7.1a). `Bytes` clones are cheap (refcounted).
-            let for_trace = status.is_success().then_some(resp_body.clone());
-            spawn_trace(
-                &state,
-                body,
-                for_trace,
-                latency_ms,
-                session_header,
-                tenant,
-                "anthropic",
-                "anthropic.messages",
-                None,
-                key.clone(),
-            );
-            (status, resp_headers, resp_body).into_response()
-        }
-        Err(err) => {
-            spawn_trace(
-                &state,
-                body,
-                None,
-                latency_ms,
-                session_header,
-                tenant,
-                "anthropic",
-                "anthropic.messages",
-                None,
-                key.clone(),
-            );
-            err.into_response()
-        }
+        Ok((status, resp_headers, resp_body)) => (status, resp_headers, resp_body).into_response(),
+        Err(err) => err.into_response(),
     }
 }
 
@@ -5446,14 +5741,14 @@ async fn observe_stream(
             spawn_trace(
                 &state,
                 body,
-                None,
+                Answer::lost(&err),
                 latency_ms,
                 session_header,
                 tenant,
                 "anthropic",
                 "anthropic.messages",
                 None,
-                key.clone(),
+                key,
             );
             err.into_response()
         }
@@ -5493,18 +5788,22 @@ fn stream_trace_callback(
     let request_note = note::current();
     let sessions = state.sessions.clone();
     move |usage: SseUsage, reason: SseEndReason| {
-        // A VK is charged its floor when a 2xx stream ends without final usage (finding 2c/3):
+        // What a 2xx stream cost is not known when it ends without final usage (finding 2c/3):
         // dropped or cut before the terminal event, or terminal with no usage reported.
-        if let Some(grant) = key.vk() {
-            let reported = usage.in_tokens
-                + usage.out_tokens
-                + usage.cache_read_tokens
-                + usage.cache_write_tokens
+        let reported =
+            usage.in_tokens + usage.out_tokens + usage.cache_read_tokens + usage.cache_write_tokens
                 > 0;
-            if upstream_success && !(usage.completed && reported) {
-                grant.mark_partial();
-            }
+        let unknown = upstream_success && !(usage.completed && reported);
+        // What a virtual key is charged for it is added to its receipt by its grant.
+        let on_receipt = !background && key.vk().is_none();
+        if unknown && !on_receipt {
+            key.mark_partial();
         }
+        let estimate = (unknown && on_receipt).then(|| {
+            let model = body_model(&req_body).or_else(|| model_hint.clone());
+            unfinished_cost(&config, provider, model.as_deref(), &req_body, &usage)
+        });
+        let gone = reason == SseEndReason::Dropped && !usage.completed;
         let mut trace = if !upstream_success {
             // Non-2xx HTTP status: the upstream returned an error response (e.g. 429, 500).
             // No model call usage to record.
@@ -5587,10 +5886,14 @@ fn stream_trace_callback(
         // Stamp the resolved tenant identity — never the config default nor anything
         // request-borne.
         trace.tenant_id = tenant;
-        trace.ungated_reason = ungated_reason;
+        if let Some(usd) = estimate {
+            set_estimate(&mut trace, usd);
+        }
         if background {
             crate::relay::mark_background(&mut trace);
         }
+        trace.ungated_reason = trace.ungated_reason.or(ungated_reason);
+        trace.client_gone = gone;
         trace.skipped_rungs = passed_over;
         trace.final_.breaker = breaker;
         wire.apply(&mut trace.request.features);
@@ -5887,15 +6190,195 @@ fn process_sse_line(line: &[u8], usage: &mut SseUsage) {
     }
 }
 
+/// What came back from a relayed call, as far as its bill goes.
+pub(crate) enum Answer {
+    /// A 2xx body.
+    Body(Bytes),
+    /// The vendor refused or failed the call, or was never reached: $0.
+    Free,
+    /// The call was sent and its answer never read. The vendor may have billed it.
+    Lost,
+}
+
+impl Answer {
+    /// Also tells a virtual key's grant how the call ended.
+    fn of(
+        result: &Result<(axum::http::StatusCode, HeaderMap, Bytes), ProxyError>,
+        key: &crate::vk::Meter,
+    ) -> Self {
+        match result {
+            Ok((status, _, body)) => {
+                key.upstream_status(*status); // a complete 4xx is proven free
+                if status.is_success() {
+                    Self::Body(body.clone())
+                } else {
+                    Self::Free
+                }
+            }
+            Err(e) => Self::lost(e),
+        }
+    }
+
+    /// The call failed with `e` before its answer was read.
+    fn lost(e: &ProxyError) -> Self {
+        if e.never_sent() {
+            Self::Free
+        } else {
+            Self::Lost
+        }
+    }
+
+    /// The receipt of the call. One whose usage was never read costs its worst case, and says so,
+    /// unless it is `background` (its cost is not known) or on a virtual key (whose grant adds the
+    /// worst case itself).
+    #[allow(clippy::too_many_arguments)]
+    fn trace(
+        self,
+        config: &ProxyConfig,
+        body: &Bytes,
+        latency_ms: u64,
+        session: Option<&str>,
+        (provider, api): (&str, &str),
+        model_hint: Option<&str>,
+        key: &crate::vk::Meter,
+        background: bool,
+    ) -> Trace {
+        let estimate = || {
+            if background || key.vk().is_some() {
+                return 0.0;
+            }
+            let model = body_model(body).or_else(|| model_hint.map(str::to_owned));
+            worst_case(config, provider, model.as_deref(), body)
+        };
+        let mut trace = match self {
+            Self::Free => build_error_trace(config, body, latency_ms, session, provider, api),
+            Self::Body(resp) => {
+                let mut trace = build_trace(
+                    config, body, &resp, latency_ms, session, provider, api, model_hint,
+                );
+                if !reports_usage(&trace) {
+                    key.mark_partial();
+                    set_estimate(&mut trace, estimate());
+                }
+                trace
+            }
+            Self::Lost => {
+                key.mark_partial();
+                let usd = estimate();
+                if usd > 0.0 {
+                    let from = (provider, api);
+                    build_estimated_trace(
+                        config, body, latency_ms, session, from, model_hint, usd, false,
+                    )
+                } else {
+                    build_error_trace(config, body, latency_ms, session, provider, api)
+                }
+            }
+        };
+        if background {
+            crate::relay::mark_background(&mut trace);
+        }
+        trace
+    }
+}
+
+/// The receipt of a relayed call the vendor may have billed without saying how much: `cost_usd`
+/// and no tokens. `served` is whether the caller got the answer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_estimated_trace(
+    config: &ProxyConfig,
+    req_body: &Bytes,
+    latency_ms: u64,
+    session: Option<&str>,
+    (provider, api): (&str, &str),
+    model_hint: Option<&str>,
+    cost_usd: f64,
+    served: bool,
+) -> Trace {
+    let mut trace = build_stream_trace_from_usage(
+        config,
+        req_body,
+        latency_ms,
+        session,
+        SseUsage::default(),
+        provider,
+        if served {
+            StreamOutcome::Served
+        } else {
+            StreamOutcome::MidStreamError
+        },
+        api,
+        model_hint,
+    );
+    set_estimate(&mut trace, cost_usd);
+    trace
+}
+
+/// Whether the vendor's answer said how many tokens it billed.
+fn reports_usage(trace: &Trace) -> bool {
+    let used = |a: &Attempt| a.billable_input() + a.out_tokens > 0;
+    trace.attempts.iter().any(used)
+}
+
+/// The most one relayed call can cost, as the caps hold it ([`crate::vk::floors`]); 0 for a model
+/// with no price.
+fn worst_case(config: &ProxyConfig, provider: &str, model: Option<&str>, body: &[u8]) -> f64 {
+    let Some(rung) = model.map(|m| rung_of(provider, m)) else {
+        return 0.0;
+    };
+    crate::vk::floors(&config.prices, std::iter::once(rung.as_str()), body, 0)
+        .ok()
+        .and_then(|f| f.get(&rung).copied())
+        .unwrap_or(0.0)
+}
+
+/// The most a stream that broke off can have cost: the input the vendor reported (it does so at the
+/// start) plus every output token the request allows. The whole worst case if it reported nothing.
+fn unfinished_cost(
+    config: &ProxyConfig,
+    provider: &str,
+    model: Option<&str>,
+    body: &[u8],
+    usage: &SseUsage,
+) -> f64 {
+    let known = usage.in_tokens + usage.cache_read_tokens + usage.cache_write_tokens > 0;
+    let cap = crate::vk::output_cap(body).ok().filter(|_| known);
+    let served = usage.model.as_deref().or(model);
+    let (Some(cap), Some(served)) = (cap, served) else {
+        return worst_case(config, provider, model, body);
+    };
+    let billed = firstpass_core::TokenUse {
+        input: usage.in_tokens,
+        cache_write: usage.cache_write_tokens,
+        cache_write_1h: usage.cache_write_1h_tokens,
+        cache_read: usage.cache_read_tokens,
+        output: usage.out_tokens.max(cap),
+    };
+    billed_cost(config, provider, served, model, billed).unwrap_or(0.0)
+}
+
+/// Put the estimate `usd` on the receipt of a call whose usage was not read to its end.
+fn set_estimate(trace: &mut Trace, usd: f64) {
+    if usd <= 0.0 {
+        return;
+    }
+    if let Some(a) = trace.attempts.first_mut() {
+        a.cost_usd = usd;
+    }
+    trace.final_.total_cost_usd = usd;
+    trace.final_.counterfactual_baseline_usd = usd;
+    trace.recompute_savings();
+    trace.cost_estimated = true;
+}
+
 /// Construct the trace and enqueue it for the background writer, entirely off the response
 /// path. Fire-and-forget: if the writer has shut down we log rather than propagate — recording
-/// must never affect what the caller sees. `resp_body` is `Some` for a forwarded response and
-/// `None` when the upstream call failed outright.
+/// must never affect what the caller sees.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_trace(
     state: &AppState,
     req_body: Bytes,
-    resp_body: Option<Bytes>,
+    answer: Answer,
     latency_ms: u64,
     session_header: Option<String>,
     tenant: String,
@@ -5904,19 +6387,9 @@ pub(crate) fn spawn_trace(
     model_hint: Option<String>,
     key: crate::vk::Meter,
 ) {
-    let build = move |config: &ProxyConfig, req_body: &Bytes, session: Option<&str>| match resp_body
-    {
-        Some(resp) => build_trace(
-            config,
-            req_body,
-            &resp,
-            latency_ms,
-            session,
-            provider,
-            api,
-            model_hint.as_deref(),
-        ),
-        None => build_error_trace(config, req_body, latency_ms, session, provider, api),
+    let build = move |c: &ProxyConfig, b: &Bytes, s: Option<&str>, key: &crate::vk::Meter| {
+        let (from, hint) = ((provider, api), model_hint.as_deref());
+        answer.trace(c, b, latency_ms, s, from, hint, key, false)
     };
     spawn_receipt(state, req_body, session_header, tenant, key, build);
 }
@@ -5929,7 +6402,7 @@ pub(crate) fn spawn_receipt(
     session_header: Option<String>,
     tenant: String,
     key: crate::vk::Meter,
-    build: impl FnOnce(&ProxyConfig, &Bytes, Option<&str>) -> Trace + Send + 'static,
+    build: impl FnOnce(&ProxyConfig, &Bytes, Option<&str>, &crate::vk::Meter) -> Trace + Send + 'static,
 ) {
     let config = state.config.clone();
     let traces = state.traces.clone();
@@ -5942,10 +6415,11 @@ pub(crate) fn spawn_receipt(
     let request_note = note::current();
     let sessions = state.sessions.clone();
     tokio::spawn(async move {
-        let mut trace = build(&config, &req_body, session_header.as_deref());
+        let mut trace = build(&config, &req_body, session_header.as_deref(), &key);
         // Stamp the resolved tenant identity — never the config default nor anything request-borne.
         trace.tenant_id = tenant;
         trace.ungated_reason = trace.ungated_reason.or(ungated_reason);
+        trace.client_gone = note::within(request_note.clone(), note::client_gone);
         trace.skipped_rungs = passed_over;
         trace.final_.breaker = breaker;
         wire.apply(&mut trace.request.features);
@@ -5984,19 +6458,50 @@ fn ladder_spends_caller_key(
             .all(|r| r.split_once('/').is_some_and(|(p, _)| p == native))
 }
 
-/// [`crate::byok::gate`] against this deployment's `[budget] per_day_usd`, applied per BYOK key.
-fn byok_gate(
-    state: &AppState,
-    tenant: &str,
+/// Whose `per_day_usd` a call down `ladder` counts against: the caller's key only when that key is
+/// what pays. When an operator key pays, the header is free text: a new value per request would be
+/// a new cap each time.
+fn day_payer(
+    cfg: &firstpass_core::config::Config,
+    ladder: &[String],
+    api: &str,
+    salt: &str,
     headers: &HeaderMap,
     creds: &[&str],
-) -> Result<Option<crate::byok::Admit>, Box<Response>> {
-    let cap = state
-        .config
-        .routing
-        .as_ref()
-        .and_then(|r| r.budget.per_day_usd);
-    crate::byok::gate(&state.byok, tenant, cap, headers, creds)
+    tenant: &str,
+) -> String {
+    Some(())
+        .filter(|()| ladder_spends_caller_key(&cfg.providers, ladder, api))
+        .and_then(|()| crate::byok::key_hash(salt, headers, creds))
+        .unwrap_or_else(|| format!("anon:{tenant}"))
+}
+
+/// The `per_day_usd` hold of model calls that serve nobody (shadow, probe, paired challenger):
+/// `payer` ([`day_payer`]) is billed for them like any other. `None` when no day cap is set.
+fn measurement_hold(
+    state: &AppState,
+    tenant: &str,
+    payer: &str,
+    models: &[String],
+    body: &[u8],
+) -> Option<crate::budget::Hold> {
+    let budget = firstpass_core::config::Budget {
+        per_day_usd: state.config.routing.as_ref()?.budget.per_day_usd,
+        ..Default::default()
+    };
+    crate::budget::Hold::new(
+        &budget,
+        &state.sessions,
+        &state.byok,
+        &state.config.prices,
+        crate::budget::HoldRequest {
+            tenant,
+            session: None,
+            day_key: Some(payer.to_owned()),
+            models,
+            body,
+        },
+    )
 }
 
 /// Session id for the trace: the caller-supplied header, or the trace's own id when absent.
@@ -6146,41 +6651,6 @@ fn billed_cost(
             .then(|| price(&req_model))
             .flatten()
     })
-}
-
-/// The receipt of a relayed call the vendor billed without saying how much: `cost_usd` and no
-/// tokens. `served` is whether the caller got the answer.
-pub(crate) fn build_estimated_trace(
-    config: &ProxyConfig,
-    req_body: &Bytes,
-    latency_ms: u64,
-    session: Option<&str>,
-    (provider, api): (&str, &str),
-    cost_usd: f64,
-    served: bool,
-) -> Trace {
-    let mut trace = build_stream_trace_from_usage(
-        config,
-        req_body,
-        latency_ms,
-        session,
-        SseUsage::default(),
-        provider,
-        if served {
-            StreamOutcome::Served
-        } else {
-            StreamOutcome::MidStreamError
-        },
-        api,
-        None,
-    );
-    for a in &mut trace.attempts {
-        a.cost_usd = cost_usd;
-    }
-    trace.final_.total_cost_usd = cost_usd;
-    trace.final_.counterfactual_baseline_usd = cost_usd;
-    trace.recompute_savings();
-    trace
 }
 
 /// Build the observe-mode trace for a request that was successfully forwarded and answered.
@@ -6537,6 +7007,10 @@ fn base_trace(
         ungated_reason: None,
         skipped_rungs: Vec::new(),
         session_pin: None,
+        replica: None,
+        stream_window: None,
+        client_gone: false,
+        cost_estimated: false,
         audit: None,
     }
 }
@@ -7130,7 +7604,7 @@ fn stream_options_include_usage(body: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
-fn openai_sse_from_message(message: &Value, include_usage: bool) -> String {
+pub(crate) fn openai_sse_from_message(message: &Value, include_usage: bool) -> String {
     let id = message
         .get("id")
         .and_then(Value::as_str)
@@ -7264,6 +7738,7 @@ async fn handle_enforce_openai(
 ) -> Response {
     if is_stream_request(body) {
         let include_usage = stream_options_include_usage(body);
+        let (window, client) = open_window(state, body, route, Dialect::Openai).unzip();
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<Value, ProxyError>>();
         let (state_c, headers_c, body_c, route_c) =
             (state.clone(), headers.clone(), body.clone(), route.clone());
@@ -7279,10 +7754,17 @@ async fn handle_enforce_openai(
                 tenant,
                 routing_mode,
                 vk.clone(),
+                window.as_ref(),
             )
             .await;
-            let _ = tx.send(out);
+            match window {
+                Some(w) => w.finish(out, include_usage, sse_note()).await,
+                None => drop(tx.send(out)),
+            }
         }));
+        if let Some(client) = client {
+            return sse_response(client);
+        }
         return sse_keepalive_response(
             rx,
             Box::new(move |v| openai_sse_from_message(v, include_usage)),
@@ -7300,6 +7782,7 @@ async fn handle_enforce_openai(
         tenant,
         routing_mode,
         vk.clone(),
+        None,
     )
     .await
     {
@@ -7400,30 +7883,21 @@ async fn relay_openai(
     )
     .await;
     let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let (status, for_trace) = match &result {
-        Ok((status, _, resp_body)) => {
-            key.upstream_status(*status); // a complete 4xx is proven free
-            (
-                Some(*status),
-                status.is_success().then(|| resp_body.clone()),
-            )
-        }
-        Err(_) => (None, None),
-    };
+    let answer = Answer::of(&result, &key);
     // Only a complete 4xx says nothing was created.
-    let created = background && !status.is_some_and(|s| s.is_client_error());
-    spawn_receipt(&state, body, session_header, tenant, key, move |c, b, s| {
-        const PROVIDER: &str = "openai";
-        const API: &str = "openai.chat_completions";
-        let mut trace = match for_trace {
-            Some(resp) => build_trace(c, b, &resp, latency_ms, s, PROVIDER, API, None),
-            None => build_error_trace(c, b, latency_ms, s, PROVIDER, API),
-        };
-        if created {
-            crate::relay::mark_background(&mut trace);
-        }
-        trace
-    });
+    let refused = matches!(&result, Ok((status, ..)) if status.is_client_error());
+    let created = background && !refused;
+    spawn_receipt(
+        &state,
+        body,
+        session_header,
+        tenant,
+        key,
+        move |c, b, s, key| {
+            const FROM: (&str, &str) = ("openai", "openai.chat_completions");
+            answer.trace(c, b, latency_ms, s, FROM, None, key, created)
+        },
+    );
     match result {
         Ok((status, resp_headers, resp_body)) => (status, resp_headers, resp_body).into_response(),
         Err(err) => err.into_response(),
@@ -7464,12 +7938,11 @@ async fn observe_stream_openai_path(
     // A VK chat stream always asks for the final usage chunk (finding 2b): without it the
     // stream reports no usage and is charged the fallback floor. The extra chunk (empty
     // `choices`, a `usage` object) reaches the caller; the relay stays byte-identical.
-    let body =
-        if matches!(key, crate::vk::Meter::Vk(_)) && path == crate::upstream::OPENAI_CHAT_PATH {
-            with_include_usage(body)
-        } else {
-            body
-        };
+    let body = if key.vk().is_some() && path == crate::upstream::OPENAI_CHAT_PATH {
+        with_include_usage(body)
+    } else {
+        body
+    };
     // A VK records this call (and its floor) before it is sent.
     if let Err(e) = key.dispatch() {
         return e.into_response();
@@ -7507,14 +7980,18 @@ async fn observe_stream_openai_path(
             (status, resp_headers, stream_body).into_response()
         }
         Err(err) => {
-            spawn_receipt(&state, body, session_header, tenant, key, move |c, b, s| {
-                let mut trace =
-                    build_error_trace(c, b, latency_ms, s, "openai", "openai.chat_completions");
-                if background {
-                    crate::relay::mark_background(&mut trace);
-                }
-                trace
-            });
+            let answer = Answer::lost(&err);
+            spawn_receipt(
+                &state,
+                body,
+                session_header,
+                tenant,
+                key,
+                move |c, b, s, key| {
+                    const FROM: (&str, &str) = ("openai", "openai.chat_completions");
+                    answer.trace(c, b, latency_ms, s, FROM, None, key, background)
+                },
+            );
             err.into_response()
         }
     }
@@ -7939,6 +8416,7 @@ async fn responses(
                             tenant,
                             routing_mode,
                             vk.clone(),
+                            None,
                         )
                         .await;
                         let _ = tx.send(out);
@@ -7966,6 +8444,7 @@ async fn responses(
                     tenant,
                     routing_mode,
                     vk.clone(),
+                    None,
                 )
                 .await
                 {
@@ -8139,6 +8618,8 @@ async fn enforce_pipeline_responses_native(
         route_ix,
         vk.clone(),
         (headers, crate::byok::OPENAI_CREDS),
+        // This dialect is always buffered.
+        None,
     )
     .await?;
     // Served from a native rung: its object, untouched. Anything else (a condensed retry rebuilt
@@ -8622,7 +9103,7 @@ async fn observe_passthrough_gemini(
                 spawn_trace(
                     &state,
                     body,
-                    None,
+                    Answer::lost(&err),
                     latency_ms,
                     session_header,
                     tenant,
@@ -8650,39 +9131,21 @@ async fn observe_passthrough_gemini(
     )
     .await;
     let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    spawn_trace(
+        &state,
+        body,
+        Answer::of(&result, &key),
+        latency_ms,
+        session_header,
+        tenant,
+        "google", // price-table prefix (google/gemini-*)
+        "gemini.generate_content",
+        model_hint,
+        key,
+    );
     match result {
-        Ok((status, resp_headers, resp_body)) => {
-            key.upstream_status(status); // a complete 4xx is proven free
-            let for_trace = status.is_success().then_some(resp_body.clone());
-            spawn_trace(
-                &state,
-                body,
-                for_trace,
-                latency_ms,
-                session_header,
-                tenant,
-                "google", // price-table prefix (google/gemini-*)
-                "gemini.generate_content",
-                model_hint,
-                key.clone(),
-            );
-            (status, resp_headers, resp_body).into_response()
-        }
-        Err(err) => {
-            spawn_trace(
-                &state,
-                body,
-                None,
-                latency_ms,
-                session_header,
-                tenant,
-                "google", // price-table prefix (google/gemini-*)
-                "gemini.generate_content",
-                model_hint,
-                key.clone(),
-            );
-            err.into_response()
-        }
+        Ok((status, resp_headers, resp_body)) => (status, resp_headers, resp_body).into_response(),
+        Err(err) => err.into_response(),
     }
 }
 
@@ -8729,6 +9192,8 @@ async fn enforce_pipeline_gemini_as(
         route_ix,
         vk.clone(),
         (headers, crate::byok::GEMINI_CREDS),
+        // This dialect is always buffered.
+        None,
     )
     .await?;
     Ok(openai_response_json(&resp))
@@ -10011,6 +10476,7 @@ mod tests {
         use firstpass_core::config::{Match, Mode};
         Route {
             stream: Default::default(),
+            stream_window_chars: None,
             on_refusal: Default::default(),
             match_: Match::default(),
             mode: Mode::Enforce,
@@ -10648,7 +11114,7 @@ mod tests {
     #[tokio::test]
     async fn panel_is_public_markup_but_receipts_stay_behind_auth() {
         use tower::ServiceExt;
-        let (state, _rx) = enforce_state(
+        let (mut state, _rx) = enforce_state(
             &["anthropic/claude-haiku-4-5"],
             &["non-empty"],
             vec![(
@@ -10656,6 +11122,10 @@ mod tests {
                 Ok(model_resp("anthropic/claude-haiku-4-5", "hello")),
             )],
         );
+        let db = std::env::temp_dir().join(format!("fp-panel-{}.db", Uuid::now_v7()));
+        let mut config = (*state.config).clone();
+        config.db_path = db.to_string_lossy().into_owned();
+        state.config = Arc::new(config);
         let router = app(state).expect("prometheus recorder installs");
 
         let page = router
@@ -14271,6 +14741,7 @@ mod tests {
                 tenant: "t".to_owned(),
                 session_id: "s".to_owned(),
                 api: "anthropic.messages",
+                payer: "anon:t".to_owned(),
                 state,
             },
             0.0,
@@ -14444,7 +14915,16 @@ mod tests {
             escalated: 1,
             gates: [3, 1, 2],
             truncated: 4,
+            cost_not_recorded: 5,
         });
+        assert_eq!(s["cost_not_recorded"], 5);
+        // The panel says it in the words the reports use.
+        assert!(PANEL_HTML.contains("h_unrecorded(s.cost_not_recorded)"));
+        assert!(PANEL_HTML.contains("' batch or background submission' + "));
+        assert!(
+            crate::relay::cost_unknown_text(2)
+                .ends_with("batch or background submissions, cost not recorded")
+        );
         assert_eq!(s["requests"], 2);
         assert_eq!(s["truncated"], 4);
         assert_eq!(s["first_pass"], 1);
@@ -16984,7 +17464,7 @@ mod tests {
         let t = byok_trace(&config);
         assert!(t.final_.total_cost_usd > 0.0, "fixture must cost something");
         let rec = |k: &str| {
-            let admit = meter.admit("t", k.to_owned(), None, t.ts).unwrap().unwrap();
+            let admit = meter.admit("t", k.to_owned(), t.ts).unwrap();
             meter.record(&admit, &t).unwrap()
         };
 
@@ -17065,19 +17545,22 @@ mod tests {
         let config = ProxyConfig::from_lookup(|_| None).unwrap();
         let meter = crate::byok::ByokMeter::default();
         let mut t = byok_trace(&config);
-        let cap = Some(t.final_.total_cost_usd);
-        let admit = meter.admit("t", "ka".into(), cap, t.ts).unwrap().unwrap();
+        let cost = t.final_.total_cost_usd;
+        let fits = |key: &str, now| {
+            meter.hold(
+                &mut crate::byok::Admit::new("t", key.to_owned()),
+                0.0,
+                cost,
+                now,
+            )
+        };
+        let admit = meter.admit("t", "ka".into(), t.ts).unwrap();
         meter.record(&admit, &t).unwrap();
-        assert!(
-            meter.admit("t", "ka".into(), cap, t.ts).is_err(),
-            "cap reached"
-        );
-        assert!(meter.admit("t", "kb".into(), cap, t.ts).is_ok(), "per key");
+        assert!(!fits("ka", t.ts), "cap reached");
+        assert!(fits("kb", t.ts), "per key");
         let tomorrow = t.ts + jiff::SignedDuration::from_hours(24);
-        let admit = meter
-            .admit("t", "ka".into(), cap, tomorrow)
-            .unwrap()
-            .unwrap();
+        assert!(fits("ka", tomorrow));
+        let admit = meter.admit("t", "ka".into(), tomorrow).unwrap();
         t.ts = tomorrow;
         let r = meter.record(&admit, &t).unwrap();
         assert!(
@@ -17100,10 +17583,10 @@ mod tests {
         let yesterday = t.ts;
         let today = yesterday + jiff::SignedDuration::from_hours(24);
         t.ts = today;
-        let a = meter.admit("t", "ka".into(), None, today).unwrap().unwrap();
+        let a = meter.admit("t", "ka".into(), today).unwrap();
         meter.record(&a, &t).unwrap();
         // A stream admitted yesterday, recorded after midnight.
-        let late = meter.admit("t", "kb".into(), None, today).unwrap().unwrap();
+        let late = meter.admit("t", "kb".into(), today).unwrap();
         t.ts = yesterday;
         let r = meter.record(&late, &t).unwrap();
         assert_eq!(
@@ -17111,7 +17594,7 @@ mod tests {
             crate::shadow::day_of(today),
             "debited to the current day"
         );
-        let a = meter.admit("t", "ka".into(), None, today).unwrap().unwrap();
+        let a = meter.admit("t", "ka".into(), today).unwrap();
         t.ts = today;
         let r = meter.record(&a, &t).unwrap();
         assert!(
@@ -17653,13 +18136,26 @@ mod tests {
         }
     }
 
-    /// End to end through the real passthrough: a key under its `[budget] per_day_usd` is
-    /// forwarded and metered; once its spend reaches the cap it gets a 402 while another key is
-    /// still served.
+    /// End to end through the real passthrough: a call that fits its key's `[budget] per_day_usd`
+    /// is forwarded and metered; the next, which does not, gets a 402 and a receipt while another
+    /// key is still served. Calls with no key share a bucket.
     #[tokio::test]
     async fn byok_daily_budget_blocks_with_402_per_key() {
         use axum::http::StatusCode;
-        let (state, mut rx) = byok_state(0.000_001, std::time::Duration::ZERO).await;
+        let defaults = ProxyConfig::from_lookup(|_| None).unwrap();
+        let worst = worst_case(&defaults, "anthropic", Some(BUDGET_HAIKU), BYOK_REQ);
+        assert!(worst > 0.0);
+        let (state, mut rx) = byok_state(worst, std::time::Duration::ZERO).await;
+        let anon = || {
+            observe_passthrough(
+                state.clone(),
+                HeaderMap::new(),
+                Bytes::from_static(BYOK_REQ),
+                None,
+                "default".to_owned(),
+                None,
+            )
+        };
 
         assert_eq!(byok_send(&state, "key-a").await.status(), StatusCode::OK);
         // Metering runs before the trace is enqueued, so once it arrives key-a is debited.
@@ -17672,68 +18168,22 @@ mod tests {
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["error"]["type"], "budget_exceeded");
         assert!(!String::from_utf8_lossy(&body).contains("key-a"));
-        assert!(
-            rx.try_recv().is_err(),
-            "a blocked request is not forwarded or traced"
+        let refusal = rx.recv().await.expect("refusal receipt");
+        assert_eq!(
+            refusal.final_.budget_stop,
+            Some(firstpass_core::BudgetCap::PerDayUsd)
         );
+        assert!(refusal.attempts.is_empty());
 
         assert_eq!(
             byok_send(&state, "key-b").await.status(),
             StatusCode::OK,
             "budgets are per key"
         );
-        // No key, no attribution: never blocked by a per-key cap.
-        let anon = observe_passthrough(
-            state.clone(),
-            HeaderMap::new(),
-            Bytes::from_static(BYOK_REQ),
-            None,
-            "default".to_owned(),
-            None,
-        )
-        .await;
-        assert_eq!(anon.status(), StatusCode::OK);
-    }
-
-    /// Concurrent requests on one key are admitted against reservations, not just settled spend:
-    /// with one request's cost already spent and room for one more, a burst of five in flight at
-    /// once lets exactly one through, and the day's spend stays within the cap.
-    #[tokio::test]
-    async fn byok_concurrent_requests_cannot_overshoot_the_daily_cap() {
-        use axum::http::StatusCode;
-        let c = byok_trace(&ProxyConfig::from_lookup(|_| None).unwrap())
-            .final_
-            .total_cost_usd;
-        let cap = 2.5 * c;
-        let (state, mut rx) = byok_state(cap, std::time::Duration::from_millis(200)).await;
-        assert_eq!(byok_send(&state, "key-a").await.status(), StatusCode::OK);
-        rx.recv().await.expect("warm-up trace");
-
-        let burst: Vec<_> = (0..5)
-            .map(|_| tokio::spawn(byok_send(&state, "key-a")))
-            .collect();
-        let mut ok = 0;
-        for h in burst {
-            match h.await.unwrap().status() {
-                StatusCode::OK => ok += 1,
-                s => assert_eq!(s, StatusCode::PAYMENT_REQUIRED),
-            }
-        }
-        assert_eq!(
-            ok, 1,
-            "only the request that fits under the cap is admitted"
-        );
-        rx.recv().await.expect("trace of the admitted request");
-        let last = state.byok.admit(
-            "t",
-            firstpass_core::hashchain::sha256_hex(b"key-a"),
-            Some(cap),
-            jiff::Timestamp::now(),
-        );
-        assert!(
-            last.is_err(),
-            "spent 2c of a 2.5c cap: the next request does not fit"
-        );
+        rx.recv().await.expect("trace");
+        assert_eq!(anon().await.status(), StatusCode::OK);
+        rx.recv().await.expect("trace");
+        assert_eq!(anon().await.status(), StatusCode::PAYMENT_REQUIRED);
     }
 
     // ---- no silent routing: disclosure headers, ungated receipts, model pin ----------------

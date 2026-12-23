@@ -158,6 +158,7 @@ total                         57    6.4240    242000     2544000       248000   
     <tr><td><code>firstpass verify --file receipts.jsonl</code></td><td>Re-derive the hash chain from genesis; exit non-zero on tamper. No proxy/DB needed.</td></tr>
     <tr><td><code>firstpass checkpoint [--json]</code></td><td>Print each chain's head as one line: <code>firstpass-checkpoint v1 &lt;chain&gt; &lt;n&gt; &lt;head_hash&gt;</code>. Reads only.</td></tr>
     <tr><td><code>firstpass verify --checkpoint '&lt;line&gt;'</code></td><td>Also require record <code>n</code> to still have that hash. Repeatable, or pass a file of lines. Exit 1 chain broken, 2 could not check, 3 truncated, 4 rewritten.</td></tr>
+    <tr><td><code>firstpass verify --file fp-0.jsonl --file fp-1.jsonl</code></td><td>With <a href="receipts.html#replicas">replicas</a>: check the set. Exit 5 if a replica's chain is missing, 1 if one is given twice or mixes replicas. <code>--file fp-2=empty.jsonl</code> names an export with no receipts.</td></tr>
     <tr><td><code>firstpass calibrate</code> (<code>--method ltt</code>, the default)</td><td>Learn-then-Test / RCPS — exact-binomial bound on served failure.</td></tr>
     <tr><td><code>firstpass calibrate --method conformal</code></td><td>The older Hoeffding-bound threshold. Looser: on the held-out replays in the scorecard it certifies no threshold.</td></tr>
   </tbody>

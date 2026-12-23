@@ -26,7 +26,6 @@ checkpoints, model aliases and sunsets, gate drift alarm.
 
 - Running the gate-verdict and outcome tests together on one route (ADR 0019 §C).
 - Effort-first upgrades before a model switch (ADR 0020).
-- Streaming while verifying (`stream = "window"`).
 
 **Open questions that need live traffic:**
 

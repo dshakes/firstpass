@@ -1,4 +1,4 @@
-//! `[budget] per_session_usd` and enforce-mode `per_day_usd`.
+//! `[budget] per_session_usd` and `per_day_usd`, on every path that calls a model.
 //!
 //! A request takes one [`Hold`]. Before each upstream call the hold reserves what the request has
 //! already spent plus that call's worst case ([`crate::vk::floors`]) under each cap's lock, so
@@ -8,20 +8,20 @@
 //! **Overshoot bound.** Model spend cannot pass a cap unless a provider bills more than the worst
 //! case. Gate spend (judge, consistency) is not in the estimate, so a cap can be passed by the gate
 //! cost of the last attempt of each in-flight request. A rung with no price estimates to 0.
-//! With `speculation > 0`, a prefetch cancelled because an earlier rung passed is debited to the
-//! caps at its worst case: its real cost is unknown and the provider may still bill part of it.
-//! The receipt records only known cost, so capped spend can exceed the sum of receipts.
+//! A call that may have been billed without its usage being read (a prefetch cancelled because an
+//! earlier rung passed, a connection lost after the request was sent, a stream its client left) is
+//! debited to the caps at its worst case. So capped spend can exceed the sum of receipts.
 //!
 //! ## State across restarts (Row 4)
 //!
 //! | State                             | Survives restart? | Notes                                              |
 //! |-----------------------------------|-------------------|----------------------------------------------------|
 //! | Session per-USD spend             | Yes (re-seeded)   | Re-seeded from today's trace receipts at boot      |
-//! | Tenant per-day USD spend          | Yes (re-seeded)   | Re-seeded from today's trace receipts at boot      |
-//! | Per-caller-key day-cap spend      | No                | Caller key hash not in trace; resets on restart    |
+//! | Per-day spend, every bucket       | Yes (stored)      | `budget_day` table: salted caller key hash, or `anon:`/`nokey:` tenant |
+//! | In-flight reservations            | No                | A call cut off by a crash is not counted           |
 //! | Per-request and per-agent counts  | No                | In-flight counters; always zero at startup         |
 //! | Cache warmth / breaker pins       | No                | In-memory only; re-warm on new traffic             |
-//! | N replicas                        | —                 | N replicas allow up to N× each cap (per-process)   |
+//! | N replicas                        | —                 | Each enforces cap/N (ADR 0022)                     |
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -397,15 +397,23 @@ struct DayCap {
 
 #[derive(Debug, Default)]
 struct Held {
-    session: f64,
+    /// What this request has reserved under each cap.
+    reserved: f64,
     day: Option<Admit>,
     settled: bool,
-    /// Worst case of speculative calls cancelled in flight (see [`Hold::cancelled`]).
-    cancelled: f64,
+    /// A call was sent under this hold.
+    sent: bool,
+    /// Spend that is not on the receipt (see [`Hold::charge`] and [`Hold::lost`]).
+    extra: f64,
+    /// The part of `extra` that no reservation covers: charged since the last one, for something
+    /// that was never reserved.
+    outside: f64,
+    /// The call's usage was not read to its end: debit at least what was reserved.
+    unproven: bool,
 }
 
-/// One request's claim on the session and day caps. Dropped unsettled (the caller went away
-/// mid-call), its reservation is kept as spend.
+/// One request's claim on the session and day caps. Dropped unsettled, its reservation is kept as
+/// spend if a call was [`sent`](Hold::sent) for it, and released if not.
 #[derive(Debug)]
 pub struct Hold {
     estimates: HashMap<String, f64>,
@@ -418,7 +426,7 @@ pub struct Hold {
 pub(crate) struct HoldRequest<'a> {
     pub(crate) tenant: &'a str,
     pub(crate) session: Option<&'a str>,
-    /// `Some(principal)` to apply `per_day_usd` here (enforce); observe meters the day in `byok`.
+    /// Whose `per_day_usd` pays; `None` when that cap does not apply (a virtual key).
     pub(crate) day_key: Option<String>,
     pub(crate) models: &'a [String],
     pub(crate) body: &'a [u8],
@@ -478,14 +486,15 @@ impl Hold {
     /// # Errors
     /// The cap the call does not fit under; earlier reservations are unchanged.
     pub(crate) fn reserve(&self, model: &str, committed: f64) -> Result<(), BudgetCap> {
-        let to = committed + self.estimate(model);
         let now = Instant::now();
         let Ok(mut h) = self.held.lock() else {
             return Err(BudgetCap::PerSessionUsd);
         };
+        let committed = committed + h.extra;
+        let to = committed + self.estimate(model);
         if let Some(s) = &self.session {
             let fits = match &s.key {
-                Some(key) => s.meter.hold(key, h.session, to, s.cap, now),
+                Some(key) => s.meter.hold(key, h.reserved, to, s.cap, now),
                 None => committed < s.cap && to <= s.cap,
             };
             if !fits {
@@ -502,65 +511,115 @@ impl Hold {
                 ..
             }) = &self.session
             {
-                meter.settle(key, to - h.session, 0.0, now);
+                meter.settle(key, to - h.reserved, 0.0, now);
             }
             return Err(BudgetCap::PerDayUsd);
         }
-        h.session = to;
+        h.reserved = to;
+        h.outside = 0.0;
         Ok(())
     }
 
-    /// A speculative call to `model` was cancelled in flight. What the provider bills for it is
-    /// unknown, so the caps are debited its worst case; the receipt records only known cost.
-    pub(crate) fn cancelled(&self, model: &str) {
+    /// A call is about to be sent under this hold: from here on, dropping it charges it.
+    pub(crate) fn sent(&self) {
         if let Ok(mut h) = self.held.lock() {
-            h.cancelled += self.estimate(model);
+            h.sent = true;
+        }
+    }
+
+    /// A call to `model` was sent and its usage never read (cancelled in flight, or the connection
+    /// was lost). What the provider bills for it is unknown, so the caps are debited its worst
+    /// case; the receipt records only known cost.
+    pub(crate) fn cancelled(&self, model: &str) {
+        self.lost(self.estimate(model));
+    }
+
+    /// [`Hold::cancelled`] for a call reserved at `usd`.
+    pub(crate) fn lost(&self, usd: f64) {
+        if let Ok(mut h) = self.held.lock() {
+            h.extra += billable(usd);
+        }
+    }
+
+    /// Debit `usd` to the caps on top of what the receipt records, for spend that was never
+    /// reserved (a gate's own model call).
+    pub(crate) fn charge(&self, usd: f64) {
+        if let Ok(mut h) = self.held.lock() {
+            h.extra += billable(usd);
+            h.outside += billable(usd);
+        }
+    }
+
+    /// The call this hold is for ended without its final usage, whatever its receipt says: debit
+    /// the caps at least its worst case.
+    pub(crate) fn unproven(&self) {
+        if let Ok(mut h) = self.held.lock() {
+            h.unproven = true;
         }
     }
 
     /// Release the reservations and debit what the receipt records. Only the first call counts.
     pub(crate) fn settle(&self, trace: &Trace) {
+        self.close(trace.final_.total_cost_usd, Some(trace));
+    }
+
+    /// [`Hold::settle`] at `usd`, for a call that has no receipt.
+    pub(crate) fn settle_usd(&self, usd: f64) {
+        self.close(usd, None);
+    }
+
+    fn close(&self, usd: f64, receipt: Option<&Trace>) {
         let Ok(mut h) = self.held.lock() else {
             return;
         };
         if std::mem::replace(&mut h.settled, true) {
             return;
         }
+        let recorded = billable(usd);
+        let mut debit = recorded + h.extra;
+        if h.unproven {
+            debit = debit.max(h.reserved);
+        }
+        if debit > recorded + 1e-9 {
+            tracing::info!(
+                recorded,
+                charged = debit,
+                "caps charged more than the receipt says: a call whose usage is not known, or \
+                 gates run on a cached answer"
+            );
+        }
         if let Some(SessionCap {
             meter,
             key: Some(key),
             ..
         }) = &self.session
         {
-            let cost = billable(trace.final_.total_cost_usd) + h.cancelled;
-            meter.settle(key, h.session, cost, Instant::now());
+            meter.settle(key, h.reserved, debit, Instant::now());
         }
         if let (Some(d), Some(admit)) = (&self.day, &h.day) {
-            crate::byok::meter(&d.meter, admit, trace);
-            d.meter.charge(admit, h.cancelled);
+            match receipt {
+                Some(trace) => {
+                    crate::byok::meter(&d.meter, admit, trace);
+                    d.meter.charge(admit, debit - recorded);
+                }
+                None => d.meter.settle(admit, debit),
+            }
         }
     }
 }
 
 impl Drop for Hold {
+    /// Never settled: whatever was sent for it may have been billed.
     fn drop(&mut self) {
-        let Ok(h) = self.held.get_mut() else {
-            return;
-        };
-        if h.settled {
-            return;
-        }
-        if let Some(SessionCap {
-            meter,
-            key: Some(key),
-            ..
-        }) = &self.session
-        {
-            meter.settle(key, h.session, h.session, Instant::now());
-        }
-        if let (Some(d), Some(admit)) = (&self.day, &h.day) {
-            d.meter.forfeit(admit);
-        }
+        // `extra` is charged either way. `reserved` already holds all of it but `outside`.
+        let usd = self.held.get_mut().map_or(0.0, |h| {
+            if h.sent {
+                h.reserved - h.extra + h.outside
+            } else {
+                0.0
+            }
+        });
+        self.settle_usd(usd);
     }
 }
 
@@ -625,6 +684,64 @@ mod tests {
         assert!(m.hold("b\u{1f}new", 0.0, 1.0, 9.0, t0), "tenant b is not");
     }
 
+    /// A day cap that refuses a call gives back what the session cap had just reserved for it, and
+    /// a hold no call was sent under gives everything back.
+    #[test]
+    fn a_refused_or_unsent_call_holds_nothing() {
+        let (sessions, days) = (Arc::<SessionMeter>::default(), Arc::<ByokMeter>::default());
+        let prices = PriceTable::new().with_rates("a/x", 0.0, 1000.0, None);
+        let models = ["a/x".to_owned()];
+        // Each call is $1.
+        let hold = |session: f64, day: f64, key: &str| {
+            let budget = Budget {
+                per_session_usd: Some(session),
+                per_day_usd: Some(day),
+                ..Budget::default()
+            };
+            let request = HoldRequest {
+                tenant: "t",
+                session: Some("s"),
+                day_key: Some(key.to_owned()),
+                models: &models,
+                body: br#"{"max_tokens":1000}"#,
+            };
+            Hold::new(&budget, &sessions, &days, &prices, request).unwrap()
+        };
+        let refused = hold(1.5, 0.5, "k");
+        assert_eq!(refused.reserve("a/x", 0.0), Err(BudgetCap::PerDayUsd));
+        let unsent = hold(1.5, 1.5, "k");
+        assert_eq!(unsent.reserve("a/x", 0.0), Ok(()), "the session is full");
+        drop(unsent);
+        let sent = hold(1.5, 1.5, "k");
+        assert_eq!(
+            sent.reserve("a/x", 0.0),
+            Ok(()),
+            "an unsent call was charged"
+        );
+        sent.sent();
+        drop(sent);
+        let next = hold(9.0, 1.5, "k");
+        assert_eq!(next.reserve("a/x", 0.0), Err(BudgetCap::PerDayUsd));
+
+        // Dropped unsettled after its gates were paid for: the call's worst case and the gates.
+        let gated = hold(9.0, 9.0, "gated");
+        assert_eq!(gated.reserve("a/x", 0.0), Ok(()));
+        gated.sent();
+        gated.charge(0.5);
+        drop(gated);
+        let fits = |day: f64, key: &str| hold(99.0, day, key).reserve("a/x", 0.0);
+        assert_eq!(fits(2.25, "gated"), Err(BudgetCap::PerDayUsd), "gates");
+        assert_eq!(fits(2.5, "gated"), Ok(()));
+        // A lost call is the one that was reserved, so it is not charged twice.
+        let lost = hold(99.0, 9.0, "lost");
+        assert_eq!(lost.reserve("a/x", 0.0), Ok(()));
+        lost.sent();
+        lost.cancelled("a/x");
+        drop(lost);
+        assert_eq!(fits(2.0, "lost"), Ok(()), "a lost call was charged twice");
+        assert_eq!(fits(1.75, "lost"), Err(BudgetCap::PerDayUsd));
+    }
+
     #[test]
     fn reservations_bind_concurrent_requests_and_a_dropped_hold_stays_spent() {
         let sessions = Arc::new(SessionMeter::default());
@@ -653,6 +770,7 @@ mod tests {
             panic!("a session cap makes a hold");
         };
         assert_eq!(first.reserve("a/x", 0.0), Ok(()));
+        first.sent();
         assert_eq!(second.reserve("a/x", 0.0), Err(BudgetCap::PerSessionUsd));
         drop(first);
         assert_eq!(second.reserve("a/x", 0.0), Err(BudgetCap::PerSessionUsd));

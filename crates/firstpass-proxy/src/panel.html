@@ -135,6 +135,7 @@
     <button role="tab" id="tab-experiments" aria-controls="view-experiments" aria-selected="false" data-view="experiments" tabindex="-1">Experiments</button>
     <button role="tab" id="tab-receipts" aria-controls="view-receipts" aria-selected="false" data-view="receipts" tabindex="-1">Receipts</button>
   </nav>
+  <div class="live" id="replica" hidden title="This page reads one replica's receipts. The other replicas keep their own."></div>
   <div class="live" role="status" aria-live="polite"><span class="dot" id="dot"></span><span id="livetxt">connecting</span></div>
 </header>
 
@@ -217,6 +218,7 @@
       state.receipts = r.receipts || [];
       state.summary = r.summary || null;
       state.experiments = x;
+      if (r.replica) { $('replica').textContent = 'replica ' + r.replica.id + ' of ' + r.replica.of; $('replica').hidden = false; }
       setLive('live', 'on');
       banner(null);
       const sig = JSON.stringify([r, x, state.spend]);
@@ -274,6 +276,9 @@
   const h_cut = n => (Number(n) > 0
     ? `<div class="lede" style="margin:8px 0 0">${esc(num(n))} answers stopped at the output-token limit (max_tokens). A gate fail on a cut-off answer may describe the cap, not the model.</div>` : '');
 
+  const h_unrecorded = n => (Number(n) > 0
+    ? `<div class="lede" style="margin:8px 0 0">${esc(num(n) + ' batch or background submission' + (Number(n) === 1 ? '' : 's') + ', cost not recorded')}. Spent, baseline and saved leave them out.</div>` : '');
+
   function h_overview() {
     const s = state.summary;
     if (!s || !s.requests) {
@@ -301,7 +306,7 @@
         <span class="p" style="width:${h_w(g.pass)}%"></span><span class="f" style="width:${h_w(g.fail)}%"></span><span class="a" style="width:${h_w(g.abstain)}%"></span></div>
       <div class="legend"><span class="pass">pass ${esc(num(g.pass))} (${esc(pct(g.pass, total))})</span>
         <span class="fail">fail ${esc(num(g.fail))} (${esc(pct(g.fail, total))})</span>
-        <span class="abstain">abstain ${esc(num(g.abstain))} (${esc(pct(g.abstain, total))})</span></div>${h_cut(s.truncated)}`;
+        <span class="abstain">abstain ${esc(num(g.abstain))} (${esc(pct(g.abstain, total))})</span></div>${h_cut(s.truncated)}${h_unrecorded(s.cost_not_recorded)}`;
   }
 
   // ---- spend ----------------------------------------------------------------------------------

@@ -1,0 +1,140 @@
+---
+# Source: firstpass/templates/serviceaccount.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: fp-firstpass
+  labels:
+    app.kubernetes.io/name: firstpass
+    app.kubernetes.io/instance: fp
+    app.kubernetes.io/version: "0.11.0"
+    app.kubernetes.io/managed-by: Helm
+    helm.sh/chart: firstpass-0.1.0
+automountServiceAccountToken: false
+---
+# Source: firstpass/templates/pvc.yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: fp-firstpass
+  labels:
+    app.kubernetes.io/name: firstpass
+    app.kubernetes.io/instance: fp
+    app.kubernetes.io/version: "0.11.0"
+    app.kubernetes.io/managed-by: Helm
+    helm.sh/chart: firstpass-0.1.0
+  annotations:
+    # The receipts are an audit trail: `helm uninstall` must not delete them.
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 5Gi
+---
+# Source: firstpass/templates/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: fp-firstpass
+  labels:
+    app.kubernetes.io/name: firstpass
+    app.kubernetes.io/instance: fp
+    app.kubernetes.io/version: "0.11.0"
+    app.kubernetes.io/managed-by: Helm
+    helm.sh/chart: firstpass-0.1.0
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: firstpass
+    app.kubernetes.io/instance: fp
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+# Source: firstpass/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fp-firstpass
+  labels:
+    app.kubernetes.io/name: firstpass
+    app.kubernetes.io/instance: fp
+    app.kubernetes.io/version: "0.11.0"
+    app.kubernetes.io/managed-by: Helm
+    helm.sh/chart: firstpass-0.1.0
+spec:
+  # SQLite receipt store: one writer, one chain. The old pod must release the volume first.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: firstpass
+      app.kubernetes.io/instance: fp
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: firstpass
+        app.kubernetes.io/instance: fp
+    spec:
+      serviceAccountName: fp-firstpass
+      automountServiceAccountToken: false
+      # The image declares no user (it would run as root), so one is set here.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: firstpass
+          image: "ghcr.io/dshakes/firstpass:v0.11.0"
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: FIRSTPASS_BIND
+              value: "0.0.0.0:8080"
+            - name: FIRSTPASS_DB
+              value: /var/lib/firstpass/firstpass.db
+          # /readyz checks config loaded + store writable. /healthz checks only that the process
+          # is alive. Use separate probes so a store hiccup triggers restart but not pod termination.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+          resources:
+            limits:
+              memory: 512Mi
+            requests:
+              cpu: 100m
+              memory: 128Mi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/firstpass
+            # SQLite spills large sorts to a temp file.
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: fp-firstpass
+        - name: tmp
+          emptyDir: {}

@@ -1,0 +1,24 @@
+# Every optional block on, so the comparison covers the whole template. Not an example to copy.
+config: |
+  [[route]]
+  match = {}
+  mode = "observe"
+  ladder = ["anthropic/claude-haiku-4-5"]
+  gates = ["non-empty"]
+existingSecret: firstpass-keys
+imagePullSecrets: [{ name: pull }]
+env:
+  - name: FIRSTPASS_RECEIPTS
+    value: durable
+persistence:
+  storageClass: fast
+serviceAccount:
+  annotations: { a: b }
+serviceMonitor:
+  enabled: true
+  labels: { release: prom }
+podAnnotations: { c: d }
+nodeSelector: { disk: ssd }
+tolerations: [{ key: k, operator: Exists }]
+affinity:
+  podAntiAffinity: {}

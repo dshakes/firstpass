@@ -3,8 +3,9 @@
 
 use std::env;
 use std::num::NonZeroU32;
+use std::time::Duration;
 
-use firstpass_core::{Config as RoutingConfig, Mode, PriceTable, RoutingMode};
+use firstpass_core::{Config as RoutingConfig, Mode, PriceTable, ReplicaRef, RoutingMode};
 
 /// The built-in prompt salt used when `FIRSTPASS_PROMPT_SALT` is unset. Fine for local
 /// development; an operator should set their own before handling real traffic, since a
@@ -77,6 +78,13 @@ pub struct ProxyConfig {
     /// (`FIRSTPASS_MAX_CONCURRENCY`, default 512). A load-shed valve, not a timeout — it never
     /// severs an in-flight SSE stream.
     pub max_concurrency: usize,
+    /// How long a vendor call goes on after its client has hung up, so that what it cost is known
+    /// (`FIRSTPASS_DISCONNECT_GRACE_SECS`, default 30, at most 600). It holds a concurrency slot
+    /// until then.
+    pub disconnect_grace: Duration,
+    /// How long a client may take to send a request's whole body (`FIRSTPASS_BODY_TIMEOUT_SECS`,
+    /// default 60, 1 to 600). It holds a concurrency slot meanwhile; after that it gets a 408.
+    pub body_timeout: Duration,
     /// Per-tenant request rate limit, requests/sec (ADR 0004 §D6). `None` (the default) means
     /// unlimited — single-operator and existing deployments are unaffected. Set via
     /// `FIRSTPASS_TENANT_RATE_PER_SEC`; only enforced when configured.
@@ -109,6 +117,9 @@ pub struct ProxyConfig {
     /// leaks no receipt data. Set `FIRSTPASS_REQUIRE_PANEL_AUTH=true` if you do not want the UI
     /// reachable without credentials (e.g. behind a corp proxy where the HTML URL itself is sensitive).
     pub require_panel_auth: bool,
+    /// Which replica this process is, and of how many (`FIRSTPASS_REPLICA_ID` and
+    /// `FIRSTPASS_REPLICAS`, ADR 0022). `None` with both unset. Stamped on every receipt.
+    pub replica: Option<ReplicaRef>,
 }
 
 /// The operator's provider API keys, as read from `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and
@@ -136,6 +147,10 @@ impl std::fmt::Debug for OperatorKeys {
 
 /// Default for [`ProxyConfig::max_concurrency`] when `FIRSTPASS_MAX_CONCURRENCY` is unset.
 const DEFAULT_MAX_CONCURRENCY: usize = 512;
+/// Default for [`ProxyConfig::disconnect_grace`].
+const DEFAULT_DISCONNECT_GRACE: Duration = Duration::from_secs(30);
+/// Default for [`ProxyConfig::body_timeout`].
+const DEFAULT_BODY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Errors that prevent the proxy from starting.
 #[derive(Debug, thiserror::Error)]
@@ -171,6 +186,11 @@ pub enum ConfigError {
     /// `vk_` tenant id). Refusing to start is deliberate: serving would be a silent fail-open.
     #[error("virtual keys: {0}")]
     VirtualKeys(String),
+
+    /// The replica settings are incomplete, malformed, or ask for something more than one replica
+    /// cannot do correctly (ADR 0022).
+    #[error("replicas: {0}")]
+    Replica(String),
 }
 
 impl ProxyConfig {
@@ -228,9 +248,11 @@ impl ProxyConfig {
             lookup("FIRSTPASS_UPSTREAM_GEMINI").unwrap_or_else(|| UNROUTABLE.to_owned());
         let db_path = lookup("FIRSTPASS_DB").unwrap_or_else(|| "firstpass.db".to_owned());
         let tenant_id = lookup("FIRSTPASS_TENANT").unwrap_or_else(|| "default".to_owned());
-        let prompt_salt = lookup("FIRSTPASS_PROMPT_SALT").unwrap_or_else(|| {
+        // Blank is unset: an empty Secret key must not leave hashes with no secret in them.
+        let salt = lookup("FIRSTPASS_PROMPT_SALT").filter(|s| !s.trim().is_empty());
+        let prompt_salt = salt.unwrap_or_else(|| {
             tracing::warn!(
-                "FIRSTPASS_PROMPT_SALT is unset — using the built-in dev default; \
+                "FIRSTPASS_PROMPT_SALT is unset or blank — using the built-in dev default; \
                  set a real secret before handling production traffic"
             );
             DEFAULT_PROMPT_SALT.to_owned()
@@ -241,8 +263,12 @@ impl ProxyConfig {
             "enforce" => Mode::Enforce,
             other => return Err(ConfigError::UnsupportedMode(other.to_owned())),
         };
+        let replica = replica_from(lookup("FIRSTPASS_REPLICA_ID"), lookup("FIRSTPASS_REPLICAS"))?;
         let (routing, config_hash) = match lookup("FIRSTPASS_CONFIG_TOML") {
-            Some(toml) => (Some(parse_routing(&toml)?), Some(hash_of(&toml))),
+            Some(toml) => (
+                Some(parse_routing(&toml, replica.as_ref())?),
+                Some(hash_of(&toml)),
+            ),
             None => (None, None),
         };
         let max_concurrency = match lookup("FIRSTPASS_MAX_CONCURRENCY") {
@@ -251,6 +277,21 @@ impl ProxyConfig {
             })?,
             None => DEFAULT_MAX_CONCURRENCY,
         };
+        let seconds = |name: &str, least: u64, default: Duration| match lookup(name) {
+            Some(s) => match s.trim().parse::<u64>() {
+                Ok(secs) if (least..=600).contains(&secs) => Ok(Duration::from_secs(secs)),
+                _ => Err(ConfigError::Config(format!(
+                    "{name}={s:?}: a whole number of seconds from {least} to 600"
+                ))),
+            },
+            None => Ok(default),
+        };
+        let disconnect_grace = seconds(
+            "FIRSTPASS_DISCONNECT_GRACE_SECS",
+            0,
+            DEFAULT_DISCONNECT_GRACE,
+        )?;
+        let body_timeout = seconds("FIRSTPASS_BODY_TIMEOUT_SECS", 1, DEFAULT_BODY_TIMEOUT)?;
 
         // Multi-tenant auth (ADR 0004 §D1) — default OFF. Anything other than an explicit truthy
         // value leaves single-operator behavior byte-identical.
@@ -327,6 +368,28 @@ impl ProxyConfig {
             gemini: operator_key("GEMINI_API_KEY"),
         };
 
+        if shares(replica.as_ref()).is_some() {
+            let refuse = |why: &str| Err(ConfigError::Replica(why.to_owned()));
+            if virtual_keys {
+                return refuse(
+                    "FIRSTPASS_VIRTUAL_KEYS needs one replica: each replica has its own key table, \
+                     so a key revoked on one keeps working on the others",
+                );
+            }
+            if lookup("FIRSTPASS_MCP_GATEWAY").as_deref() == Some("1") {
+                return refuse(
+                    "FIRSTPASS_MCP_GATEWAY needs one replica: MCP sessions and tool pins are kept \
+                     in one process",
+                );
+            }
+            if prompt_salt == DEFAULT_PROMPT_SALT {
+                return refuse(
+                    "set FIRSTPASS_PROMPT_SALT to one secret value, the same on every replica: it \
+                     decides which sessions a rollout, challenger or audit slice picks",
+                );
+            }
+        }
+
         Ok(Self {
             bind,
             upstream_anthropic,
@@ -341,6 +404,8 @@ impl ProxyConfig {
             prices: price_table(routing.as_ref()),
             routing,
             max_concurrency,
+            disconnect_grace,
+            body_timeout,
             tenant_rate_per_sec,
             receipts_mode,
             default_routing_mode,
@@ -349,6 +414,7 @@ impl ProxyConfig {
             config_hash,
             require_metrics_auth,
             require_panel_auth,
+            replica,
         })
     }
 
@@ -358,7 +424,7 @@ impl ProxyConfig {
     /// # Errors
     /// [`ConfigError::Config`] if `toml` fails to parse or validate.
     pub fn with_routing_toml(&self, toml: &str) -> Result<Self, ConfigError> {
-        let routing = Some(parse_routing(toml)?);
+        let routing = Some(parse_routing(toml, self.replica.as_ref())?);
         Ok(Self {
             prices: price_table(routing.as_ref()),
             routing,
@@ -366,10 +432,74 @@ impl ProxyConfig {
             ..self.clone()
         })
     }
+
+    /// How many replicas the configured caps are divided between, when there is more than one.
+    #[must_use]
+    pub fn shares(&self) -> Option<u32> {
+        shares(self.replica.as_ref())
+    }
 }
 
-fn parse_routing(toml: &str) -> Result<RoutingConfig, ConfigError> {
-    RoutingConfig::parse(toml).map_err(|e| ConfigError::Config(e.to_string()))
+fn shares(replica: Option<&ReplicaRef>) -> Option<u32> {
+    replica.map(|r| r.of).filter(|n| *n > 1)
+}
+
+/// The replica identity from its two variables: both or neither.
+fn replica_from(id: Option<String>, of: Option<String>) -> Result<Option<ReplicaRef>, ConfigError> {
+    match (id, of) {
+        (None, None) => Ok(None),
+        (Some(id), Some(of)) => {
+            let of = of.trim().parse().map_err(|_| {
+                ConfigError::Replica(format!("FIRSTPASS_REPLICAS={of:?} is not a whole number"))
+            })?;
+            ReplicaRef::new(id.trim(), of)
+                .map(Some)
+                .map_err(|e| ConfigError::Replica(e.to_string()))
+        }
+        _ => Err(ConfigError::Replica(
+            "set FIRSTPASS_REPLICA_ID and FIRSTPASS_REPLICAS together, or neither".to_owned(),
+        )),
+    }
+}
+
+/// Parse a routing document into what THIS process may enforce. The only way in, at startup and on
+/// reload, so a reload cannot restore the undivided caps.
+fn parse_routing(toml: &str, replica: Option<&ReplicaRef>) -> Result<RoutingConfig, ConfigError> {
+    let mut c = RoutingConfig::parse(toml).map_err(|e| ConfigError::Config(e.to_string()))?;
+    let Some(n) = shares(replica) else {
+        return Ok(c);
+    };
+    if let Some((ix, _)) = c
+        .routes
+        .iter()
+        .enumerate()
+        .find(|(_, r)| r.challenger.iter().any(|ch| ch.redis_url.is_none()))
+    {
+        return Err(ConfigError::Replica(format!(
+            "route {ix} has a [route.challenger] with no redis_url: each replica would run its own \
+             test, and a halt on one would not reach the others. Set redis_url (it needs a build \
+             with the redis-cache feature), or run one replica"
+        )));
+    }
+    // ADR 0022: the replicas share no counter, so each enforces an equal share and the shares add
+    // up to the cap. `per_request_usd` is not divided (a request runs on one replica), nor is a
+    // paired challenger's ceiling (its spend is counted in the shared log).
+    let n = f64::from(n);
+    let share = |cap: &mut Option<f64>| {
+        if let Some(cap) = cap {
+            *cap /= n;
+        }
+    };
+    share(&mut c.budget.per_session_usd);
+    share(&mut c.budget.per_day_usd);
+    for shadow in c.routes.iter_mut().filter_map(|r| r.shadow.as_mut()) {
+        shadow.max_usd_per_day /= n;
+    }
+    // Each replica certifies on its own stream; at delta/n each, all n hold together at delta.
+    if let Some(e) = &mut c.escalation.eprocess {
+        e.delta /= n;
+    }
+    Ok(c)
 }
 
 fn hash_of(toml: &str) -> String {
@@ -444,6 +574,33 @@ mod tests {
     }
 
     #[test]
+    fn the_disconnect_grace_is_bounded() {
+        let grace = |v: Option<&str>| {
+            ProxyConfig::from_lookup(|k| {
+                v.filter(|_| k == "FIRSTPASS_DISCONNECT_GRACE_SECS")
+                    .map(str::to_owned)
+            })
+            .map(|c| c.disconnect_grace.as_secs())
+        };
+        assert_eq!(grace(None).unwrap(), 30);
+        for (v, secs) in [("0", 0), ("45", 45), ("600", 600)] {
+            assert_eq!(grace(Some(v)).unwrap(), secs);
+        }
+        for bad in ["601", "-1", "1.5", "", "30s"] {
+            assert!(grace(Some(bad)).is_err(), "{bad:?}");
+        }
+        let body = |v: Option<&str>| {
+            ProxyConfig::from_lookup(|k| {
+                v.filter(|_| k == "FIRSTPASS_BODY_TIMEOUT_SECS")
+                    .map(str::to_owned)
+            })
+            .map(|c| c.body_timeout.as_secs())
+        };
+        assert_eq!((body(None).unwrap(), body(Some("5")).unwrap()), (60, 5));
+        assert!(body(Some("0")).is_err() && body(Some("601")).is_err());
+    }
+
+    #[test]
     fn bad_max_concurrency_is_an_error() {
         let result = ProxyConfig::from_lookup(|key| {
             (key == "FIRSTPASS_MAX_CONCURRENCY").then(|| "not-a-number".to_owned())
@@ -469,6 +626,149 @@ mod tests {
             ProxyConfig::from_lookup(|key| (key == "FIRSTPASS_MODE").then(|| "enforce".to_owned()))
                 .unwrap();
         assert_eq!(cfg.mode, Mode::Enforce);
+    }
+
+    #[test]
+    fn replica_identity_is_both_variables_or_neither() {
+        let load = |id: Option<&str>, of: Option<&str>| {
+            ProxyConfig::from_lookup(|k| {
+                match k {
+                    "FIRSTPASS_REPLICA_ID" => id,
+                    "FIRSTPASS_REPLICAS" => of,
+                    "FIRSTPASS_PROMPT_SALT" => Some("s3cret"),
+                    _ => None,
+                }
+                .map(str::to_owned)
+            })
+            .map(|c| c.replica)
+        };
+        assert_eq!(load(None, None).unwrap(), None);
+        let r = load(Some("my-fp-2"), Some("3")).unwrap().unwrap();
+        assert_eq!((r.id.as_str(), r.of), ("my-fp-2", 3));
+        for (id, of) in [
+            (Some("fp-0"), None),
+            (None, Some("3")),
+            (Some("fp-3"), Some("3")), // ordinals start at 0
+            (Some("fp-0"), Some("0")),
+            (Some("fp-0"), Some("1001")),
+            (Some("fp-0"), Some("three")),
+            (Some("fp"), Some("3")),
+            (Some("fp-"), Some("3")),
+            (Some("-0"), Some("3")),
+            (Some("fp-01"), Some("3")),
+            (Some("FP-0"), Some("3")),
+            (Some("fp.x-0"), Some("3")),
+            (Some(""), Some("")),
+        ] {
+            let got = load(id, of);
+            assert!(
+                matches!(got, Err(ConfigError::Replica(_))),
+                "{id:?} {of:?}: {got:?}"
+            );
+        }
+    }
+
+    /// Two replicas, with `env` on top of a working configuration.
+    fn of_two(env: &[(&str, &str)]) -> Result<ProxyConfig, ConfigError> {
+        let base = [
+            ("FIRSTPASS_REPLICA_ID", "fp-1"),
+            ("FIRSTPASS_REPLICAS", "2"),
+            ("FIRSTPASS_PROMPT_SALT", "s3cret"),
+        ];
+        let set: std::collections::HashMap<&str, &str> = base.iter().chain(env).copied().collect();
+        ProxyConfig::from_lookup(|k| set.get(k).map(|v| (*v).to_owned()))
+    }
+
+    const CAPPED: &str = "[budget]\nper_request_usd = 1.0\nper_session_usd = 6.0\n\
+         per_day_usd = 10.0\n[escalation.eprocess]\nalpha = 0.1\ndelta = 0.05\n\
+         [[route]]\nmatch = {}\nmode = \"observe\"\nladder = [\"anthropic/claude-haiku-4-5\"]\n\
+         gates = [\"non-empty\"]\n[route.shadow]\nsample_rate = 0.5\nmax_usd_per_day = 4.0\n";
+
+    #[test]
+    fn caps_and_delta_are_shared_out_at_startup_and_on_reload() {
+        let read = |c: &ProxyConfig| {
+            let r = c.routing.as_ref().unwrap();
+            [
+                r.budget.per_request_usd.unwrap(),
+                r.budget.per_session_usd.unwrap(),
+                r.budget.per_day_usd.unwrap(),
+                r.routes[0].shadow.as_ref().unwrap().max_usd_per_day,
+                r.escalation.eprocess.as_ref().unwrap().delta,
+            ]
+        };
+        let shared = [1.0, 3.0, 5.0, 2.0, 0.025];
+        let c = of_two(&[("FIRSTPASS_CONFIG_TOML", CAPPED)]).unwrap();
+        assert_eq!(read(&c), shared);
+        assert_eq!(read(&c.with_routing_toml(CAPPED).unwrap()), shared);
+        // The controller, and so every receipt's certificate, is built at the divided delta.
+        let e = crate::run::build_eprocess(&c).unwrap();
+        assert_eq!(e.lock().unwrap().delta(), 0.025);
+        // One replica, named or not, keeps the caps as written.
+        let whole = [1.0, 6.0, 10.0, 4.0, 0.05];
+        for env in [
+            &[
+                ("FIRSTPASS_REPLICA_ID", "fp-0"),
+                ("FIRSTPASS_REPLICAS", "1"),
+            ][..],
+            &[],
+        ] {
+            let one = ProxyConfig::from_lookup(|k| match k {
+                "FIRSTPASS_CONFIG_TOML" => Some(CAPPED.to_owned()),
+                _ => env
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| (*v).to_owned()),
+            })
+            .unwrap();
+            assert_eq!(read(&one), whole);
+            assert_eq!(read(&one.with_routing_toml(CAPPED).unwrap()), whole);
+        }
+    }
+
+    #[test]
+    fn more_than_one_replica_refuses_what_it_cannot_do_correctly() {
+        let challenger = "[[route]]\nmatch = {}\nmode = \"enforce\"\n\
+             ladder = [\"anthropic/claude-sonnet-5\"]\ngates = [\"non-empty\"]\n\
+             [[route.challenger]]\nladder = [\"anthropic/claude-haiku-4-5\"]\npercent = 50.0\n";
+        let shared = format!("{challenger}redis_url = \"redis://127.0.0.1:1\"\n");
+        for (env, names) in [
+            (("FIRSTPASS_VIRTUAL_KEYS", "1"), "FIRSTPASS_VIRTUAL_KEYS"),
+            (("FIRSTPASS_MCP_GATEWAY", "1"), "FIRSTPASS_MCP_GATEWAY"),
+            (("FIRSTPASS_PROMPT_SALT", ""), "FIRSTPASS_PROMPT_SALT"),
+            (("FIRSTPASS_PROMPT_SALT", " \t\n"), "FIRSTPASS_PROMPT_SALT"),
+            (
+                ("FIRSTPASS_PROMPT_SALT", DEFAULT_PROMPT_SALT),
+                "FIRSTPASS_PROMPT_SALT",
+            ),
+            (("FIRSTPASS_CONFIG_TOML", challenger), "redis_url"),
+        ] {
+            let err = of_two(&[env]).unwrap_err();
+            assert!(matches!(err, ConfigError::Replica(_)), "{err}");
+            assert!(err.to_string().contains(names), "{err}");
+            // All of it still works with one.
+            assert!(
+                of_two(&[
+                    ("FIRSTPASS_REPLICA_ID", "fp-0"),
+                    ("FIRSTPASS_REPLICAS", "1"),
+                    env
+                ])
+                .is_ok()
+            );
+        }
+        let ok = of_two(&[("FIRSTPASS_CONFIG_TOML", &shared)]).unwrap();
+        // Nor can a reload bring one in.
+        assert!(ok.with_routing_toml(challenger).is_err());
+    }
+
+    /// An empty Secret key is not a secret: nothing may be hashed with it.
+    #[test]
+    fn a_blank_salt_is_no_salt() {
+        for (salt, want) in [("", None), ("  ", None), ("\n", None), (" s ", Some(" s "))] {
+            let c = ProxyConfig::from_lookup(|k| {
+                (k == "FIRSTPASS_PROMPT_SALT").then(|| salt.to_owned())
+            });
+            assert_eq!(c.unwrap().prompt_salt, want.unwrap_or(DEFAULT_PROMPT_SALT));
+        }
     }
 
     #[test]
