@@ -756,6 +756,14 @@ pub fn filter_anthropic_beta(headers: &mut HeaderMap) {
     }
 }
 
+/// A VK request is paid with the operator's OpenAI key, so the caller has no say in the
+/// organization or project it bills or the betas it turns on.
+pub fn strip_openai_scope(headers: &mut HeaderMap) {
+    for name in crate::upstream::OPENAI_SCOPE_HEADERS {
+        headers.remove(name);
+    }
+}
+
 /// Finding B: a VK model request body must be ONE unambiguous JSON object. `Err` (400) for
 /// invalid JSON, a non-object, or a duplicate key at any depth: serde keeps the last duplicate
 /// while a typed parse fails on it, so the proxy and the upstream could read different bodies.
@@ -4029,6 +4037,48 @@ mod serving_tests {
             assert_eq!(status, StatusCode::OK, "{uri} {body}: {out}");
         }
         assert_eq!(mock.hits().len(), allowed.len());
+    }
+
+    /// The operator's OpenAI key is used with the operator's organization, project and betas,
+    /// whatever the caller sends, on observe and enforce alike.
+    #[tokio::test]
+    async fn a_virtual_key_cannot_choose_the_openai_organization_project_or_beta() {
+        for toml in [
+            PRICES.to_owned(),
+            enforce_toml(r#"["openai/gpt-4o-mini"]"#, ""),
+        ] {
+            let mock = Mock::default();
+            let upstream = spawn_mock(mock.clone()).await;
+            let db = temp_db();
+            let h = harness(vk_config(&db, &upstream, Some(toml), &["openai"], &[])).await;
+            let k = mk_key(&db, 100.0, &KeySpec::default());
+            for (uri, body) in [
+                (
+                    "/v1/chat/completions",
+                    json!({"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]}),
+                ),
+                (
+                    "/v1/responses",
+                    json!({"model": "gpt-4o-mini", "input": "hi", "store": false}),
+                ),
+            ] {
+                let req = axum::http::Request::post(uri)
+                    .header("authorization", format!("Bearer {}", k.plaintext()))
+                    .header("openai-organization", DECOY)
+                    .header("openai-project", DECOY)
+                    .header("openai-beta", DECOY)
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let (status, body) = h.send(req).await;
+                assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            }
+            let hits = mock.hits();
+            assert_eq!(hits.len(), 2);
+            for hit in hits {
+                assert!(!hit.dump.contains(DECOY), "{}", hit.dump);
+                assert!(hit.dump.contains(&op("openai")), "{}", hit.dump);
+            }
+        }
     }
 
     /// Finding 4: `anthropic-beta` reaches the upstream holding only allow-listed flags (observe

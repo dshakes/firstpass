@@ -286,3 +286,83 @@ async fn a_pool_with_no_key_set_is_skipped() {
     assert_eq!(calls.lock().unwrap().len(), 1);
     assert_eq!(calls.lock().unwrap()[0].path, "/v1/messages");
 }
+
+// ── OpenAI-Organization / OpenAI-Project / OpenAI-Beta ───────────────────────
+
+/// They follow the caller's own key to the built-in `openai` provider, and to nothing else: not
+/// another vendor, not another OpenAI-dialect host, not a custom block that is trusted with the
+/// caller's key, not a call paid with a key the caller did not send.
+#[tokio::test]
+async fn openai_scope_headers_reach_the_built_in_openai_vendor_only() {
+    let (url, calls) = upstream(|call| match call.path.as_str() {
+        "/v1/messages" => (200, anthropic_ok()),
+        _ => (200, openai_ok()),
+    })
+    .await;
+    let block = |id: &str, line: &str| {
+        format!(
+            "[[provider]]\nid = \"{id}\"\ndialect = \"openai\"\nbase_url = \"{url}\"\n{line}\n\
+             [[price]]\nmodel = \"{id}/m\"\ninput_per_mtok = 1.0\noutput_per_mtok = 1.0\n"
+        )
+    };
+    let extra = block("custom", "")
+        + &block("trusted", "forward_caller_key = true")
+        // An OpenAI-dialect host with a key of its own, as the built-in `groq` is.
+        + &block("keyed", "api_key_env = \"CARGO_PKG_NAME\"")
+        + &azure(&url, "CARGO_PKG_NAME");
+    const SCOPE: [(&str, &str); 3] = [
+        ("openai-organization", "org-caller"),
+        ("openai-project", "proj-caller"),
+        ("openai-beta", "beta-caller"),
+    ];
+    let bearer = ("authorization", "Bearer caller");
+    let responses = json!({"model": "x", "input": "hi", "store": false});
+    let mut cases = vec![
+        ("openai/gpt-4.1-mini", CHAT, vec![bearer], true),
+        ("openai/gpt-4.1-mini", RESPONSES, vec![bearer], true),
+        // Whatever key pays here, the caller did not send it.
+        ("openai/gpt-4.1-mini", CHAT, vec![], false),
+        ("openai/gpt-4.1-mini", MESSAGES, vec![bearer], false),
+        (SONNET, CHAT, vec![bearer], false),
+    ];
+    for rung in ["custom/m", "trusted/m", "keyed/m", "azure/m"] {
+        cases.push((rung, CHAT, vec![bearer], false));
+    }
+    for (rung, uri, mut headers, forwarded) in cases {
+        let case = format!("{uri} -> {rung}");
+        headers.extend(SCOPE);
+        let (state, _rx) = app_state(&url, &[rung], &extra);
+        let body = if uri == RESPONSES {
+            responses.clone()
+        } else {
+            hi()
+        };
+        let (status, text) = post(&state, uri, &headers, &body).await;
+        assert_eq!(status, 200, "{case}: {text}");
+        let call = calls.lock().unwrap().pop().unwrap();
+        for (name, value) in SCOPE {
+            let want = forwarded.then_some(value);
+            assert_eq!(call.header(name), want, "{case}: {name}");
+        }
+    }
+}
+
+/// An observe relay to OpenAI carries them; one to Anthropic does not.
+#[tokio::test]
+async fn openai_scope_headers_are_relayed_to_openai_only_in_observe() {
+    let (url, calls) = upstream(|_| (200, openai_ok())).await;
+    let (mut state, _rx) = app_state(&url, &[SONNET], "");
+    let mut config = (*state.config).clone();
+    config.routing = None;
+    state.config = Arc::new(config);
+    let headers = [("authorization", "Bearer k"), ("openai-project", "proj")];
+    for (uri, want) in [
+        (CHAT, Some("proj")),
+        (RESPONSES, Some("proj")),
+        (MESSAGES, None),
+    ] {
+        assert_eq!(post(&state, uri, &headers, &hi()).await.0, 200, "{uri}");
+        let call = calls.lock().unwrap().pop().unwrap();
+        assert_eq!(call.header("openai-project"), want, "{uri}");
+    }
+}

@@ -360,6 +360,9 @@ pub struct Auth {
     pub anthropic_beta: Option<String>,
     /// `anthropic-version` header value. When set, overrides the default `2023-06-01`.
     pub anthropic_version: Option<String>,
+    /// The caller's `OpenAI-Organization` / `OpenAI-Project` / `OpenAI-Beta` headers, taken only
+    /// beside the caller's own OpenAI key and sent only by the built-in `openai` provider.
+    pub openai_scope: HeaderMap,
     /// Google Gemini API key from the inbound request's `x-goog-api-key` header, **only on
     /// Gemini-dialect requests** (`/v1beta/models/{model}:generateContent`).
     /// Never populated from env. A Gemini rung that must work for non-Gemini callers (a mixed
@@ -392,6 +395,7 @@ impl std::fmt::Debug for Auth {
             )
             .field("anthropic_beta", &self.anthropic_beta)
             .field("anthropic_version", &self.anthropic_version)
+            .field("openai_scope", &self.openai_scope)
             .field("gemini_key", &self.gemini_key.as_ref().map(|_| "***"))
             .field("latency", &self.latency)
             .field("no_ambient", &self.no_ambient)
@@ -434,6 +438,17 @@ impl Auth {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(str::to_owned);
+
+        // They scope the key they came with: beside no key, the server's own would be used, and
+        // whose organization that bills is the operator's choice.
+        let mut openai_scope = HeaderMap::new();
+        if dialect == firstpass_core::Dialect::Openai && bearer.is_some() {
+            for name in crate::upstream::OPENAI_SCOPE_HEADERS {
+                for value in headers.get_all(name) {
+                    openai_scope.append(name, value.clone());
+                }
+            }
+        }
 
         let (openai_key, anthropic_bearer) = match dialect {
             firstpass_core::Dialect::Anthropic => {
@@ -492,6 +507,7 @@ impl Auth {
             anthropic_bearer,
             anthropic_beta,
             anthropic_version,
+            openai_scope,
             gemini_key,
             latency: latency_of(headers),
             no_ambient: false,
@@ -597,6 +613,7 @@ impl Auth {
             openai_key: None,
             anthropic_bearer: None,
             gemini_key: None,
+            openai_scope: HeaderMap::new(),
             no_ambient: true,
             ..self.clone()
         }
@@ -1719,6 +1736,8 @@ pub struct OpenAiProvider {
     /// Env vars of a key pool, used instead of `api_key_env` when not empty. See
     /// [`Provider::rotates_keys`].
     pub api_key_envs: Vec<String>,
+    /// The built-in `openai` provider, the only one sent [`Auth::openai_scope`].
+    pub is_openai: bool,
     /// Shared, connection-pooled HTTP client.
     pub http: reqwest::Client,
 }
@@ -1779,7 +1798,7 @@ impl Provider for OpenAiProvider {
         };
         let mut answer = Err(ProviderError::Transport("no key to call with".to_owned()));
         for (i, key) in self.keys(auth).iter().enumerate() {
-            answer = self.send(&url, &body, key).await;
+            answer = self.send(&url, &body, key, auth).await;
             // Only a rate limit is about the key; any other failure would repeat with the next.
             if !answer.as_ref().is_err_and(ProviderError::is_rate_limited) {
                 break;
@@ -1857,8 +1876,12 @@ impl OpenAiProvider {
         url: &str,
         body: &Value,
         key: &str,
+        auth: &Auth,
     ) -> Result<bytes::Bytes, ProviderError> {
         let mut call = self.http.post(url).json(body);
+        if self.is_openai {
+            call = call.headers(auth.openai_scope.clone());
+        }
         if !key.is_empty() {
             call = match self.azure_api_version {
                 Some(_) => call.header("api-key", key),
@@ -2672,6 +2695,7 @@ fn openai_compatible(def: &firstpass_core::ProviderDef, http: &reqwest::Client) 
         api_key_env: def.api_key_env.clone(),
         azure_api_version: def.api_version.clone(),
         api_key_envs: def.api_key_envs.clone(),
+        is_openai: false,
         http: http.clone(),
     }
 }
@@ -2724,6 +2748,7 @@ impl ProviderRegistry {
             Arc::new(OpenAiProvider {
                 id: "openai".to_owned(),
                 base_url: openai_base.into(),
+                is_openai: true,
                 http: http.clone(),
                 ..OpenAiProvider::default()
             }),
@@ -2892,6 +2917,18 @@ impl Provider for MockProvider {
 mod tests {
     /// Every provider's way of saying "stopped at the output-token limit" is recognised, and a
     /// normal stop or an unknown shape is not.
+    #[test]
+    fn a_provider_that_gets_no_caller_key_gets_no_openai_scope_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer caller".parse().unwrap());
+        for name in crate::upstream::OPENAI_SCOPE_HEADERS {
+            headers.insert(name, "caller".parse().unwrap());
+        }
+        let auth = Auth::from_headers(&headers, firstpass_core::Dialect::Openai);
+        assert_eq!(auth.openai_scope.len(), 3);
+        assert!(auth.without_caller_keys().openai_scope.is_empty());
+    }
+
     /// The pool's own rule, without the `OwnKeyOnly` wrapper the registry adds.
     #[test]
     fn a_key_pool_never_includes_the_callers_key() {
@@ -3997,6 +4034,7 @@ mod tests {
     #[test]
     fn auth_debug_never_prints_key_material() {
         let auth = Auth {
+            openai_scope: HeaderMap::new(),
             anthropic_key: Some("sk-ant-super-secret".to_owned()),
             openai_key: Some("sk-oai-super-secret".to_owned()),
             anthropic_bearer: Some("oauth-super-secret".to_owned()),
@@ -4396,6 +4434,7 @@ mod tests {
             reasoning_effort: None,
         };
         let auth = Auth {
+            openai_scope: HeaderMap::new(),
             anthropic_key: None, // no API key — use Bearer fallback
             openai_key: None,    // OpenAI key must NOT be forwarded to Anthropic
             anthropic_bearer: Some("oauth-bearer-token".to_owned()),
@@ -4832,6 +4871,7 @@ mod tests {
 
         // Auth with an openai_key set (e.g., from OPENAI_API_KEY env) but no anthropic creds.
         let auth = Auth {
+            openai_scope: HeaderMap::new(),
             anthropic_key: None,
             openai_key: Some("sk-openai-from-env".to_owned()),
             anthropic_bearer: None,
@@ -4901,6 +4941,7 @@ mod tests {
         };
         // Client sends Bearer only — no x-api-key.  Bearer must win over the server env key.
         let auth = Auth {
+            openai_scope: HeaderMap::new(),
             anthropic_key: Some("client-anthropic-key".to_owned()),
             openai_key: None,
             anthropic_bearer: Some("client-oauth-token".to_owned()),
@@ -4933,6 +4974,7 @@ mod tests {
     #[test]
     fn anthropic_credential_order() {
         let auth = |key: Option<&str>, bearer: Option<&str>| Auth {
+            openai_scope: HeaderMap::new(),
             anthropic_key: key.map(str::to_owned),
             openai_key: Some("openai".to_owned()),
             anthropic_bearer: bearer.map(str::to_owned),
@@ -5037,6 +5079,7 @@ mod tests {
         };
         // Both x-api-key and Bearer present: x-api-key must win.
         let auth = Auth {
+            openai_scope: HeaderMap::new(),
             anthropic_key: Some("sk-real-api-key".to_owned()),
             openai_key: None,
             anthropic_bearer: Some("oauth-bearer-ignored".to_owned()),

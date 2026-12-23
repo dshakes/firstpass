@@ -19,7 +19,17 @@ const ANTHROPIC_REQUEST_HEADERS: &[&str] = &[
     "anthropic-beta",
     "content-type",
 ];
-const OPENAI_REQUEST_HEADERS: &[&str] = &["authorization", "content-type"];
+const OPENAI_REQUEST_HEADERS: &[&str] = &[
+    "authorization",
+    "content-type",
+    OPENAI_SCOPE_HEADERS[0],
+    OPENAI_SCOPE_HEADERS[1],
+    OPENAI_SCOPE_HEADERS[2],
+];
+/// Which organization and project an OpenAI key bills, and which betas it uses. They mean nothing
+/// to another vendor, and with a key that is not the caller's they are not the caller's to choose.
+pub const OPENAI_SCOPE_HEADERS: [&str; 3] =
+    ["openai-organization", "openai-project", "openai-beta"];
 
 /// Build an upstream POST request to `{base}{path}`, forwarding the headers in `allowed` and the
 /// caller's body byte-for-byte. Shared by the buffered and streaming paths of both vendors.
