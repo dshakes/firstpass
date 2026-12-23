@@ -7,7 +7,8 @@
 //! same response body a buffered call would have. Everything after that is the buffered code.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use tokio::sync::mpsc;
 use crate::error::ProxyError;
 use crate::provider::{ModelResponse, ProviderError, anthropic_cache_writes};
 use crate::proxy;
+use crate::upstream::MAX_ANSWER_BYTES;
 
 /// Frames queued for a client that reads slower than the provider writes. When full, the upstream
 /// read waits, so a slow client never makes the proxy hold more than this.
@@ -77,11 +79,14 @@ struct State {
     tail: Tail,
     released: String,
     first_release_ms: Option<u64>,
+    /// Why the stream was given up on, when it did not just end early.
+    cut: Option<&'static str>,
     record: Option<WindowRecord>,
 }
 
 enum Frame {
-    Part(String),
+    /// Answer text, and its length in characters.
+    Part(String, u64),
     Last(String),
 }
 
@@ -95,6 +100,8 @@ pub struct Window {
     hold: u32,
     /// Worst-case USD of one call, by rung.
     worst: HashMap<String, f64>,
+    /// Characters the client's connection has taken.
+    taken: Arc<AtomicU64>,
     state: Mutex<State>,
 }
 
@@ -102,7 +109,7 @@ impl std::fmt::Debug for Frame {
     /// Never the text: it is model output.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Part(_) => "Part",
+            Self::Part(..) => "Part",
             Self::Last(_) => "Last",
         })
     }
@@ -122,14 +129,16 @@ pub(crate) fn open(
         },
         ..State::default()
     };
+    let taken = Arc::<AtomicU64>::default();
     let window = Window {
         tx,
         dialect,
         hold,
         worst,
+        taken: Arc::clone(&taken),
         state: Mutex::new(state),
     };
-    (window, ClientBody::new(rx, dialect))
+    (window, ClientBody::new(rx, dialect, taken))
 }
 
 impl Window {
@@ -188,12 +197,24 @@ impl Window {
         (!same).then_some("content_mismatch")
     }
 
+    /// Why the stream did not finish, as a reason token.
+    pub(crate) fn cut_reason(&self) -> &'static str {
+        self.state().cut.unwrap_or("incomplete")
+    }
+
     /// Set how this answer ended, for the receipt.
     pub(crate) fn record(&self, outcome: WindowOutcome, reason: Option<&str>, estimated: bool) {
         let mut s = self.state();
+        // A client still reading gets everything queued before the end is; one that left got only
+        // what its connection took.
+        let released_chars = if s.gone || self.tx.is_closed() {
+            self.taken.load(Ordering::Acquire)
+        } else {
+            s.released.chars().count() as u64
+        };
         s.record = Some(WindowRecord {
             hold_chars: self.hold,
-            released_chars: s.released.chars().count() as u64,
+            released_chars,
             outcome,
             reason: reason.map(str::to_owned),
             first_release_ms: s.first_release_ms,
@@ -236,14 +257,20 @@ impl Window {
             if text.is_empty() {
                 return Ok(());
             }
-            self.release(&mut s, &text)
+            let chars = text.chars().count() as u64;
+            Frame::Part(self.release(&mut s, &text), chars)
         };
-        let sent = tokio::time::timeout(STALL, self.tx.send(Frame::Part(frame))).await;
-        if matches!(sent, Ok(Ok(()))) {
+        if self.send(frame).await {
             return Ok(());
         }
         self.state().gone = true;
         Err(ProviderError::Transport("the client is gone".to_owned()))
+    }
+
+    /// Queue a frame; `false` if the client is gone or has stalled.
+    async fn send(&self, frame: Frame) -> bool {
+        let sent = tokio::time::timeout(STALL, self.tx.send(frame)).await;
+        matches!(sent, Ok(Ok(())))
     }
 
     /// Render `text` as the client's next event, after the opening frames if it is the first.
@@ -320,7 +347,7 @@ impl Window {
         });
         let body = body.unwrap_or_else(|e| error_sse(self.dialect, &e));
         // A client that left will not see it; the receipt is already written.
-        let _ = self.tx.send(Frame::Last(comment + &body)).await;
+        let _ = self.send(Frame::Last(comment + &body)).await;
     }
 }
 
@@ -383,11 +410,12 @@ pub(crate) struct ClientBody {
     rx: mpsc::Receiver<Frame>,
     ticks: tokio::time::Interval,
     dialect: Dialect,
+    taken: Arc<AtomicU64>,
     done: bool,
 }
 
 impl ClientBody {
-    fn new(rx: mpsc::Receiver<Frame>, dialect: Dialect) -> Self {
+    fn new(rx: mpsc::Receiver<Frame>, dialect: Dialect, taken: Arc<AtomicU64>) -> Self {
         let mut ticks = tokio::time::interval(proxy::SSE_KEEPALIVE_EVERY);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticks.reset();
@@ -395,6 +423,7 @@ impl ClientBody {
             rx,
             ticks,
             dialect,
+            taken,
             done: false,
         }
     }
@@ -411,7 +440,8 @@ impl futures_core::Stream for ClientBody {
             return Poll::Ready(None);
         }
         let text = match self.rx.poll_recv(cx) {
-            Poll::Ready(Some(Frame::Part(text))) => {
+            Poll::Ready(Some(Frame::Part(text, chars))) => {
+                self.taken.fetch_add(chars, Ordering::AcqRel);
                 self.ticks.reset();
                 text
             }
@@ -542,9 +572,16 @@ pub(crate) async fn read(
     }
     window.begin(model);
     let mut events = SseEvents::default();
+    // Bounds the rebuilt body too: it holds no more than was read.
+    let mut size = 0;
     while !answer.done() {
         let chunk = resp.chunk().await.map_err(lost)?;
         let end = chunk.is_none();
+        size += chunk.as_ref().map_or(0, Bytes::len);
+        if size > MAX_ANSWER_BYTES {
+            window.state().cut = Some("too_large");
+            return Err(ProviderError::Decode("oversized answer".to_owned()));
+        }
         // A last event without its blank line still counts; whether the answer is whole is
         // `finish`'s question.
         events.push(chunk.as_deref().unwrap_or(b"\n\n"))?;
@@ -1087,6 +1124,25 @@ mod tests {
         assert!(steps[1].other, "thinking holds everything back");
     }
 
+    /// Only block 0's text may be sent early: each event of a later block says so by itself.
+    #[test]
+    fn s5_every_event_of_a_later_block_stops_the_release() {
+        let start = |i: u32| {
+            json!({ "type": "content_block_start", "index": i,
+                    "content_block": { "type": "text", "text": "" } })
+        };
+        let delta = |i: u32| {
+            json!({ "type": "content_block_delta", "index": i,
+                    "delta": { "type": "text_delta", "text": "a" } })
+        };
+        let (steps, _) = assemble(
+            AnthropicEvents::default(),
+            &[start(0), delta(0), start(1), delta(1)],
+        );
+        let other: Vec<bool> = steps.iter().map(|s| s.other).collect();
+        assert_eq!(other, [false, false, true, true]);
+    }
+
     #[test]
     fn chat_events_rebuild_the_buffered_body() {
         let chunk = |d: Value, f: Value| {
@@ -1179,5 +1235,56 @@ mod tests {
         assert!(window.is_gone());
         assert_eq!(taken, QUEUE + 1, "one is held, the rest are queued");
         drop(client);
+    }
+
+    fn text(t: &str) -> Step {
+        Step {
+            text: t.to_owned(),
+            ..Step::default()
+        }
+    }
+
+    /// The end of an answer waits no longer for a stalled client than its text does.
+    #[tokio::test(start_paused = true)]
+    async fn finishing_does_not_wait_forever_for_a_stalled_client() {
+        let (window, client) = open(Dialect::Anthropic, 1, HashMap::new());
+        window.begin("m");
+        for _ in 0..=QUEUE {
+            window.apply(text("ab")).await.unwrap();
+        }
+        let end = window.finish(
+            Err(ProxyError::Internal("x".to_owned())),
+            false,
+            String::new(),
+        );
+        tokio::time::timeout(2 * STALL, end)
+            .await
+            .expect("still waiting");
+        drop(client);
+    }
+
+    /// `released_chars` is what the connection took, not what was queued for it.
+    #[tokio::test]
+    async fn a_client_that_left_is_recorded_with_what_it_took() {
+        let (window, mut client) = open(Dialect::Anthropic, 1, HashMap::new());
+        window.begin("m");
+        for _ in 0..4 {
+            window.apply(text("ab")).await.unwrap();
+        }
+        std::future::poll_fn(|cx| {
+            futures_core::Stream::poll_next(std::pin::Pin::new(&mut client), cx)
+        })
+        .await;
+        let released = |w: &Window| {
+            w.record(WindowOutcome::ClientDisconnected, None, true);
+            w.take_record().unwrap().released_chars
+        };
+        assert_eq!(
+            released(&window),
+            6,
+            "still reading: it will get what is queued"
+        );
+        drop(client);
+        assert_eq!(released(&window), 2);
     }
 }

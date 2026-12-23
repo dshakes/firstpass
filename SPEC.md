@@ -512,7 +512,9 @@ A common and fair worry. The precise answer:
   until the gates have run. **It is a weaker promise**: an answer whose prefix was sent and which then
   fails is a served failure, whatever its score. That stream ends in the dialect's error event and no
   other model's answer follows. A failure with nothing sent escalates as usual. A cut stream is never a
-  pass. It is rejected at parse on a route that runs a `[guard] block_on_fail` gate. Requests it cannot
+  pass; if part of it was shown it is charged to the risk bound as a failure, as is an answer whose
+  client left before the verdict (`shown_unjudged` in `evals` and the scorecard). Neither moves the
+  adaptive threshold. It is rejected at parse on a route that runs a `[guard] block_on_fail` gate. Requests it cannot
   serve (not streaming, tools, fields outside a known list, `/v1/responses`, Gemini, speculation) are
   buffered, counted in `firstpass_stream_window_total{outcome="buffered"}` when they were streaming
   Messages or Chat requests. `x-firstpass-stream-mode: window`

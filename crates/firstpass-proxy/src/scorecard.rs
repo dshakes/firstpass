@@ -187,9 +187,11 @@ pub struct Scorecard {
     pub gates: Vec<GateRow>,
     /// Wrong answers that got past the gates.
     pub served_failure: ServedFailure,
-    /// Window-streamed answers that failed a gate after part of them was sent (ADR 0021). Counted
-    /// in `served_failure` too, unless that is measured on the audit slice.
+    /// Window-streamed answers that failed after part of them was sent (ADR 0021). Counted in
+    /// `served_failure` too; on the audit slice, those of audited sessions.
     pub failed_after_release: u64,
+    /// Answers partly shown and never judged. In no rate: nobody knows whether they were wrong.
+    pub shown_unjudged: u64,
     /// Input tokens read from the provider's cache, over the attempts that report it.
     pub cache_read_share: Option<f64>,
     /// Time this proxy adds beyond provider calls and gates; `null` if no receipt can say.
@@ -267,6 +269,7 @@ impl Scorecard {
                 .collect(),
             served_failure,
             failed_after_release: evals.failed_after_release,
+            shown_unjudged: evals.shown_unjudged,
             cache_read_share,
             proxy_overhead: (overhead.n > 0).then_some(P50P95 {
                 p50_ms: overhead.p50_ms,
@@ -325,6 +328,12 @@ impl Scorecard {
         }
         if self.enforced > 0 {
             row("wrong answers served", failure_text(self.served_failure));
+            if self.shown_unjudged > 0 {
+                row(
+                    "shown, never judged",
+                    format!("{} (stream = \"window\")", self.shown_unjudged),
+                );
+            }
             if self.failed_after_release > 0 {
                 row(
                     "failed after part sent",
@@ -688,6 +697,7 @@ mod tests {
                 "savings",
                 "schema_version",
                 "served_failure",
+                "shown_unjudged",
                 "since",
                 "stops",
                 "summary",

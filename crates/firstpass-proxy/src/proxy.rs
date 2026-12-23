@@ -1695,9 +1695,10 @@ struct FeedbackRequest {
     reporter: String,
 }
 
-/// Tell the live risk controllers whether a served answer was right. Without the score it was
-/// served on, only adaptive conformal learns from it.
-fn observe_risk(state: &AppState, score: Option<f64>, correct: bool) {
+/// Tell adaptive conformal whether a served answer was right. Reported outcomes only: a window
+/// failure must not reach it (ADR 0021). It raises the threshold on every failure, a higher
+/// threshold fails more windowed answers, and it is shared by every route.
+fn observe_adaptive(state: &AppState, correct: bool) {
     if let Some(a) = state.adaptive.as_ref()
         && let Ok(mut g) = a.lock()
     {
@@ -1706,7 +1707,11 @@ fn observe_risk(state: &AppState, score: Option<f64>, correct: bool) {
         metrics::gauge!("firstpass_realized_served_failure").set(g.realized_served_failure());
         metrics::gauge!("firstpass_served_failure_target").set(g.alpha());
     }
-    if let (Some(e), Some(score)) = (state.eprocess.as_ref(), score)
+}
+
+/// Tell the e-process whether an answer served at `score` was right.
+fn observe_eprocess(state: &AppState, score: f64, correct: bool) {
+    if let Some(e) = state.eprocess.as_ref()
         && let Ok(mut g) = e.lock()
     {
         g.observe_served(score, correct);
@@ -1873,8 +1878,11 @@ async fn feedback(
                     Some(crate::calibrate::gate_score(&a.gates, a.verdict))
                 });
                 // A window failure was counted when it was served (ADR 0021).
-                if !decision.is_some_and(|t| t.failed_after_release()) {
-                    observe_risk(&state, score, correct);
+                if !decision.is_some_and(|t| t.charged_as_shown()) {
+                    observe_adaptive(&state, correct);
+                    if let Some(score) = score {
+                        observe_eprocess(&state, score, correct);
+                    }
                 }
             }
 
@@ -4364,13 +4372,14 @@ async fn enforce_pipeline_inner(
         }
     }
 
-    // A window-streamed answer that failed after part of it was shown is a served failure whatever
-    // its score, and is known to be one now (ADR 0021). Score 1.0 charges every candidate
-    // threshold: none of them would have kept the text back. The guardrail stays out of it (it is
-    // fed outcomes from outside Firstpass only, and reacts by turning the gates off).
+    // A window-streamed answer that failed after part of it was shown, or was shown and never
+    // judged, is charged as a served failure now (ADR 0021). Score 1.0 charges every candidate
+    // threshold: none of them would have kept the text back. Only the e-process: it can withdraw a
+    // certificate but never raise a threshold past its evidence. Adaptive conformal would ratchet
+    // (see `observe_adaptive`), and the guardrail's reaction is to turn the gates off.
     let window_failed = trace.failed_after_release();
-    if window_failed {
-        observe_risk(state, Some(1.0), false);
+    if trace.charged_as_shown() {
+        observe_eprocess(state, 1.0, false);
     }
     // Where the ladder ended up, for session learning. After a window failure that is the rung
     // buffered mode would have climbed to: a client that retries must not start at the one that

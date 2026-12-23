@@ -20,7 +20,7 @@ use crate::upstream::{self, Vendor};
 
 /// Most of an embeddings answer held in memory: it is read whole to find its usage. For scale,
 /// 2,048 vectors of 3,072 32-bit floats are about 34 MB in base64.
-const MAX_EMBEDDINGS_BYTES: usize = 64 * 1024 * 1024;
+const MAX_EMBEDDINGS_BYTES: usize = upstream::MAX_ANSWER_BYTES;
 
 const EMBEDDINGS: &str = "/v1/embeddings";
 const BATCHES: &str = "/v1/messages/batches";

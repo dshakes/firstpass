@@ -28,9 +28,15 @@ Let *served* mean "the client received any of this answer's text".
   bound on the served-failure rate covers answers that passed and turned out wrong.
 - **Window mode**: text can be sent before its gates have run. An answer whose prefix was sent and which
   then failed a gate **is a served failure**, whatever its score. No serve threshold can prevent one,
-  because the text left before a score existed. The bound therefore covers *gate-passed answers that
-  were wrong* plus *prefixes shown and then failed*. For the same models, gates and threshold that is a
-  weaker promise than buffered mode.
+  because the text left before a score existed. The bound therefore covers three kinds of answer:
+  - *passed and turned out wrong*, as in buffered mode, when an outcome is reported;
+  - *shown and then failed*: always a failure;
+  - *shown and then abandoned* (the client left, or the upstream broke off, before a verdict): charged
+    as a failure although nobody knows. People leave more often when the text is bad, so leaving these
+    out would make the measured rate look better than it is.
+
+  An abandoned answer cannot be judged instead: the call is cancelled, and gates take whole answers. For
+  the same models, gates and threshold this is a weaker promise than buffered mode.
 - **What the held tail guarantees**: at least `min(stream_window_chars, length so far)` characters of
   the text received so far are unsent until the verdict. An answer no longer than the window is
   therefore never partly shown, and behaves as in buffered mode. It does not guarantee that the part
@@ -83,24 +89,62 @@ The reservation is taken before the call and settled from the receipt, as for an
 finished is priced from its reported usage at the ladder rung's price. When usage is unknown (cut,
 cancelled, or never reported) the attempt is recorded at the call's worst case, the same figure the
 caps reserved, and the receipt says `cost_estimated: true`. A virtual key is charged that figure once.
+A call cancelled before the upstream answered never streamed, so it has no `stream_window`; its attempt
+has the reason `client_disconnected` and the same worst-case cost.
+
+Only a call that streams is cancelled when the client leaves. An `@batch` rung, or one whose provider has
+no windowed client, runs to its end and settles as in buffered mode: a submitted batch cannot be taken
+back, so treating it as cancelled would free a cap that the provider still bills against.
+
+A stream over 64 MiB is given up on (`upstream_cut`, reason `too_large`) and charged like any cut. The
+buffered provider clients have no such limit.
 
 ### Risk control
 
-A `failed_after_release` answer is a resolved failure at once, with no feedback needed. It is fed to
-adaptive conformal, and to the e-process with score 1.0: every candidate threshold is charged, because
-none would have prevented it. `firstpass calibrate` and the
-scorecard count it the same way (the scorecard lists it apart when its rate comes from the audit slice), and
-`evals` prints it as its own line, since it is not a gate false accept. If
-too many prefixes fail, no threshold is certified, which is the truth about that route. Later feedback
-on such an answer is stored but not counted a second time.
+A `failed_after_release` or shown-then-abandoned answer is charged at once, with no feedback needed: to
+the e-process with score 1.0, so every candidate threshold is charged, because none would have prevented
+it. `firstpass calibrate` charges both the same way. If too many prefixes fail, no threshold is
+certified, which is the truth about that route. Later feedback on such an answer is stored but not
+counted a second time.
 
-These failures are counted always and other answers only when someone reports an outcome, so on a
-route with sparse feedback the measured rate is biased upward.
+`evals` and the scorecard count what is known. `failed_after_release` is in the scorecard's failure rate.
+`shown_unjudged` is printed beside it and is in no rate.
+
+**Adaptive conformal is not fed.** It raises the threshold on every failure, and here a higher threshold
+causes failures: an answer that passed its gates and scored just under it ends in an error after text was
+shown. Fed back, that ran to a threshold of 1.0 in a few requests with no feedback from anyone, and one
+controller serves every route and tenant. It keeps learning from reported outcomes on other answers.
+
+The same loop was looked for elsewhere:
+
+- *E-process.* A charge multiplies every threshold's evidence by the same factor, so it can only withdraw
+  certificates. The certified threshold can step up once to a stricter one that is still certified, and
+  then to none, where the route's configured threshold applies. It cannot run away, and it recovers once
+  enough good outcomes are reported.
+- *Calibrate.* A charge is added at every threshold. That can move the result one step to a stricter
+  threshold that is still feasible, and beyond that gives "no feasible threshold", not a high one. An
+  operator applies the result by hand.
+- *Session promotion and pinning.* A session starts one rung higher after a failure, as buffered mode
+  would after escalating. It is held to that session, stops at the top rung, and promotion probes back
+  down.
+- *Bandit, predictor, drift alarm, gate health.* They see gate verdicts, which do not depend on the
+  threshold, exactly as in buffered mode.
+
+**The audit slice includes window answers.** Sessions are drawn before anything is generated, so a drawn
+session's window failure is a failure in a random sample, and an answer shown and never judged is an
+answer without an outcome, which keeps the estimate labelled as partial. Leaving window routes out was the
+alternative. It would have reported a rate for the buffered routes under a name that says all served
+answers. A session counts its first *labelled* answer, and window failures label themselves, so
+unlabelled answers earlier in a session push the estimate up. Sessions with no outcome at all can push it
+either way, which is why both reports say how many there are.
+
+Changing `stream` or `stream_window_chars` on a reload resets what a change of gates resets: evidence
+gathered while serving one way says nothing about the other.
 
 The guardrail (ADR 0009) is **not** fed: by design it only sees outcomes from outside Firstpass, and its
 reaction, demoting the route to `observe`, would send every answer ungated.
 
-A cut or a disconnect is not a verdict on the answer and is not a served failure.
+A cut or a disconnect with nothing shown is not a served answer and is charged nowhere.
 
 A session that promotes or pins on gate failure treats (c) as an escalation, so a client's retry starts
 one rung higher instead of streaming the same failure again.
@@ -110,7 +154,12 @@ one rung higher instead of streaming the same failure again.
 - Time to first text falls to roughly the time to generate `stream_window_chars` characters. Time to the
   end does not change. `stream_window.first_release_ms` records the first; `ttfb_ms` keeps its meaning,
   the time the verdict was ready.
-- A slow client slows the upstream read. One that accepts nothing for 60 seconds is treated as gone.
+- A slow client slows the upstream read. One that accepts nothing for 60 seconds, at the end of the
+  answer as well as during it, is treated as gone and its virtual key's slot is freed.
+- Leaving early is charged the worst case, which is usually more than the provider bills. Callers who
+  share a budget can use it up that way.
+- `released_chars` counts what the client's connection took when the client left, otherwise what was
+  queued for it before the verdict. Neither proves a person saw it.
 - Clients must handle a stream that ends in an error after text. Most SDKs raise.
 - Not run against a live provider.
 

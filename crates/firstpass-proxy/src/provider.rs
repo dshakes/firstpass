@@ -532,6 +532,12 @@ pub trait Provider: Send + Sync + std::fmt::Debug {
         auth: &Auth,
     ) -> Result<ModelResponse, ProviderError>;
 
+    /// Whether [`Provider::complete_windowed`] really streams. The ladder gives a window to no
+    /// other provider, so such a rung is an ordinary buffered call in every respect.
+    fn streams(&self) -> bool {
+        false
+    }
+
     /// As [`Provider::complete`], handing the answer's text to `window` while it is generated
     /// (ADR 0021). The result is the same: the whole answer, for the gates. Default: a provider
     /// with no streaming client answers buffered, and nothing is sent early.
@@ -644,6 +650,10 @@ impl Provider for OwnKeyOnly {
         auth: &Auth,
     ) -> Result<ModelResponse, ProviderError> {
         self.0.complete(req, &auth.without_caller_keys()).await
+    }
+
+    fn streams(&self) -> bool {
+        self.0.streams()
     }
 
     async fn complete_windowed(
@@ -1058,6 +1068,10 @@ impl Provider for AnthropicProvider {
             .send(self.http.post(self.url("")).json(&body), auth)
             .await?;
         anthropic_response(req, json)
+    }
+
+    fn streams(&self) -> bool {
+        true
     }
 
     async fn complete_windowed(
@@ -1856,6 +1870,10 @@ impl Provider for OpenAiProvider {
             return Ok(crate::responses::model_response(&req.model, json));
         }
         Ok(chat_response(req, json))
+    }
+
+    fn streams(&self) -> bool {
+        true
     }
 
     async fn complete_windowed(
@@ -4015,6 +4033,10 @@ mod tests {
         );
         assert_eq!(reg.get("bedrock").unwrap().id(), "bedrock");
         assert_eq!(reg.get("vertex").unwrap().id(), "vertex");
+        // `stream = "window"` (ADR 0021) falls back to a buffered call on these.
+        assert!(!reg.get("bedrock").unwrap().streams());
+        assert!(!reg.get("vertex").unwrap().streams());
+        assert!(reg.get("anthropic").unwrap().streams() && reg.get("openai").unwrap().streams());
     }
 
     #[test]

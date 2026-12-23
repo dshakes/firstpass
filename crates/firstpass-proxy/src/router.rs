@@ -553,8 +553,10 @@ fn settle_stop(
 pub const WITHHELD_BY_GUARD: &str = "response withheld by a blocking guard gate";
 
 /// Why an answer that will not be served fell short, for a windowed receipt.
-fn shortfall(violation: Option<&'static str>, verdict: Verdict) -> &'static str {
+fn shortfall(violation: Option<&'static str>, refused: bool, verdict: Verdict) -> &'static str {
     violation.unwrap_or(match verdict {
+        // `on_refusal = "escalate"`: whatever the gates said, the refusal is what failed it.
+        _ if refused => "refused",
         Verdict::Fail => "gate_failed",
         Verdict::Abstain => "gate_abstained",
         Verdict::Pass => "below_serve_threshold",
@@ -744,7 +746,12 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
         req.model = model_str.clone();
 
         // Only the first call can stream: whatever is sent has to be the start of the answer.
-        let window = ctx.window.filter(|_| pos == 0);
+        // A batch cannot be taken back once submitted, and other rungs may not stream at all: those
+        // are buffered calls, which a client that leaves does not cancel.
+        let batch = firstpass_core::cost::split_rung(model_str).2;
+        let window = ctx
+            .window
+            .filter(|_| pos == 0 && !batch && provider.streams());
         let call = call_rung(
             provider.as_ref(),
             &req,
@@ -769,7 +776,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
             let cost_usd = window.filter(|w| w.may_be_billed()).map_or(0.0, worst);
             spent += cost_usd;
             let outcome = WindowOutcome::ClientDisconnected;
-            if let Some(w) = window {
+            if let Some(w) = window.filter(|w| w.is_open()) {
                 w.record(outcome, None, cost_usd > 0.0);
             }
             attempts.push(Attempt {
@@ -796,7 +803,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                 let cost_usd = worst(w);
                 spent += cost_usd;
                 let outcome = WindowOutcome::UpstreamCut;
-                w.record(outcome, Some("incomplete"), true);
+                w.record(outcome, Some(w.cut_reason()), true);
                 attempts.push(Attempt {
                     cost_usd,
                     rate_limit_retries: retries,
@@ -943,6 +950,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                         should_serve(ctx.serve_threshold, &gate_results, verdict)
                     };
                 let violation = window.and_then(|w| w.violation(&resp));
+                let refused = resp.stop_reason() == Some(StopReason::Refusal);
                 let (serve, verdict, halt) = match violation {
                     Some(_) => (false, Verdict::Fail, false),
                     None => settle_stop(ctx, &resp, blocked, serve, verdict),
@@ -974,7 +982,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                 }
 
                 if let Some(w) = window {
-                    let short = Some(shortfall(violation, verdict));
+                    let short = Some(shortfall(violation, refused, verdict));
                     let (outcome, why) = if serve || halt {
                         (WindowOutcome::Completed, None)
                     } else if w.has_released() {

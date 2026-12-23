@@ -62,6 +62,10 @@ struct Script {
     say: Vec<Say>,
     usage: Option<(u64, u64)>,
     model: Option<&'static str>,
+    /// Answer (headers included) only when told.
+    late: Option<Arc<Notify>>,
+    /// Refuse a conversation of more messages than this as too long.
+    max_messages: usize,
 }
 
 fn script(say: Vec<Say>) -> Script {
@@ -69,6 +73,8 @@ fn script(say: Vec<Say>) -> Script {
         say,
         usage: Some((1000, 200)),
         model: None,
+        late: None,
+        max_messages: usize::MAX,
     }
 }
 
@@ -150,7 +156,13 @@ async fn answer(State(up): State<Upstream>, uri: Uri, headers: HeaderMap, body: 
         body: body.clone(),
     });
     let asked = body["model"].as_str().unwrap_or_default().to_owned();
+    if uri.path().starts_with("/v1/messages/batches") {
+        return Json(json!({ "id": "b1", "processing_status": "in_progress" })).into_response();
+    }
     if uri.path().contains(":generateContent") {
+        if body.to_string().contains("slow") {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
         return Json(json!({
             "candidates": [{ "content": { "role": "model", "parts": [{ "text": "gemini" }] },
                              "finishReason": "STOP" }],
@@ -161,6 +173,13 @@ async fn answer(State(up): State<Upstream>, uri: Uri, headers: HeaderMap, body: 
     let Some(script) = up.scripts.get(&asked).cloned() else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": asked }))).into_response();
     };
+    if let Some(n) = &script.late {
+        n.notified().await;
+    }
+    if body["messages"].as_array().map_or(0, Vec::len) > script.max_messages {
+        let e = json!({ "error": { "message": "prompt is too long: 9 tokens > 1 maximum" } });
+        return (StatusCode::BAD_REQUEST, Json(e)).into_response();
+    }
     let model = script.model.map_or(asked, str::to_owned);
     let anthropic = uri.path() == "/v1/messages";
     let (input, output) = script.usage.unwrap_or_default();
@@ -344,7 +363,9 @@ async fn proxy(up: &Upstream, setup: Setup<'_>) -> Proxy {
         promoter: firstpass_proxy::proxy::build_promoter_async(&config)
             .await
             .unwrap(),
-        verified_cache: None,
+        verified_cache: firstpass_proxy::proxy::build_verified_cache(&config)
+            .await
+            .unwrap(),
         config: Arc::new(config),
         http: reqwest::Client::new(),
         gate_health: Arc::default(),
@@ -974,7 +995,7 @@ async fn b7_c_a_failure_after_release_is_a_served_failure() {
         };
         let counted = live();
         assert!(close(counted.1, 1.0));
-        assert!(counted.2 > 0.5, "the threshold was raised: {}", counted.2);
+        assert!(close(counted.2, 0.5), "a threshold cannot prevent this");
         let fb = reqwest::Client::new()
             .post(format!("{}/v1/feedback", p.url))
             .json(
@@ -1352,4 +1373,484 @@ async fn speculation_falls_back_to_buffered() {
     let a = Reader::open(Api::Messages, &p).await.end().await;
     assert_eq!((a.text.as_str(), a.ended), ("{\"ok\":true}", true));
     assert!(p.receipt().await.stream_window.is_none());
+}
+
+// ── Second review ────────────────────────────────────────────────────────────────────────────
+
+impl Proxy {
+    fn threshold(&self) -> f64 {
+        self.state
+            .adaptive
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .threshold()
+    }
+
+    /// `(outcomes, failures)` the e-process has counted.
+    fn charged(&self) -> (u64, f64) {
+        let e = self.state.eprocess.as_ref().unwrap().lock().unwrap();
+        (e.rounds(), e.realized_served_failure())
+    }
+}
+
+fn evals(t: &Trace) -> Value {
+    let e = firstpass_proxy::cli::summarize_evals(std::slice::from_ref(t));
+    serde_json::to_value(e).unwrap()
+}
+
+/// An `@batch` rung cannot be taken back once submitted, so it is never windowed: leaving frees
+/// nothing, and the cap admits what it admits in buffered mode.
+#[tokio::test]
+async fn n1_leaving_a_batch_rung_does_not_free_the_cap() {
+    let mut submitted = Vec::new();
+    for route in ["", WINDOW_20] {
+        let up = upstream(&[]).await;
+        let p = proxy(
+            &up,
+            Setup {
+                ladder: &["anthropic/claude-haiku-4-5@batch"],
+                route,
+                extra: "[budget]\nper_session_usd = 0.002\non_exhausted = \"error\"\n",
+                ..Setup::default()
+            },
+        )
+        .await;
+        for _ in 0..5 {
+            let req = Api::Messages
+                .post(&p.url, &Api::Messages.body())
+                .header("x-firstpass-latency", "24h")
+                .header("x-firstpass-session", "s");
+            let mut r = Reader::send(Api::Messages, req).await;
+            r.settle().await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let hits = up.hits();
+        let batches = |h: &&Hit| h.path == "/v1/messages/batches";
+        submitted.push(hits.iter().filter(batches).count());
+        for t in store::load_all_traces(&p.db).unwrap_or_default() {
+            assert!(t.stream_window.is_none(), "never streamed");
+            assert!(t.final_.budget_stop.is_some(), "only refusals are settled");
+        }
+    }
+    assert_eq!(
+        submitted[0], submitted[1],
+        "window admits what buffer admits"
+    );
+    assert!(submitted[0] < 5);
+}
+
+/// A rung whose client cannot stream is a buffered call: a client that leaves does not cancel it,
+/// and it is receipted at what it cost.
+#[tokio::test]
+async fn n1_a_rung_that_cannot_stream_runs_as_buffered_when_the_client_leaves() {
+    let up = upstream(&[]).await;
+    let extra = format!(
+        "[[provider]]\nid = \"google\"\ndialect = \"gemini\"\nbase_url = \"{}\"\n\
+         forward_caller_key = true\n[[price]]\nmodel = \"google/g\"\ninput_per_mtok = 1.0\n\
+         output_per_mtok = 1.0\n",
+        up.url
+    );
+    let p = proxy(
+        &up,
+        Setup {
+            ladder: &["google/g"],
+            extra: &extra,
+            ..Setup::default()
+        },
+    )
+    .await;
+    for (prompt, leave) in [("hi", false), ("slow", true)] {
+        let mut body = Api::Messages.body();
+        body["messages"][0]["content"] = json!(prompt);
+        let mut r = Reader::send(Api::Messages, Api::Messages.post(&p.url, &body)).await;
+        if leave {
+            r.settle().await;
+            drop(r);
+        } else {
+            assert_eq!(r.end().await.text, "gemini");
+        }
+    }
+    for t in p.receipts(2).await {
+        assert!(t.stream_window.is_none());
+        assert_eq!(t.final_.served_from, ServedFrom::Attempt);
+        assert!(
+            close(t.final_.total_cost_usd, 8.0 / 1e6),
+            "{}",
+            t.final_.total_cost_usd
+        );
+    }
+}
+
+/// The retry after `condense` is not the first call, so it is buffered.
+#[tokio::test]
+async fn the_condense_retry_is_buffered() {
+    let up = upstream(&[(
+        HAIKU,
+        Script {
+            max_messages: 4,
+            ..script(says(&WORDS))
+        },
+    )])
+    .await;
+    let p = proxy(
+        &up,
+        Setup {
+            ladder: &[HAIKU],
+            extra: "[escalation.condense]\nkeep_head = 1\nkeep_tail = 1\n",
+            ..Setup::default()
+        },
+    )
+    .await;
+    let mut body = Api::Messages.body();
+    let turn = |i: usize| {
+        let role = if i.is_multiple_of(2) {
+            "user"
+        } else {
+            "assistant"
+        };
+        json!({ "role": role, "content": "hi" })
+    };
+    body["messages"] = (0..9).map(turn).collect();
+    let a = Reader::send(Api::Messages, Api::Messages.post(&p.url, &body))
+        .await
+        .end()
+        .await;
+    assert_eq!((a.text, a.ended), (all_words(), true));
+    let hits = up.hits();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].body["stream"], true);
+    assert!(hits[1].body.get("stream").is_none());
+    assert!(p.receipt().await.stream_window.is_none());
+}
+
+/// A verified-cache replay calls no model: the stored answer is sent whole.
+#[tokio::test]
+async fn a_cache_replay_is_buffered() {
+    let up = upstream(&[(HAIKU, script(says(&WORDS)))]).await;
+    let p = proxy(
+        &up,
+        Setup {
+            ladder: &[HAIKU],
+            extra: "[escalation.verified_cache]\nttl_secs = 300\n",
+            ..Setup::default()
+        },
+    )
+    .await;
+    for _ in 0..2 {
+        let a = Reader::open(Api::Messages, &p).await.end().await;
+        assert_eq!((a.text, a.ended), (all_words(), true));
+    }
+    let t = p.receipts(2).await;
+    assert_eq!(up.hits().len(), 1);
+    assert!(t[0].stream_window.is_some());
+    assert_eq!(t[1].final_.served_from, ServedFrom::Cache);
+    assert!(t[1].stream_window.is_none());
+}
+
+/// The reviewer's loop: answers whose gates pass, scoring just under the live threshold. Raising
+/// the threshold on them made every later answer fail too, on every route.
+#[tokio::test]
+async fn n2_window_failures_do_not_move_the_adaptive_threshold() {
+    const JUDGE: &str = "anthropic/claude-opus-4-8";
+    let up = upstream(&[
+        (HAIKU, script(says(&WORDS))),
+        (JUDGE, script(says(&["{\"score\":0.8}"]))),
+    ])
+    .await;
+    let extra = format!(
+        "[[gate]]\nid = \"q\"\n[gate.judge]\nmodel = \"{JUDGE}\"\nthreshold = 0.7\nrubric = \"r\"\n\
+         [escalation]\nserve_threshold = 0.5\n"
+    );
+    let p = proxy(
+        &up,
+        Setup {
+            ladder: &[HAIKU],
+            gates: "\"q\"",
+            extra: &extra,
+            ..Setup::default()
+        },
+    )
+    .await;
+    // Reported bad outcomes put the threshold just over the score every good answer gets.
+    for _ in 0..8 {
+        let mut a = p.state.adaptive.as_ref().unwrap().lock().unwrap();
+        a.observe_served(false);
+    }
+    let start = p.threshold();
+    assert!(start > 0.8 && start < 1.0);
+    for n in 1..=4 {
+        assert!(
+            Reader::open(Api::Messages, &p)
+                .await
+                .end()
+                .await
+                .error
+                .is_some()
+        );
+        let t = p.receipts(n).await.pop().unwrap();
+        let w = t.stream_window.unwrap();
+        assert_eq!(w.reason.as_deref(), Some("below_serve_threshold"));
+        assert!(close(p.threshold(), start), "moved to {}", p.threshold());
+        // Still charged where it cannot feed back.
+        assert_eq!(p.charged(), (n as u64, 1.0));
+    }
+}
+
+/// Text that was shown and never judged is charged as a failure and reported beside the rate.
+#[tokio::test]
+async fn s1_shown_then_abandoned_answers_are_counted() {
+    for api in APIS {
+        for (cut, shown) in [(true, true), (false, true), (true, false), (false, false)] {
+            let model = api.ladder()[0];
+            let mut say = says(if shown { &WORDS } else { &WORDS[..2] });
+            say.push(if cut {
+                Say::Cut
+            } else {
+                Say::Wait(Arc::default())
+            });
+            let up = upstream(&[(model, script(say))]).await;
+            let p = proxy(
+                &up,
+                Setup {
+                    ladder: &[model],
+                    ..Setup::default()
+                },
+            )
+            .await;
+            let mut r = Reader::open(api, &p).await;
+            r.settle().await;
+            drop(r);
+            let t = p.receipt().await;
+            let want = u64::from(shown);
+            assert_eq!(p.charged(), (want, want as f64), "cut={cut} shown={shown}");
+            assert!(close(p.threshold(), 0.5));
+            assert_eq!(evals(&t)["shown_unjudged"], want);
+            let card = firstpass_proxy::scorecard::Scorecard::from_traces(
+                vec![t.clone()],
+                &firstpass_proxy::scorecard::Options::default(),
+            );
+            assert_eq!(serde_json::to_value(&card).unwrap()["shown_unjudged"], want);
+            assert_eq!(card.render().contains("shown, never judged"), shown);
+
+            // A later report on a charged answer is not a second outcome.
+            let fb = reqwest::Client::new()
+                .post(format!("{}/v1/feedback", p.url))
+                .json(
+                    &json!({ "trace_id": t.trace_id, "gate_id": "ci", "verdict": "fail",
+                               "reporter": "ci" }),
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(fb.status(), 202);
+            assert_eq!(p.charged().0, want);
+            if shown {
+                assert!(close(p.threshold(), 0.5));
+            }
+        }
+    }
+}
+
+/// Once anything but block 0's text arrives, nothing more leaves before the verdict.
+#[tokio::test]
+async fn s5_nothing_leaves_after_anything_but_the_answers_text() {
+    let delta = |i: u32, d: Value| {
+        Say::Raw(json!({ "type": "content_block_delta", "index": i, "delta": d }))
+    };
+    let start = |i: u32, b: Value| {
+        Say::Raw(json!({ "type": "content_block_start", "index": i, "content_block": b }))
+    };
+    let chunk = |d: Value| Say::Raw(json!({ "choices": [{ "index": 0, "delta": d }] }));
+    let long = "L".repeat(500);
+    let text = json!({ "type": "text_delta", "text": long });
+    let tool = json!({ "type": "tool_use", "id": "t", "name": "n", "input": {} });
+    for (api, say) in [
+        // Text of a later block.
+        (
+            Api::Messages,
+            vec![
+                start(1, json!({ "type": "text", "text": "" })),
+                delta(1, text.clone()),
+                delta(1, text.clone()),
+            ],
+        ),
+        // The same, already in the blocks' opening events.
+        (
+            Api::Messages,
+            vec![
+                start(1, json!({ "type": "text", "text": long })),
+                start(2, json!({ "type": "text", "text": long })),
+            ],
+        ),
+        (
+            Api::Messages,
+            vec![
+                start(1, tool),
+                delta(0, text.clone()),
+                delta(0, text.clone()),
+            ],
+        ),
+        (
+            Api::Messages,
+            vec![
+                start(1, json!({ "type": "thinking", "thinking": "" })),
+                delta(0, text.clone()),
+                delta(0, text),
+            ],
+        ),
+        (
+            Api::Chat,
+            vec![
+                chunk(json!({ "content": long, "tool_calls": [{ "index": 0,
+                                                    "function": { "name": "f" } }] })),
+                chunk(json!({ "content": long })),
+            ],
+        ),
+        (
+            Api::Chat,
+            vec![
+                chunk(json!({ "content": long, "refusal": "no" })),
+                chunk(json!({ "content": long })),
+            ],
+        ),
+    ] {
+        let mut say = say;
+        say.push(Say::Wait(Arc::default()));
+        let up = upstream(&[(api.ladder()[0], script(say))]).await;
+        let p = proxy(
+            &up,
+            Setup {
+                ladder: &api.ladder()[..1],
+                ..Setup::default()
+            },
+        )
+        .await;
+        let mut r = Reader::open(api, &p).await;
+        r.settle().await;
+        assert_eq!(Answer::new(api, &r.raw).text, "", "{}", r.raw);
+    }
+}
+
+/// The check at the boundary, for a config that did not come through the parser.
+#[tokio::test]
+async fn s5_a_blocking_gate_is_refused_a_window_at_run_time_too() {
+    let up = upstream(&[(HAIKU, script(says(&WORDS)))]).await;
+    let p = proxy(
+        &up,
+        Setup {
+            ladder: &[HAIKU],
+            gates: NOT_JSON,
+            ..Setup::default()
+        },
+    )
+    .await;
+    let mut config = (*p.state.config).clone();
+    config.routing.as_mut().unwrap().guard.block_on_fail = vec!["json-valid".to_owned()];
+    let state = AppState {
+        config: Arc::new(config),
+        ..p.state.clone()
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let router = app(state).unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let req = Api::Messages.post(&url, &Api::Messages.body());
+    let r = Reader::send(Api::Messages, req).await;
+    assert_eq!(r.resp.headers()["x-firstpass-stream-mode"], "buffer");
+    let a = r.end().await;
+    assert!(a.error.is_some() && !a.raw.contains("alfa"), "{}", a.raw);
+}
+
+/// The receipt says "streamed" only if the upstream did. The cancelled call is still charged.
+#[tokio::test]
+async fn leaving_before_the_upstream_answers_is_charged_but_not_recorded_as_streamed() {
+    for api in APIS {
+        let model = api.ladder()[0];
+        let up = upstream(&[(
+            model,
+            Script {
+                late: Some(Arc::default()),
+                ..script(says(&WORDS))
+            },
+        )])
+        .await;
+        let p = proxy(
+            &up,
+            Setup {
+                ladder: &[model],
+                ..Setup::default()
+            },
+        )
+        .await;
+        let mut r = Reader::open(api, &p).await;
+        r.settle().await;
+        drop(r);
+        let t = p.receipt().await;
+        assert!(t.stream_window.is_none());
+        assert!(t.client_disconnected());
+        assert!(close(t.final_.total_cost_usd, worst(model, api)));
+        assert_eq!(p.charged().0, 0, "nothing was shown");
+    }
+}
+
+/// A refusal the route escalates is not a gate's verdict.
+#[tokio::test]
+async fn an_escalated_refusal_is_not_recorded_as_a_gate_failure() {
+    for (words, outcome) in [
+        (&WORDS[..], WindowOutcome::FailedAfterRelease),
+        (&WORDS[..2], WindowOutcome::Held),
+    ] {
+        let mut say = says(words);
+        say.extend([
+            Say::Raw(
+                json!({ "type": "message_delta", "delta": { "stop_reason": "refusal" },
+                             "usage": { "output_tokens": 200 } }),
+            ),
+            Say::Raw(json!({ "type": "message_stop" })),
+            Say::Stop,
+        ]);
+        let up = upstream(&[(HAIKU, script(say)), (SONNET, script(says(&["ok"])))]).await;
+        let p = proxy(
+            &up,
+            Setup {
+                route: &format!("{WINDOW_20}\non_refusal = \"escalate\""),
+                ..Setup::default()
+            },
+        )
+        .await;
+        Reader::open(Api::Messages, &p).await.end().await;
+        let w = p.receipt().await.stream_window.unwrap();
+        assert_eq!((w.outcome, w.reason.as_deref()), (outcome, Some("refused")));
+    }
+}
+
+/// An endless answer is given up on, never passed, and charged.
+#[tokio::test]
+async fn an_oversized_answer_is_a_charged_failure() {
+    let big = "x".repeat(3 << 20);
+    let mut say = says(&["ok"]);
+    // Held back, so the client is not sent it either.
+    say.extend(
+        (0..24).map(|_| {
+            Say::Raw(json!({ "choices": [{ "index": 0, "delta": { "reasoning": big } }] }))
+        }),
+    );
+    let up = upstream(&[(GPT, script(say)), (GPT_TOP, script(says(&["whole"])))]).await;
+    let p = proxy(
+        &up,
+        Setup {
+            ladder: &[GPT, GPT_TOP],
+            ..Setup::default()
+        },
+    )
+    .await;
+    let a = Reader::open(Api::Chat, &p).await.end().await;
+    assert_eq!(a.text, "whole");
+    let t = p.receipt().await;
+    let w = t.stream_window.unwrap();
+    assert_eq!(w.outcome, WindowOutcome::UpstreamCut);
+    assert_eq!(w.reason.as_deref(), Some("too_large"));
+    assert!(close(t.attempts[0].cost_usd, worst(GPT, Api::Chat)));
 }

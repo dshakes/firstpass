@@ -123,11 +123,11 @@ fn attempt_score(attempt: &Attempt) -> f64 {
 /// attempt. `correct` is whether the MOST RECENT deferred verdict for the trace is `Pass` (later
 /// feedback supersedes earlier — e.g. a flaky CI run retried).
 ///
-/// An answer that failed after part of it was shown (`stream = "window"`, ADR 0021) needs no
-/// feedback: it is a served failure that no threshold would have prevented, hence score 1.0, as
-/// the live controllers count it.
+/// An answer that was partly shown and then failed, or was never judged (`stream = "window"`, ADR
+/// 0021), needs no feedback: it is charged as a served failure that no threshold would have
+/// prevented, hence score 1.0, as the e-process counts it.
 fn trace_pair(trace: &Trace, deferred: &[DeferredVerdict]) -> Option<(f64, bool)> {
-    if trace.failed_after_release() {
+    if trace.charged_as_shown() {
         return Some((1.0, false));
     }
     let last = deferred.last()?;
@@ -488,6 +488,16 @@ mod tests {
             cost_estimated: false,
         });
         assert_eq!(trace_pair(&t, &[]), Some((1.0, false)));
+        let mut outcome = |outcome, released_chars| {
+            let w = t.stream_window.as_mut().unwrap();
+            (w.outcome, w.released_chars) = (outcome, released_chars);
+            trace_pair(&t, &[])
+        };
+        use firstpass_core::WindowOutcome::{ClientDisconnected, UpstreamCut};
+        for abandoned in [ClientDisconnected, UpstreamCut] {
+            assert_eq!(outcome(abandoned, 40), Some((1.0, false)));
+            assert_eq!(outcome(abandoned, 0), None, "nothing was shown");
+        }
     }
 
     #[test]

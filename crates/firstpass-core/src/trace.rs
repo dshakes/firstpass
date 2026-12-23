@@ -720,10 +720,33 @@ impl Trace {
         self.window_outcome() == Some(WindowOutcome::FailedAfterRelease)
     }
 
-    /// Whether nothing was served because the client went away, which is no one's failure.
+    /// Whether nothing was served because the client went away, which is no provider's failure.
     #[must_use]
     pub fn client_disconnected(&self) -> bool {
-        self.window_outcome() == Some(WindowOutcome::ClientDisconnected)
+        // Read off the attempt: there is no `stream_window` when the upstream had not answered yet.
+        let gone = Some(crate::verdict::reason::CLIENT_DISCONNECTED);
+        let mut gates = self.attempts.iter().flat_map(|a| &a.gates);
+        gates.any(|g| g.reason.as_deref() == gone)
+    }
+
+    /// Whether the client was sent part of an answer that no gate ever judged: it left, or the
+    /// upstream broke off.
+    #[must_use]
+    pub fn shown_unjudged(&self) -> bool {
+        self.stream_window.as_ref().is_some_and(|w| {
+            w.released_chars > 0
+                && matches!(
+                    w.outcome,
+                    WindowOutcome::ClientDisconnected | WindowOutcome::UpstreamCut
+                )
+        })
+    }
+
+    /// Whether this is charged as a served failure without waiting for feedback (ADR 0021): text
+    /// was shown, and the answer then failed or was never judged. No threshold prevents either.
+    #[must_use]
+    pub fn charged_as_shown(&self) -> bool {
+        self.failed_after_release() || self.shown_unjudged()
     }
 
     fn window_outcome(&self) -> Option<WindowOutcome> {

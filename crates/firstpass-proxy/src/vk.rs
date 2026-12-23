@@ -2457,6 +2457,8 @@ mod serving_tests {
         hold: Option<Arc<tokio::sync::Notify>>,
         /// Streams never report usage (as an upstream that ignores `include_usage`).
         no_usage: bool,
+        /// Text deltas an Anthropic stream sends after its opening event.
+        deltas: usize,
         /// Answer every request with `307` to this URL.
         redirect_to: Option<String>,
         /// Answer every request with this status and a complete JSON error body.
@@ -2610,6 +2612,7 @@ mod serving_tests {
         if path == "/v1/messages" && v["stream"] == true {
             let (tx, rx) = mpsc::channel(4);
             let hold = m.hold.clone();
+            let deltas = m.deltas;
             tokio::spawn(async move {
                 let start = json!({ "type": "message_start", "message": {
                     "id": "m1", "type": "message", "role": "assistant",
@@ -2618,6 +2621,16 @@ mod serving_tests {
                 let _ = tx.send(sse("message_start", &start)).await;
                 if let Some(h) = hold {
                     h.notified().await;
+                }
+                if deltas > 0 {
+                    let block = json!({ "type": "content_block_start", "index": 0,
+                        "content_block": { "type": "text", "text": "" } });
+                    let _ = tx.send(sse("content_block_start", &block)).await;
+                }
+                for _ in 0..deltas {
+                    let text = json!({ "type": "content_block_delta", "index": 0,
+                        "delta": { "type": "text_delta", "text": "ab" } });
+                    let _ = tx.send(sse("content_block_delta", &text)).await;
                 }
                 let delta = json!({ "type": "message_delta",
                     "delta": { "stop_reason": "end_turn" }, "usage": { "output_tokens": 500 } });
@@ -5091,6 +5104,47 @@ mod serving_tests {
         assert_eq!((reserved, inflight), (0.0, 0));
         // The upstream only ever saw the operator's key.
         assert!(mock.hits().iter().all(|h| !h.dump.contains(k.plaintext())));
+    }
+
+    /// A client that stops reading with the queue full gives its key's slot back after the stall
+    /// limit, though its connection stays open.
+    #[tokio::test]
+    async fn a_stalled_window_client_does_not_keep_its_keys_slot() {
+        let mock = Mock {
+            // One is held back, the rest fill the queue, so only the end of the answer waits.
+            deltas: 33,
+            ..Mock::default()
+        };
+        let upstream = spawn_mock(mock).await;
+        let db = temp_db();
+        let toml = enforce_toml(
+            r#"["anthropic/claude-haiku-4-5"]"#,
+            "stream = \"window\"\nstream_window_chars = 1\n",
+        );
+        let mut h = harness(vk_config(
+            &db,
+            &upstream,
+            Some(toml),
+            &["anthropic", "openai"],
+            &[],
+        ))
+        .await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        for uri in ["/v1/messages", "/v1/chat/completions"] {
+            let body = r#"{"model":"claude-haiku-4-5","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+            let req = post(uri)
+                .header("x-api-key", k.plaintext())
+                .body(Body::from(body))
+                .unwrap();
+            let unread = app(h.state.clone()).unwrap().oneshot(req).await.unwrap();
+            let t = h.trace().await;
+            assert_eq!(t.stream_window.unwrap().released_chars, 64);
+            tokio::time::pause();
+            tokio::time::sleep(std::time::Duration::from_secs(61)).await;
+            tokio::time::resume();
+            assert_eq!(h.grants().key_usage(&k.key_id).2, 0, "{uri}");
+            drop(unread);
+        }
     }
 
     // ── T10: cache hit ─────────────────────────────────────────────────────────────────────

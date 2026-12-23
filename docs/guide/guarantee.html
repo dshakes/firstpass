@@ -206,8 +206,10 @@
 <p>By default no text of an enforced answer is sent before its gates have run. A route with <a href="configuration.html"><code>stream = "window"</code></a> sends text while it is generated and holds back only the last <code>stream_window_chars</code> characters. A gate judges a finished answer, so everything before that tail was sent unjudged and cannot be taken back.</p>
 <ul>
   <li><b>A failed answer can be partly shown.</b> The stream then ends in an error event telling the client to discard it. This is an exception to the delivery guarantee: no other answer follows, although a higher rung might have had one.</li>
-  <li><b>It counts as a served failure, whatever its score.</b> No serve threshold could have prevented it, so adaptive conformal, the e-process, <code>firstpass calibrate</code> and the scorecard charge it against every threshold. The bound still covers what you serve, but for the same models and gates it is a looser one, and with many such failures no threshold is certified.</li>
-  <li><b>The count leans high.</b> These failures are always counted; other answers only when an outcome is reported.</li>
+  <li><b>It counts as a served failure, whatever its score.</b> No serve threshold could have prevented it, so the e-process and <code>firstpass calibrate</code> charge it against every threshold, and the scorecard counts it. With many such failures no threshold is certified.</li>
+  <li><b>Shown, then abandoned, is charged as a failure too.</b> If the client leaves or the provider breaks off after some text was sent, no gate ever judges that answer. Nobody knows whether it was wrong, and people leave more often when it is, so the e-process and <code>calibrate</code> charge it. <code>evals</code> and the scorecard show the number (<code>shown_unjudged</code>) beside the failure rate, not inside it.</li>
+  <li><b>What the bound covers.</b> Answers that passed and were reported wrong, answers shown and then failed, and answers shown and then abandoned. It is a looser bound than <code>buffer</code> gives for the same models and gates. The last two are always counted, the first only when an outcome is reported.</li>
+  <li><b>Adaptive conformal does not learn from either.</b> It would raise the threshold, which cannot prevent these failures and causes more of them. It still learns from reported outcomes on other answers.</li>
   <li><b>The guardrail does not see them.</b> It acts on outcomes reported from outside, and its reaction would turn the gates off.</li>
   <li><b>The tail is not a filter.</b> It holds back the end of the answer, not the part that is wrong. For text that must never leave, use a blocking guard gate, which needs <code>buffer</code>.</li>
 </ul>
@@ -231,6 +233,7 @@
   over the answers that got an outcome, which is not a random sample of all answers</code></pre>
 <p>With no outcomes it prints <code>unmeasured</code>, never zero. The interval (Clopper-Pearson) is valid for the labelled answers, which are not a random sample.</p>
 <p class="subh">A random sample: the audit slice</p>
+<p>On a <a href="#window">window</a> route the slice also counts answers shown before a verdict: one that then failed is a failure, one never judged has no outcome.</p>
 <p>To estimate the rate for all gated traffic, let Firstpass draw the sample. It marks a random share of sessions on their receipts, by salted hash of the session id, and serves them exactly like the rest.</p>
 <pre><code>[escalation.audit]
 rate = 0.01   # 1% of sessions; absent = off</code></pre>

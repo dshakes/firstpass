@@ -160,7 +160,8 @@ Saving about 64% against always calling the top model. At most 24.9% of gate-pas
     <tr><td><code>gates</code></td><td><code>gate_id</code>, <code>pass</code>, <code>fail</code>, <code>abstain</code> for each gate</td></tr>
     <tr><td><code>cache_read_share</code></td><td>Share of input tokens read from the prompt cache, or <code>null</code>.</td></tr>
     <tr><td><code>proxy_overhead</code></td><td><code>p50_ms</code> and <code>p95_ms</code>, or <code>null</code>.</td></tr>
-    <tr><td><code>failed_after_release</code></td><td>Answers that failed a gate after part of them was sent (<a href="guarantee.html#window">window mode</a>). Included in <code>served_failure</code>, except when that is measured on the audit slice</td></tr>
+    <tr><td><code>failed_after_release</code></td><td>Answers that failed a gate after part of them was sent (<a href="guarantee.html#window">window mode</a>). Included in <code>served_failure</code>; on the audit slice, those of audited sessions</td></tr>
+    <tr><td><code>shown_unjudged</code></td><td>Answers partly shown and never judged, because the client left or the provider broke off. In no rate here; the e-process and <code>firstpass calibrate</code> charge them as failures</td></tr>
     <tr><td><code>stops</code></td><td><code>breaker_refused</code>, <code>breaker_warned</code>, <code>budget_refused</code>, <code>budget_stopped_early</code></td></tr>
   </tbody>
 </table></div>

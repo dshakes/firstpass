@@ -25,7 +25,8 @@
   the last `stream_window_chars` characters (default 400), which wait for the gates. **This is a weaker
   promise than the default**, which is unchanged: a client can be shown part of an answer that then
   fails. That stream ends in an error, never in another model's answer, and is recorded and counted as a
-  served failure. An answer that fails before anything was sent escalates as before. Rejected at parse
+  served failure; one the client abandoned after seeing part of it is charged as a failure too. An answer
+  that fails before anything was sent escalates as before. Rejected at parse
   on a route with a `[guard] block_on_fail` gate. Requests it cannot serve are buffered. New receipt
   field `stream_window` and metric `firstpass_stream_window_total`. Tested against local mock
   upstreams, not a live provider.
