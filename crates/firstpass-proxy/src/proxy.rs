@@ -2954,12 +2954,17 @@ fn ungated_cause(
         .unwrap_or("ladder_dialect_mismatch")
 }
 
+/// Whether a request whose rungs all rejected it may be relayed. A relay is served unchecked by the
+/// caller's own model, so not when the request is pinned or a gate on this route withholds what
+/// fails it.
+fn may_serve_unchecked(state: &AppState, route: &Route) -> bool {
+    note::pin().is_none() && !block_on_fail(state).iter().any(|g| route.gates.contains(g))
+}
+
 /// Whether a Messages request falls back to passthrough if every rung rejects its translation. Not
-/// when a rung speaks Anthropic: it was sent the client's own body, so its error is the answer. Not
-/// when a gate on this route withholds what fails it: a relay is served unchecked.
+/// when a rung speaks Anthropic: it was sent the client's own body, so its error is the answer.
 fn may_relay(state: &AppState, route: &Route, latency: bool) -> bool {
-    note::pin().is_none()
-        && !block_on_fail(state).iter().any(|g| route.gates.contains(g))
+    may_serve_unchecked(state, route)
         && runnable(&route.ladder, latency).iter().all(|rung| {
             rung_provider(rung, &state.providers)
                 .is_some_and(|p| !p.carries_structured_verbatim(Dialect::Anthropic))
@@ -4553,15 +4558,13 @@ async fn enforce_pipeline_inner(
     }
 
     // The trace is already built; enqueue it off-path (non-blocking `try_send`, so no spawn needed).
-    // Not when every rung rejected a native Responses request's shape: the caller falls back to
+    // Not when every rung rejected a native Responses request's shape and the caller falls back to
     // passthrough, which writes the one receipt, and nothing failed from the caller's view (the
     // 4xx rungs cost $0, so no spend is lost). `offer_trace` also drives the failure metric.
     // A pinned request never falls back, so its failure is recorded here like any other.
     // Likewise a request translated for every rung and rejected by all of them.
     let shape_fallback = match &outcome {
-        EngineOutcome::Failed(m) => {
-            pin.is_none() && m == crate::router::RESPONSES_SHAPE_UNSUPPORTED
-        }
+        EngineOutcome::Rejected(UpstreamRejection::Shape) => may_serve_unchecked(state, route),
         EngineOutcome::Rejected(UpstreamRejection::Translation) => {
             api == "anthropic.messages" && may_relay(state, route, auth.latency.is_some())
         }
@@ -7813,8 +7816,9 @@ async fn responses(
                         tenant.clone(),
                         vk.clone(),
                     );
-                    // The streamed native path may still fall back, so it claims nothing upfront.
-                    if !stream {
+                    let may_relay = may_serve_unchecked(&state, &route);
+                    // A stream that may still fall back claims nothing upfront.
+                    if !(stream && may_relay) {
                         note::engaged(!route.gates.is_empty());
                     }
                     let run = async move {
@@ -7839,7 +7843,7 @@ async fn responses(
                         let (tx, rx) = tokio::sync::oneshot::channel::<Result<Value, ProxyError>>();
                         tokio::spawn(note::carry(async move {
                             let out = match run.await {
-                                Err(e) if is_native_shape_failure(&e) && note::pin().is_none() => {
+                                Err(e) if may_relay && is_native_shape_failure(&e) => {
                                     note::ungated("native_shape_unsupported");
                                     native_fallback_value(fb).await
                                 }
@@ -7855,7 +7859,7 @@ async fn responses(
                     }
                     return match run.await {
                         Ok(resp) => Json(resp).into_response(),
-                        Err(e) if is_native_shape_failure(&e) && note::pin().is_none() => {
+                        Err(e) if may_relay && is_native_shape_failure(&e) => {
                             note::ungated("native_shape_unsupported");
                             let (state, headers, body, session, tenant, vk) = fb;
                             observe_passthrough_openai_path(
@@ -7972,9 +7976,9 @@ async fn responses(
     .await
 }
 
-/// Every rung rejected the native Responses request's shape ([`crate::router::RESPONSES_SHAPE_UNSUPPORTED`]).
+/// Every rung rejected the native Responses request's shape.
 fn is_native_shape_failure(e: &ProxyError) -> bool {
-    matches!(e, ProxyError::Engine(m) if m == crate::router::RESPONSES_SHAPE_UNSUPPORTED)
+    matches!(e, ProxyError::UpstreamRejected(UpstreamRejection::Shape))
 }
 
 /// Streaming fallback: the SSE response is already committed behind keepalives, so relay the
@@ -16739,6 +16743,7 @@ mod tests {
                 &turn,
             )
             .await;
+            assert_eq!(resp.status(), if stream { 200 } else { 400 });
             let text = axum::body::to_bytes(resp.into_body(), 1 << 20)
                 .await
                 .unwrap();
@@ -16750,6 +16755,108 @@ mod tests {
                 .unwrap();
             assert_eq!(t.policy.id, "pinned@v0", "stream={stream}");
         }
+    }
+
+    /// The native relay follows the rule of the translated one: only when every rung called
+    /// rejected the body, and only on a route with nothing to withhold.
+    #[tokio::test]
+    async fn responses_native_relay_only_when_every_rung_rejected_and_nothing_is_guarded() {
+        const OVERFLOW: u16 = 0;
+        let mut wrong = Vec::new();
+        // The two rungs' answers, a blocking gate, and the client's status (200 = relayed).
+        for (first, second, guard, want) in [
+            (400, 422, "", 200),
+            // A guard this route does not run withholds nothing here.
+            (404, 400, "json-valid", 200),
+            (400, 400, "non-empty", 400),
+            (400, 503, "", 502),
+            (503, 400, "", 502),
+            (400, OVERFLOW, "", 400),
+            (OVERFLOW, 400, "", 400),
+        ] {
+            for stream in [false, true] {
+                let log: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+                let log_c = Arc::clone(&log);
+                let app = axum::Router::new().route(
+                    "/v1/responses",
+                    axum::routing::post(move |body: Bytes| {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        let model = v["model"].as_str().unwrap_or_default().to_owned();
+                        log_c.lock().unwrap().push(model.clone());
+                        let (status, body) = match model.as_str() {
+                            "cheap" => (first, "no".to_owned()),
+                            "strong" => (second, "no".to_owned()),
+                            // What the guard would withhold: an empty answer.
+                            _ => {
+                                let mut r = native_upstream_reply(&model);
+                                r["output"] = serde_json::json!([]);
+                                (200, r.to_string())
+                            }
+                        };
+                        let reply = match status {
+                            OVERFLOW => (400, "prompt is too long".to_owned()),
+                            s => (s, body),
+                        };
+                        async move { (axum::http::StatusCode::from_u16(reply.0).unwrap(), reply.1) }
+                    }),
+                );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let upstream = format!("http://{}", listener.local_addr().unwrap());
+                tokio::spawn(async move {
+                    let _ = axum::serve(listener, app).await;
+                });
+                let (mut state, mut traces) =
+                    native_state(r#"["openai/cheap", "openai/strong"]"#, &upstream);
+                let mut config = (*state.config).clone();
+                let routing = config.routing.as_mut().unwrap();
+                routing.guard.block_on_fail = guard.split_whitespace().map(str::to_owned).collect();
+                state.config = Arc::new(config);
+
+                let turn = codex_turn(stream).to_string();
+                let resp = post(&state, "/v1/responses", &[], &turn).await;
+                let status = resp.status().as_u16();
+                let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let text = String::from_utf8_lossy(&bytes);
+                let case = format!("[{first}, {second}] guard={guard:?} stream={stream}");
+                let relayed = log.lock().unwrap().iter().any(|m| m == "gpt-5-codex");
+                let t = tokio::time::timeout(Duration::from_secs(5), traces.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let told: Vec<_> = t
+                    .skipped_rungs
+                    .iter()
+                    .map(|s| (s.rung, s.model.as_str(), s.reason.clone()))
+                    .collect();
+                let ok = if want == 200 {
+                    relayed
+                        && status == 200
+                        && t.ungated_reason.as_deref() == Some("native_shape_unsupported")
+                        && told
+                            == [
+                                (0, "openai/cheap", format!("rejected_{first}")),
+                                (1, "openai/strong", format!("rejected_{second}")),
+                            ]
+                } else {
+                    !relayed
+                        && status == if stream { 200 } else { want }
+                        && text.contains("response.failed") == stream
+                        && t.ungated_reason.is_none()
+                        && t.attempts.len() == 2
+                        && t.final_.served_from == ServedFrom::Error
+                };
+                if !ok {
+                    let why = t.ungated_reason;
+                    wrong.push(format!(
+                        "{case}: {status} relayed={relayed} {why:?} {told:?}"
+                    ));
+                }
+                assert!(traces.try_recv().is_err(), "one receipt: {case}");
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// A mixed ladder keeps today's behaviour: a hosted-tool turn is relayed un-gated, the

@@ -207,7 +207,7 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
         ),
         "ope" => Some(
             "firstpass ope --config <candidate.toml> [--db <path>] [--tenant <id>]\n\
-             firstpass ope --start-rung N          [--db <path>] [--tenant <id>]\n\
+             firstpass ope --start-rung N [--json] [--db <path>] [--tenant <id>]\n\
              \n\
              Evaluate a candidate policy against logged traffic before enforcing it.",
         ),
@@ -1582,7 +1582,7 @@ fn cmd_experiment(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 ///
 /// - `--config <candidate.toml>`: direct-method replay (ladder / threshold changes).
 /// - `--start-rung N`: IPS/SNIPS estimate for a fixed start rung (requires propensity-logged
-///   traffic from `[escalation.exploration]`). Mutually exclusive with `--config`.
+///   traffic from `[escalation.exploration]`), as text or `--json`. Mutually exclusive with `--config`.
 ///
 /// Empty/missing store is treated as zero traces and exits 0, matching `calibrate`.
 fn cmd_ope(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -1606,7 +1606,11 @@ fn cmd_ope(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             format!("firstpass ope: --start-rung must be a non-negative integer: {e}")
         })?;
         let report = ips_from_store(&db_path, &tenant, start_rung)?;
-        print!("{}", report.render());
+        if args.iter().any(|a| a == "--json") {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print!("{}", report.render());
+        }
         return Ok(());
     }
 

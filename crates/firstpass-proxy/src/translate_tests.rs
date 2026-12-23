@@ -1811,6 +1811,40 @@ async fn a_rejected_translation_is_relayed_only_when_nothing_else_went_wrong() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A blocking guard does not stop a relay decided before any rung is called: refusing would turn
+/// away every document and hosted-tool request on a guarded route. The caller is told instead.
+#[tokio::test]
+async fn content_no_rung_can_carry_is_relayed_on_a_guarded_route_and_says_so() {
+    let mut empty = anthropic_ok();
+    empty["content"] = json!([]);
+    let (url, calls) = strict_upstream(openai_ok(), empty).await;
+    let extra = "[guard]\nblock_on_fail = [\"non-empty\"]\n";
+    let (state, mut rx) = state(&url, &[LEGACY_GPT], extra);
+    let document = json!([{"type": "document", "source": {"type": "text", "data": "d"}}]);
+    let messages = json!({"model": "x", "max_tokens": 9,
+        "messages": [{"role": "user", "content": document}]});
+    let responses = json!({"model": "x", "input": "hi", "previous_response_id": "resp_1"});
+    for (uri, body, why) in [
+        (MESSAGES, &messages, "untranslatable_document"),
+        (RESPONSES, &responses, "untranslatable_content"),
+    ] {
+        for stream in [false, true] {
+            let mut body = body.clone();
+            body["stream"] = json!(stream);
+            let reply = send(&state, uri, &body).await;
+            assert_eq!(reply.status, 200, "{why}: {}", reply.text);
+            assert_eq!(reply.header("x-firstpass-gated"), "false", "{why} {stream}");
+            assert_eq!(reply.header("x-firstpass-ungated-reason"), why);
+            let trace = rx.recv().await.unwrap();
+            assert_eq!(trace.ungated_reason.as_deref(), Some(why));
+            assert!(trace.attempts.iter().all(|a| a.gates.is_empty()), "{why}");
+            let calls = std::mem::take(&mut *calls.lock().unwrap());
+            assert_eq!(calls.len(), 1, "no rung was called: {why}");
+            assert_eq!(calls[0].2, body, "relayed unchanged");
+        }
+    }
+}
+
 /// An `@batch` rung this request may not use carries nothing for it.
 #[tokio::test]
 async fn a_request_only_an_idle_batch_rung_could_carry_is_relayed() {

@@ -35,6 +35,9 @@ pub enum UpstreamRejection {
     /// 400 or 422 on a body Firstpass translated for the rung, so the fault may be the
     /// translation's: every rung that could be tried said so.
     Translation,
+    /// 400, 404 or 422 on a native Responses body: every rung that could be tried cannot serve its
+    /// shape.
+    Shape,
     /// The conversation fits the context window of no rung (400, or 413 naming tokens).
     ContextOverflow,
 }
@@ -55,9 +58,15 @@ impl UpstreamRejection {
         })
     }
 
+    /// Whether the client's own model may still take what every rung refused this way, so the
+    /// request may be relayed.
+    pub(crate) fn is_relayable(self) -> bool {
+        matches!(self, Self::Translation | Self::Shape)
+    }
+
     fn status(self) -> StatusCode {
         match self {
-            Self::InvalidRequest | Self::Translation | Self::ContextOverflow => {
+            Self::InvalidRequest | Self::Translation | Self::Shape | Self::ContextOverflow => {
                 StatusCode::BAD_REQUEST
             }
             Self::Unauthenticated => StatusCode::UNAUTHORIZED,
@@ -74,6 +83,7 @@ impl UpstreamRejection {
         match self {
             Self::InvalidRequest
             | Self::Translation
+            | Self::Shape
             | Self::ContextOverflow
             | Self::Unprocessable => "invalid_request_error",
             Self::Unauthenticated => "authentication_error",
@@ -87,7 +97,9 @@ impl UpstreamRejection {
     /// OpenAI's `error.code` for this class.
     fn openai_code(self) -> &'static str {
         match self {
-            Self::InvalidRequest | Self::Translation | Self::Unprocessable => "invalid_request",
+            Self::InvalidRequest | Self::Translation | Self::Shape | Self::Unprocessable => {
+                "invalid_request"
+            }
             Self::ContextOverflow => "context_length_exceeded",
             Self::Unauthenticated => "invalid_api_key",
             Self::Billing => "insufficient_quota",
@@ -99,7 +111,7 @@ impl UpstreamRejection {
 
     fn message(self) -> &'static str {
         match self {
-            Self::InvalidRequest | Self::Unprocessable => {
+            Self::InvalidRequest | Self::Shape | Self::Unprocessable => {
                 "the model provider rejected the request as invalid. Sending it again will not \
                  help; the provider's reason is in the proxy's log."
             }
