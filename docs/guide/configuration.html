@@ -380,7 +380,7 @@ on_exhausted    = &quot;serve_best_attempt&quot;   # serve_best_attempt (default
   <li><b>Receipts.</b> Each metered response emits a structured log event (<code>byok receipt</code>, target <code>firstpass::byok</code>) carrying the key hash, trace id, model, tokens, cost, the key's running spend and <code>prev_hash</code>. The chain is per key per UTC day and re-derives like the trace chain.</li>
   <li><b>Metric.</b> Each refusal increments <code>firstpass_byok_over_budget_total</code>.</li>
 </ul>
-<div class="note warn"><span class="nt">Limits</span> The meter is in memory: a restart resets today's spend and restarts each key's receipt chain at genesis. This section describes observe passthrough; enforce-mode <code>per_day_usd</code> is the worst-case reservation above.</div>
+<div class="note warn"><span class="nt">Limits</span> Today's spend is kept in the receipt store and survives a restart. Each key's metering receipts are log lines, and their chain restarts at genesis. This section describes observe passthrough; enforce-mode <code>per_day_usd</code> is the worst-case reservation above.</div>
 <div class="recap">Every cap is <code>None</code> (uncapped) until you set it — the numbers above are an example, not the shipped default. A request with nothing to serve is refused with 402 before the upstream call, never truncated after.</div>
 
 <h2 id="breaker">[breaker]<a class="anchor" href="#breaker" aria-label="Link to this section">#</a></h2>

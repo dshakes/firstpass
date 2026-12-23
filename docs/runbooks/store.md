@@ -7,7 +7,7 @@ an external auditor; see `firstpass verify` and `firstpass checkpoint`.
 ## Schema version
 
 The database carries a `PRAGMA user_version` stamped by the binary that wrote it. The current
-version is `SCHEMA_VERSION = 1`. Opening a database whose version is **higher** than the binary
+version is `SCHEMA_VERSION = 2`. Opening a database whose version is **higher** than the binary
 supports fails at startup with:
 
 ```
@@ -15,7 +15,8 @@ trace store schema version N is newer than this binary's schema version M; upgra
 ```
 
 Migrations are additive (new columns with defaults): opening an older version runs the migration
-and bumps the version.
+and bumps the version. Version 2 adds the `budget_day` table: what each caller key (by its SHA-256) or
+tenant has spent today, so `per_day_usd` holds across restarts. It is not part of the hash chain.
 
 ## Exclusive writer lock
 
@@ -110,8 +111,7 @@ Rotate the whole file instead:
 
 The archived file still verifies with `FIRSTPASS_DB=<archive> firstpass verify --checkpoint <line>`.
 Nothing links the new chain to the old one except your published checkpoints. Session caps are
-re-seeded from the store at boot, so they restart at zero in the new file; the day cap restarts
-at zero on every restart. Rotate at the day boundary if caps matter. Everything else kept in that file starts over too: feedback
+re-seeded from the store at boot, and so is the day cap, so both restart at zero in the new file. Rotate at the day boundary if caps matter. Everything else kept in that file starts over too: feedback
 verdicts, experiment results and halts, and virtual keys. Do not rotate a store you rely on for
 those without planning for it.
 
@@ -156,7 +156,9 @@ When upgrading to a binary with a new `SCHEMA_VERSION`:
 3. Verify the chain: `firstpass verify`.
 
 Downgrading to a binary with a lower `SCHEMA_VERSION` will fail to open the database (see
-"Schema version" above). Restore from backup to downgrade.
+"Schema version" above). From 2 to 1 you can keep the receipts: stop the proxy and run
+`sqlite3 firstpass.db 'PRAGMA user_version = 1'`. Version 1 ignores the extra table. Otherwise restore
+from backup.
 
 ## Tampering detection
 

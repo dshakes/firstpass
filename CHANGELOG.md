@@ -16,6 +16,9 @@
   - **A judge or consistency model with a control character.**
 - A judge or consistency model with no provider still loads and works as it did: `"qwen"` calls the
   provider `qwen` with the model `qwen`, and a name that is no provider skips the gate with a warning.
+- **The receipt store moves to schema 2 on first start**, and an older binary then refuses to open it.
+  The change only adds a table: to go back, stop the proxy and run
+  `sqlite3 firstpass.db 'PRAGMA user_version = 1'`.
 - **Auditors upgrade before replicas are turned on.** An older `firstpass verify` drops the new
   `replica` field before hashing, so it reports a chain that has it as tampered.
 - A rung whose model holds a `/` used to fail and pass the request to the next rung. It is now served,
@@ -54,6 +57,10 @@
   `/v1/experiments` and `/v1/spend` work as before.
 
 ### Fixed
+- **`per_day_usd` survives a restart.** The day's spend was in memory, so every restart lifted the cap
+  back to its full amount. It is now stored, for each caller key (by its SHA-256) and tenant, and read
+  back at boot; if it cannot be read, the proxy does not start. A call in flight when the process is
+  killed is not counted. Session caps were already re-seeded.
 - **Model names may contain `/`.** `openrouter/anthropic/claude-sonnet-5`, or a Together or Fireworks
   id, used to load as a rung and then fail on every request. The provider is now the text before the
   first `/` and the model is the rest. Names a request could not use are refused when the config is

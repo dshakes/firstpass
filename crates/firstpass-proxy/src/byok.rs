@@ -7,7 +7,8 @@
 //! passthrough requests on that key get a 402.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Json;
 use axum::http::{HeaderMap, StatusCode};
@@ -15,6 +16,9 @@ use axum::response::{IntoResponse, Response};
 use firstpass_core::Trace;
 use firstpass_core::hashchain::{Chained, GENESIS_HASH, record_hash, sha256_hex};
 use serde::Serialize;
+use tokio::task::JoinHandle;
+
+use crate::store::{DaySpend, StoreError, day_spend, save_day_spend};
 
 /// Credential headers per passthrough path, first present wins. Only headers that path forwards
 /// upstream count, so a stray header cannot move the request onto another key's budget.
@@ -148,6 +152,36 @@ struct Ledger {
     /// Distinct keys first seen from each tenant today, so one tenant cannot fill the table.
     per_tenant: HashMap<String, usize>,
     last_cost: f64,
+    log: Option<DayLog>,
+}
+
+/// Totals on their way to the store, latest per principal: a slow disk makes them late, never lost
+/// or piled up.
+type Pending = Arc<Mutex<HashMap<String, DaySpend>>>;
+
+/// The ledger's end of [`store_days`].
+#[derive(Debug)]
+struct DayLog {
+    pending: Pending,
+    wake: SyncSender<()>,
+}
+
+/// Store totals as they change, until the meter is dropped. Runs on a blocking thread.
+fn store_days(mut conn: rusqlite::Connection, pending: &Pending, changed: &Receiver<()>) {
+    let mut open = true;
+    while open {
+        // After the last sender is gone, once more for what it left.
+        open = changed.recv().is_ok();
+        let lock = || pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let rows = std::mem::take(&mut *lock());
+        if let Err(err) = save_day_spend(&mut conn, rows.values()) {
+            tracing::error!(%err, "day spend not stored; trying again with the next request");
+            let mut now = lock();
+            for (key, row) in rows {
+                now.entry(key).or_insert(row);
+            }
+        }
+    }
 }
 
 impl Ledger {
@@ -181,6 +215,27 @@ impl Ledger {
             head: GENESIS_HASH.to_owned(),
         })
     }
+
+    /// Hand `admit`'s new total to the store. Call after every change to `spent`.
+    fn log_spend(&self, admit: &Admit) {
+        let (Some(log), Some(e)) = (&self.log, self.keys.get(&admit.key)) else {
+            return;
+        };
+        if e.t.spent <= 0.0 {
+            return;
+        }
+        let row = DaySpend {
+            day: self.day,
+            principal: admit.key.clone(),
+            tenant: admit.tenant.clone(),
+            spent: e.t.spent,
+        };
+        let mut pending = log.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.insert(admit.key.clone(), row);
+        drop(pending);
+        // Full: a wake-up is already waiting, and it will see this row.
+        let _ = log.wake.try_send(());
+    }
 }
 
 /// Why a request was refused.
@@ -193,15 +248,45 @@ pub enum Refusal {
 }
 
 /// Per-key daily spend, in-flight reservations, and receipt-chain heads.
-// ponytail: in-memory and receipts are log events, not stored rows — a restart resets today's
-// spend and restarts each key's chain at genesis. Persist receipts and seed from today's rows on
-// boot if the cap must survive restarts.
+/// [`ByokMeter::stored`] keeps today's spend across restarts; `default()` is in memory only.
+// ponytail: receipts are log events, not stored rows, so a restart starts each key's chain at
+// genesis. Store them if that chain is ever audited.
 #[derive(Debug, Default)]
 pub struct ByokMeter {
     inner: Mutex<Ledger>,
 }
 
 impl ByokMeter {
+    /// A meter that starts from what `conn`'s store says was spent today and writes every change
+    /// back to it. The task ends, with everything stored, once the meter is dropped.
+    ///
+    /// # Errors
+    /// [`StoreError`] when today's spend cannot be read: starting from zero would lift the cap.
+    pub fn stored(
+        conn: rusqlite::Connection,
+        now: jiff::Timestamp,
+    ) -> Result<(Self, JoinHandle<()>), StoreError> {
+        // In WAL mode this skips the fsync per write. A killed process loses nothing by it; a power
+        // cut can lose the last moments.
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        let meter = Self::default();
+        for r in day_spend(&conn, crate::shadow::day_of(now))? {
+            meter.seed(&r.principal, &r.tenant, r.spent, now);
+        }
+        let (wake, changed) = sync_channel(1);
+        let pending = Pending::default();
+        meter
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .log = Some(DayLog {
+            pending: pending.clone(),
+            wake,
+        });
+        let task = tokio::task::spawn_blocking(move || store_days(conn, &pending, &changed));
+        Ok((meter, task))
+    }
+
     /// Admit a request on `key`, reserving an estimate of its cost under the same lock that checks
     /// the cap, so concurrent requests cannot all pass a check none of them has paid for yet.
     ///
@@ -272,6 +357,7 @@ impl ByokMeter {
             g.entry(&admit.key)
                 .t
                 .settle(admit.reserved_usd, admit.reserved_usd);
+            g.log_spend(admit);
         }
     }
 
@@ -281,12 +367,12 @@ impl ByokMeter {
             && let Ok(mut g) = self.inner.lock()
         {
             g.entry(&admit.key).t.spent += usd;
+            g.log_spend(admit);
         }
     }
 
     /// Boot re-seed: add `usd` already spent today on `key` for `tenant` without issuing a receipt.
     ///
-    /// Call before the trace writer starts so a spilled receipt is counted exactly once.
     /// Only positive amounts are accepted; zero or negative are ignored.
     /// The key is registered even if it is new, so the cap can fire on the first post-restart
     /// request. No receipt chain entry is written — the chain resets from genesis after a restart.
@@ -331,8 +417,12 @@ impl ByokMeter {
             day_spent_usd: e.t.spent,
             prev_hash: e.head.clone(),
         };
-        e.head = record_hash(&receipt).ok()?;
-        Some(receipt)
+        let head = record_hash(&receipt).ok();
+        if let Some(head) = &head {
+            e.head.clone_from(head);
+        }
+        g.log_spend(admit);
+        head.map(|_| receipt)
     }
 }
 
@@ -444,6 +534,64 @@ mod tests {
         ]);
         let resp = gate(&meter, "t", Some(1.0), &h, OPENAI_CREDS).unwrap_err();
         assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+    }
+
+    /// Each bucket comes back with what was charged to it, however it was charged. Yesterday's rows
+    /// do not count today, and are dropped.
+    #[tokio::test]
+    async fn todays_spend_survives_a_restart_per_bucket() {
+        let db = std::env::temp_dir().join(format!("fp_days_{}.db", uuid::Uuid::now_v7()));
+        let now = jiff::Timestamp::now();
+        let today = crate::shadow::day_of(now);
+        let open = |now| ByokMeter::stored(crate::store::open_migrated(&db).unwrap(), now).unwrap();
+        let day = |hours| now + jiff::SignedDuration::from_hours(hours);
+
+        let (meter, task) = open(day(-24));
+        meter.admit("t", "k".into(), None, day(-24)).unwrap();
+        meter.charge(&Admit::new("t", "k".into()), 9.0);
+        drop(meter);
+        task.await.unwrap();
+
+        let (meter, task) = open(now);
+        for (key, usd) in [("k", 0.6), ("anon:t", 0.2)] {
+            let mut a = Admit::new("t", key.to_owned());
+            assert!(meter.hold(&mut a, usd, 1.0, now), "yesterday counted");
+            meter.forfeit(&a);
+            meter.charge(&a, 0.1);
+        }
+        drop(meter);
+        task.await.unwrap();
+
+        let (meter, _task) = open(now);
+        let fits = |key: &str, usd| meter.hold(&mut Admit::new("t", key.into()), usd, 1.0, now);
+        assert!(!fits("k", 0.31));
+        assert!(fits("k", 0.29));
+        assert!(!fits("anon:t", 0.71));
+        assert!(fits("anon:t", 0.69));
+        let conn = crate::store::open_migrated(&db).unwrap();
+        assert!(day_spend(&conn, today - 1).unwrap().is_empty());
+        let _ = std::fs::remove_file(&db);
+    }
+
+    /// A write that failed is made again when the proxy stops, with no further request.
+    #[tokio::test]
+    async fn spend_that_could_not_be_stored_is_kept_and_stored_later() {
+        let db = std::env::temp_dir().join(format!("fp_retry_{}.db", uuid::Uuid::now_v7()));
+        let now = jiff::Timestamp::now();
+        let conn = crate::store::open_migrated(&db).unwrap();
+        let (meter, task) =
+            ByokMeter::stored(crate::store::open_migrated(&db).unwrap(), now).unwrap();
+        conn.execute_batch("DROP TABLE budget_day").unwrap();
+        let a = meter.admit("t", "k".into(), None, now).unwrap().unwrap();
+        meter.charge(&a, 0.5);
+        // Long enough for the write to be tried, and to fail.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        drop(crate::store::open_migrated(&db).unwrap());
+        drop(meter);
+        task.await.unwrap();
+        let rows = day_spend(&conn, crate::shadow::day_of(now)).unwrap();
+        assert_eq!(rows.iter().map(|r| r.spent).collect::<Vec<_>>(), [0.5]);
+        let _ = std::fs::remove_file(&db);
     }
 
     #[test]

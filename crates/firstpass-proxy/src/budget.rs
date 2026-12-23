@@ -17,11 +17,10 @@
 //! | State                             | Survives restart? | Notes                                              |
 //! |-----------------------------------|-------------------|----------------------------------------------------|
 //! | Session per-USD spend             | Yes (re-seeded)   | Re-seeded from today's trace receipts at boot      |
-//! | Tenant per-day USD spend          | Yes (re-seeded)   | Re-seeded from today's trace receipts at boot      |
-//! | Per-caller-key day-cap spend      | No                | Caller key hash not in trace; resets on restart    |
+//! | Per-day spend, every bucket       | Yes (stored)      | `budget_day` table: caller key hash or anon tenant |
 //! | Per-request and per-agent counts  | No                | In-flight counters; always zero at startup         |
 //! | Cache warmth / breaker pins       | No                | In-memory only; re-warm on new traffic             |
-//! | N replicas                        | —                 | N replicas allow up to N× each cap (per-process)   |
+//! | N replicas                        | —                 | Each enforces cap/N (ADR 0022)                     |
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

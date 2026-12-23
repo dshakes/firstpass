@@ -997,12 +997,13 @@ fn tenant_arg(args: &[String], config: &ProxyConfig) -> String {
 
 /// Which replica of several this store belongs to, or `None`: from its receipts, else from the
 /// environment (a store with no traffic yet).
-fn one_of_several(db: &std::path::Path, config: &ProxyConfig) -> Option<ReplicaRef> {
-    store::store_replica(db)
-        .ok()
-        .flatten()
+fn one_of_several(
+    db: &std::path::Path,
+    config: &ProxyConfig,
+) -> Result<Option<ReplicaRef>, store::StoreError> {
+    Ok(store::store_replica(db)?
         .or_else(|| config.replica.clone())
-        .filter(|r| r.of > 1)
+        .filter(|r| r.of > 1))
 }
 
 /// Print a report that reads one store. When that store is one replica's of several, say so: in the
@@ -1014,7 +1015,7 @@ fn print_report<T: serde::Serialize>(
     text: impl FnOnce(&T) -> String,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let json = args.iter().any(|a| a == "--json");
-    let replica = one_of_several(std::path::Path::new(&config.db_path), config);
+    let replica = one_of_several(std::path::Path::new(&config.db_path), config)?;
     let mut value = match (json, &replica) {
         (true, None) => {
             println!("{}", serde_json::to_string_pretty(report)?);
@@ -1653,7 +1654,7 @@ fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let tenant = tenant_arg(args, &config);
     // Sessions stick to a replica, so one replica's traffic is not a random sample of the
     // deployment's, and a threshold calibrated on it need not hold on the others.
-    if let Some(r) = one_of_several(std::path::Path::new(&config.db_path), &config) {
+    if let Some(r) = one_of_several(std::path::Path::new(&config.db_path), &config)? {
         eprintln!(
             "firstpass calibrate: this store holds the receipts of replica {} of {} only. A \
              threshold calibrated on one replica's traffic need not hold for the others, so none is \
@@ -1739,7 +1740,7 @@ fn cmd_experiment(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let reports = experiment::experiments_from_traces(&traces, &deferred, &pairs, routing);
     let views = experiment::views(reports, routing);
     // Always to stderr (also with --json, whose stdout stays machine-readable).
-    if let Some(r) = one_of_several(db, &config) {
+    if let Some(r) = one_of_several(db, &config)? {
         eprintln!("Note: {}", cli::only_replica(&r));
     }
     if has_shared_log {
@@ -1782,7 +1783,7 @@ fn cmd_ope(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| env_config.db_path.clone());
     let tenant = tenant_arg(args, &env_config);
     // To stderr, so `--json` stays machine-readable.
-    if let Some(r) = one_of_several(std::path::Path::new(&db_path), &env_config) {
+    if let Some(r) = one_of_several(std::path::Path::new(&db_path), &env_config)? {
         eprintln!("Note: {}", cli::only_replica(&r));
     }
 

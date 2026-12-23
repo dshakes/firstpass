@@ -44,7 +44,9 @@ use crate::config::ReceiptsMode;
 /// Schema version written by this binary into `PRAGMA user_version`. Increment when the schema
 /// gains a new required (non-additive) change. A database with a *higher* version refuses to open:
 /// the operator must upgrade the binary before the writer can proceed.
-pub const SCHEMA_VERSION: u32 = 1;
+///
+/// 2: `budget_day`.
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Open a connection with WAL + a busy timeout, so the background writer and short-lived
 /// feedback/read connections can share the file without "database is locked" errors.
@@ -305,14 +307,14 @@ pub async fn drain_writer(writer: JoinHandle<()>, limit: std::time::Duration) ->
     match tokio::time::timeout(limit, writer).await {
         Ok(Ok(())) => true,
         Ok(Err(err)) => {
-            tracing::error!(%err, "trace writer failed; queued receipts may be lost");
+            tracing::error!(%err, "trace writer failed; queued receipts or spend may be lost");
             false
         }
         Err(_) => {
             tracing::warn!(
                 limit_secs = limit.as_secs_f64(),
-                "trace writer still busy at shutdown; receipts not yet stored may be lost if the \
-                 process is killed"
+                "trace writer still busy at shutdown; receipts or spend not yet stored may be lost \
+                 if the process is killed"
             );
             false
         }
@@ -387,6 +389,13 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
         -- MCP tool-call receipts (ADR 0018 D6): their OWN global hash chain, separate from
         -- `traces` so the trace chain and `firstpass verify` stay byte-identical. Append-only;
         -- `body` is the canonical record an auditor re-hashes, `hash` is a convenience.
+        CREATE TABLE IF NOT EXISTS budget_day (
+            day       INTEGER NOT NULL,
+            principal TEXT NOT NULL,
+            tenant    TEXT NOT NULL,
+            spent     REAL NOT NULL,
+            PRIMARY KEY (day, principal)
+        ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS tool_call_receipts (
             seq INTEGER PRIMARY KEY AUTOINCREMENT,
             receipt_id TEXT NOT NULL,
@@ -522,31 +531,57 @@ pub fn session_spend_since(
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-/// Per-`tenant` spend on or after UTC day `day` for **non-virtual-key** (operator-keyed) enforce
-/// paths — boot re-seed for the `anon:{tenant}` day-cap principal in `ByokMeter`.
-///
-/// Traces that carry a `key_id` are excluded: they are credited against the VK meter instead.
-/// Traces from BYOK observe-passthrough paths do not carry a `key_id` either, so this sum
-/// includes both enforce and observe spend. That is conservative (may cause the cap to bind
-/// slightly earlier post-restart), but correct: it never lets spend past the cap.
-///
-/// Per-caller-key day caps (when `ladder_spends_caller_key` is true for enforce routes) cannot be
-/// re-seeded because the key hash is not stored in the trace. Those caps reset on restart; the
-/// comment in `crate::budget` documents this explicitly.
+/// What one principal of [`crate::byok::ByokMeter`] has spent on one UTC day.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DaySpend {
+    /// UTC day number (`unix_seconds / 86400`).
+    pub(crate) day: i64,
+    /// The bucket charged: the SHA-256 of the caller's key, or `anon:{tenant}`.
+    pub(crate) principal: String,
+    /// Tenant the principal was last charged for.
+    pub(crate) tenant: String,
+    /// Total USD so far, not an increment.
+    pub(crate) spent: f64,
+}
+
+/// Every principal's spend on `day`: what the day cap starts from after a restart.
 ///
 /// # Errors
 /// [`StoreError::Sqlite`] on a database error.
-pub fn tenant_day_spend_since(
-    conn: &Connection,
-    day: &str,
-) -> Result<Vec<(String, f64)>, StoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT tenant, total(json_extract(body,'$.final.total_cost_usd'))
-         FROM traces WHERE ts >= ?1 AND key_id IS NULL
-         GROUP BY tenant",
-    )?;
-    let rows = stmt.query_map([day], |r| Ok((r.get(0)?, r.get(1)?)))?;
+pub(crate) fn day_spend(conn: &Connection, day: i64) -> Result<Vec<DaySpend>, StoreError> {
+    let mut stmt =
+        conn.prepare("SELECT principal, tenant, spent FROM budget_day WHERE day = ?1")?;
+    let rows = stmt.query_map([day], |r| {
+        Ok(DaySpend {
+            day,
+            principal: r.get(0)?,
+            tenant: r.get(1)?,
+            spent: r.get(2)?,
+        })
+    })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Store `rows` in one transaction, and drop days that are over: no cap reads them.
+///
+/// # Errors
+/// [`StoreError::Sqlite`] on a database error; nothing is stored.
+pub(crate) fn save_day_spend<'a>(
+    conn: &mut Connection,
+    rows: impl Iterator<Item = &'a DaySpend>,
+) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    for r in rows {
+        tx.execute("DELETE FROM budget_day WHERE day < ?1", [r.day])?;
+        // A total only grows within a day, so an older one must not replace a newer one.
+        tx.execute(
+            "INSERT INTO budget_day (day, principal, tenant, spent) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (day, principal)
+             DO UPDATE SET tenant = excluded.tenant, spent = max(spent, excluded.spent)",
+            rusqlite::params![r.day, r.principal, r.tenant, r.spent],
+        )?;
+    }
+    Ok(tx.commit()?)
 }
 
 /// Open (creating and migrating if needed) the database for operator tooling that needs no
@@ -2727,106 +2762,35 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
     }
 
-    /// tenant_day_spend_since excludes VK traces (key_id IS NOT NULL) and sums the rest.
+    /// A store from before the day ledger (schema 1) opens, keeps its chain, and goes on with it.
     #[tokio::test]
-    async fn tenant_day_spend_since_excludes_vk_rows() {
-        let dir = std::env::temp_dir();
-        let db_path = dir.join(format!("fp_tenant_seed_{}.db", uuid::Uuid::now_v7()));
-        let _ = std::fs::remove_file(&db_path);
-        let (tx, _, handle) =
-            open_with_receipts(&db_path, crate::config::ReceiptsMode::BestEffort).unwrap();
-        // One normal trace and one with a key_id (simulates a VK trace).
-        let t_normal = sample_trace("ten1", "s1");
-        tx.send(t_normal).await.unwrap();
-        let mut t_vk = sample_trace("ten1", "s2");
-        t_vk.key_id = Some("vk-key-hash".to_owned());
-        tx.send(t_vk).await.unwrap();
+    async fn a_version_1_store_migrates_and_keeps_its_chain() {
+        let db = std::env::temp_dir().join(format!("fp_v1_{}.db", uuid::Uuid::now_v7()));
+        let v1 = Connection::open(&db).unwrap();
+        v1.execute_batch(include_str!("../tests/fixtures/store-v1.sql"))
+            .unwrap();
+        let version = |c: &Connection| -> u32 {
+            c.pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(version(&v1), 1);
+        drop(v1);
+        let before = load_all_traces(&db).unwrap();
+        assert_eq!(before.len(), 3);
+
+        let (tx, writer) = open(&db).unwrap();
+        tx.send(sample_trace("t", "s")).await.unwrap();
         drop(tx);
-        handle.await.unwrap();
-        let _ = std::fs::remove_file(writer_pid_path(&db_path));
-        let conn = open_migrated(&db_path).unwrap();
-        let today = crate::vk::utc_day(jiff::Timestamp::now());
-        let rows = tenant_day_spend_since(&conn, &today).unwrap();
-        // Only the non-VK trace is counted.
-        let ten1 = rows.iter().find(|(t, _)| t == "ten1").map(|(_, u)| *u);
-        assert!(
-            ten1.is_some_and(|u| (u - 0.001).abs() < 1e-9),
-            "expected $0.001, got {ten1:?}"
-        );
-        let _ = std::fs::remove_file(&db_path);
-    }
+        writer.await.unwrap();
 
-    /// Boot re-seed binds the day cap: write receipts, rebuild state from the same DB, verify the
-    /// cap refuses new spend.
-    ///
-    /// This test covers the anon bucket path only (no caller-key hash on receipts). Key limitation:
-    /// per-caller-key day caps (VK traces with `key_id` set) cannot be re-seeded because the raw
-    /// key hash is not stored in traces — those caps reset to zero on restart.
-    ///
-    /// Flow:
-    /// Day cap does NOT re-seed on boot. `tenant_day_spend_since` can tell us how much a tenant
-    /// spent today on non-VK paths, but it cannot distinguish requests billed to `anon:{tenant}`
-    /// from requests billed to `sha256(caller_key)` (BYOK enforce paths, `ladder_spends_caller_key
-    /// = true`). Seeding `anon:{tenant}` with the combined total would over-count BYOK spend and
-    /// refuse traffic that was within its cap. Therefore the day bucket resets to zero at every
-    /// restart; only session caps are re-seeded (they are keyed by session_id which is unambiguous).
-    ///
-    /// This test verifies the invariant: an unseeded ByokMeter always admits, even after the DB
-    /// has accumulated more spend than the cap. The proxy deliberately leaves the day bucket
-    /// unseeded — this test mutation-checks that decision by proving a seeded meter WOULD refuse.
-    #[tokio::test]
-    async fn boot_day_cap_not_reseeded_resets_on_restart() {
-        let dir = std::env::temp_dir();
-        let db_path = dir.join(format!("fp_cap_seed_{}.db", uuid::Uuid::now_v7()));
-        let _ = std::fs::remove_file(&db_path);
-        let (tx, _, handle) =
-            open_with_receipts(&db_path, crate::config::ReceiptsMode::BestEffort).unwrap();
-        // Write 3 traces for tenant "boot_cap" ($0.001 each = $0.003 total).
-        for _ in 0..3 {
-            tx.send(sample_trace("boot_cap", "sess_bc")).await.unwrap();
-        }
-        drop(tx);
-        handle.await.unwrap();
-        let _ = std::fs::remove_file(writer_pid_path(&db_path));
-
-        let conn = open_migrated(&db_path).unwrap();
-        let today = crate::vk::utc_day(jiff::Timestamp::now());
-        let rows = tenant_day_spend_since(&conn, &today).unwrap();
-        let usd = rows
-            .iter()
-            .find(|(t, _)| t == "boot_cap")
-            .map(|(_, u)| *u)
-            .unwrap_or(0.0);
-        // 3 × $0.001 = $0.003
-        assert!(
-            (usd - 0.003).abs() < 1e-9,
-            "expected $0.003 from DB, got {usd}"
-        );
-
-        let now = jiff::Timestamp::now();
-
-        // The proxy does NOT seed the day bucket on restart. A fresh meter admits at cap=$0.001
-        // even though the DB shows $0.003 spent — the day counter resets to zero.
-        let unseeded_meter = crate::byok::ByokMeter::default();
-        let unseed_result =
-            unseeded_meter.admit("boot_cap", "anon:boot_cap".to_owned(), Some(0.001), now);
-        assert!(
-            unseed_result.is_ok(),
-            "day cap must not bind after restart (day bucket not re-seeded)"
-        );
-
-        // Mutation-check: a seeded meter DOES refuse, confirming that unseeded is the
-        // intentional choice, not an oversight.
-        let seeded_meter = crate::byok::ByokMeter::default();
-        seeded_meter.seed("anon:boot_cap", "boot_cap", usd, now);
-        let seeded_result =
-            seeded_meter.admit("boot_cap", "anon:boot_cap".to_owned(), Some(0.001), now);
-        assert!(
-            matches!(seeded_result, Err(crate::byok::Refusal::Exhausted)),
-            "seeded meter must refuse when prior spend exceeds cap (mutation-check)"
-        );
-
-        let _ = std::fs::remove_file(&db_path);
+        let conn = open_migrated(&db).unwrap();
+        assert_eq!(version(&conn), 2);
+        assert!(day_spend(&conn, 0).unwrap().is_empty());
+        let after = load_all_traces(&db).unwrap();
+        assert_eq!(after[..3], before[..]);
+        assert_eq!(after.len(), 4);
+        firstpass_core::verify_chain(&after, GENESIS_HASH).unwrap();
+        let _ = std::fs::remove_file(&db);
     }
 
     // ── Row 8: store_stats tests ──────────────────────────────────────────────

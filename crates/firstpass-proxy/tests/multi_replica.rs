@@ -92,6 +92,11 @@ impl Replica {
     /// Start `fp-<ordinal>` of 2 on the store `dir/fp-<ordinal>.db` and wait until it is ready.
     async fn start(dir: &Path, ordinal: u32, upstream: &str) -> Self {
         let id = format!("fp-{ordinal}");
+        let env = [("FIRSTPASS_REPLICA_ID", &*id), ("FIRSTPASS_REPLICAS", "2")];
+        Self::start_with(dir, &id, upstream, &env).await
+    }
+
+    async fn start_with(dir: &Path, id: &str, upstream: &str, env: &[(&str, &str)]) -> Self {
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -104,8 +109,6 @@ impl Replica {
         let proc = firstpass(
             &["up"],
             &[
-                ("FIRSTPASS_REPLICA_ID", &id),
-                ("FIRSTPASS_REPLICAS", "2"),
                 ("FIRSTPASS_PROMPT_SALT", "test-salt"),
                 (
                     "FIRSTPASS_CONFIG",
@@ -116,6 +119,7 @@ impl Replica {
                 ("FIRSTPASS_UPSTREAM_ANTHROPIC", upstream),
             ],
         )
+        .envs(env.iter().copied())
         .stderr(out.try_clone().unwrap())
         .stdout(out)
         .spawn()
@@ -275,6 +279,31 @@ async fn the_whole_deployment_stays_under_one_cap_and_a_reload_does_not_lift_it(
             "{cap}: billed ${} after a reload",
             billed.usd()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// One proxy on its own: what a key has spent today still counts after a restart, a crash included.
+#[tokio::test(flavor = "multi_thread")]
+async fn todays_spend_still_counts_after_a_restart() {
+    for signal in ["-TERM", "-KILL"] {
+        let dir = scratch();
+        write_config(&dir, "[budget]\nper_day_usd = 0.55\n");
+        let (upstream, billed) = provider().await;
+        let mut a = Replica::start_with(&dir, "one", &upstream, &[]).await;
+        assert_eq!(a.send(5).await.0, 5);
+        a.receipts(5).await;
+        if signal == "-KILL" {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        a.stop(signal);
+        assert!(!a.logged().contains("trace writer"), "{}", a.logged());
+
+        let a = Replica::start_with(&dir, "one", &upstream, &[]).await;
+        let (served, refused) = a.send(1).await;
+        assert_eq!(served, 0, "{signal}: served past the cap");
+        assert!(refused.is_some());
+        assert!((billed.usd() - 0.5).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -152,15 +152,12 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
     // migrate() has set user_version) but BEFORE state is built, so the first live request sees
     // the correct per-session totals.
     //
-    // Day caps are intentionally NOT re-seeded. `tenant_day_spend_since` returns all non-VK traces
-    // but cannot distinguish requests billed to `anon:{tenant}` from requests billed to
-    // `sha256(caller_key)` on BYOK enforce paths (`ladder_spends_caller_key = true`). Seeding
-    // `anon:{tenant}` with the combined total would over-count BYOK spend and refuse traffic that
-    // was within its cap. The day counter resets to zero on restart; this is documented in the
-    // runbook's rotation section as the known trade-off.
+    // Day spend has its own table: a receipt does not say which bucket (the caller's key or
+    // `anon:{tenant}`) its cost was charged to.
     let now = jiff::Timestamp::now();
     let today = crate::vk::utc_day(now); // "YYYY-MM-DD" for SQLite ts >= prefix comparison
-    let byok: Arc<crate::byok::ByokMeter> = Default::default();
+    let (byok, day_writer) =
+        crate::byok::ByokMeter::stored(store::open_migrated(&config.db_path)?, now)?;
     let sessions: Arc<crate::budget::SessionMeter> = Default::default();
     if let Ok(conn) = store::open_migrated(&config.db_path) {
         // Session spend only — session_id is unambiguous, no BYOK vs anon ambiguity.
@@ -319,7 +316,7 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
         providers,
         gate_health: Arc::new(gate_health),
         shadow_ledger: Arc::new(crate::shadow::ShadowLedger::new()),
-        byok,
+        byok: Arc::new(byok),
         sessions,
         mcp_gateway,
         paired_ledger,
@@ -382,13 +379,16 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
         worker.shutdown(std::time::Duration::from_secs(3)).await;
     }
 
-    // The writer exits when the last sender is dropped. The server's went with the router; the
+    // Both writers exit when the last sender is dropped. The server's went with the router; the
     // SIGHUP listener holds another, and detached work (receipts being built, shadow and paired
     // calls) may hold more for a moment, hence the bounded wait.
     if let Some(task) = sighup.take() {
         task.abort();
     }
-    store::drain_writer(writer, WRITER_DRAIN).await;
+    tokio::join!(
+        store::drain_writer(writer, WRITER_DRAIN),
+        store::drain_writer(day_writer, WRITER_DRAIN),
+    );
     // Release the writer lock so the next process can start immediately without a stale PID.
     store::release_writer_lock(std::path::Path::new(&db_path));
     Ok(())
