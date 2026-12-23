@@ -72,6 +72,7 @@ pub mod store;
 pub mod subprocess;
 pub mod sunset;
 pub mod tenant_auth;
+pub(crate) mod translate;
 pub mod upstream;
 pub mod verified_cache;
 pub mod vk;

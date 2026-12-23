@@ -773,7 +773,8 @@ only the Anthropic provider has a batch path.
 A `[[price]]` block may set `context_window` (tokens, input plus output; no built-in values). A rung
 whose window the request cannot fit, by a lower bound of text bytes / 8 plus the output cap, is not
 called: it is listed in the receipt's `skipped_rungs` (not an attempt) and counted in
-`firstpass_preflight_skips_total{reason}`. Unknown windows are never skipped.
+`firstpass_preflight_skips_total{reason}`. Unknown windows are never skipped. Rungs the request cannot
+be translated for, or whose provider has no credential, are skipped and recorded the same way (§9.4).
 
 ```toml
 # Replay an answer that already passed the route's gates. Absent = no cache.
@@ -990,7 +991,7 @@ All are optional and omitted when absent, so older receipts re-derive the same h
 | Field | Meaning |
 |---|---|
 | `ungated_reason` | why an answer on an enforce route was not gated, or `no_gate_ran` |
-| `skipped_rungs[]` | `{rung, model, reason}` for rungs not called because the request could not fit |
+| `skipped_rungs[]` | `{rung, model, reason}` for rungs not called: the request could not fit, could not be translated for the rung, or its provider had no credential |
 | `session_pin` | `{rule, pinned_before, pinned_after, switch}` (§8.4) |
 | `attempts[].losses[]` | loss ledger: `{kind, direction, count, detail?}`; fixed vocabulary, never content |
 | `attempts[].gate_ms`, `final.ttfb_ms` | latency split (§7.1a) |
@@ -1000,6 +1001,16 @@ All are optional and omitted when absent, so older receipts re-derive the same h
 **Loss ledger.** Every element translation drops, rewrites or adds is recorded on the attempt,
 disclosed in `x-firstpass-losses`, counted in `firstpass_translation_losses_total{kind,direction}`
 and shown by `firstpass explain`. Kind tokens are a contract: add, never rename.
+
+**Mixed-dialect ladders.** A rung that speaks the client's dialect gets its body with only `model`
+swapped. Any other rung gets a translation built for it from that same body, never from another
+translation. Content whose loss would change the question (documents, server tools, unsupported
+images, `inference_geo`) skips the rung; when no rung can carry the request it is relayed un-gated
+with the reason. A 400 or 422 on a translated body climbs the ladder; when every rung of an
+Anthropic-inbound ladder is translated and none accepts it, the request is relayed
+(`translation_rejected`). Tool-call ids a vendor would reject are replaced by a one-to-one,
+deterministic mapping. A caller's credential reaches only its own vendor. The matrix and the full
+loss table are in `docs/guide/providers.html`.
 
 **Response headers.** `x-firstpass-served-model`, `-rung`, `-route`, `-reason`, `-gated`,
 `-ungated-reason`, `-losses`, `-model-sunset`, `-stream-mode`. A request's `x-firstpass-model` pins it

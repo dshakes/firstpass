@@ -142,6 +142,7 @@ pub fn build_judge_request(judge_model: &str, rubric: &str, candidate: &str) -> 
         raw: Value::Null,   // synthesized request — normalized fields are the wire truth
         // A judge prompt is synthesized here, not routed from a caller; caching it is a separate
         // decision from the operator's `[escalation] prompt_cache` for their own traffic.
+        raw_chat: false,
         cache_prefix: false,
         reasoning_effort: None,
     }

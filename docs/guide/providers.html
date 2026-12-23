@@ -164,8 +164,44 @@ auth     = &quot;api_key&quot;       # api_key (default) | aws_sigv4 | gcp_oauth
   <div class="row"><div class="k">POST /v1/messages</div><div class="v">Anthropic-style inbound. Live-verified.</div></div>
   <div class="row"><div class="k">POST /v1/chat/completions</div><div class="v">OpenAI-style inbound. Live-verified.</div></div>
 </div>
-<div class="note info"><span class="nt">Under the hood</span> Firstpass forwards the request body verbatim to same-dialect endpoints, swapping <em>only</em> the <code>model</code> field. Cross-dialect translation — for example, an Anthropic-style inbound request routed to an OpenAI-compatible outbound provider — happens at the proxy layer. The model always receives the format it expects; your client never needs to change.</div>
+<div class="note info"><span class="nt">Under the hood</span> Firstpass forwards the request body verbatim to same-dialect endpoints, swapping <em>only</em> the <code>model</code> field. A rung that speaks another dialect gets a translation built for it, tool turns and images included, and the answer comes back in your client's dialect, streamed if you asked for a stream. See the <a href="#matrix">matrix</a>.</div>
 <div class="recap">Set <code>dialect</code> to match the <b>endpoint's wire format</b>; Firstpass handles inbound translation so your client doesn't need to change.</div>
+
+<h2 id="matrix">Which requests are gated on which rung<a class="anchor" href="#matrix" aria-label="Link to this section">#</a></h2>
+<div class="tldr">A ladder can mix vendors and local models. Each rung gets the request in its own dialect. A rung that cannot carry the request is <b>skipped</b>, with the reason in the receipt's <code>skipped_rungs</code>; only when no rung can carry it is the request relayed un-gated.</div>
+<div class="tblwrap"><table>
+  <thead><tr><th>Client sends</th><th>Rung speaks</th><th>Text</th><th>Tools</th><th>Images</th><th>Streaming client</th></tr></thead>
+  <tbody>
+    <tr><td>Anthropic Messages</td><td>Anthropic (also Bedrock, Vertex)</td><td>gated, verbatim</td><td>gated, verbatim</td><td>gated, verbatim</td><td>gated, buffered</td></tr>
+    <tr><td>Anthropic Messages</td><td>OpenAI-compatible, local included</td><td>gated, with losses</td><td>gated, with losses</td><td>gated, with losses; Files API images: rung skipped</td><td>gated, buffered</td></tr>
+    <tr><td>Anthropic Messages</td><td>Gemini</td><td>gated, with losses</td><td>gated, with losses</td><td>gated, with losses for base64; URL images and images inside a tool result: rung skipped</td><td>gated, buffered</td></tr>
+    <tr><td>OpenAI Chat</td><td>OpenAI-compatible, local included</td><td>gated, verbatim</td><td>gated, verbatim</td><td>gated, verbatim</td><td>gated, buffered</td></tr>
+    <tr><td>OpenAI Chat</td><td>Anthropic or Gemini</td><td>gated, with losses</td><td>gated, with losses</td><td>gated, with losses for <code>data:</code> URLs; <code>http(s)</code> URLs: rung skipped</td><td>gated, buffered</td></tr>
+    <tr><td>OpenAI Responses</td><td>every rung <code>openai</code>, with <code>store: false</code></td><td>gated, verbatim</td><td>gated, verbatim, hosted tools included</td><td>gated, verbatim</td><td>gated, buffered</td></tr>
+    <tr><td>OpenAI Responses</td><td>any other ladder</td><td>gated, with losses</td><td>gated, with losses; hosted tools: passthrough</td><td>gated, with losses for <code>data:</code> URLs; <code>http(s)</code> URLs: Anthropic and Gemini rungs skipped</td><td>gated, buffered</td></tr>
+    <tr><td>Gemini</td><td>any</td><td>gated, with losses</td><td>gated, with losses</td><td>passthrough</td><td>gated, buffered</td></tr>
+  </tbody>
+</table></div>
+<p><b>Verbatim</b>: your body with only <code>model</code> swapped. <b>With losses</b>: translated, and anything dropped or rewritten is on the receipt (<a href="#loss">below</a>). <b>Buffered</b>: the gate needs the whole answer, so the stream is written from the verified answer, not token by token.</p>
+<p>These cells are covered by tests against local mock servers. Which of them have run against a real provider is a separate question: see <a href="#verify">verification status</a>.</p>
+<p class="subh">What skips a rung</p>
+<div class="tblwrap"><table>
+  <thead><tr><th>In the request</th><th>Toward</th><th>Reason token</th></tr></thead>
+  <tbody>
+    <tr><td>Server tools: any Anthropic tool with a <code>type</code> other than <code>custom</code> (web search, bash, text editor, computer use); Chat <code>custom</code> tools</td><td>any other dialect</td><td><code>untranslatable_server_tool</code></td></tr>
+    <tr><td>Documents and files, also inside a tool result</td><td>any other dialect</td><td><code>untranslatable_document</code></td></tr>
+    <tr><td>Server-tool, search-result, MCP and other block types; audio</td><td>any other dialect</td><td><code>untranslatable_block</code></td></tr>
+    <tr><td>Anthropic <code>container</code>, <code>mcp_servers</code>, <code>inference_geo</code>; Chat <code>web_search_options</code></td><td>any other dialect</td><td><code>untranslatable_field</code></td></tr>
+    <tr><td>Images the rung has no place for</td><td>OpenAI-compatible, Gemini</td><td><code>untranslatable_image</code></td></tr>
+    <tr><td>Chat <code>http(s)</code> image URLs</td><td>Anthropic, Gemini</td><td><code>image_url_untranslatable</code></td></tr>
+    <tr><td>No key for the rung's provider</td><td>the default <code>api.openai.com</code> and <code>api.anthropic.com</code>, or a provider whose <code>api_key_env</code> is unset</td><td><code>no_credential</code></td></tr>
+    <tr><td>Larger than the rung's <code>context_window</code></td><td>any</td><td><code>context_overflow</code></td></tr>
+  </tbody>
+</table></div>
+<p>If every rung lacks a key, the calls are made anyway and the provider's own 401 is reported. The same tokens appear in <code>ungated_reason</code> when no rung could carry the request.</p>
+<p><b>When a rung rejects a translation.</b> A 400 or 422 answer to a translated body (a local model without tools, an unknown parameter) is a fact about that rung, so the ladder climbs. If every rung of an Anthropic client's ladder was translated and none accepted it, the request is relayed to <code>FIRSTPASS_UPSTREAM_ANTHROPIC</code> as sent, with <code>ungated_reason = "translation_rejected"</code>.</p>
+<p><b>Keys.</b> Translating a request does not move your key. An Anthropic key never goes to an OpenAI-dialect or Gemini rung, nor the reverse: a rung on another vendor uses that vendor's own configured key.</p>
+<p><b>Sizing local models.</b> Coding agents ask for large outputs (32,000 tokens and up). Firstpass forwards that number, and a server whose window is smaller answers 400. Set <code>context_window</code> on the rung's <code>[[price]]</code> to skip it up front.</p>
 
 <h2 id="loss">What translation loses<a class="anchor" href="#loss" aria-label="Link to this section">#</a></h2>
 <div class="tldr">Translation never loses silently. Every element dropped, rewritten or added is counted on the receipt attempt (<code>losses</code>), shown by <code>firstpass explain</code>, sent as <code>x-firstpass-losses</code> for the served answer and counted in <code>firstpass_translation_losses_total{kind,direction}</code>. Only kinds, counts and fixed field names are recorded, never content.</div>
@@ -181,25 +217,48 @@ auth     = &quot;api_key&quot;       # api_key (default) | aws_sigv4 | gcp_oauth
     <tr><td>Gemini → Chat</td><td>function calls</td><td>given a positional id <code>call_{turn}_{index}</code>, replacing Gemini's own id if it sent one</td><td><code>tool_id_synthesized</code>, <code>tool_id_rewritten</code></td></tr>
     <tr><td>Gemini → Chat</td><td><code>thinkingBudget</code></td><td>bucketed into an effort word</td><td><code>effort_rewritten</code></td></tr>
     <tr><td>Gemini → Chat</td><td>extra <code>functionDeclarations</code> fields (<code>response</code>, ...)</td><td>removed</td><td><code>field_dropped</code></td></tr>
-    <tr><td>Chat → rebuilt body (Anthropic or Gemini rung, or a mixed ladder)</td><td>several or late <code>system</code>/<code>developer</code> messages</td><td>merged into the system prompt</td><td><code>system_relocated</code></td></tr>
-    <tr><td>Chat → rebuilt body</td><td><code>tool_choice</code> other than <code>auto</code></td><td>removed</td><td><code>tool_choice_dropped</code></td></tr>
-    <tr><td>Chat → rebuilt body</td><td><code>temperature</code>, <code>top_p</code>, <code>seed</code>, penalties; <code>stop</code>; <code>response_format</code>; <code>metadata</code>/<code>user</code>; every other top-level field</td><td>removed</td><td><code>sampling_dropped</code>, <code>stop_sequences_dropped</code>, <code>response_format_dropped</code>, <code>metadata_dropped</code>, <code>field_dropped</code></td></tr>
+    <tr><td>Chat → rebuilt body (Anthropic or Gemini rung)</td><td>several or late <code>system</code>/<code>developer</code> messages</td><td>merged into the system prompt</td><td><code>system_relocated</code></td></tr>
+    <tr><td>Chat → rebuilt body</td><td><code>tool_choice</code> naming an allowed-tools set, or set with no tools</td><td>removed; other values, <code>parallel_tool_calls</code>, <code>stop</code> are carried</td><td><code>tool_choice_dropped</code></td></tr>
+    <tr><td>Chat → rebuilt body</td><td><code>temperature</code>, <code>top_p</code></td><td>carried where the model takes them; removed for Claude 4.7 and later, capped at 1 for Anthropic, and only the first of the two is sent</td><td><code>sampling_dropped</code></td></tr>
+    <tr><td>Chat → rebuilt body</td><td><code>seed</code>, penalties; <code>response_format</code>; <code>metadata</code>/<code>user</code>; every other top-level field</td><td>removed</td><td><code>sampling_dropped</code>, <code>response_format_dropped</code>, <code>metadata_dropped</code>, <code>field_dropped</code></td></tr>
+    <tr><td>Chat → Anthropic</td><td>whitespace-only <code>stop</code> strings; a reasoning request beside a forced tool call</td><td>removed: Anthropic rejects both</td><td><code>stop_sequences_dropped</code>, <code>effort_dropped</code></td></tr>
     <tr><td>Chat → rebuilt body</td><td>no <code>max_tokens</code></td><td>4096 is used</td><td><code>max_tokens_synthesized</code></td></tr>
-    <tr><td>Chat → rebuilt body</td><td>audio, file and other parts; non-text system parts; content parts beside <code>tool_calls</code></td><td>removed</td><td><code>content_part_dropped</code></td></tr>
+    <tr><td>Chat → rebuilt body</td><td>non-text system parts; non-text parts beside <code>tool_calls</code></td><td>removed</td><td><code>content_part_dropped</code></td></tr>
     <tr><td>Chat → rebuilt body</td><td><code>cache_control</code> on parts</td><td>removed</td><td><code>cache_control_dropped</code></td></tr>
     <tr><td>Chat → rebuilt body</td><td>image <code>detail</code>, <code>strict</code> tools, assistant <code>name</code>/<code>audio</code>/<code>function_call</code></td><td>removed</td><td><code>field_dropped</code></td></tr>
     <tr><td>Chat → rebuilt body</td><td>assistant <code>reasoning_content</code>, <code>refusal</code></td><td>removed</td><td><code>thinking_dropped</code>, <code>refusal_dropped</code></td></tr>
     <tr><td>Chat → rebuilt body</td><td>unparseable tool arguments; unknown roles (legacy <code>function</code>)</td><td><code>{}</code>; message removed</td><td><code>tool_arguments_rewritten</code>, <code>message_dropped</code></td></tr>
     <tr><td>Any → Gemini rung</td><td>tool call ids</td><td>removed: calls and results pair by name and order</td><td><code>tool_id_dropped</code></td></tr>
     <tr><td>Any → Gemini rung</td><td>a model turn's first call with no signature</td><td>Google's placeholder signature added</td><td><code>signature_synthesized</code></td></tr>
-    <tr><td>Any → Gemini rung</td><td><code>thinking</code> blocks; non-base64 images; documents and other blocks; <code>cache_control</code>; Anthropic <code>top_k</code>, <code>stop_sequences</code>, ...</td><td>removed</td><td><code>thinking_dropped</code>, <code>image_dropped</code>, <code>content_part_dropped</code>, <code>cache_control_dropped</code></td></tr>
-    <tr><td>Anthropic → OpenAI rung (mixed ladder, text only)</td><td><code>system</code></td><td>becomes a leading system message; <code>stop_sequences</code> is renamed <code>stop</code></td><td><code>system_relocated</code>, <code>cache_control_dropped</code></td></tr>
+    <tr><td>Any → Gemini rung</td><td><code>thinking</code> blocks; images in a Chat tool result; <code>cache_control</code>; <code>parallel_tool_calls: false</code></td><td>removed</td><td><code>thinking_dropped</code>, <code>image_dropped</code>, <code>cache_control_dropped</code>, <code>field_dropped</code></td></tr>
+    <tr><td>Anthropic → OpenAI rung</td><td><code>system</code></td><td>becomes a leading system message</td><td><code>system_relocated</code></td></tr>
+    <tr><td>Anthropic → OpenAI rung</td><td><code>cache_control</code> anywhere</td><td>removed: these hosts cache prefixes on their own</td><td><code>cache_control_dropped</code></td></tr>
+    <tr><td>Anthropic → OpenAI rung</td><td><code>thinking</code> and <code>redacted_thinking</code> blocks</td><td>removed: only the issuing vendor can read the signature</td><td><code>thinking_dropped</code></td></tr>
+    <tr><td>Anthropic → OpenAI rung</td><td>failed tool result (<code>is_error</code>)</td><td>the text is prefixed <code>Error:</code> because Chat has no flag</td><td><code>field_dropped</code></td></tr>
+    <tr><td>Anthropic → OpenAI rung</td><td>image in a tool result</td><td>moved to a user message after the results, with a note in the result</td><td><code>image_relocated</code></td></tr>
+    <tr><td>Anthropic → OpenAI rung</td><td>citations on text; <code>strict</code> and other extra tool fields; <code>top_k</code>, <code>metadata</code>, <code>context_management</code> and other top-level fields</td><td>removed</td><td><code>citations_dropped</code>, <code>field_dropped</code>, <code>sampling_dropped</code>, <code>metadata_dropped</code></td></tr>
+    <tr><td>Anthropic → OpenAI reasoning model (GPT-5 and later, o-series)</td><td><code>temperature</code>, <code>top_p</code>, <code>stop_sequences</code></td><td>removed: these models reject them. <code>max_tokens</code> becomes <code>max_completion_tokens</code></td><td><code>sampling_dropped</code>, <code>stop_sequences_dropped</code></td></tr>
+    <tr><td>Anthropic → OpenAI rung</td><td>a fifth and later stop sequence</td><td>removed: Chat takes four</td><td><code>stop_sequences_dropped</code></td></tr>
+    <tr><td>Any → rung</td><td>tool call ids the rung's vendor rejects: Anthropic allows letters, digits, <code>_</code> and <code>-</code> and no repeats, Chat 40 characters, Mistral models exactly nine</td><td>replaced in the call and its result by a hash of the original, so the mapping is one-to-one and the same on every turn</td><td><code>tool_id_rewritten</code></td></tr>
+    <tr><td>Any → Anthropic rung with a thinking budget (Haiku 4.5 and older)</td><td>a thinking budget, when the tool call being answered came from another vendor</td><td>removed for that call: Anthropic requires that turn to open with its own signed thinking</td><td><code>effort_dropped</code></td></tr>
+    <tr><td>Any → any</td><td>input the provider says it edited (Anthropic <code>input_transformations</code>, context-management <code>applied_edits</code>)</td><td>counted</td><td><code>upstream_transformed</code></td></tr>
     <tr><td>Any → non-Gemini rung</td><td><code>extra_content</code> thought signatures</td><td>removed</td><td><code>thinking_signature_dropped</code></td></tr>
     <tr><td>Any → rung</td><td>reasoning effort spelled for another API, or a rung's pinned <code>@effort</code></td><td>re-spelled, or removed when it cannot fit <code>max_tokens</code>; enabling Anthropic thinking removes <code>temperature</code>/<code>top_p</code></td><td><code>effort_rewritten</code>, <code>effort_dropped</code>, <code>sampling_dropped</code></td></tr>
     <tr><td>Any → Anthropic rung with <code>prompt_cache</code></td><td>cache breakpoints</td><td>added</td><td><code>cache_control_synthesized</code></td></tr>
     <tr><td>Condensed retry</td><td>the middle of the history, plus everything the rebuild drops</td><td>removed</td><td><code>history_condensed</code></td></tr>
   </tbody>
 </table></div>
+<p class="subh">Reasoning effort across dialects</p>
+<div class="tblwrap"><table>
+  <thead><tr><th>Asked</th><th>OpenAI GPT-5.2 and later</th><th>Other OpenAI reasoning models, <code>gpt-oss</code></th><th>Claude 4.7 and later</th><th>Claude 4.6</th><th>Haiku 4.5 and older, Gemini (token budget)</th></tr></thead>
+  <tbody>
+    <tr><td><code>minimal</code></td><td><code>low</code>*</td><td><code>low</code>*</td><td><code>low</code>*</td><td><code>low</code>*</td><td>1024*</td></tr>
+    <tr><td><code>low</code>, <code>medium</code>, <code>high</code></td><td>same</td><td>same</td><td>same</td><td>same</td><td>1024, 4096, 16384</td></tr>
+    <tr><td><code>xhigh</code></td><td><code>xhigh</code></td><td><code>high</code>*</td><td><code>xhigh</code></td><td><code>high</code>*</td><td>16384*</td></tr>
+    <tr><td><code>max</code></td><td><code>xhigh</code>*</td><td><code>high</code>*</td><td><code>max</code></td><td><code>max</code></td><td>16384*</td></tr>
+  </tbody>
+</table></div>
+<p>* recorded as <code>effort_rewritten</code> with detail <code>clamped</code>. A same-dialect rung keeps your own spelling untouched. Toward an OpenAI-dialect rung a translated effort is sent only to OpenAI's reasoning models and <code>gpt-oss</code>; for any other model it is removed (<code>effort_dropped</code>), because many hosts reject the field. It is also removed for GPT-5.4 and later when the request has tools, which is not checked against the live API. To send one anyway, pin it on the rung: <code>groq/some-model@low</code>.</p>
 <p class="subh">Response</p>
 <div class="tblwrap"><table>
   <thead><tr><th>Direction</th><th>Element</th><th>What happens</th><th>Loss token</th></tr></thead>
@@ -207,13 +266,13 @@ auth     = &quot;api_key&quot;       # api_key (default) | aws_sigv4 | gcp_oauth
     <tr><td>Anthropic answer → any client</td><td>envelope: <code>id</code> is always new</td><td><code>container</code>, <code>context_management</code>, server-tool and 1-hour cache usage are not copied</td><td><code>field_dropped</code>, <code>usage_detail_dropped</code></td></tr>
     <tr><td>Anthropic answer → OpenAI or Gemini client</td><td>thinking blocks, citations, server-tool blocks, <code>refusal</code>/<code>pause_turn</code> stop reasons, cache usage detail</td><td>removed or collapsed</td><td><code>thinking_dropped</code>, <code>citations_dropped</code>, <code>content_part_dropped</code>, <code>stop_reason_mapped</code>, <code>usage_detail_dropped</code></td></tr>
     <tr><td>OpenAI answer → any client</td><td><code>refusal</code>, <code>reasoning_content</code>, annotations, audio, logprobs, extra choices, <code>content_filter</code>, reasoning token detail</td><td>removed or collapsed</td><td><code>refusal_dropped</code>, <code>thinking_dropped</code>, <code>citations_dropped</code>, <code>content_part_dropped</code>, <code>field_dropped</code>, <code>stop_reason_mapped</code>, <code>usage_detail_dropped</code></td></tr>
-    <tr><td>OpenAI answer → Anthropic client</td><td>tool calls with no id, unparseable arguments, signatures</td><td>id made up, arguments become <code>{}</code>, signature removed</td><td><code>tool_id_synthesized</code>, <code>tool_arguments_rewritten</code>, <code>thinking_signature_dropped</code></td></tr>
+    <tr><td>OpenAI answer → Anthropic client</td><td>tool calls with no id or one Anthropic would reject, unparseable arguments, signatures</td><td>id made up or replaced, arguments become <code>{}</code>, signature removed</td><td><code>tool_id_synthesized</code>, <code>tool_id_rewritten</code>, <code>tool_arguments_rewritten</code>, <code>thinking_signature_dropped</code></td></tr>
     <tr><td>Gemini answer → any client</td><td>safety ratings, citations and grounding, media parts, extra candidates, thought tokens, call ids</td><td>removed, or made up when Gemini sent none</td><td><code>safety_ratings_dropped</code>, <code>citations_dropped</code>, <code>content_part_dropped</code>, <code>field_dropped</code>, <code>usage_detail_dropped</code>, <code>tool_id_synthesized</code>, <code>stop_reason_mapped</code>, <code>thinking_signature_dropped</code></td></tr>
     <tr><td>Any answer → Gemini client</td><td>tool call ids</td><td>removed</td><td><code>tool_id_dropped</code></td></tr>
   </tbody>
 </table></div>
 <p class="subh">Not translated at all</p>
-<p>These are relayed to your own provider without gating, and the receipt says why in <code>ungated_reason</code>: hosted tools, <code>previous_response_id</code>, structured <code>text.format</code>, Gemini inline data, <code>safetySettings</code> or <code>toolConfig</code> (<code>untranslatable_content</code>); <code>http(s)</code> image URLs toward a rebuilt body (<code>image_url_untranslatable</code>); tool or image traffic on a ladder that cannot carry it (<code>ladder_dialect_mismatch</code>, <code>structured_disabled</code>).</p>
+<p>These are relayed to your own provider without gating, and the receipt says why in <code>ungated_reason</code>: on a Responses or Gemini request, hosted tools, <code>previous_response_id</code>, structured <code>text.format</code>, Gemini inline data, <code>safetySettings</code> or <code>toolConfig</code> (<code>untranslatable_content</code>); any request <a href="#matrix">no rung of the ladder can carry</a> (the reason tokens above); a translation every rung rejected (<code>translation_rejected</code>); tool or image traffic with <code>enforce_structured = false</code> (<code>structured_disabled</code>).</p>
 
 <h2 id="auth">Auth modes<a class="anchor" href="#auth" aria-label="Link to this section">#</a></h2>
 <div class="tldr"><code>auth</code> tells Firstpass how to sign the outbound request. <b><code>api_key</code></b> covers standard bearer-token endpoints. <b><code>aws_sigv4</code></b> covers Bedrock. <b><code>gcp_oauth</code></b> covers Vertex. The mode is a property of the endpoint, not the model.</div>

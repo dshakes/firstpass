@@ -3,6 +3,27 @@
 ## [Unreleased]
 
 ### Added
+- **Tool turns and images on mixed-vendor ladders:** each rung is sent the request in its own
+  dialect, so a Claude Code turn can be gated on OpenAI-compatible, local or Gemini rungs and
+  escalate to Anthropic within one request, and OpenAI-inbound tool turns can be gated on a mixed
+  ladder. The client always gets its own dialect back, streams included.
+  - Requests that used to be relayed on such ladders are now answered by the ladder's models, which
+    is a behaviour change for existing mixed or cross-vendor configs. `enforce_structured = false`
+    restores the relay.
+  - A rung that cannot carry a request (server tools, documents, some images) or whose provider has
+    no key is skipped and listed in the receipt's `skipped_rungs`.
+  - A 400/422 on a translated body climbs the ladder; if every rung of an Anthropic client's
+    all-translated ladder rejects it, the request is relayed (`translation_rejected`).
+  - Tool-call ids another vendor would reject are mapped one-to-one per request, so a session can
+    change vendor mid-conversation.
+  - `xhigh`, `max` and `output_config.effort` cross dialects; a lowered level is recorded as
+    `effort_rewritten` with detail `clamped`.
+  - Chat `tool_choice`, `parallel_tool_calls`, `stop`, `temperature` and `top_p` now reach Anthropic
+    and Gemini rungs where the model takes them.
+  - New loss kinds `image_relocated` and `upstream_transformed` (input edits the provider reports).
+  - Limits: translation is tested against local mock servers, not live providers; Responses hosted
+    tools and Gemini inline images are still relayed; a same-dialect rung still gets your exact
+    body, so an effort field an older Claude model rejects is still a 400.
 - **Onboarding UX improvements (round 2):**
   - `firstpass onboard --help` (and `-h`) now prints the subcommand's own usage and exits 0
     without running anything. All subcommands answer `--help` before dispatch.
@@ -122,6 +143,12 @@
 - With `FIRSTPASS_CONFIG` set, SIGHUP no longer terminates the proxy.
 
 ### Fixed
+- An OpenAI-compatible host that ends a tool call with `finish_reason: "stop"` now reaches an
+  Anthropic client as `stop_reason: "tool_use"`; it was `end_turn`, which stops an agent loop.
+- A thinking budget is no longer sent to Haiku 4.5 and older over a tool call served by another
+  vendor, which Anthropic answers with a 400.
+- Chat audio, file and unknown content parts no longer reach an Anthropic or Gemini rung with the
+  part removed: that rung is skipped.
 - **Cancelled speculative calls count against caps.** With `speculation > 0`, a prefetch cancelled
   in flight is debited to `per_session_usd` / `per_day_usd` at its worst case. The receipt still
   records only known cost, so capped spend can exceed the sum of receipts.
@@ -158,6 +185,10 @@
   client's.
 - Enforce receipts now record OpenAI-compatible `cached_tokens` (Chat and Responses) as cache reads
   instead of billing them as fresh input; observe does the same for non-streamed Responses bodies.
+
+### Removed
+- The startup warning and `firstpass doctor` line about ladders that can never gate tool traffic: no
+  such ladder is left.
 
 ## [0.11.0] - 2026-12-18
 

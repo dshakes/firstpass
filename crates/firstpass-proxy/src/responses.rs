@@ -1234,7 +1234,7 @@ pub fn sse_failed(id: &str, message: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Split an SSE body into its `data` objects, asserting each frame's `event:` line names the
@@ -2142,7 +2142,7 @@ end_patch: "*** End Patch" LF?"#;
     /// turns, an `exec_command` function round trip, an `apply_patch` custom round trip, and the
     /// Responses-only controls. `web_search` is absent — Codex sends it unless the user sets
     /// `web_search = "disabled"`, and with it the turn still (correctly) takes passthrough.
-    fn codex_turn() -> Value {
+    pub(crate) fn codex_turn() -> Value {
         serde_json::json!({
             "model": "gpt-5.5", "stream": true,
             "input": [

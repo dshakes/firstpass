@@ -238,6 +238,7 @@ mod tests {
             max_tokens: 16,
             tools: Value::Null,
             raw: Value::Null,
+            raw_chat: false,
             cache_prefix: false,
             reasoning_effort: None,
         }

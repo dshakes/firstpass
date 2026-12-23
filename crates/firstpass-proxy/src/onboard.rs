@@ -364,8 +364,8 @@ struct AgentRoutes {
 }
 
 const ANTHROPIC_ROUTES: AgentRoutes = AgentRoutes {
-    scope: "# For Claude Code (Anthropic). Every ladder is Anthropic-only: a mixed-provider ladder\n\
-            # cannot gate tool turns.\n",
+    scope: "# For Claude Code (Anthropic). Every ladder is Anthropic-only, so your agent's\n\
+            # requests are forwarded as it built them.\n",
     base_url_var: "ANTHROPIC_BASE_URL",
     cheap_match: ", client_model = \"claude-haiku*\"",
     cheap_why: "# client_model: the body is forwarded as your agent built it. Haiku 4.5 rejects the\n\
@@ -381,7 +381,7 @@ const ANTHROPIC_ROUTES: AgentRoutes = AgentRoutes {
 
 const OPENAI_ROUTES: AgentRoutes = AgentRoutes {
     scope: "# For Codex and other OpenAI-compatible agents. Every ladder is OpenAI-only. Claude Code\n\
-            # tool turns sent here are NOT gated (they pass through), so do not point it at this file.\n",
+            # requests sent here are translated for these models; use its own preset to avoid that.\n",
     base_url_var: "OPENAI_BASE_URL",
     cheap_match: "",
     cheap_why: "# A /v1/responses call the cheap model cannot accept climbs to the next rung. On\n\

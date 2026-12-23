@@ -589,6 +589,7 @@ loss_kinds! {
     MessageDropped => "message_dropped", "message removed";
     ContentPartDropped => "content_part_dropped", "content part removed";
     ImageDropped => "image_dropped", "image removed";
+    ImageRelocated => "image_relocated", "tool-result image moved to the next user message";
     CacheControlDropped => "cache_control_dropped", "cache marker removed";
     CacheControlSynthesized => "cache_control_synthesized", "cache marker added";
     EffortRewritten => "effort_rewritten", "reasoning effort re-spelled";
@@ -605,6 +606,7 @@ loss_kinds! {
     SafetyRatingsDropped => "safety_ratings_dropped", "safety ratings removed";
     RefusalDropped => "refusal_dropped", "refusal text removed";
     UsageDetailDropped => "usage_detail_dropped", "token usage detail removed";
+    UpstreamTransformed => "upstream_transformed", "input edited by the provider, as it reported";
 }
 
 /// One kind of loss, how often it happened, and at most a short fixed token naming the field.

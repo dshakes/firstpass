@@ -128,8 +128,9 @@ async fn run_ladder(ctx: &EnforceCtx<'_>) -> LadderRun {
     // Re-running with `condense: None` is what makes this provably terminate: the retry cannot
     // condense again, no matter what the provider says.
     let Some(cfg) = ctx.condense else { return run };
+    let too_small = |s: &SkippedRung| s.reason == reason::CONTEXT_OVERFLOW;
     if run.served_rung.is_some()
-        || (run.attempts.is_empty() && run.skipped.is_empty())
+        || (run.attempts.is_empty() && !run.skipped.iter().any(too_small))
         || !run.attempts.iter().all(|a| {
             a.gates
                 .iter()
@@ -652,6 +653,12 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                     hard_error = Some(RESPONSES_SHAPE_UNSUPPORTED.to_owned());
                     continue;
                 }
+                if is_rejected_translation(&err, provider.as_ref(), ctx.base_request) {
+                    let (r, _) = hard_reason(&err);
+                    attempts.push(abstain_attempt(idx, model_str, provider.id(), r, ms));
+                    hard_error = Some(crate::translate::REJECTED.to_owned());
+                    continue;
+                }
                 // Hard error (4xx / decode): do not escalate — the request itself is the problem.
                 let (r, msg) = hard_reason(&err);
                 attempts.push(abstain_attempt(idx, model_str, provider.id(), r, ms));
@@ -945,6 +952,11 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
                     ));
                     hard_error = Some(RESPONSES_SHAPE_UNSUPPORTED.to_owned());
                     pos += 1;
+                } else if is_rejected_translation(&err, provider.as_ref(), ctx.base_request) {
+                    let (r, _) = hard_reason(&err);
+                    attempts.push(abstain_attempt(idx as u32, model_str, provider.id(), r, ms));
+                    hard_error = Some(crate::translate::REJECTED.to_owned());
+                    pos += 1;
                 } else {
                     // Hard error (4xx / decode): do not escalate — the request is the problem.
                     let (r, msg) = hard_reason(&err);
@@ -1090,33 +1102,70 @@ fn spawn_rung(ctx: &EnforceCtx<'_>, j: usize) -> Option<JoinHandle<RungCall>> {
     }))
 }
 
-/// Ladder indices this request may attempt, in order: from `start_rung`, ineligible `@batch` rungs
-/// and rungs the request cannot fit dropped, THEN capped at `max_rungs` — so a skipped rung never
-/// uses up a slot of the cap. The second value records the too-small rungs passed over.
+/// Ladder indices this request may attempt, in order: from `start_rung`, dropping ineligible
+/// `@batch` rungs, rungs the request cannot be translated for, rungs it cannot fit and rungs with
+/// no credential, THEN capped at `max_rungs` — so a skipped rung never uses up a slot of the cap.
+/// The second value records the rungs passed over (all but `@batch`).
 fn eligible_rungs(ctx: &EnforceCtx<'_>) -> (Vec<usize>, Vec<SkippedRung>) {
     let start = (ctx.start_rung as usize).min(ctx.ladder.len().saturating_sub(1));
+    let provider = |j: usize| {
+        let m = ModelRef::parse(&ctx.ladder[j]).ok()?;
+        ctx.providers.get(&m.provider)
+    };
+    let refusal =
+        |j: usize| provider(j).and_then(|p| crate::translate::refusal(&*p, ctx.base_request));
     let mut skipped = Vec::new();
+    let skip = |skipped: &mut Vec<SkippedRung>, j: usize, reason: &str| {
+        skipped.push(SkippedRung {
+            rung: j as u32,
+            model: ctx.ladder[j].clone(),
+            reason: reason.to_owned(),
+        });
+    };
+    let mut candidates: Vec<usize> = Vec::new();
+    for j in start..ctx.ladder.len() {
+        match refusal(j) {
+            Some(why) => skip(&mut skipped, j, why),
+            None => candidates.push(j),
+        }
+    }
+    // Every rung from the start up refused it, so the one that can carry it is below.
+    if candidates.is_empty() {
+        candidates = (0..start).filter(|&j| refusal(j).is_none()).collect();
+    }
     // Sized once, and only if some rung has a known window.
     let mut needed: Option<u64> = None;
-    let rungs = (start..ctx.ladder.len())
+    let mut rungs: Vec<usize> = candidates
+        .into_iter()
         .filter(|&j| !batch_ineligible(ctx, &ctx.ladder[j]))
         .filter(|&j| {
-            let model = &ctx.ladder[j];
-            let Some(window) = ctx.prices.context_window(model) else {
+            let Some(window) = ctx.prices.context_window(&ctx.ladder[j]) else {
                 return true;
             };
             let fits = *needed.get_or_insert_with(|| min_tokens(ctx.base_request)) <= window;
             if !fits {
-                skipped.push(SkippedRung {
-                    rung: j as u32,
-                    model: model.clone(),
-                    reason: reason::CONTEXT_OVERFLOW.to_owned(),
-                });
+                skip(&mut skipped, j, reason::CONTEXT_OVERFLOW);
             }
             fits
         })
-        .take(ctx.max_rungs as usize)
         .collect();
+    // With no usable rung at all, call them anyway: the provider's own 401 names the problem.
+    let keyless = |j: &usize| provider(*j).is_some_and(|p| p.lacks_credential(ctx.auth));
+    if !rungs.iter().all(keyless) {
+        rungs.retain(|j| {
+            let bare = keyless(j);
+            if bare {
+                skip(&mut skipped, *j, reason::NO_CREDENTIAL);
+            }
+            !bare
+        });
+    }
+    if rungs.len() > ctx.max_rungs as usize {
+        rungs.truncate(ctx.max_rungs as usize);
+        // Rungs past the cap were never in play, so their skips are not news.
+        let last = rungs.last().map_or(0, |&j| j as u32);
+        skipped.retain(|s| s.rung <= last);
+    }
     (rungs, skipped)
 }
 
@@ -1212,7 +1261,10 @@ async fn call_rung(
     let mut retries = 0;
     loop {
         // Each try builds the same body, so the last one's losses stand for the rung.
-        let (out, losses) = crate::loss::collect_async(call_once(provider, req, auth)).await;
+        let (out, mut losses) = crate::loss::collect_async(call_once(provider, req, auth)).await;
+        if let Ok(resp) = &out {
+            crate::loss::merge(&mut losses, crate::loss::upstream_edits(&resp.raw));
+        }
         let Err(ProviderError::Http {
             status: 429,
             retry_after,
@@ -1350,6 +1402,23 @@ fn is_unsupported_shape(err: &ProviderError, base: &ModelRequest) -> bool {
     ) && crate::responses::is_responses_body(&base.raw)
 }
 
+/// Whether a rung refused the shape of a request Firstpass translated for it (an unknown parameter,
+/// a model without tools). The client never wrote that body, so it is a fact about the rung, and
+/// the ladder climbs instead of failing the client's request.
+fn is_rejected_translation(
+    err: &ProviderError,
+    provider: &dyn crate::provider::Provider,
+    base: &ModelRequest,
+) -> bool {
+    matches!(
+        err,
+        ProviderError::Http {
+            status: 400 | 422,
+            ..
+        }
+    ) && crate::translate::is_translated(provider, base)
+}
+
 fn hard_reason(err: &ProviderError) -> (&'static str, String) {
     match err {
         ProviderError::Http { status, body, .. } => {
@@ -1447,6 +1516,7 @@ mod tests {
             max_tokens: 256,
             tools: Value::Null,
             raw: Value::Null,
+            raw_chat: false,
             cache_prefix: false,
             reasoning_effort: None,
         }
@@ -1677,6 +1747,63 @@ mod tests {
             );
             assert_eq!(trace.final_.served_rung, Some(2));
         }
+    }
+
+    /// A document only an Anthropic rung can carry. Condensing would drop it, so it is never the
+    /// answer to a refusal; a carrying rung below the start is.
+    #[tokio::test]
+    async fn a_refused_request_is_never_condensed_and_may_be_served_below_the_start() {
+        let (other, sonnet) = ("other/m".to_owned(), SONNET.to_owned());
+        let gates: Vec<Box<dyn Gate>> = vec![Box::new(NonEmptyGate)];
+        let mut req = base_request();
+        req.messages = (0..40)
+            .map(|i| crate::provider::ChatMessage::text("user", format!("turn {i}")))
+            .collect();
+        req.raw = serde_json::json!({ "messages": [{ "role": "user",
+            "content": [{ "type": "document" }] }] });
+        let other_provider = crate::provider::OpenAiProvider {
+            id: "other".to_owned(),
+            base_url: "http://127.0.0.1:1".to_owned(),
+            api_key_env: None,
+            http: reqwest::Client::new(),
+        };
+        let anthropic = crate::provider::AnthropicProvider {
+            id: "anthropic".to_owned(),
+            base_url: "http://127.0.0.1:1".to_owned(),
+            api_key_env: None,
+            http: reqwest::Client::new(),
+        };
+        let providers = ProviderRegistry::from_map(HashMap::from([
+            (
+                "other".to_owned(),
+                Arc::new(other_provider) as Arc<dyn Provider>,
+            ),
+            ("anthropic".to_owned(), Arc::new(anthropic)),
+        ]));
+        let (auth, prices) = (Auth::default(), PriceTable::defaults());
+        let health = GateHealthRegistry::new();
+        let cfg = firstpass_core::config::CondenseConfig {
+            keep_head: 2,
+            keep_tail: 3,
+        };
+
+        let ladder = vec![other.clone()];
+        let mut c = ctx(
+            &ladder, &gates, &req, &providers, &auth, &prices, None, &health,
+        );
+        c.condense = Some(&cfg);
+        let (_, trace) = route_enforce(c).await;
+        assert_eq!(trace.skipped_rungs[0].reason, "untranslatable_document");
+        assert!(trace.attempts.is_empty());
+
+        let ladder = vec![sonnet, other];
+        let mut c = ctx(
+            &ladder, &gates, &req, &providers, &auth, &prices, None, &health,
+        );
+        c.start_rung = 1;
+        let (_, trace) = route_enforce(c).await;
+        let tried: Vec<_> = trace.attempts.iter().map(|a| a.rung).collect();
+        assert_eq!(tried, [0], "the rung that can carry it, and no other");
     }
 
     /// Fake `/v1/systemone` server: low probability for a candidate containing `NOT_GOOD_ENOUGH`,

@@ -345,14 +345,6 @@ async fn rebuild(
     // Stateless, and its `rungs` were validated against the new ladders.
     state.prior = run::build_prior(&config);
 
-    for (route, inbound) in crate::proxy::never_gated_tool_routes(now, &state.providers) {
-        tracing::warn!(
-            route,
-            inbound,
-            "enforce route mixes provider dialects: tool traffic from these inbound APIs will \
-             never be gated (served as observe passthrough)"
-        );
-    }
     // Last, after every fallible step: this registry is shared with the old config. Auto-disabled
     // gates stay disabled.
     for route in &now.routes {

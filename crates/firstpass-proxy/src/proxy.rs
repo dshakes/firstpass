@@ -2176,7 +2176,12 @@ fn spawn_paired_challenger(
             return;
         }
 
-        let Some(base_request) = parse_model_request(&body) else {
+        let parsed = if api == "openai.chat_completions" {
+            parse_openai_request(&body, true)
+        } else {
+            parse_model_request(&body)
+        };
+        let Some(base_request) = parsed else {
             return;
         };
         let gate_defs = state
@@ -2633,7 +2638,10 @@ async fn messages(
                 &state.providers,
                 Dialect::Anthropic,
             ) {
-                note::engaged(!route.gates.is_empty());
+                // A stream that may still fall back to passthrough claims nothing upfront.
+                if !(is_stream_request(&body) && may_relay(&route, &state.providers)) {
+                    note::engaged(!route.gates.is_empty());
+                }
                 return handle_enforce(
                     &state,
                     &headers,
@@ -2655,6 +2663,7 @@ async fn messages(
                 return note::reject_pin(Dialect::Anthropic, PIN_UNCARRIABLE);
             }
             note::ungated(ungated_cause(
+                &features,
                 &body,
                 routing.escalation.enforce_structured,
                 &route,
@@ -2669,19 +2678,59 @@ async fn messages(
     observe_passthrough(state, headers, body, session_header, tenant, vk.clone()).await
 }
 
-/// Whether the enforce path can faithfully handle this request.
-///
-/// **Verbatim-carry path** (ADR 0005 P4): when all ladder rungs carry the inbound dialect
-/// verbatim ([`crate::provider::Provider::carries_structured_verbatim`]), the original request
-/// body is forwarded byte-for-byte with only the model swapped, so every caller field survives.
-///
-/// **Translation path** (OpenAI-inbound → Anthropic ladder): for `Dialect::Openai` inbound
-/// requests hitting an all-Anthropic ladder, we translate the body to Anthropic shape — covers
-/// text, tools, tool_calls, and tool_result messages. `image_url` with http(s) URLs is not
-/// translatable (we can't relay them to Anthropic's vision API without fetching) → fallback.
+/// Whether some rung of the ladder can be sent this request faithfully: verbatim when it speaks
+/// the inbound dialect (ADR 0005 P4), else translated ([`crate::translate`]). A rung that cannot is
+/// skipped by the ladder walk with its reason on the receipt; when none can, the request is relayed
+/// un-gated.
 ///
 /// `enforce_structured == false` restores the pre-ADR-0005 behavior: structured requests always
 /// fall back to transparent observe passthrough.
+fn enforce_can_handle(
+    features: &Features,
+    body: &[u8],
+    enforce_structured: bool,
+    ladder: &[String],
+    providers: &crate::provider::ProviderRegistry,
+    inbound: Dialect,
+) -> bool {
+    let structured = is_structured(features, body, inbound);
+    if structured && !enforce_structured {
+        return false;
+    }
+    let chat = inbound == Dialect::Openai;
+    let all_verbatim = ladder.iter().all(|rung| {
+        rung_provider(rung, providers).is_some_and(|p| p.carries_structured_verbatim(inbound))
+    });
+    if all_verbatim {
+        return true;
+    }
+    let raw = serde_json::from_slice::<Value>(body).unwrap_or_default();
+    ladder
+        .iter()
+        .any(|rung| match rung_provider(rung, providers) {
+            Some(p) => crate::translate::refusal_of(&*p, &raw, chat).is_none(),
+            // An unregistered provider is reported by the ladder walk, as for any request.
+            None => !structured,
+        })
+}
+
+fn is_structured(features: &Features, body: &[u8], inbound: Dialect) -> bool {
+    features.tool_count > 0
+        || features.has_images
+        || match inbound {
+            Dialect::Anthropic => messages_have_tool_blocks(body),
+            Dialect::Openai => openai_messages_have_tool_calls(body),
+            Dialect::Gemini => false,
+        }
+}
+
+fn rung_provider(
+    rung: &str,
+    providers: &crate::provider::ProviderRegistry,
+) -> Option<Arc<dyn crate::provider::Provider>> {
+    providers.get(rung.split('/').next().unwrap_or_default())
+}
+
 /// [`enforce_can_handle`] for a whole route: the incumbent ladder AND the challenger ladder, if
 /// any, must both be able to carry the request. If either cannot, the request is passed through
 /// regardless of which arm it would have been in, so the exclusion is arm-independent.
@@ -2693,145 +2742,57 @@ fn enforce_can_handle_route(
     providers: &crate::provider::ProviderRegistry,
     inbound: Dialect,
 ) -> bool {
-    enforce_can_handle(
-        features,
-        body,
-        enforce_structured,
-        &route.ladder,
-        providers,
-        inbound,
-    ) && route.challenger.iter().all(|c| {
-        enforce_can_handle(
-            features,
-            body,
-            enforce_structured,
-            &c.ladder,
-            providers,
-            inbound,
-        )
-    })
+    std::iter::once(&route.ladder)
+        .chain(route.challenger.iter().map(|c| &c.ladder))
+        .all(|ladder| {
+            enforce_can_handle(
+                features,
+                body,
+                enforce_structured,
+                ladder,
+                providers,
+                inbound,
+            )
+        })
 }
 
-fn enforce_can_handle(
-    features: &Features,
-    body: &[u8],
-    enforce_structured: bool,
-    ladder: &[String],
-    providers: &crate::provider::ProviderRegistry,
-    inbound: Dialect,
-) -> bool {
-    let structured = features.tool_count > 0
-        || features.has_images
-        || match inbound {
-            Dialect::Anthropic => messages_have_tool_blocks(body),
-            Dialect::Openai => openai_messages_have_tool_calls(body),
-            Dialect::Gemini => false,
-        };
-    if !structured {
-        return true;
-    }
-    if !enforce_structured {
-        return false;
-    }
-    // Path 1: verbatim carry — every rung speaks the inbound dialect natively.
-    let all_verbatim = ladder.iter().all(|rung| {
-        let provider_id = rung.split('/').next().unwrap_or_default();
-        providers
-            .get(provider_id)
-            .is_some_and(|p| p.carries_structured_verbatim(inbound))
-    });
-    if all_verbatim {
-        return true;
-    }
-    // Path 2: translation — OpenAI inbound → a ladder whose every rung rebuilds structured
-    // content from the normalized (Anthropic-shaped) fields: Anthropic-dialect providers, and
-    // Gemini (`Provider::translates_structured`). text/tools/tool_calls/tool_results are covered;
-    // http(s) image_url is not (can't relay to a vision API without fetching). Conservative: any
-    // http(s) image → observe.
-    if inbound == Dialect::Openai && !openai_has_http_images(body) {
-        let all_anthropic = ladder.iter().all(|rung| {
-            let pid = rung.split('/').next().unwrap_or_default();
-            providers.get(pid).is_some_and(|p| {
-                p.carries_structured_verbatim(Dialect::Anthropic) || p.translates_structured()
-            })
-        });
-        if all_anthropic {
-            return true;
-        }
-    }
-    false
-}
-
-/// Why [`enforce_can_handle_route`] said no.
+/// Why [`enforce_can_handle_route`] said no: what the first rung that refused it could not carry.
 fn ungated_cause(
+    features: &Features,
     body: &[u8],
     enforce_structured: bool,
     route: &Route,
     providers: &crate::provider::ProviderRegistry,
     inbound: Dialect,
 ) -> &'static str {
-    if !enforce_structured {
+    if !enforce_structured && is_structured(features, body, inbound) {
         return "structured_disabled";
     }
-    let translatable = route.ladder.iter().all(|rung| {
-        let pid = rung.split('/').next().unwrap_or_default();
-        providers.get(pid).is_some_and(|p| {
-            p.carries_structured_verbatim(Dialect::Anthropic) || p.translates_structured()
-        })
-    });
-    if inbound == Dialect::Openai && translatable && openai_has_http_images(body) {
-        "image_url_untranslatable"
-    } else {
-        "ladder_dialect_mismatch"
-    }
+    let raw = serde_json::from_slice::<Value>(body).unwrap_or_default();
+    std::iter::once(&route.ladder)
+        .chain(route.challenger.iter().map(|c| &c.ladder))
+        .flatten()
+        .filter_map(|rung| rung_provider(rung, providers))
+        .find_map(|p| crate::translate::refusal_of(&*p, &raw, inbound == Dialect::Openai))
+        .unwrap_or("ladder_dialect_mismatch")
 }
 
-/// Enforce routes whose ladder mixes provider dialects so that tool traffic from some inbound
-/// API can never be gated, as `(route index, inbound APIs)`. Feeds the startup warning and
-/// `firstpass doctor`.
-pub(crate) fn never_gated_tool_routes(
-    routing: &firstpass_core::config::Config,
-    providers: &crate::provider::ProviderRegistry,
-) -> Vec<(usize, String)> {
-    let mut features = Features::new(TaskKind::Other);
-    features.tool_count = 1;
-    let mut out = Vec::new();
-    for (ix, route) in routing.routes.iter().enumerate() {
-        if route.mode != Mode::Enforce {
-            continue;
-        }
-        let kinds: std::collections::HashSet<_> = route
-            .ladder
-            .iter()
-            .map(|rung| {
-                let pid = rung.split('/').next().unwrap_or_default();
-                providers.get(pid).map(|p| {
-                    (
-                        p.carries_structured_verbatim(Dialect::Anthropic),
-                        p.carries_structured_verbatim(Dialect::Openai),
-                        p.translates_structured(),
-                    )
-                })
-            })
-            .collect();
-        if kinds.len() < 2 {
-            continue;
-        }
-        let dead: Vec<&str> = [
-            (Dialect::Anthropic, "anthropic"),
-            (Dialect::Openai, "openai/gemini"),
-        ]
-        .into_iter()
-        .filter(|(inbound, _)| {
-            !enforce_can_handle_route(&features, b"{}", true, route, providers, *inbound)
-        })
-        .map(|(_, name)| name)
-        .collect();
-        if !dead.is_empty() {
-            out.push((ix, dead.join(", ")));
-        }
-    }
-    out
+/// Whether a Messages request falls back to passthrough if every rung rejects its translation. A
+/// ladder with an Anthropic rung sent the client's own body, so its error is the answer.
+fn may_relay(route: &Route, providers: &crate::provider::ProviderRegistry) -> bool {
+    note::pin().is_none() && all_translated(route, providers)
+}
+
+fn is_rejected_translation(e: &ProxyError) -> bool {
+    matches!(e, ProxyError::Engine(m) if m == crate::translate::REJECTED)
+}
+
+/// Whether no rung speaks Anthropic, so every rung is sent a translated body.
+fn all_translated(route: &Route, providers: &crate::provider::ProviderRegistry) -> bool {
+    route.ladder.iter().all(|rung| {
+        rung_provider(rung, providers)
+            .is_some_and(|p| !p.carries_structured_verbatim(Dialect::Anthropic))
+    })
 }
 
 /// Record which configured route this request matched, whatever its mode.
@@ -3399,6 +3360,15 @@ async fn handle_enforce(
     // resolves, the gated result streams out as the usual Anthropic event sequence (ADR 0005 P3);
     // a pipeline error becomes an SSE `error` event (status is already 200 by then — the SSE
     // error frame is the in-band channel the protocol defines for exactly this).
+    let may_relay = may_relay(route, &state.providers);
+    let relay = (
+        state.clone(),
+        headers.clone(),
+        body.clone(),
+        session_header.clone(),
+        tenant.clone(),
+        vk.clone(),
+    );
     if is_stream_request(body) {
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<Value, ProxyError>>();
         let (state_c, headers_c, body_c, route_c) =
@@ -3414,9 +3384,24 @@ async fn handle_enforce(
                 session_header,
                 tenant,
                 routing_mode,
-                vk.clone(),
+                vk,
             )
             .await;
+            let out = match out {
+                Err(e) if may_relay && is_rejected_translation(&e) => {
+                    note::ungated("translation_rejected");
+                    let (state, headers, body, session, tenant, vk) = relay;
+                    match without_stream(&body) {
+                        Ok(body) => {
+                            let resp =
+                                observe_passthrough(state, headers, body, session, tenant, vk);
+                            relayed_value(resp.await).await
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                out => out,
+            };
             let _ = tx.send(out);
         }));
         return sse_keepalive_response(rx, Box::new(anthropic_sse_from_message), sse_error_event);
@@ -3431,11 +3416,16 @@ async fn handle_enforce(
         session_header,
         tenant,
         routing_mode,
-        vk.clone(),
+        vk,
     )
     .await
     {
         Ok(message) => (axum::http::StatusCode::OK, Json(message)).into_response(),
+        Err(e) if may_relay && is_rejected_translation(&e) => {
+            note::ungated("translation_rejected");
+            let (state, headers, body, session, tenant, vk) = relay;
+            observe_passthrough(state, headers, body, session, tenant, vk).await
+        }
         Err(e) => e.into_response(),
     }
 }
@@ -3456,10 +3446,6 @@ async fn enforce_pipeline_inner(
     api: &str,
     routing_mode: RoutingMode,
     route_ix: usize,
-    // Whether this request may be assigned to the route's challenger (ADR 0014). `false` serves
-    // the incumbent ladder unrecorded; callers set it from request properties only, never from
-    // the arm, so excluding a request cannot bias the comparison.
-    allow_challenger: bool,
     vk: Option<Arc<crate::vk::Grant>>,
     // The caller's headers and which of them this path forwards as credentials (`per_day_usd`).
     (headers, creds): (&HeaderMap, &[&str]),
@@ -3516,7 +3502,7 @@ async fn enforce_pipeline_inner(
     let live_arm_info: Option<(firstpass_core::Arm, String)> = route
         .challenger
         .first()
-        .filter(|ch| allow_challenger && !ch.is_paired())
+        .filter(|ch| !ch.is_paired())
         .map(|ch| {
             let bucket = firstpass_core::Challenger::bucket(&state.config.prompt_salt, &session_id);
             (ch.arm_of(bucket), ch.fingerprint(&route.ladder))
@@ -3528,47 +3514,39 @@ async fn enforce_pipeline_inner(
         true
     };
 
-    let experiment = route
-        .challenger
-        .first()
-        .filter(|_| allow_challenger)
-        .map(|ch| {
-            let bucket = firstpass_core::Challenger::bucket(&state.config.prompt_salt, &session_id);
-            let assigned = ch.arm_of(bucket);
-            let arm = if ch.is_paired()
-                || (!live_sync_ok && !ch.is_paired() && assigned == firstpass_core::Arm::Challenger)
-                || (assigned == firstpass_core::Arm::Challenger
-                    && state.experiments.challenger_blocked(&tenant, route_ix))
-            {
-                firstpass_core::Arm::Incumbent
-            } else {
-                assigned
-            };
-            let fingerprints: Vec<String> = (0..route.challenger.len())
-                .filter_map(|c| {
-                    firstpass_core::Challenger::family_fingerprint(
-                        &route.challenger,
-                        c,
-                        &route.ladder,
-                    )
-                })
-                .collect();
-            (
-                ch,
-                firstpass_core::trace::ExperimentRecord {
-                    arm,
-                    percent: ch.percent,
-                    bucket,
-                    fingerprint: fingerprints.first().cloned().unwrap_or_default(),
-                    // Several challengers (paired only): this request is the control for all.
-                    family: (fingerprints.len() > 1).then(|| firstpass_core::FamilyRecord {
-                        k: u32::try_from(fingerprints.len()).unwrap_or(u32::MAX),
-                        alpha: ch.alpha,
-                        fingerprints,
-                    }),
-                },
-            )
-        });
+    let experiment = route.challenger.first().map(|ch| {
+        let bucket = firstpass_core::Challenger::bucket(&state.config.prompt_salt, &session_id);
+        let assigned = ch.arm_of(bucket);
+        let arm = if ch.is_paired()
+            || (!live_sync_ok && !ch.is_paired() && assigned == firstpass_core::Arm::Challenger)
+            || (assigned == firstpass_core::Arm::Challenger
+                && state.experiments.challenger_blocked(&tenant, route_ix))
+        {
+            firstpass_core::Arm::Incumbent
+        } else {
+            assigned
+        };
+        let fingerprints: Vec<String> = (0..route.challenger.len())
+            .filter_map(|c| {
+                firstpass_core::Challenger::family_fingerprint(&route.challenger, c, &route.ladder)
+            })
+            .collect();
+        (
+            ch,
+            firstpass_core::trace::ExperimentRecord {
+                arm,
+                percent: ch.percent,
+                bucket,
+                fingerprint: fingerprints.first().cloned().unwrap_or_default(),
+                // Several challengers (paired only): this request is the control for all.
+                family: (fingerprints.len() > 1).then(|| firstpass_core::FamilyRecord {
+                    k: u32::try_from(fingerprints.len()).unwrap_or(u32::MAX),
+                    alpha: ch.alpha,
+                    fingerprints,
+                }),
+            },
+        )
+    });
     // A pinned request (`route` holds just that rung) walks the configured ladder from the pinned
     // index for one attempt, so receipts keep real rung indices. It is not a policy decision, so
     // like the challenger arm it neither reads nor writes start-rung learning.
@@ -4215,7 +4193,8 @@ async fn enforce_pipeline_inner(
         if let Some(probe_model_str) = ladder.get(probe_rung).cloned() {
             let probe_provider = ModelRef::parse(&probe_model_str)
                 .ok()
-                .and_then(|m| state.providers.get(&m.provider));
+                .and_then(|m| state.providers.get(&m.provider))
+                .filter(|p| crate::translate::refusal(&**p, &base_request).is_none());
 
             if let Some(probe_provider) = probe_provider {
                 // Spawn k model calls concurrently.
@@ -4393,8 +4372,12 @@ async fn enforce_pipeline_inner(
     // passthrough, which writes the one receipt, and nothing failed from the caller's view (the
     // 4xx rungs cost $0, so no spend is lost). `offer_trace` also drives the failure metric.
     // A pinned request never falls back, so its failure is recorded here like any other.
+    // Likewise a request translated for every rung and rejected by all of them.
+    let translated = api == "anthropic.messages" && all_translated(route, &state.providers);
     let shape_fallback = pin.is_none()
-        && matches!(&outcome, EngineOutcome::Failed(m) if m == crate::router::RESPONSES_SHAPE_UNSUPPORTED);
+        && matches!(&outcome, EngineOutcome::Failed(m)
+            if m == crate::router::RESPONSES_SHAPE_UNSUPPORTED
+                || (translated && m == crate::translate::REJECTED));
     if !shape_fallback {
         // Only the served rung's answer is rendered back to the client.
         if let EngineOutcome::Served(resp) = &outcome
@@ -4519,7 +4502,6 @@ async fn enforce_pipeline(
         "anthropic.messages",
         routing_mode,
         route_ix,
-        true,
         vk.clone(),
         (headers, crate::byok::ANTHROPIC_CREDS),
     )
@@ -4527,8 +4509,7 @@ async fn enforce_pipeline(
     Ok(anthropic_response_json(&resp))
 }
 
-/// OpenAI enforce pipeline: parse (with raw-carry for all-OpenAI ladders, else translation) →
-/// inner pipeline → OpenAI `chat.completion` JSON.
+/// OpenAI enforce pipeline: parse → inner pipeline → OpenAI `chat.completion` JSON.
 #[allow(clippy::too_many_arguments)]
 async fn enforce_pipeline_openai(
     state: &AppState,
@@ -4583,26 +4564,7 @@ async fn enforce_pipeline_openai_as(
     routing_mode: RoutingMode,
     vk: Option<Arc<crate::vk::Grant>>,
 ) -> Result<Value, ProxyError> {
-    // Decide between verbatim raw-carry (all-OpenAI ladder) and translation (Anthropic ladder).
-    let providers = &state.providers;
-    let all_openai_of = |ladder: &[String]| {
-        ladder.iter().all(|rung| {
-            let pid = rung.split('/').next().unwrap_or_default();
-            providers
-                .get(pid)
-                .is_some_and(|p| p.carries_structured_verbatim(Dialect::Openai))
-        })
-    };
-    let all_openai = all_openai_of(&route.ladder);
-    // The request is parsed once, for the incumbent ladder's carry mode. A challenger whose carry
-    // mode differs could not be served from that parse faithfully, so such requests skip the
-    // experiment (they are served by the incumbent, unrecorded). The choice depends only on the
-    // two ladders, never on the arm, so it cannot bias the comparison.
-    let allow_challenger = route
-        .challenger
-        .iter()
-        .all(|c| all_openai_of(&c.ladder) == all_openai);
-    let Some(base_request) = crate::loss::inbound(|| parse_openai_request(body, all_openai)) else {
+    let Some(base_request) = parse_openai_request(body, true) else {
         return Err(ProxyError::BadRequest(
             "request body is not a valid OpenAI Chat Completions request".to_owned(),
         ));
@@ -4620,7 +4582,6 @@ async fn enforce_pipeline_openai_as(
         api,
         routing_mode,
         route_ix,
-        allow_challenger,
         vk.clone(),
         (headers, crate::byok::OPENAI_CREDS),
     )
@@ -4770,6 +4731,7 @@ fn parse_model_request(body: &[u8]) -> Option<ModelRequest> {
         max_tokens,
         tools,
         raw,
+        raw_chat: false,
         cache_prefix: false,
         reasoning_effort: crate::provider::effort_of(&json),
     })
@@ -4842,10 +4804,12 @@ fn openai_message_to_anthropic_content(msg: &Value) -> Value {
     }
 
     if blocks.is_empty() {
-        serde_json::json!([{ "type": "text", "text": "" }])
-    } else {
-        Value::Array(blocks)
+        return serde_json::json!([{ "type": "text", "text": "" }]);
     }
+    // The client replays these ids to Anthropic on a later turn, so they must be valid there.
+    let mut turn = serde_json::json!([{ "content": blocks }]);
+    crate::translate::fit_ids(Some(&mut turn), crate::translate::IdRule::Anthropic);
+    turn[0]["content"].take()
 }
 
 /// Map a Gemini `finishReason` string to an Anthropic `stop_reason`.
@@ -4906,6 +4870,9 @@ fn anthropic_response_json(resp: &ModelResponse) -> Value {
         .unwrap_or("end_turn");
     let stop_reason_str = if stop_reason_str == "tool_use" && !has_tool_use {
         "end_turn"
+    } else if has_tool_use && stop_reason_str == "end_turn" {
+        // Some compatible hosts finish a tool call with `stop`; an agent would not run the tool.
+        "tool_use"
     } else {
         stop_reason_str
     };
@@ -6326,33 +6293,6 @@ fn openai_messages_have_tool_calls(body: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether any OpenAI-format message has an `image_url` content part whose URL is an
-/// http(s) URL (not a data: URI). These cannot be forwarded to Anthropic's vision API without
-/// fetching, so they are treated as non-translatable → observe fallback.
-fn openai_has_http_images(body: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|json| {
-            json.get("messages").and_then(Value::as_array).map(|msgs| {
-                msgs.iter().any(|m| {
-                    m.get("content")
-                        .and_then(Value::as_array)
-                        .is_some_and(|parts| {
-                            parts.iter().any(|p| {
-                                p.get("type").and_then(Value::as_str) == Some("image_url")
-                                    && p.pointer("/image_url/url")
-                                        .and_then(Value::as_str)
-                                        .is_some_and(|u| {
-                                            u.starts_with("http://") || u.starts_with("https://")
-                                        })
-                            })
-                        })
-                })
-            })
-        })
-        .unwrap_or(false)
-}
-
 /// Whether any OpenAI-format message has an `image_url` content part (data: or http(s)).
 /// Used by `extract_openai_features` to set `has_images`.
 fn openai_messages_have_images(body: &[u8]) -> bool {
@@ -6410,7 +6350,7 @@ fn extract_openai_features(headers: &HeaderMap, body: &[u8]) -> Features {
 // ── OpenAI → internal translation ────────────────────────────────────────────
 
 /// Parse a `data:image/<type>;base64,<data>` URL into `(media_type, base64_data)`.
-fn parse_data_url(url: &str) -> Option<(&str, &str)> {
+pub(crate) fn parse_data_url(url: &str) -> Option<(&str, &str)> {
     let rest = url.strip_prefix("data:")?;
     let (meta, data) = rest.split_once(',')?;
     let media_type = meta.strip_suffix(";base64")?;
@@ -6521,13 +6461,10 @@ fn record_assistant_losses(msg: &Value) {
     let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) else {
         return;
     };
-    // With tool calls only string content is carried.
+    // With tool calls only text content is carried.
     let parts = msg.get("content").and_then(Value::as_array);
-    crate::loss::record(
-        Kind::ContentPartDropped,
-        parts.map_or(0, Vec::len),
-        Some("assistant"),
-    );
+    let other = parts.map_or(0, |p| p.iter().filter(|p| p.get("text").is_none()).count());
+    crate::loss::record(Kind::ContentPartDropped, other, Some("assistant"));
     let bad_args = calls
         .iter()
         .filter_map(|c| c.pointer("/function/arguments").and_then(Value::as_str))
@@ -6546,6 +6483,12 @@ fn record_rebuild_losses(obj: &serde_json::Map<String, Value>) {
             "tools",
             "max_tokens",
             "max_completion_tokens",
+            // Read by `translate::messages_body`.
+            "tool_choice",
+            "parallel_tool_calls",
+            "stop",
+            "temperature",
+            "top_p",
         ],
     );
     let has = |k: &str| obj.get(k).is_some_and(|v| !v.is_null());
@@ -6566,10 +6509,10 @@ fn record_rebuild_losses(obj: &serde_json::Map<String, Value>) {
 
 /// Parse an OpenAI Chat Completions request body into the normalized [`ModelRequest`].
 ///
-/// `carry_raw`: when `true` (all-OpenAI-dialect ladder), the original JSON is stored in
-/// `raw` for verbatim carry — only the model is swapped, every other field survives intact.
-/// When `false` (translation path to Anthropic ladder), `raw` is `Null` so
-/// `anthropic_wire_body` reconstructs from the translated normalized fields.
+/// `carry_raw`: when `true` (what serving uses), the original JSON is stored in `raw`: a rung that
+/// speaks Chat gets it with only the model swapped, and any other gets it translated for that rung
+/// ([`crate::translate::for_rebuild`]). When `false`, the result is the translation itself: `raw` is
+/// `Null` and what the normalized fields cannot hold is recorded as lost.
 ///
 /// Returns `None` if:
 /// - the body isn't valid JSON or lacks a `messages` array, OR
@@ -6577,9 +6520,11 @@ fn record_rebuild_losses(obj: &serde_json::Map<String, Value>) {
 ///   should have already fallen back via `enforce_can_handle` but this is a defense-in-depth
 ///   guard — `None` → `BadRequest` rather than silently dropping the image).
 pub fn parse_openai_request(body: &[u8], carry_raw: bool) -> Option<ModelRequest> {
-    let json: Value = serde_json::from_slice(body).ok()?;
-    let raw = if carry_raw { json.clone() } else { Value::Null };
+    openai_request_from(serde_json::from_slice(body).ok()?, carry_raw)
+}
 
+/// [`parse_openai_request`] for a body already parsed.
+pub(crate) fn openai_request_from(json: Value, carry_raw: bool) -> Option<ModelRequest> {
     let messages_json = json.get("messages")?.as_array()?;
 
     let mut system: Option<String> = None;
@@ -6645,11 +6590,20 @@ pub fn parse_openai_request(body: &[u8], carry_raw: bool) -> Option<ModelRequest
                 if let Some(tc_arr) = msg.get("tool_calls").and_then(Value::as_array) {
                     // Tool-call turn: translate tool_calls to Anthropic tool_use blocks.
                     let mut blocks: Vec<Value> = Vec::new();
-                    // Text before tool calls (may be null or absent)
-                    if let Some(text) = msg.get("content").and_then(Value::as_str)
-                        && !text.is_empty()
-                    {
-                        blocks.push(serde_json::json!({ "type": "text", "text": text }));
+                    // Text before tool calls (may be null, absent, or a list of parts)
+                    match msg.get("content") {
+                        Some(Value::String(text)) if !text.is_empty() => {
+                            blocks.push(serde_json::json!({ "type": "text", "text": text }));
+                        }
+                        Some(Value::Array(parts)) => {
+                            let text = |p: &Value| {
+                                p.get("text").and_then(Value::as_str).map(str::to_owned)
+                            };
+                            for text in parts.iter().filter_map(text).filter(|t| !t.is_empty()) {
+                                blocks.push(serde_json::json!({ "type": "text", "text": text }));
+                            }
+                        }
+                        _ => {}
                     }
                     for tc in tc_arr {
                         let id = tc.get("id").and_then(Value::as_str).unwrap_or("");
@@ -6682,8 +6636,13 @@ pub fn parse_openai_request(body: &[u8], carry_raw: bool) -> Option<ModelRequest
                     // Regular text assistant message
                     let content = msg
                         .get("content")
+                        .filter(|c| !c.is_null())
                         .cloned()
                         .unwrap_or_else(|| Value::String(String::new()));
+                    // Anthropic rejects an empty turn, and it says nothing.
+                    if !carry_raw && content == "" {
+                        continue;
+                    }
                     messages.push(ChatMessage {
                         role: "assistant".to_owned(),
                         content,
@@ -6696,19 +6655,29 @@ pub fn parse_openai_request(body: &[u8], carry_raw: bool) -> Option<ModelRequest
                     .get("tool_call_id")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let content = msg
-                    .get("content")
-                    .cloned()
-                    .unwrap_or_else(|| Value::String(String::new()));
+                let content = msg.get("content").unwrap_or(&Value::Null);
+                if !carry_raw {
+                    record_user_part_losses(content);
+                }
                 let result_block = serde_json::json!({
                     "type": "tool_result",
                     "tool_use_id": tool_call_id,
-                    "content": content,
+                    "content": translate_openai_user_content(content)
+                        .unwrap_or_else(|| content.clone()),
                 });
-                messages.push(ChatMessage {
-                    role: "user".to_owned(),
-                    content: Value::Array(vec![result_block]),
-                });
+                // Results of one parallel batch belong in one user turn.
+                match messages.last_mut() {
+                    Some(ChatMessage {
+                        role,
+                        content: Value::Array(blocks),
+                    }) if role == "user" && blocks.iter().all(|b| b["type"] == "tool_result") => {
+                        blocks.push(result_block);
+                    }
+                    _ => messages.push(ChatMessage {
+                        role: "user".to_owned(),
+                        content: Value::Array(vec![result_block]),
+                    }),
+                }
             }
             // Unknown roles (the legacy `function` result included).
             _ => {
@@ -6748,8 +6717,8 @@ pub fn parse_openai_request(body: &[u8], carry_raw: bool) -> Option<ModelRequest
         .unwrap_or_default()
         .to_owned();
 
-    // ponytail: `tool_choice` is not a `ModelRequest` field, so the translation path drops it
-    // (recorded by `record_rebuild_losses`); add the field if callers need it honoured.
+    let reasoning_effort = crate::provider::effort_of(&json);
+    let raw = if carry_raw { json } else { Value::Null };
     Some(ModelRequest {
         model,
         system,
@@ -6757,8 +6726,9 @@ pub fn parse_openai_request(body: &[u8], carry_raw: bool) -> Option<ModelRequest
         max_tokens,
         tools,
         raw,
+        raw_chat: carry_raw,
         cache_prefix: false,
-        reasoning_effort: crate::provider::effort_of(&json),
+        reasoning_effort,
     })
 }
 
@@ -7356,6 +7326,7 @@ async fn chat_completions(
                 return note::reject_pin(Dialect::Openai, PIN_UNCARRIABLE);
             }
             note::ungated(ungated_cause(
+                &features,
                 &body,
                 routing.escalation.enforce_structured,
                 &route,
@@ -7670,6 +7641,7 @@ async fn responses(
                     return note::reject_pin(Dialect::Openai, PIN_UNCARRIABLE);
                 }
                 note::ungated(ungated_cause(
+                    &features,
                     &chat_body,
                     routing.escalation.enforce_structured,
                     &route,
@@ -7711,22 +7683,32 @@ async fn native_fallback_value(
         Option<Arc<crate::vk::Grant>>,
     ),
 ) -> Result<Value, ProxyError> {
-    let mut v: Value = serde_json::from_slice(&body)
-        .map_err(|_| ProxyError::Engine("upstream http 400".to_owned()))?;
-    if let Some(m) = v.as_object_mut() {
-        m.remove("stream");
-        m.remove("stream_options");
-    }
     let resp = observe_passthrough_openai_path(
         state,
         headers,
-        Bytes::from(v.to_string()),
+        without_stream(&body)?,
         session,
         tenant,
         crate::upstream::OPENAI_RESPONSES_PATH,
         vk.clone(),
     )
     .await;
+    relayed_value(resp).await
+}
+
+/// The request to relay when the client's stream is already open: the same body, buffered.
+fn without_stream(body: &[u8]) -> Result<Bytes, ProxyError> {
+    let mut v: Value = serde_json::from_slice(body)
+        .map_err(|_| ProxyError::Engine("upstream http 400".to_owned()))?;
+    if let Some(m) = v.as_object_mut() {
+        m.remove("stream");
+        m.remove("stream_options");
+    }
+    Ok(Bytes::from(v.to_string()))
+}
+
+/// A relayed answer's JSON, to be re-emitted on a stream that is already open.
+async fn relayed_value(resp: Response) -> Result<Value, ProxyError> {
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), 64 << 20)
         .await
@@ -7787,6 +7769,7 @@ async fn enforce_pipeline_responses_native(
         max_tokens: 4096,
         tools: Value::Null,
         raw: Value::Null,
+        raw_chat: false,
         cache_prefix: false,
         // Native rungs forward the caller's raw body, which carries its own `reasoning`.
         reasoning_effort: None,
@@ -7806,7 +7789,6 @@ async fn enforce_pipeline_responses_native(
         "openai.responses",
         routing_mode,
         route_ix,
-        true,
         vk.clone(),
         (headers, crate::byok::OPENAI_CREDS),
     )
@@ -8224,6 +8206,7 @@ async fn gemini_generate_content(
                 return note::reject_pin(Dialect::Gemini, PIN_UNCARRIABLE);
             }
             note::ungated(ungated_cause(
+                &features,
                 &chat_body,
                 routing.escalation.enforce_structured,
                 &route,
@@ -8410,22 +8393,7 @@ async fn enforce_pipeline_gemini_as(
     routing_mode: RoutingMode,
     vk: Option<Arc<crate::vk::Grant>>,
 ) -> Result<Value, ProxyError> {
-    let providers = &state.providers;
-    let all_openai_of = |ladder: &[String]| {
-        ladder.iter().all(|rung| {
-            let pid = rung.split('/').next().unwrap_or_default();
-            providers
-                .get(pid)
-                .is_some_and(|p| p.carries_structured_verbatim(Dialect::Openai))
-        })
-    };
-    let all_openai = all_openai_of(&route.ladder);
-    let allow_challenger = route
-        .challenger
-        .iter()
-        .all(|c| all_openai_of(&c.ladder) == all_openai);
-    let Some(base_request) = crate::loss::inbound(|| parse_openai_request(chat_body, all_openai))
-    else {
+    let Some(base_request) = parse_openai_request(chat_body, true) else {
         return Err(ProxyError::BadRequest(
             "Gemini request could not be translated to a valid Chat Completions request".to_owned(),
         ));
@@ -8445,7 +8413,6 @@ async fn enforce_pipeline_gemini_as(
         api,
         routing_mode,
         route_ix,
-        allow_challenger,
         vk.clone(),
         (headers, crate::byok::GEMINI_CREDS),
     )
@@ -9989,42 +9956,44 @@ mod tests {
     }
 
     #[test]
-    fn fidelity_guard_blocks_structured_on_non_verbatim_ladder() {
-        // The default-on guard: a tool request routes through an all-Anthropic ladder, but a
-        // ladder containing an OpenAI-dialect rung (structured translation not built) falls back
-        // to observe — un-gated is safe, corrupted is not. Plain text routes on any ladder.
-        let tools = Bytes::from_static(
-            br#"{"model":"m","tools":[{"name":"t"}],"messages":[{"role":"user","content":"hi"}]}"#,
-        );
-        let plain =
-            Bytes::from_static(br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#);
-        let f_tools = extract_features(&HeaderMap::new(), &tools);
-        let f_plain = extract_features(&HeaderMap::new(), &plain);
+    fn a_request_is_gated_iff_some_rung_can_carry_it() {
         let providers = test_registry();
-        let mixed_ladder = vec![
-            "openai/gpt-4.1-mini".to_owned(),
-            "anthropic/claude-sonnet-5".to_owned(),
-        ];
-        assert!(!enforce_can_handle(
-            &f_tools,
-            &tools,
-            true,
-            &mixed_ladder,
-            &providers,
-            Dialect::Anthropic,
-        ));
-        assert!(enforce_can_handle(
-            &f_plain,
-            &plain,
-            true,
-            &mixed_ladder,
-            &providers,
-            Dialect::Anthropic,
-        ));
+        let ladder = |rungs: &[&str]| rungs.iter().map(|r| (*r).to_owned()).collect::<Vec<_>>();
+        let (openai, mixed) = (
+            ladder(&["openai/gpt-4.1-mini"]),
+            ladder(&["openai/gpt-4.1-mini", "anthropic/claude-sonnet-5"]),
+        );
+        let can = |body: &str, ladder: &[String], structured: bool| {
+            let body = Bytes::from(body.to_owned());
+            let f = extract_features(&HeaderMap::new(), &body);
+            enforce_can_handle(
+                &f,
+                &body,
+                structured,
+                ladder,
+                &providers,
+                Dialect::Anthropic,
+            )
+        };
+        let plain = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
+        let tools = r#"{"tools":[{"name":"t"}],"messages":[{"role":"user","content":"hi"}]}"#;
+        let search = r#"{"tools":[{"type":"web_search_20250305","name":"web_search"}],"messages":[{"role":"user","content":"hi"}]}"#;
+        let pdf = r#"{"messages":[{"role":"user","content":[{"type":"document","source":{}}]}]}"#;
+        for (body, on_openai, on_mixed) in [
+            (plain, true, true),
+            (tools, true, true),
+            (search, false, true),
+            // No tools and no image, but still content an OpenAI rung would lose.
+            (pdf, false, true),
+        ] {
+            assert_eq!(can(body, &openai, true), on_openai, "{body}");
+            assert_eq!(can(body, &mixed, true), on_mixed, "{body}");
+        }
+        assert!(!can(tools, &mixed, false), "enforce_structured = false");
     }
 
     #[test]
-    fn translation_path_admits_gemini_rungs_but_not_openai_mixes() {
+    fn every_registered_dialect_can_carry_tools() {
         // A Gemini rung rebuilds tool turns from the normalized fields (functionCall /
         // functionResponse with thought signatures), so an OpenAI-shaped (incl. translated
         // Gemini-inbound) tool request may enforce on a Gemini or Gemini+Anthropic ladder.
@@ -10059,18 +10028,18 @@ mod tests {
         };
         assert!(can(&["google/gemini-3-flash"]));
         assert!(can(&["google/gemini-3-flash", "anthropic/claude-sonnet-5"]));
-        // OpenAI rungs need the raw OpenAI body; a mix with a rebuilding rung stays observe.
-        assert!(!can(&["google/gemini-3-flash", "openai/gpt-4.1-mini"]));
-        // Anthropic inbound is unchanged: only verbatim Anthropic carriers.
-        assert!(!enforce_can_handle(
-            &f,
-            &tools,
+        assert!(can(&["google/gemini-3-flash", "openai/gpt-4.1-mini"]));
+        let anthropic = Bytes::from_static(
+            br#"{"tools":[{"name":"t"}],"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert!(enforce_can_handle(
+            &extract_features(&HeaderMap::new(), &anthropic),
+            &anthropic,
             true,
             &ladder(&["google/gemini-3-flash"]),
             &providers,
             Dialect::Anthropic,
         ));
-        // mutant (done): dropping `|| p.translates_structured()` fails the first assert.
     }
 
     #[test]
@@ -11651,24 +11620,6 @@ mod tests {
         assert!(openai_messages_have_tool_calls(&with_tool_calls));
         assert!(!openai_messages_have_tool_calls(&without));
         assert!(openai_messages_have_tool_calls(&with_tool_msg));
-    }
-
-    #[test]
-    fn detects_openai_http_images() {
-        let http_img = Bytes::from_static(
-            br#"{"messages":[{"role":"user","content":[
-            {"type":"image_url","image_url":{"url":"https://example.com/img.png"}}
-        ]}]}"#,
-        );
-        let data_img = Bytes::from_static(
-            br#"{"messages":[{"role":"user","content":[
-            {"type":"image_url","image_url":{"url":"data:image/png;base64,abc"}}
-        ]}]}"#,
-        );
-        let no_img = Bytes::from_static(br#"{"messages":[{"role":"user","content":"hi"}]}"#);
-        assert!(openai_has_http_images(&http_img));
-        assert!(!openai_has_http_images(&data_img));
-        assert!(!openai_has_http_images(&no_img));
     }
 
     #[test]
@@ -17417,6 +17368,7 @@ mod tests {
     }
 
     const ANTHROPIC_PLAIN: &str = r#"{"model":"claude-haiku-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}"#;
+    const ANTHROPIC_SEARCH: &str = r#"{"model":"claude-haiku-4-5","max_tokens":64,"tools":[{"type":"web_search_20250305","name":"web_search"}],"messages":[{"role":"user","content":"hi"}]}"#;
     const ANTHROPIC_TOOLS: &str = r#"{"model":"claude-haiku-4-5","max_tokens":64,"tools":[{"name":"t","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]}"#;
     const CHAT: &str = r#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}"#;
     const RESPONSES: &str = r#"{"model":"gpt-4o-mini","input":"hi"}"#;
@@ -17560,20 +17512,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mixed_dialect_ladder_tool_traffic_is_recorded_as_ungated() {
-        let (state, mut rx) = disclosure_state(
-            "enforce",
-            &[HAIKU, "openai/gpt-4.1-mini"],
-            "\"non-empty\"",
-            "ok",
-        )
-        .await;
-        let resp = post(&state, "/v1/messages", &[], ANTHROPIC_TOOLS).await;
+    async fn untranslatable_traffic_is_recorded_as_ungated() {
+        let (state, mut rx) =
+            disclosure_state("enforce", &["openai/gpt-4.1-mini"], "\"non-empty\"", "ok").await;
+        let resp = post(&state, "/v1/messages", &[], ANTHROPIC_SEARCH).await;
         assert_eq!(resp.status(), 200);
         assert_eq!(h(&resp, "x-firstpass-gated"), Some("false"));
         assert_eq!(
             h(&resp, "x-firstpass-ungated-reason"),
-            Some("ladder_dialect_mismatch")
+            Some("untranslatable_server_tool")
         );
         assert_eq!(h(&resp, "x-firstpass-reason"), Some("passthrough"));
         assert_eq!(h(&resp, "x-firstpass-route"), Some("0"));
@@ -17584,7 +17531,7 @@ mod tests {
         let trace = next_trace(&mut rx).await;
         assert_eq!(
             trace.ungated_reason.as_deref(),
-            Some("ladder_dialect_mismatch")
+            Some("untranslatable_server_tool")
         );
         let metrics = app(state.clone()).unwrap();
         use tower::ServiceExt;
@@ -17601,7 +17548,7 @@ mod tests {
             .unwrap();
         assert!(
             String::from_utf8_lossy(&text)
-                .contains("firstpass_ungated_total{reason=\"ladder_dialect_mismatch\"}")
+                .contains("firstpass_ungated_total{reason=\"untranslatable_server_tool\"}")
         );
     }
 
@@ -17890,12 +17837,12 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), 400);
-        // Anthropic tool traffic cannot be carried to an OpenAI rung.
+        // An Anthropic server tool cannot be carried to an OpenAI rung.
         let resp = post(
             &state,
             "/v1/messages",
             &[("x-firstpass-model", "openai/gpt-4.1-mini")],
-            ANTHROPIC_TOOLS,
+            ANTHROPIC_SEARCH,
         )
         .await;
         assert_eq!(resp.status(), 400);

@@ -140,6 +140,8 @@ pub(crate) fn dropped_fields(body: &Map<String, Value>, carried: &[&str]) {
             "temperature" | "top_p" | "top_k" | "frequency_penalty" | "presence_penalty"
             | "seed" => record(Kind::SamplingDropped, 1, Some(field_name(k))),
             "stop" | "stop_sequences" => record(Kind::StopSequencesDropped, 1, None),
+            // `output_config.effort` is carried by `ModelRequest::effort`.
+            "output_config" if v.get("format").is_none() => {}
             "response_format" | "output_config" => record(Kind::ResponseFormatDropped, 1, None),
             "metadata" | "user" | "safety_identifier" => record(Kind::MetadataDropped, 1, None),
             "tool_choice" => {
@@ -308,6 +310,7 @@ pub(crate) fn response(raw: &Value, api: &str) -> Vec<LossEntry> {
             .and_then(Value::as_array)
             .map_or(0, |c| c.len().saturating_sub(1));
         add(Kind::FieldDropped, extra, Some("choices"));
+        let mut seen = std::collections::HashSet::new();
         for call in msg
             .get("tool_calls")
             .and_then(Value::as_array)
@@ -326,6 +329,13 @@ pub(crate) fn response(raw: &Value, api: &str) -> Vec<LossEntry> {
             add(
                 Kind::ToolIdSynthesized,
                 usize::from(anthropic && !has(call.get("id"))),
+                None,
+            );
+            let id = call.get("id").and_then(Value::as_str).unwrap_or_default();
+            let fits = crate::translate::IdRule::Anthropic.accepts(id) && seen.insert(id);
+            add(
+                Kind::ToolIdRewritten,
+                usize::from(anthropic && !id.is_empty() && !fits),
                 None,
             );
             add(
@@ -361,6 +371,37 @@ pub(crate) fn response(raw: &Value, api: &str) -> Vec<LossEntry> {
     out
 }
 
+/// Edits the provider says it made to the input it was sent: Anthropic's `input_transformations`
+/// and the `applied_edits` of its context management. Counts only.
+///
+/// LIVE-UNVERIFIED: no recorded response carrying `input_transformations` was available, so it is
+/// looked for at the top level and in `usage`, and counted whatever its entries look like.
+pub(crate) fn upstream_edits(raw: &Value) -> Vec<LossEntry> {
+    let mut out = Vec::new();
+    for (path, detail) in [
+        ("/input_transformations", "input_transformations"),
+        ("/usage/input_transformations", "input_transformations"),
+        ("/context_management/applied_edits", "context_management"),
+    ] {
+        let n = match raw.pointer(path) {
+            None | Some(Value::Null | Value::Bool(false)) => 0,
+            Some(Value::Array(a)) => a.len(),
+            Some(Value::Object(o)) => o.len(),
+            Some(_) => 1,
+        };
+        if n > 0 {
+            let e = entry(
+                Kind::UpstreamTransformed,
+                LossDirection::Request,
+                n,
+                Some(detail),
+            );
+            merge(&mut out, [e]);
+        }
+    }
+    out
+}
+
 /// The `x-firstpass-losses` value: `kind=count,…`. Bounded by the closed set of kinds.
 #[must_use]
 pub(crate) fn header_value(losses: &[LossEntry]) -> Option<String> {
@@ -379,4 +420,4 @@ pub(crate) fn header_value(losses: &[LossEntry]) -> Option<String> {
 
 #[cfg(test)]
 #[path = "loss_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -158,16 +158,6 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
     );
     let gate_health = build_gate_health(&config);
     if let Some(routing) = config.routing.as_ref() {
-        for (route, inbound) in crate::proxy::never_gated_tool_routes(routing, &providers) {
-            tracing::warn!(
-                route,
-                inbound,
-                "enforce route mixes provider dialects: tool traffic from these inbound APIs will \
-                 never be gated (served as observe passthrough)"
-            );
-        }
-    }
-    if let Some(routing) = config.routing.as_ref() {
         crate::sunset::announce(None, routing);
     }
     let adaptive = build_adaptive(&config);

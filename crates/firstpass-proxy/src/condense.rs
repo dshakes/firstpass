@@ -86,6 +86,7 @@ mod tests {
             max_tokens: 1024,
             tools: serde_json::Value::Null,
             raw: serde_json::json!({ "messages": "the full original" }),
+            raw_chat: false,
             cache_prefix: false,
             reasoning_effort: None,
         }

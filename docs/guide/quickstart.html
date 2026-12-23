@@ -238,8 +238,8 @@ firstpass onboard --preset coding-agent --apply</code></pre></div>
 <div class="codeblock"><div class="cb-head"><span>toml · firstpass.toml</span></div><pre><code># firstpass.toml: coding-agent preset, written by `firstpass onboard --preset coding-agent`.
 #   FIRSTPASS_CONFIG=./firstpass.toml firstpass up     (inert unless FIRSTPASS_CONFIG names it)
 #
-# For Claude Code (Anthropic). Every ladder is Anthropic-only: a mixed-provider ladder
-# cannot gate tool turns.
+# For Claude Code (Anthropic). Every ladder is Anthropic-only, so your agent's
+# requests are forwarded as it built them.
 #
 # ON:  routing by request class, session pinning on the main loop, gates on every routed call,
 #      circuit breakers in dry-run.

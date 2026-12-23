@@ -472,6 +472,7 @@ mod tests {
             max_tokens: 16,
             tools: json!([{"name": "write", "input_schema": {"type": "object"}}]),
             raw: Value::Null,
+            raw_chat: false,
             cache_prefix: false,
             reasoning_effort: None,
         }
