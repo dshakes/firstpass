@@ -818,6 +818,27 @@ pub fn load_all_traces(db_path: impl AsRef<Path>) -> Result<Vec<Trace>, StoreErr
     Ok(traces)
 }
 
+/// The replica this store belongs to, from the receipt that names the most replicas (ADR 0022);
+/// `None` when no receipt names one, or there is no store. Never creates the file.
+///
+/// # Errors
+/// [`StoreError::Sqlite`] on a database error, [`StoreError::Json`] on a malformed receipt.
+pub fn store_replica(db_path: impl AsRef<Path>) -> Result<Option<ReplicaRef>, StoreError> {
+    if !db_path.as_ref().exists() {
+        return Ok(None);
+    }
+    let found: Option<String> = connect(db_path)?
+        .query_row(
+            "SELECT json_extract(body, '$.replica') FROM traces
+             WHERE json_extract(body, '$.replica.of') IS NOT NULL
+             ORDER BY json_extract(body, '$.replica.of') DESC, seq DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.map(|j| serde_json::from_str(&j)).transpose()?)
+}
+
 /// **Tenant-scoped** read: only traces owned by `tenant`, in `seq` order (ADR 0004 §D3). Tenant A
 /// can never see tenant B's traces through this path.
 ///

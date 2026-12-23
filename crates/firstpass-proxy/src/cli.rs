@@ -930,6 +930,16 @@ pub fn explain_trace(t: &Trace) -> RouteExplanation {
     }
 }
 
+/// What a report that read one replica's store must say about itself (ADR 0022).
+#[must_use]
+pub fn only_replica(r: &firstpass_core::ReplicaRef) -> String {
+    format!(
+        "replica {} of {} only: the other replicas keep their own receipts, which are not counted \
+         here",
+        r.id, r.of
+    )
+}
+
 /// Outcome of an independent receipt-chain verification — the compliance artifact.
 #[derive(Debug, serde::Serialize)]
 pub struct VerifyReport {

@@ -3,8 +3,8 @@
 //! `base_url` swap and offboarding is one `unset`.
 
 use firstpass_core::{
-    Checkpoint, CheckpointStatus, ReplicaChain, RoutingMode, SetProblem, TOOL_RECEIPT_CHAIN,
-    check_replica_set, split_replica_id, trace_chain_name,
+    Checkpoint, CheckpointStatus, ReplicaChain, ReplicaRef, RoutingMode, SetProblem,
+    TOOL_RECEIPT_CHAIN, check_replica_set, split_replica_id, trace_chain_name,
 };
 use firstpass_proxy::calibrate::{
     calibrate_from_store, calibrate_from_store_eprocess, calibrate_from_store_ltt,
@@ -995,6 +995,47 @@ fn tenant_arg(args: &[String], config: &ProxyConfig) -> String {
         .unwrap_or_else(|| config.tenant_id.clone())
 }
 
+/// Which replica of several this store belongs to, or `None`: from its receipts, else from the
+/// environment (a store with no traffic yet).
+fn one_of_several(db: &std::path::Path, config: &ProxyConfig) -> Option<ReplicaRef> {
+    store::store_replica(db)
+        .ok()
+        .flatten()
+        .or_else(|| config.replica.clone())
+        .filter(|r| r.of > 1)
+}
+
+/// Print a report that reads one store. When that store is one replica's of several, say so: in the
+/// text, and as a `replica` key of a JSON object. Otherwise the output is exactly the report.
+fn print_report<T: serde::Serialize>(
+    args: &[String],
+    config: &ProxyConfig,
+    report: &T,
+    text: impl FnOnce(&T) -> String,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let json = args.iter().any(|a| a == "--json");
+    let replica = one_of_several(std::path::Path::new(&config.db_path), config);
+    let mut value = match (json, &replica) {
+        (true, None) => {
+            println!("{}", serde_json::to_string_pretty(report)?);
+            return Ok(());
+        }
+        (true, Some(_)) => serde_json::to_value(report)?,
+        (false, _) => {
+            if let Some(r) = &replica {
+                println!("{}", cli::only_replica(r));
+            }
+            println!("{}", text(report));
+            return Ok(());
+        }
+    };
+    if let (Some(r), Some(obj)) = (&replica, value.as_object_mut()) {
+        obj.insert("replica".to_owned(), serde_json::to_value(r)?);
+    }
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
+}
+
 /// `firstpass trace [--limit N] [--tenant ID]` — read recent audit records, scoped to one tenant.
 fn cmd_trace(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let limit = args
@@ -1021,12 +1062,7 @@ fn cmd_latency(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let traces = store::load_tenant_traces(std::path::Path::new(&config.db_path), &tenant)
         .unwrap_or_default();
     let summary = cli::summarize_overhead(&traces);
-    if args.iter().any(|a| a == "--json") {
-        println!("{}", serde_json::to_string_pretty(&summary)?);
-    } else {
-        println!("{}", cli::format_overhead(&summary));
-    }
-    Ok(())
+    print_report(args, &config, &summary, cli::format_overhead)
 }
 
 fn cmd_savings(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -1035,12 +1071,7 @@ fn cmd_savings(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let traces = store::load_tenant_traces(std::path::Path::new(&config.db_path), &tenant)
         .unwrap_or_default();
     let summary = cli::summarize_savings(&traces);
-    if args.iter().any(|a| a == "--json") {
-        println!("{}", serde_json::to_string_pretty(&summary)?);
-    } else {
-        println!("{}", cli::format_savings(&summary));
-    }
-    Ok(())
+    print_report(args, &config, &summary, cli::format_savings)
 }
 
 /// `firstpass spend …` — spend attribution from the trace store. Usage errors exit 2.
@@ -1062,12 +1093,7 @@ fn cmd_spend(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         Vec::new()
     };
     let report = firstpass_proxy::spend::report(traces, &opts);
-    if opts.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        println!("{}", firstpass_proxy::spend::format(&report));
-    }
-    Ok(())
+    print_report(args, &config, &report, firstpass_proxy::spend::format)
 }
 
 /// `firstpass evals [--json] [--tenant ID]` — the live eval suite computed from receipts:
@@ -1079,12 +1105,7 @@ fn cmd_evals(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let traces = store::load_tenant_trace_views(std::path::Path::new(&config.db_path), &tenant)
         .unwrap_or_default();
     let summary = cli::summarize_evals(&traces);
-    if args.iter().any(|a| a == "--json") {
-        println!("{}", serde_json::to_string_pretty(&summary)?);
-    } else {
-        println!("{}", cli::format_evals(&summary));
-    }
-    Ok(())
+    print_report(args, &config, &summary, cli::format_evals)
 }
 
 /// `firstpass scorecard …`: one screen over the receipts and outcomes. Usage errors exit 2.
@@ -1107,12 +1128,7 @@ fn cmd_scorecard(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         Vec::new()
     };
     let card = Scorecard::from_traces(traces, &opts);
-    if opts.json {
-        println!("{}", serde_json::to_string_pretty(&card)?);
-    } else {
-        println!("{}", card.render());
-    }
-    Ok(())
+    print_report(args, &config, &card, Scorecard::render)
 }
 
 /// `firstpass predictor-eval [--json] [--lr L] [--l2 R] [--tenant ID]` — prequential AUC +
@@ -1133,18 +1149,15 @@ fn cmd_predictor_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     let traces = store::load_tenant_traces(std::path::Path::new(&config.db_path), &tenant)
         .unwrap_or_default();
     let eval = cli::evaluate_predictor(&traces, lr, l2);
-    if args.iter().any(|a| a == "--json") {
-        println!("{}", serde_json::to_string_pretty(&eval)?);
-    } else {
+    print_report(args, &config, &eval, |eval| {
         let auc = eval
             .auc
             .map_or("n/a (one class)".to_owned(), |a| format!("{a:.3}"));
-        println!(
+        format!(
             "predictor-eval: n={} auc={} brier={:.4} (lr={lr} l2={l2})\n  AUC 0.5=no signal, >0.65 usable; Brier 0.25=coin-flip baseline, lower is better",
             eval.n, auc, eval.brier
-        );
-    }
-    Ok(())
+        )
+    })
 }
 
 /// `firstpass explain <trace-id> [--json] [--tenant ID]` — explain a single routing decision
@@ -1638,6 +1651,17 @@ fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     let config = ProxyConfig::from_env()?;
     let tenant = tenant_arg(args, &config);
+    // Sessions stick to a replica, so one replica's traffic is not a random sample of the
+    // deployment's, and a threshold calibrated on it need not hold on the others.
+    if let Some(r) = one_of_several(std::path::Path::new(&config.db_path), &config) {
+        eprintln!(
+            "firstpass calibrate: this store holds the receipts of replica {} of {} only. A \
+             threshold calibrated on one replica's traffic need not hold for the others, so none is \
+             given. Calibrate on a store written by a single replica.",
+            r.id, r.of
+        );
+        std::process::exit(2);
+    }
 
     // Infeasible is a valid finding (not enough clean feedback yet, or a weak gate) — the
     // report says `feasible: false`. Only a store read error bubbles up as non-zero exit.
@@ -1715,6 +1739,9 @@ fn cmd_experiment(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let reports = experiment::experiments_from_traces(&traces, &deferred, &pairs, routing);
     let views = experiment::views(reports, routing);
     // Always to stderr (also with --json, whose stdout stays machine-readable).
+    if let Some(r) = one_of_several(db, &config) {
+        eprintln!("Note: {}", cli::only_replica(&r));
+    }
     if has_shared_log {
         eprintln!(
             "Note: a shared experiment log is configured. This is a single-replica snapshot: it\n\
@@ -1754,6 +1781,10 @@ fn cmd_ope(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .cloned()
         .unwrap_or_else(|| env_config.db_path.clone());
     let tenant = tenant_arg(args, &env_config);
+    // To stderr, so `--json` stays machine-readable.
+    if let Some(r) = one_of_several(std::path::Path::new(&db_path), &env_config) {
+        eprintln!("Note: {}", cli::only_replica(&r));
+    }
 
     // --start-rung N: IPS/SNIPS path (takes precedence over --config when both given).
     if let Some(n_str) = args

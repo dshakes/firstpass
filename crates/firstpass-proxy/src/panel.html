@@ -135,6 +135,7 @@
     <button role="tab" id="tab-experiments" aria-controls="view-experiments" aria-selected="false" data-view="experiments" tabindex="-1">Experiments</button>
     <button role="tab" id="tab-receipts" aria-controls="view-receipts" aria-selected="false" data-view="receipts" tabindex="-1">Receipts</button>
   </nav>
+  <div class="live" id="replica" hidden title="This page reads one replica's receipts. The other replicas keep their own."></div>
   <div class="live" role="status" aria-live="polite"><span class="dot" id="dot"></span><span id="livetxt">connecting</span></div>
 </header>
 
@@ -217,6 +218,7 @@
       state.receipts = r.receipts || [];
       state.summary = r.summary || null;
       state.experiments = x;
+      if (r.replica) { $('replica').textContent = 'replica ' + r.replica.id + ' of ' + r.replica.of; $('replica').hidden = false; }
       setLive('live', 'on');
       banner(null);
       const sig = JSON.stringify([r, x, state.spend]);

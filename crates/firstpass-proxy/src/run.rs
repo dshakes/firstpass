@@ -177,6 +177,8 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
         }
     }
 
+    warn_weaker_per_replica(&config);
+
     let bind = config.bind.clone();
     let db_path = config.db_path.clone();
     // Build the provider registry from any `[[provider]]` entries in the routing config (Groq,
@@ -390,6 +392,46 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
     // Release the writer lock so the next process can start immediately without a stale PID.
     store::release_writer_lock(std::path::Path::new(&db_path));
     Ok(())
+}
+
+/// What several replicas do correctly but less strictly than one (ADR 0022), said once at startup.
+fn warn_weaker_per_replica(config: &ProxyConfig) {
+    let Some((n, r)) = config.shares().zip(config.replica.as_ref()) else {
+        return;
+    };
+    tracing::info!(
+        replica = %r.id,
+        of = n,
+        "one of several replicas: spend caps and the live risk controller's delta are divided by \
+         the number of replicas"
+    );
+    let routing = config.routing.as_ref();
+    for (set, what) in [
+        (
+            routing.is_some_and(|c| c.breaker.session_scoped()),
+            "session [breaker] limits are counted per replica, so a session spread over several can \
+             pass them up to that many times over",
+        ),
+        (
+            config.tenant_rate_per_sec.is_some(),
+            "FIRSTPASS_TENANT_RATE_PER_SEC is enforced per replica: tenants can reach that many \
+             times the rate",
+        ),
+        (
+            routing.is_some_and(|c| c.guardrail.is_some()),
+            "[guardrail] demotes on one replica's outcomes: the others keep enforcing until they \
+             see enough of their own",
+        ),
+        (
+            routing.is_some_and(|c| c.routes.iter().any(|r| !r.gates.is_empty())),
+            "a gate that keeps abstaining is switched off per replica; each receipt shows which \
+             gates ran",
+        ),
+    ] {
+        if set {
+            tracing::warn!(replicas = n, "{what}");
+        }
+    }
 }
 
 /// How long shutdown waits for queued receipts to reach the store. Under the 10 s `docker stop`

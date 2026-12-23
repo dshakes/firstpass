@@ -724,7 +724,9 @@ pub(crate) fn observe_meter(
             &meter,
             trace,
         );
-        return Err(Box::new(ProxyError::SpendCap(cap).into_response()));
+        return Err(Box::new(
+            ProxyError::SpendCap(cap, state.config.shares()).into_response(),
+        ));
     }
     Ok(crate::vk::Meter::Session(Arc::new(hold), Box::new(meter)))
 }
@@ -1400,7 +1402,17 @@ async fn receipts(
             })
         })
         .collect();
-    axum::Json(serde_json::json!({ "receipts": items, "summary": summary })).into_response()
+    let body = serde_json::json!({ "receipts": items, "summary": summary });
+    axum::Json(with_replica(&state, body)).into_response()
+}
+
+/// `body` with a top-level `replica` when this process is one of several: these endpoints read one
+/// replica's store, so what they return is that replica's and not the deployment's.
+fn with_replica(state: &AppState, mut body: serde_json::Value) -> serde_json::Value {
+    if let (Some(r), Some(obj)) = (state.config.replica.as_ref(), body.as_object_mut()) {
+        obj.insert("replica".to_owned(), serde_json::json!(r));
+    }
+    body
 }
 
 /// Totals over EVERY receipt the tenant has (not just the page returned), so the panel's overview
@@ -1434,8 +1446,8 @@ async fn experiments(
     Extension(TenantId(tenant)): Extension<TenantId>,
 ) -> Response {
     let Some(routing) = state.config.routing.as_ref() else {
-        return axum::Json(serde_json::json!({ "experiments": [], "configured": [] }))
-            .into_response();
+        let body = serde_json::json!({ "experiments": [], "configured": [] });
+        return axum::Json(with_replica(&state, body)).into_response();
     };
     let snaps: Vec<_> = state
         .experiments
@@ -1483,8 +1495,8 @@ async fn experiments(
             }))
         })
         .collect();
-    axum::Json(serde_json::json!({ "experiments": views, "configured": configured }))
-        .into_response()
+    let body = serde_json::json!({ "experiments": views, "configured": configured });
+    axum::Json(with_replica(&state, body)).into_response()
 }
 
 /// Receipts the panel's spend tables cover. Bounded so a poll never reads a whole long-lived store.
@@ -1505,7 +1517,11 @@ async fn spend(
     })
     .await;
     match report {
-        Ok(r) => axum::Json(r).into_response(),
+        Ok(r) if state.config.replica.is_none() => axum::Json(r).into_response(),
+        Ok(r) => match serde_json::to_value(r) {
+            Ok(v) => axum::Json(with_replica(&state, v)).into_response(),
+            Err(e) => ProxyError::Internal(e.to_string()).into_response(),
+        },
         Err(e) => ProxyError::Internal(e.to_string()).into_response(),
     }
 }
@@ -1611,7 +1627,7 @@ async fn capabilities(State(state): State<AppState>) -> impl IntoResponse {
             })
         })
         .collect();
-    Json(serde_json::json!({
+    let body = serde_json::json!({
         "service": "firstpass",
         "version": env!("CARGO_PKG_VERSION"),
         "feature_version": FEATURE_VERSION,
@@ -1622,7 +1638,8 @@ async fn capabilities(State(state): State<AppState>) -> impl IntoResponse {
         "gates": gates,
         "feedback_api": "POST /v1/feedback",
         "offboarding": "unset ANTHROPIC_BASE_URL (or OPENAI_BASE_URL for OpenAI clients, GOOGLE_GEMINI_BASE_URL for Gemini CLI)",
-    }))
+    });
+    Json(with_replica(&state, body))
 }
 
 /// `GET /v1/models` — OpenAI-shaped model discovery. Agent CLIs (and the OpenAI SDK's
@@ -1736,7 +1753,16 @@ async fn feedback(
     {
         Ok(Ok(true)) => {}
         Ok(Ok(false)) => {
-            return ProxyError::NotFound(format!("unknown trace_id {:?}", req.trace_id))
+            // Said of every unknown id, so it does not reveal that another tenant has one.
+            let elsewhere = match state.config.replica.as_ref().filter(|r| r.of > 1) {
+                Some(r) => format!(
+                    ". This is replica {} of {}, and only the replica that wrote a receipt accepts \
+                     feedback on it: send it to the replica named in that receipt",
+                    r.id, r.of
+                ),
+                None => String::new(),
+            };
+            return ProxyError::NotFound(format!("unknown trace_id {:?}{elsewhere}", req.trace_id))
                 .into_response();
         }
         Ok(Err(e)) => {
@@ -4653,7 +4679,7 @@ async fn enforce_pipeline_inner(
             ProxyError::BadRequest(pin_unusable(&why))
         })),
         EngineOutcome::Rejected(r) => Err(ProxyError::UpstreamRejected(r)),
-        EngineOutcome::OverBudget(cap) => Err(ProxyError::SpendCap(cap)),
+        EngineOutcome::OverBudget(cap) => Err(ProxyError::SpendCap(cap, state.config.shares())),
     }
 }
 

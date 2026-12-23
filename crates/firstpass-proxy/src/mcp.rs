@@ -154,7 +154,23 @@ fn handle_tool_call(id: Value, params: Option<&Value>, db_path: &str, tenant: &s
     };
 
     match result {
-        Ok(text) => ok(id, json!({ "content": [{ "type": "text", "text": text }] })),
+        Ok(text) => {
+            let mut content = vec![json!({ "type": "text", "text": text })];
+            // These summarise a whole store; one replica's is not the deployment's.
+            let whole_store = [
+                "get_savings",
+                "get_evals",
+                "rehearse_policy",
+                "verify_receipts",
+            ];
+            if whole_store.contains(&name)
+                && let Ok(Some(r)) = store::store_replica(db_path)
+                && r.of > 1
+            {
+                content.push(json!({ "type": "text", "text": crate::cli::only_replica(&r) }));
+            }
+            ok(id, json!({ "content": content }))
+        }
         Err(msg) => ok(
             id,
             json!({ "content": [{ "type": "text", "text": msg }], "isError": true }),

@@ -193,9 +193,10 @@ pub enum ProxyError {
     #[error("budget exceeded")]
     BudgetExceeded,
 
-    /// A `[budget]` cap refused the request.
+    /// A `[budget]` cap refused the request. The second field is how many replicas the cap is
+    /// divided between, when there is more than one ([`crate::ProxyConfig::shares`]).
     #[error("budget exceeded: {}", .0.as_str())]
-    SpendCap(firstpass_core::BudgetCap),
+    SpendCap(firstpass_core::BudgetCap, Option<u32>),
 
     /// A `[breaker]` circuit breaker refused the request.
     #[error("breaker tripped: {}", .0.as_str())]
@@ -223,7 +224,7 @@ impl ProxyError {
             ProxyError::Unauthorized => "unauthorized",
             ProxyError::Internal(_) => "internal_error",
             ProxyError::RateLimited | ProxyError::UpstreamRateLimited(_) => "rate_limited",
-            ProxyError::BudgetExceeded | ProxyError::SpendCap(_) => "budget_exceeded",
+            ProxyError::BudgetExceeded | ProxyError::SpendCap(..) => "budget_exceeded",
             ProxyError::BreakerTripped(..) => "breaker_tripped",
             ProxyError::ModelNotAllowed => "model_not_allowed",
             ProxyError::CredentialUnavailable => "upstream_credential_unavailable",
@@ -244,7 +245,7 @@ impl ProxyError {
                 StatusCode::TOO_MANY_REQUESTS
             }
             ProxyError::BudgetExceeded
-            | ProxyError::SpendCap(_)
+            | ProxyError::SpendCap(..)
             | ProxyError::BreakerTripped(..) => StatusCode::PAYMENT_REQUIRED,
             ProxyError::ModelNotAllowed => StatusCode::FORBIDDEN,
             ProxyError::CredentialUnavailable => StatusCode::SERVICE_UNAVAILABLE,
@@ -277,11 +278,19 @@ impl ProxyError {
                  00:00 UTC"
                     .to_owned()
             }
-            ProxyError::SpendCap(cap) => format!(
-                "[budget] {} is reached, or this request's worst case (body size plus max_tokens) \
-                 does not fit what it has left",
-                cap.as_str()
-            ),
+            ProxyError::SpendCap(cap, replicas) => {
+                let share = match replicas {
+                    Some(n) if *cap != firstpass_core::BudgetCap::PerRequestUsd => {
+                        format!(" (this replica's share: 1/{n} of the configured cap)")
+                    }
+                    _ => String::new(),
+                };
+                format!(
+                    "[budget] {}{share} is reached, or this request's worst case (body size plus \
+                     max_tokens) does not fit what it has left",
+                    cap.as_str()
+                )
+            }
             ProxyError::BreakerTripped(kind, limit) => format!(
                 "Stop and report to the user. Do not retry: a circuit breaker stopped this \
                  request. [breaker] {} (limit {limit}): {}.",

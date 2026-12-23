@@ -249,8 +249,12 @@ impl ProxyConfig {
             "enforce" => Mode::Enforce,
             other => return Err(ConfigError::UnsupportedMode(other.to_owned())),
         };
+        let replica = replica_from(lookup("FIRSTPASS_REPLICA_ID"), lookup("FIRSTPASS_REPLICAS"))?;
         let (routing, config_hash) = match lookup("FIRSTPASS_CONFIG_TOML") {
-            Some(toml) => (Some(parse_routing(&toml)?), Some(hash_of(&toml))),
+            Some(toml) => (
+                Some(parse_routing(&toml, replica.as_ref())?),
+                Some(hash_of(&toml)),
+            ),
             None => (None, None),
         };
         let max_concurrency = match lookup("FIRSTPASS_MAX_CONCURRENCY") {
@@ -335,7 +339,27 @@ impl ProxyConfig {
             gemini: operator_key("GEMINI_API_KEY"),
         };
 
-        let replica = replica_from(lookup("FIRSTPASS_REPLICA_ID"), lookup("FIRSTPASS_REPLICAS"))?;
+        if shares(replica.as_ref()).is_some() {
+            let refuse = |why: &str| Err(ConfigError::Replica(why.to_owned()));
+            if virtual_keys {
+                return refuse(
+                    "FIRSTPASS_VIRTUAL_KEYS needs one replica: each replica has its own key table, \
+                     so a key revoked on one keeps working on the others",
+                );
+            }
+            if lookup("FIRSTPASS_MCP_GATEWAY").as_deref() == Some("1") {
+                return refuse(
+                    "FIRSTPASS_MCP_GATEWAY needs one replica: MCP sessions and tool pins are kept \
+                     in one process",
+                );
+            }
+            if prompt_salt == DEFAULT_PROMPT_SALT {
+                return refuse(
+                    "set FIRSTPASS_PROMPT_SALT to one secret value, the same on every replica: it \
+                     decides which sessions a rollout, challenger or audit slice picks",
+                );
+            }
+        }
 
         Ok(Self {
             bind,
@@ -369,7 +393,7 @@ impl ProxyConfig {
     /// # Errors
     /// [`ConfigError::Config`] if `toml` fails to parse or validate.
     pub fn with_routing_toml(&self, toml: &str) -> Result<Self, ConfigError> {
-        let routing = Some(parse_routing(toml)?);
+        let routing = Some(parse_routing(toml, self.replica.as_ref())?);
         Ok(Self {
             prices: price_table(routing.as_ref()),
             routing,
@@ -377,6 +401,16 @@ impl ProxyConfig {
             ..self.clone()
         })
     }
+
+    /// How many replicas the configured caps are divided between, when there is more than one.
+    #[must_use]
+    pub fn shares(&self) -> Option<u32> {
+        shares(self.replica.as_ref())
+    }
+}
+
+fn shares(replica: Option<&ReplicaRef>) -> Option<u32> {
+    replica.map(|r| r.of).filter(|n| *n > 1)
 }
 
 /// The replica identity from its two variables: both or neither.
@@ -397,8 +431,44 @@ fn replica_from(id: Option<String>, of: Option<String>) -> Result<Option<Replica
     }
 }
 
-fn parse_routing(toml: &str) -> Result<RoutingConfig, ConfigError> {
-    RoutingConfig::parse(toml).map_err(|e| ConfigError::Config(e.to_string()))
+/// Parse a routing document into what THIS process may enforce. The only way in, at startup and on
+/// reload, so a reload cannot restore the undivided caps.
+fn parse_routing(toml: &str, replica: Option<&ReplicaRef>) -> Result<RoutingConfig, ConfigError> {
+    let mut c = RoutingConfig::parse(toml).map_err(|e| ConfigError::Config(e.to_string()))?;
+    let Some(n) = shares(replica) else {
+        return Ok(c);
+    };
+    if let Some((ix, _)) = c
+        .routes
+        .iter()
+        .enumerate()
+        .find(|(_, r)| r.challenger.iter().any(|ch| ch.redis_url.is_none()))
+    {
+        return Err(ConfigError::Replica(format!(
+            "route {ix} has a [route.challenger] with no redis_url: each replica would run its own \
+             test, and a halt on one would not reach the others. Set redis_url (it needs a build \
+             with the redis-cache feature), or run one replica"
+        )));
+    }
+    // ADR 0022: the replicas share no counter, so each enforces an equal share and the shares add
+    // up to the cap. `per_request_usd` is not divided (a request runs on one replica), nor is a
+    // paired challenger's ceiling (its spend is counted in the shared log).
+    let n = f64::from(n);
+    let share = |cap: &mut Option<f64>| {
+        if let Some(cap) = cap {
+            *cap /= n;
+        }
+    };
+    share(&mut c.budget.per_session_usd);
+    share(&mut c.budget.per_day_usd);
+    for shadow in c.routes.iter_mut().filter_map(|r| r.shadow.as_mut()) {
+        shadow.max_usd_per_day /= n;
+    }
+    // Each replica certifies on its own stream; at delta/n each, all n hold together at delta.
+    if let Some(e) = &mut c.escalation.eprocess {
+        e.delta /= n;
+    }
+    Ok(c)
 }
 
 fn hash_of(toml: &str) -> String {
@@ -538,6 +608,101 @@ mod tests {
                 "{id:?} {of:?}: {got:?}"
             );
         }
+    }
+
+    /// Two replicas, with `env` on top of a working configuration.
+    fn of_two(env: &[(&str, &str)]) -> Result<ProxyConfig, ConfigError> {
+        let base = [
+            ("FIRSTPASS_REPLICA_ID", "fp-1"),
+            ("FIRSTPASS_REPLICAS", "2"),
+            ("FIRSTPASS_PROMPT_SALT", "s3cret"),
+        ];
+        let set: std::collections::HashMap<&str, &str> = base.iter().chain(env).copied().collect();
+        ProxyConfig::from_lookup(|k| {
+            set.get(k)
+                .filter(|v| !v.is_empty())
+                .map(|v| (*v).to_owned())
+        })
+    }
+
+    const CAPPED: &str = "[budget]\nper_request_usd = 1.0\nper_session_usd = 6.0\n\
+         per_day_usd = 10.0\n[escalation.eprocess]\nalpha = 0.1\ndelta = 0.05\n\
+         [[route]]\nmatch = {}\nmode = \"observe\"\nladder = [\"anthropic/claude-haiku-4-5\"]\n\
+         gates = [\"non-empty\"]\n[route.shadow]\nsample_rate = 0.5\nmax_usd_per_day = 4.0\n";
+
+    #[test]
+    fn caps_and_delta_are_shared_out_at_startup_and_on_reload() {
+        let read = |c: &ProxyConfig| {
+            let r = c.routing.as_ref().unwrap();
+            [
+                r.budget.per_request_usd.unwrap(),
+                r.budget.per_session_usd.unwrap(),
+                r.budget.per_day_usd.unwrap(),
+                r.routes[0].shadow.as_ref().unwrap().max_usd_per_day,
+                r.escalation.eprocess.as_ref().unwrap().delta,
+            ]
+        };
+        let shared = [1.0, 3.0, 5.0, 2.0, 0.025];
+        let c = of_two(&[("FIRSTPASS_CONFIG_TOML", CAPPED)]).unwrap();
+        assert_eq!(read(&c), shared);
+        assert_eq!(read(&c.with_routing_toml(CAPPED).unwrap()), shared);
+        // The controller, and so every receipt's certificate, is built at the divided delta.
+        let e = crate::run::build_eprocess(&c).unwrap();
+        assert_eq!(e.lock().unwrap().delta(), 0.025);
+        // One replica, named or not, keeps the caps as written.
+        let whole = [1.0, 6.0, 10.0, 4.0, 0.05];
+        for env in [
+            &[
+                ("FIRSTPASS_REPLICA_ID", "fp-0"),
+                ("FIRSTPASS_REPLICAS", "1"),
+            ][..],
+            &[],
+        ] {
+            let one = ProxyConfig::from_lookup(|k| match k {
+                "FIRSTPASS_CONFIG_TOML" => Some(CAPPED.to_owned()),
+                _ => env
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| (*v).to_owned()),
+            })
+            .unwrap();
+            assert_eq!(read(&one), whole);
+            assert_eq!(read(&one.with_routing_toml(CAPPED).unwrap()), whole);
+        }
+    }
+
+    #[test]
+    fn more_than_one_replica_refuses_what_it_cannot_do_correctly() {
+        let challenger = "[[route]]\nmatch = {}\nmode = \"enforce\"\n\
+             ladder = [\"anthropic/claude-sonnet-5\"]\ngates = [\"non-empty\"]\n\
+             [[route.challenger]]\nladder = [\"anthropic/claude-haiku-4-5\"]\npercent = 50.0\n";
+        let shared = format!("{challenger}redis_url = \"redis://127.0.0.1:1\"\n");
+        for (env, names) in [
+            (("FIRSTPASS_VIRTUAL_KEYS", "1"), "FIRSTPASS_VIRTUAL_KEYS"),
+            (("FIRSTPASS_MCP_GATEWAY", "1"), "FIRSTPASS_MCP_GATEWAY"),
+            (("FIRSTPASS_PROMPT_SALT", ""), "FIRSTPASS_PROMPT_SALT"),
+            (
+                ("FIRSTPASS_PROMPT_SALT", DEFAULT_PROMPT_SALT),
+                "FIRSTPASS_PROMPT_SALT",
+            ),
+            (("FIRSTPASS_CONFIG_TOML", challenger), "redis_url"),
+        ] {
+            let err = of_two(&[env]).unwrap_err();
+            assert!(matches!(err, ConfigError::Replica(_)), "{err}");
+            assert!(err.to_string().contains(names), "{err}");
+            // All of it still works with one.
+            assert!(
+                of_two(&[
+                    ("FIRSTPASS_REPLICA_ID", "fp-0"),
+                    ("FIRSTPASS_REPLICAS", "1"),
+                    env
+                ])
+                .is_ok()
+            );
+        }
+        let ok = of_two(&[("FIRSTPASS_CONFIG_TOML", &shared)]).unwrap();
+        // Nor can a reload bring one in.
+        assert!(ok.with_routing_toml(challenger).is_err());
     }
 
     #[test]
