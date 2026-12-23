@@ -173,3 +173,116 @@ async fn an_azure_rung_without_its_key_is_skipped() {
     assert_eq!(trace.final_.served_rung, Some(1));
     assert_eq!(calls.lock().unwrap().len(), 1, "only the second rung ran");
 }
+
+// ── key pools ────────────────────────────────────────────────────────────────
+
+/// Variables Cargo sets for every test process, all different. `tests/key_pool_leak.rs` checks
+/// that no output names a key.
+const POOL: [&str; 3] = [
+    "CARGO_PKG_REPOSITORY",
+    "CARGO_PKG_DESCRIPTION",
+    "CARGO_MANIFEST_DIR",
+];
+
+fn key(env: &str) -> String {
+    std::env::var(env).unwrap()
+}
+
+/// `[[provider]] id = "pool"` with `keys` as its credential line, and a price for `pool/m`.
+fn pool(url: &str, keys: &str) -> String {
+    format!(
+        "[[provider]]\nid = \"pool\"\ndialect = \"openai\"\nbase_url = \"{url}\"\n{keys}\n\
+         [[price]]\nmodel = \"pool/m\"\ninput_per_mtok = 1.0\noutput_per_mtok = 1.0\n"
+    )
+}
+
+fn envs(names: &[&str]) -> String {
+    format!("api_key_envs = {names:?}")
+}
+
+const AZURE: &str = "\nauth = \"azure_api_key\"\napi_version = \"v1\"";
+
+/// The key each recorded call carried, whichever header the provider uses.
+fn keys_sent(calls: &Calls) -> Vec<String> {
+    let calls = calls.lock().unwrap();
+    let sent = calls.iter().map(|c| {
+        let creds = c.credentials();
+        assert_eq!(creds.len(), 1, "{creds:?}");
+        creds[0].1.trim_start_matches("Bearer ").to_owned()
+    });
+    sent.collect()
+}
+
+/// A 429 on the first key sends the second key, and the caller's own key is never one of them.
+#[tokio::test]
+async fn a_rate_limited_pool_key_is_followed_by_the_next_key() {
+    let (first, second) = (key(POOL[0]), key(POOL[1]));
+    assert_ne!(first, second);
+    for auth in ["", AZURE] {
+        let limited = first.clone();
+        let (url, calls) = upstream(move |call| {
+            if call.credentials()[0].1.ends_with(&limited) {
+                (429, json!({"error": {}}))
+            } else {
+                (200, openai_ok())
+            }
+        })
+        .await;
+        let (state, mut rx) = app_state(&url, &["pool/m"], &pool(&url, &(envs(&POOL) + auth)));
+        let caller = [("authorization", "Bearer caller")];
+        let (status, body) = post(&state, CHAT, &caller, &hi()).await;
+        assert_eq!(status, 200, "{auth}: {body}");
+        assert_eq!(keys_sent(&calls), [first.clone(), second.clone()], "{auth}");
+        assert_eq!(rx.recv().await.unwrap().final_.served_rung, Some(0));
+    }
+}
+
+/// One call per key is the bound: the ladder's own 429 retries do not multiply it.
+#[tokio::test]
+async fn a_pool_makes_one_call_per_key_and_no_more() {
+    let (url, calls) = upstream(|_| (429, json!({"error": {}}))).await;
+    for (keys, want) in [
+        (envs(&POOL), POOL.map(key).to_vec()),
+        // The bound counts the keys that are set.
+        (
+            envs(&["FIRSTPASS_TEST_UNSET_KEY", POOL[1]]),
+            vec![key(POOL[1])],
+        ),
+        // Without a pool, one call and the default two retries.
+        (
+            format!("api_key_env = \"{}\"", POOL[0]),
+            vec![key(POOL[0]); 3],
+        ),
+    ] {
+        let (state, _rx) = app_state(&url, &["pool/m"], &pool(&url, &keys));
+        let (status, _) = post(&state, CHAT, &[], &hi()).await;
+        assert_eq!(status, 429, "{keys}");
+        assert_eq!(keys_sent(&calls), want, "{keys}");
+        calls.lock().unwrap().clear();
+    }
+}
+
+/// Anything but a 429 would fail the same way with another key, so it is not tried.
+#[tokio::test]
+async fn a_pool_does_not_rotate_on_other_failures() {
+    for status in [400, 401, 500] {
+        let (url, calls) = upstream(move |_| (status, json!({"error": {}}))).await;
+        let (state, _rx) = app_state(&url, &["pool/m"], &pool(&url, &envs(&POOL)));
+        post(&state, CHAT, &[], &hi()).await;
+        assert_eq!(keys_sent(&calls), [key(POOL[0])], "{status}");
+    }
+}
+
+/// A pool with nothing set is a missing credential, never a reason to use the caller's key.
+#[tokio::test]
+async fn a_pool_with_no_key_set_is_skipped() {
+    let (url, calls) = upstream(|_| (200, anthropic_ok())).await;
+    let unset = envs(&["FIRSTPASS_TEST_UNSET_KEY", "FIRSTPASS_TEST_UNSET_KEY_2"]);
+    let (state, mut rx) = app_state(&url, &["pool/m", SONNET], &pool(&url, &unset));
+    let caller = [("authorization", "Bearer caller"), ("x-api-key", "caller")];
+    assert_eq!(post(&state, CHAT, &caller, &hi()).await.0, 200);
+    let trace = rx.recv().await.unwrap();
+    assert_eq!(trace.skipped_rungs[0].reason, "no_credential");
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    assert_eq!(calls.lock().unwrap()[0].path, "/v1/messages");
+}

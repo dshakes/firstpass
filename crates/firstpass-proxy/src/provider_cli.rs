@@ -333,16 +333,22 @@ impl Probe {
         if let Some(version) = &def.api_version {
             probe.url = format!("{base}/openai/models?api-version={version}");
         }
-        if let Some(env) = &def.api_key_env {
-            let key = std::env::var(env).ok().filter(|k| !k.is_empty());
-            let key = key.ok_or_else(|| format!("{env} is not set, so nothing was sent"))?;
+        let envs: Vec<&str> = def.key_envs().collect();
+        if !envs.is_empty() {
+            // The first key of a pool that is set, as a request would try it.
+            let set = envs.iter().find_map(|env| {
+                let key = std::env::var(env).ok().filter(|k| !k.is_empty())?;
+                Some((*env, key))
+            });
+            let (env, key) =
+                set.ok_or_else(|| format!("{} is not set, so nothing was sent", envs.join(", ")))?;
             probe.header = Some(match def.dialect {
                 _ if def.auth == AuthScheme::AzureApiKey => ("api-key", key),
                 Dialect::Anthropic => ("x-api-key", key),
                 Dialect::Openai => ("authorization", format!("Bearer {key}")),
                 Dialect::Gemini => ("x-goog-api-key", key),
             });
-            probe.key_env = Some(env.clone());
+            probe.key_env = Some(env.to_owned());
         }
         Ok(probe)
     }
@@ -648,6 +654,11 @@ mod tests {
             + &block("claude", "anthropic", key)
             + &block("bare", "openai", "")
             + &block(
+                "pool",
+                "openai",
+                "api_key_envs = [\"FIRSTPASS_TEST_UNSET_KEY\", \"CARGO_PKG_NAME\"]",
+            )
+            + &block(
                 "azure",
                 "openai",
                 &format!("{key}\nauth = \"azure_api_key\"\napi_version = \"2024-10-21\""),
@@ -661,6 +672,7 @@ mod tests {
             ("own", vec![("authorization", "Bearer firstpass-proxy")]),
             ("claude", vec![("x-api-key", "firstpass-proxy")]),
             ("azure", vec![("api-key", "firstpass-proxy")]),
+            ("pool", vec![("authorization", "Bearer firstpass-proxy")]),
             ("bare", vec![]),
             (mock.as_str(), vec![]),
         ] {

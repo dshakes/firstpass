@@ -1191,21 +1191,20 @@ pub fn model_allowed(allowed: &[String], model: &str) -> bool {
 enum Cred<'a> {
     /// The operator key of this dialect (`config.operator_keys`).
     Injected(Dialect),
-    /// The provider's own env var.
-    Env(&'a str),
+    /// The provider's own env vars; any one that is set will do.
+    Env(Vec<&'a str>),
     /// Not an API key at all (Bedrock SigV4, Vertex OAuth).
     OwnChain,
-    /// Nothing: an `api_key` provider without `api_key_env`, or an unknown provider id.
+    /// Nothing: an unknown provider id.
     Missing,
 }
 
 fn rung_cred<'a>(rung: &str, providers: &'a [ProviderDef]) -> Cred<'a> {
     let pid = rung.split('/').next().unwrap_or_default();
     if let Some(def) = providers.iter().find(|p| p.id == pid) {
-        return match (def.auth, def.api_key_env.as_deref()) {
-            (AuthScheme::ApiKey | AuthScheme::AzureApiKey, Some(env)) => Cred::Env(env),
-            (AuthScheme::ApiKey | AuthScheme::AzureApiKey, None) => Cred::Missing,
-            (AuthScheme::AwsSigv4 | AuthScheme::GcpOauth, _) => Cred::OwnChain,
+        return match def.auth {
+            AuthScheme::ApiKey | AuthScheme::AzureApiKey => Cred::Env(def.key_envs().collect()),
+            AuthScheme::AwsSigv4 | AuthScheme::GcpOauth => Cred::OwnChain,
         };
     }
     match pid {
@@ -1214,7 +1213,7 @@ fn rung_cred<'a>(rung: &str, providers: &'a [ProviderDef]) -> Cred<'a> {
         _ => BUILTIN_OPENAI_COMPATIBLE
             .iter()
             .find(|(id, _, _)| *id == pid)
-            .map_or(Cred::Missing, |(_, _, env)| Cred::Env(env)),
+            .map_or(Cred::Missing, |(_, _, env)| Cred::Env(vec![env])),
     }
 }
 
@@ -1239,7 +1238,9 @@ pub fn uncredentialed_rung<'r>(
             Cred::Injected(Dialect::Anthropic) => keys.anthropic.is_some(),
             Cred::Injected(Dialect::Openai) => keys.openai.is_some(),
             Cred::Injected(Dialect::Gemini) => keys.gemini.is_some(),
-            Cred::Env(e) => env(e).is_some_and(|v| !v.trim().is_empty()),
+            Cred::Env(names) => names
+                .iter()
+                .any(|e| env(e).is_some_and(|v| !v.trim().is_empty())),
             Cred::OwnChain => true,
             Cred::Missing => false,
         })
@@ -1281,11 +1282,11 @@ pub fn validate_config(
     if let Some(p) = routing
         .providers
         .iter()
-        .find(|p| p.auth == AuthScheme::ApiKey && p.api_key_env.is_none())
+        .find(|p| p.auth == AuthScheme::ApiKey && p.key_envs().next().is_none())
     {
         return fail(format!(
             "[[provider]] {:?} has no api_key_env: with virtual keys every rung needs a key \
-             of its own. Set api_key_env",
+             of its own. Set api_key_env (or api_key_envs)",
             p.id
         ));
     }
@@ -5215,6 +5216,16 @@ mod serving_tests {
         for (want, cfg) in cases {
             let err = validate_config(&cfg, env_seam).unwrap_err().to_string();
             assert!(err.contains(want), "want {want:?}, got {err}");
+        }
+        // One set key of a pool is a credential; none is not.
+        for (envs, ok) in [
+            (r#"["NOPE", "PATH"]"#, true),
+            (r#"["NOPE", "NOPE2"]"#, false),
+        ] {
+            let block = custom(&format!("api_key_envs = {envs}\n"));
+            let toml = enforce_toml(r#"["op/m1"]"#, &block);
+            let cfg = vk_config(&db, up, Some(toml), &[], &[]);
+            assert_eq!(validate_config(&cfg, env_seam).is_ok(), ok, "{envs}");
         }
     }
 

@@ -566,6 +566,12 @@ pub trait Provider: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// Whether a 429 already made this provider try its other keys. Its answer is then final: one
+    /// call per key is the whole budget for a rung, and the ladder does not retry on top of it.
+    fn rotates_keys(&self) -> bool {
+        false
+    }
+
     /// Whether a call with `auth` would go out without the credential this provider needs. The
     /// ladder skips such a rung when another one is usable.
     fn lacks_credential(&self, _auth: &Auth) -> bool {
@@ -631,6 +637,10 @@ impl Provider for OwnKeyOnly {
 
     fn serves_responses(&self) -> bool {
         self.0.serves_responses()
+    }
+
+    fn rotates_keys(&self) -> bool {
+        self.0.rotates_keys()
     }
 
     fn lacks_credential(&self, auth: &Auth) -> bool {
@@ -1706,6 +1716,9 @@ pub struct OpenAiProvider {
     /// Set for Azure OpenAI, which takes the same body at a path naming the deployment, with this
     /// `api-version`, and its key in `api-key`.
     pub azure_api_version: Option<String>,
+    /// Env vars of a key pool, used instead of `api_key_env` when not empty. See
+    /// [`Provider::rotates_keys`].
+    pub api_key_envs: Vec<String>,
     /// Shared, connection-pooled HTTP client.
     pub http: reqwest::Client,
 }
@@ -1722,8 +1735,14 @@ impl Provider for OpenAiProvider {
 
     // With no `api_key_env`, a base URL other than OpenAI's own may well be a keyless local server.
     fn lacks_credential(&self, auth: &Auth) -> bool {
-        (self.api_key_env.is_some() || self.base_url.contains("://api.openai.com"))
-            && resolve_api_key(self.api_key_env.as_deref(), auth.openai_key.as_deref()).is_empty()
+        (self.api_key_env.is_some()
+            || self.rotates_keys()
+            || self.base_url.contains("://api.openai.com"))
+            && self.keys(auth).iter().all(String::is_empty)
+    }
+
+    fn rotates_keys(&self) -> bool {
+        !self.api_key_envs.is_empty()
     }
 
     // ponytail: only the `openai` id (built-in, or a `[[provider]]` overriding it). The compatible
@@ -1739,7 +1758,6 @@ impl Provider for OpenAiProvider {
         req: &ModelRequest,
         auth: &Auth,
     ) -> Result<ModelResponse, ProviderError> {
-        let key = resolve_api_key(self.api_key_env.as_deref(), auth.openai_key.as_deref());
         // Native Responses turn: the client's body, `model` swapped, to `/v1/responses`.
         let responses_raw = req
             .raw
@@ -1759,32 +1777,18 @@ impl Provider for OpenAiProvider {
             ),
             None => format!("{base}{path}"),
         };
-        let mut call = self.http.post(url).json(&body);
-        if !key.is_empty() {
-            call = match self.azure_api_version {
-                Some(_) => call.header("api-key", key),
-                None => call.bearer_auth(key),
-            };
+        let mut answer = Err(ProviderError::Transport("no key to call with".to_owned()));
+        for (i, key) in self.keys(auth).iter().enumerate() {
+            answer = self.send(&url, &body, key).await;
+            // Only a rate limit is about the key; any other failure would repeat with the next.
+            if !answer.as_ref().is_err_and(ProviderError::is_rate_limited) {
+                break;
+            }
+            if self.rotates_keys() {
+                tracing::info!(provider = %self.id, key = i + 1, "key of the pool is rate limited");
+            }
         }
-        let resp = call
-            .send()
-            .await
-            .map_err(|e| ProviderError::Transport(e.to_string()))?;
-
-        let status = resp.status();
-        let retry_after = parse_retry_after(resp.headers());
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| ProviderError::Transport(e.to_string()))?;
-
-        if !status.is_success() {
-            return Err(ProviderError::Http {
-                status: status.as_u16(),
-                body: String::from_utf8_lossy(&bytes).into_owned(),
-                retry_after,
-            });
-        }
+        let bytes = answer?;
 
         let json: Value =
             serde_json::from_slice(&bytes).map_err(|e| ProviderError::Decode(e.to_string()))?;
@@ -1824,6 +1828,61 @@ impl Provider for OpenAiProvider {
             out_tokens,
             raw: json,
         })
+    }
+}
+
+impl OpenAiProvider {
+    /// The keys to try, in order; never empty. A pool is the operator's, so the caller's key is no
+    /// part of it, and with no variable of a pool set the one key is `""`: no credential is sent.
+    fn keys(&self, auth: &Auth) -> Vec<String> {
+        if self.api_key_envs.is_empty() {
+            let caller = auth.openai_key.as_deref();
+            return vec![resolve_api_key(self.api_key_env.as_deref(), caller)];
+        }
+        let mut keys: Vec<String> = self
+            .api_key_envs
+            .iter()
+            .map(|env| resolve_api_key(Some(env), None))
+            .filter(|k| !k.is_empty())
+            .collect();
+        if keys.is_empty() {
+            keys.push(String::new());
+        }
+        keys
+    }
+
+    /// One call with one key; the body of a 2xx answer.
+    async fn send(
+        &self,
+        url: &str,
+        body: &Value,
+        key: &str,
+    ) -> Result<bytes::Bytes, ProviderError> {
+        let mut call = self.http.post(url).json(body);
+        if !key.is_empty() {
+            call = match self.azure_api_version {
+                Some(_) => call.header("api-key", key),
+                None => call.bearer_auth(key),
+            };
+        }
+        let resp = call
+            .send()
+            .await
+            .map_err(|e| ProviderError::Transport(e.to_string()))?;
+        let status = resp.status();
+        let retry_after = parse_retry_after(resp.headers());
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| ProviderError::Transport(e.to_string()))?;
+        if !status.is_success() {
+            return Err(ProviderError::Http {
+                status: status.as_u16(),
+                body: String::from_utf8_lossy(&bytes).into_owned(),
+                retry_after,
+            });
+        }
+        Ok(bytes)
     }
 }
 
@@ -2612,6 +2671,7 @@ fn openai_compatible(def: &firstpass_core::ProviderDef, http: &reqwest::Client) 
         base_url: def.base_url.clone(),
         api_key_env: def.api_key_env.clone(),
         azure_api_version: def.api_version.clone(),
+        api_key_envs: def.api_key_envs.clone(),
         http: http.clone(),
     }
 }
@@ -2832,6 +2892,33 @@ impl Provider for MockProvider {
 mod tests {
     /// Every provider's way of saying "stopped at the output-token limit" is recognised, and a
     /// normal stop or an unknown shape is not.
+    /// The pool's own rule, without the `OwnKeyOnly` wrapper the registry adds.
+    #[test]
+    fn a_key_pool_never_includes_the_callers_key() {
+        let auth = Auth {
+            openai_key: Some("caller".to_owned()),
+            ..Auth::default()
+        };
+        // Cargo sets these for every test process.
+        let version = std::env::var("CARGO_PKG_VERSION").unwrap();
+        for (envs, want) in [
+            (
+                ["CARGO_PKG_NAME", "CARGO_PKG_VERSION"],
+                vec!["firstpass-proxy".to_owned(), version],
+            ),
+            (
+                ["FIRSTPASS_TEST_UNSET_KEY", "FIRSTPASS_TEST_UNSET_KEY_2"],
+                vec![String::new()],
+            ),
+        ] {
+            let provider = OpenAiProvider {
+                api_key_envs: envs.map(str::to_owned).to_vec(),
+                ..OpenAiProvider::default()
+            };
+            assert_eq!(provider.keys(&auth), want);
+        }
+    }
+
     #[test]
     fn output_limit_is_detected_across_providers() {
         use serde_json::json;
@@ -3266,6 +3353,7 @@ mod tests {
             region: None,
             project: None,
             api_version: None,
+            api_key_envs: Vec::new(),
         }];
 
         let reg = ProviderRegistry::from_config(
@@ -3558,6 +3646,7 @@ mod tests {
             region: None,
             project: None,
             api_version: None,
+            api_key_envs: Vec::new(),
         }];
         let reg = ProviderRegistry::from_config(
             &defs,
@@ -3580,6 +3669,7 @@ mod tests {
                 region: None,
                 project: None,
                 api_version: None,
+                api_key_envs: Vec::new(),
             },
             // A custom provider may override a built-in id (e.g. point `openai` at Azure).
             firstpass_core::ProviderDef {
@@ -3592,6 +3682,7 @@ mod tests {
                 region: None,
                 project: None,
                 api_version: None,
+                api_key_envs: Vec::new(),
             },
         ];
         let reg = ProviderRegistry::from_config(
@@ -3749,6 +3840,7 @@ mod tests {
                 region: Some("us-east-1".to_owned()),
                 project: None,
                 api_version: None,
+                api_key_envs: Vec::new(),
             },
             firstpass_core::ProviderDef {
                 forward_caller_key: false,
@@ -3760,6 +3852,7 @@ mod tests {
                 region: Some("us-central1".to_owned()),
                 project: Some("my-project".to_owned()),
                 api_version: None,
+                api_key_envs: Vec::new(),
             },
         ];
         let reg = ProviderRegistry::from_config(

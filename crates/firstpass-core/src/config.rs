@@ -321,6 +321,11 @@ pub struct ProviderDef {
     /// goes to the built-in `anthropic` / `openai` providers only (see `forward_caller_key`).
     #[serde(default)]
     pub api_key_env: Option<String>,
+    /// Env vars holding several keys for this host, instead of `api_key_env`. Each call starts
+    /// with the first and moves to the next when the host answers 429. An unset one is passed
+    /// over. OpenAI-dialect and Azure providers only.
+    #[serde(default)]
+    pub api_key_envs: Vec<String>,
     /// Send this host the caller's own credential for its dialect (else the server's ambient
     /// `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`). Default `false`: a key never leaves its vendor
     /// unless the operator says this host is that vendor, or is trusted with its keys.
@@ -342,6 +347,20 @@ pub struct ProviderDef {
     /// with any other auth.
     #[serde(default)]
     pub api_version: Option<String>,
+}
+
+/// Most keys in one [`ProviderDef::api_key_envs`]: each is one more upstream call a rate-limited
+/// request may make.
+pub const MAX_KEY_POOL: usize = 8;
+
+impl ProviderDef {
+    /// The variables this provider's own key or keys are read from, in the order they are tried.
+    pub fn key_envs(&self) -> impl Iterator<Item = &str> {
+        self.api_key_env
+            .iter()
+            .chain(&self.api_key_envs)
+            .map(String::as_str)
+    }
 }
 
 /// Whether `s` can be one path segment or query value of a URL as it is: letters, digits, `.`,
@@ -2357,6 +2376,7 @@ impl Config {
         }
         config.validate_ladders_are_priced()?;
         config.validate_forward_caller_key()?;
+        config.validate_key_pools()?;
         config.validate_azure()?;
         config.validate_challenger_ladders()?;
         if let Some(b) = &config.escalation.bandit {
@@ -2719,7 +2739,7 @@ impl Config {
     /// `forward_caller_key` names a credential source, so it cannot sit beside another one.
     fn validate_forward_caller_key(&self) -> Result<()> {
         let clash = |p: &&ProviderDef| {
-            p.forward_caller_key && (p.api_key_env.is_some() || p.auth != AuthScheme::ApiKey)
+            p.forward_caller_key && (p.key_envs().next().is_some() || p.auth != AuthScheme::ApiKey)
         };
         self.providers.iter().find(clash).map_or(Ok(()), |p| {
             Err(Error::InvalidConfig(format!(
@@ -2728,6 +2748,33 @@ impl Config {
                 p.id
             )))
         })
+    }
+
+    /// A key pool that some setting would make inert, or that names a key twice, is a mistake the
+    /// operator should hear about now.
+    fn validate_key_pools(&self) -> Result<()> {
+        for p in self.providers.iter().filter(|p| !p.api_key_envs.is_empty()) {
+            let envs = &p.api_key_envs;
+            let rotates = p.auth == AuthScheme::AzureApiKey
+                || (p.auth == AuthScheme::ApiKey && p.dialect == Dialect::Openai);
+            let distinct: std::collections::HashSet<_> = envs.iter().collect();
+            let why = if !rotates {
+                "works with dialect = \"openai\" and api_key or azure_api_key auth only"
+            } else if p.api_key_env.is_some() {
+                "replaces api_key_env: set one of them"
+            } else if !(2..=MAX_KEY_POOL).contains(&envs.len()) {
+                "takes 2 to 8 variables (use api_key_env for one)"
+            } else if distinct.len() != envs.len() || envs.iter().any(|e| e.trim().is_empty()) {
+                "has an empty or repeated name"
+            } else {
+                continue;
+            };
+            return Err(Error::InvalidConfig(format!(
+                "[[provider]] {:?}: api_key_envs {why}",
+                p.id
+            )));
+        }
+        Ok(())
     }
 
     /// The Azure URL is built from the deployment (the rung's model) and `api_version`, so
@@ -2766,8 +2813,8 @@ impl Config {
             if p.dialect != Dialect::Openai {
                 return bad("auth = \"azure_api_key\" needs dialect = \"openai\"".to_owned());
             }
-            if p.api_key_env.is_none() {
-                return bad("auth = \"azure_api_key\" needs api_key_env".to_owned());
+            if p.key_envs().next().is_none() {
+                return bad("auth = \"azure_api_key\" needs api_key_env or api_key_envs".to_owned());
             }
             if !p.api_version.as_deref().is_some_and(is_url_safe_name) {
                 return bad(
@@ -3143,6 +3190,40 @@ consistency = { model = "anthropic/claude-haiku-4-5", k = 5, threshold = 0.6 }
         ] {
             let e = parse(&format!("forward_caller_key = true\n{other}")).unwrap_err();
             assert!(e.to_string().contains("forward_caller_key"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_key_pool_that_would_be_ignored_or_unbounded_is_rejected() {
+        let parse = |dialect: &str, lines: &str| {
+            Config::parse(&format!(
+                "[[provider]]\nid = \"p\"\ndialect = \"{dialect}\"\nbase_url = \"http://h\"\n{lines}"
+            ))
+        };
+        let two = "api_key_envs = [\"A\", \"B\"]\n";
+        let ok = parse("openai", two).unwrap();
+        assert_eq!(ok.providers[0].key_envs().collect::<Vec<_>>(), ["A", "B"]);
+        let azure = format!("{two}auth = \"azure_api_key\"\napi_version = \"v1\"");
+        assert!(parse("openai", &azure).is_ok());
+
+        let nine: Vec<String> = (0..9).map(|i| format!("\"K{i}\"")).collect();
+        let nine = format!("api_key_envs = [{}]", nine.join(","));
+        let caller = format!("{two}forward_caller_key = true");
+        let both = format!("{two}api_key_env = \"C\"");
+        let cloud = format!("{two}auth = \"aws_sigv4\"");
+        for (dialect, lines, want) in [
+            ("anthropic", two, "works with"),
+            ("gemini", two, "works with"),
+            ("openai", cloud.as_str(), "works with"),
+            ("openai", both.as_str(), "replaces api_key_env"),
+            ("openai", caller.as_str(), "forward_caller_key"),
+            ("openai", "api_key_envs = [\"A\"]", "2 to 8"),
+            ("openai", nine.as_str(), "2 to 8"),
+            ("openai", "api_key_envs = [\"A\", \"A\"]", "repeated"),
+            ("openai", "api_key_envs = [\"A\", \" \"]", "empty"),
+        ] {
+            let e = parse(dialect, lines).unwrap_err().to_string();
+            assert!(e.contains(want), "{dialect} {lines}: {e}");
         }
     }
 

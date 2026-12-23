@@ -1362,7 +1362,8 @@ fn batch_ineligible(ctx: &EnforceCtx<'_>, rung: &str) -> bool {
 type RungCall = (Result<ModelResponse, ProviderError>, u32, Vec<LossEntry>);
 
 /// [`call_once`], retrying a 429 on the same rung up to `max_retries` times while the waits fit
-/// in `max_wait`. `@batch` rungs are never retried: resubmitting a batch could bill it twice.
+/// in `max_wait`. `@batch` rungs are never retried: resubmitting a batch could bill it twice. Nor
+/// is a provider with a key pool, which has already tried every key.
 async fn call_rung(
     provider: &dyn crate::provider::Provider,
     req: &ModelRequest,
@@ -1370,7 +1371,7 @@ async fn call_rung(
     max_retries: u32,
     max_wait: Duration,
 ) -> RungCall {
-    let batch = firstpass_core::cost::split_rung(&req.model).2;
+    let once = firstpass_core::cost::split_rung(&req.model).2 || provider.rotates_keys();
     let mut waited = Duration::ZERO;
     let mut retries = 0;
     loop {
@@ -1388,7 +1389,7 @@ async fn call_rung(
             return (out, retries, losses);
         };
         let delay = retry_after.unwrap_or_else(|| backoff(retries));
-        if batch || retries >= max_retries || delay > max_wait.saturating_sub(waited) {
+        if once || retries >= max_retries || delay > max_wait.saturating_sub(waited) {
             return (out, retries, losses);
         }
         tokio::time::sleep(delay).await;

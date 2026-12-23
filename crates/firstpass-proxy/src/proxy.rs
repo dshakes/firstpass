@@ -10323,6 +10323,7 @@ mod tests {
             region: None,
             project: None,
             api_version: None,
+            api_key_envs: Vec::new(),
         }];
         let providers = crate::provider::ProviderRegistry::from_config(
             &defs,
