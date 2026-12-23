@@ -27,6 +27,8 @@
 
 pub mod affinity;
 pub mod bandit;
+#[cfg(test)]
+mod breadth_tests;
 mod breaker;
 pub mod budget;
 pub mod byok;

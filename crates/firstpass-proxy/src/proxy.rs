@@ -10322,6 +10322,7 @@ mod tests {
             auth: firstpass_core::AuthScheme::ApiKey,
             region: None,
             project: None,
+            api_version: None,
         }];
         let providers = crate::provider::ProviderRegistry::from_config(
             &defs,

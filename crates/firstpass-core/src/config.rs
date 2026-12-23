@@ -262,6 +262,9 @@ pub enum AuthScheme {
     /// GCP OAuth2 bearer token (Vertex AI) — minted and cached by `gcp_auth` from
     /// `GOOGLE_APPLICATION_CREDENTIALS` or the ambient environment.
     GcpOauth,
+    /// Azure OpenAI: the key in an `api-key` header, the rung's model as the deployment in the
+    /// path, and [`ProviderDef::api_version`] in the query.
+    AzureApiKey,
 }
 
 /// OpenAI-compatible providers registered out of the box: `(id, base_url, api_key_env)`.
@@ -324,7 +327,8 @@ pub struct ProviderDef {
     #[serde(default)]
     pub forward_caller_key: bool,
     /// How this provider's requests are credentialed. `api_key` (default) is byte-identical to
-    /// today; `aws_sigv4` / `gcp_oauth` are the Bedrock/Vertex auth schemes (ADR 0006).
+    /// today; `aws_sigv4` / `gcp_oauth` are the Bedrock/Vertex auth schemes (ADR 0006);
+    /// `azure_api_key` is Azure OpenAI.
     #[serde(default)]
     pub auth: AuthScheme,
     /// Cloud region, e.g. `"us-east-1"` — required for `aws_sigv4` (Bedrock) and `gcp_oauth`
@@ -334,6 +338,19 @@ pub struct ProviderDef {
     /// GCP project id — required for `gcp_oauth` (Vertex).
     #[serde(default)]
     pub project: Option<String>,
+    /// Azure OpenAI's `api-version`, e.g. `"2024-10-21"`. Required for `azure_api_key`, refused
+    /// with any other auth.
+    #[serde(default)]
+    pub api_version: Option<String>,
+}
+
+/// Whether `s` can be one path segment or query value of a URL as it is: letters, digits, `.`,
+/// `_`, `-`, starting with a letter or digit (so never `.` or `..`), at most 64 bytes.
+fn is_url_safe_name(s: &str) -> bool {
+    s.len() <= 64
+        && s.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
 /// What to do when an upstream MCP tool's definition changes after first being seen (ADR 0018 D3).
@@ -2340,6 +2357,7 @@ impl Config {
         }
         config.validate_ladders_are_priced()?;
         config.validate_forward_caller_key()?;
+        config.validate_azure()?;
         config.validate_challenger_ladders()?;
         if let Some(b) = &config.escalation.bandit {
             if !b.exploration.is_finite() || b.exploration < 0.0 {
@@ -2712,6 +2730,73 @@ impl Config {
         })
     }
 
+    /// The Azure URL is built from the deployment (the rung's model) and `api_version`, so
+    /// neither may hold anything that could change its path or query.
+    fn validate_azure(&self) -> Result<()> {
+        let gate_models = self.gate_defs.iter().flat_map(|g| {
+            let judge = g.judge.as_ref().map(|j| &j.model);
+            judge
+                .into_iter()
+                .chain(g.consistency.as_ref().map(|c| &c.model))
+        });
+        let models: Vec<&str> = self
+            .routes
+            .iter()
+            .flat_map(|r| {
+                r.ladder
+                    .iter()
+                    .chain(r.challenger.iter().flat_map(|c| &c.ladder))
+            })
+            .chain(gate_models)
+            .map(|m| crate::cost::split_rung(m).0)
+            .collect();
+        for p in &self.providers {
+            let bad = |why: String| {
+                Err(Error::InvalidConfig(format!(
+                    "[[provider]] {:?}: {why}",
+                    p.id
+                )))
+            };
+            if p.auth != AuthScheme::AzureApiKey {
+                if p.api_version.is_some() {
+                    return bad("api_version is only used with auth = \"azure_api_key\"".to_owned());
+                }
+                continue;
+            }
+            if p.dialect != Dialect::Openai {
+                return bad("auth = \"azure_api_key\" needs dialect = \"openai\"".to_owned());
+            }
+            if p.api_key_env.is_none() {
+                return bad("auth = \"azure_api_key\" needs api_key_env".to_owned());
+            }
+            if !p.api_version.as_deref().is_some_and(is_url_safe_name) {
+                return bad(
+                    "auth = \"azure_api_key\" needs api_version, e.g. \"2024-10-21\"".to_owned(),
+                );
+            }
+            let base = p.base_url.trim_end_matches('/');
+            let is_http = base.starts_with("https://") || base.starts_with("http://");
+            if !is_http || base.contains(['?', '#']) || base.ends_with("/openai") {
+                return bad(format!(
+                    "base_url {:?} must be the resource address, \
+                     https://<resource>.openai.azure.com, with no /openai, query or fragment: \
+                     the rest of the path is added per request",
+                    p.base_url
+                ));
+            }
+            let deployments = models.iter().filter_map(|m| m.split_once('/'));
+            if let Some((_, name)) = deployments
+                .into_iter()
+                .find(|(id, name)| *id == p.id && !is_url_safe_name(name))
+            {
+                return bad(format!(
+                    "{name:?} is not a deployment name (letters, digits, `.`, `_`, `-`, at most 64)"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Every ladder rung must resolve to a price.
     ///
     /// An unpriced rung is not a missing number, it is a **fabricated one**: the router falls
@@ -3059,6 +3144,60 @@ consistency = { model = "anthropic/claude-haiku-4-5", k = 5, threshold = 0.6 }
             let e = parse(&format!("forward_caller_key = true\n{other}")).unwrap_err();
             assert!(e.to_string().contains("forward_caller_key"), "{e}");
         }
+    }
+
+    #[test]
+    fn azure_names_that_could_change_the_url_are_rejected_at_parse() {
+        let parse = |lines: &str, rung: &str, extra: &str| {
+            Config::parse(&format!(
+                "[[provider]]\nid = \"azure\"\nauth = \"azure_api_key\"\n{lines}\n\
+                 [[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"{rung}\"]\n\
+                 [[price]]\nmodel = \"{rung}\"\ninput_per_mtok = 1.0\noutput_per_mtok = 1.0\n{extra}"
+            ))
+        };
+        let good = "dialect = \"openai\"\napi_key_env = \"K\"\napi_version = \"2024-10-21\"\n\
+                    base_url = \"https://r.openai.azure.com\"";
+        let ok = parse(good, "azure/gpt-4.1_mini", "").unwrap();
+        assert_eq!(ok.providers[0].auth, AuthScheme::AzureApiKey);
+        // `@high` is the rung's effort, not part of the deployment.
+        assert!(parse(good, "azure/m@high", "").is_ok());
+
+        let long = format!("azure/{}", "a".repeat(65));
+        for rung in [
+            "azure/a/b",
+            "azure/../../../evil",
+            "azure/..",
+            "azure/.",
+            "azure/x?y=1#z",
+            "azure/x%2Fy",
+            "azure/a b",
+            "azure/",
+            long.as_str(),
+        ] {
+            let e = parse(good, rung, "").unwrap_err().to_string();
+            assert!(e.contains("not a deployment name"), "{rung}: {e}");
+        }
+        let judge = "[[gate]]\nid = \"j\"\njudge = { model = \"azure/../x\", threshold = 0.5, rubric = \"r\" }\n";
+        let e = parse(good, "azure/m", judge).unwrap_err().to_string();
+        assert!(e.contains("not a deployment name"), "judge: {e}");
+
+        for (from, to, want) in [
+            ("2024-10-21", "2024&x=1", "needs api_version"),
+            ("2024-10-21", "", "needs api_version"),
+            ("api_version = \"2024-10-21\"\n", "", "needs api_version"),
+            ("api_key_env = \"K\"\n", "", "needs api_key_env"),
+            ("\"openai\"", "\"anthropic\"", "needs dialect"),
+            (".com", ".com/openai/", "with no /openai"),
+            (".com", ".com?x=1", "with no /openai"),
+            ("https://r", "r", "with no /openai"),
+        ] {
+            let e = parse(&good.replacen(from, to, 1), "azure/m", "").unwrap_err();
+            assert!(e.to_string().contains(want), "{from} -> {to}: {e}");
+        }
+        let stray = "[[provider]]\nid = \"x\"\ndialect = \"openai\"\nbase_url = \"http://h\"\n\
+                     api_version = \"v\"";
+        let e = Config::parse(stray).unwrap_err().to_string();
+        assert!(e.contains("only used with"), "{e}");
     }
 
     #[test]

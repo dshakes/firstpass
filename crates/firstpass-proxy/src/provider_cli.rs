@@ -44,6 +44,8 @@ struct Preset {
     base_url: &'static str,
     /// An example; the operator's own model name replaces it.
     model: &'static str,
+    /// Hosted and billed: it needs a key, an `api-version`, and prices only the operator knows.
+    azure: bool,
 }
 
 const PRESETS: &[Preset] = &[
@@ -52,24 +54,35 @@ const PRESETS: &[Preset] = &[
         about: "Ollama on this machine",
         base_url: "http://localhost:11434",
         model: "qwen2.5-coder:7b",
+        azure: false,
     },
     Preset {
         name: "lmstudio",
         about: "LM Studio's local server",
         base_url: "http://localhost:1234",
         model: "qwen2.5-coder-7b-instruct",
+        azure: false,
     },
     Preset {
         name: "vllm",
         about: "a vLLM server, started with --served-model-name so the name has no slash",
         base_url: "http://localhost:8000",
         model: "qwen2.5-coder-7b",
+        azure: false,
     },
     Preset {
         name: "llamacpp",
         about: "llama.cpp's llama-server, started with --port 8081 (Firstpass itself uses 8080)",
         base_url: "http://localhost:8081",
         model: "local",
+        azure: false,
+    },
+    Preset {
+        name: "azure",
+        about: "Azure OpenAI; the model is your deployment's name",
+        base_url: "https://YOUR-RESOURCE.openai.azure.com",
+        model: "gpt-4.1-mini",
+        azure: true,
     },
 ];
 
@@ -254,7 +267,11 @@ fn add(args: &[String]) -> Result<String, String> {
          base_url = \"{base}\"\n",
         preset.about
     );
-    if let Some(env) = args.value("--key-env") {
+    if preset.azure {
+        out.push_str("auth = \"azure_api_key\"\napi_version = \"2024-10-21\"\n");
+    }
+    let default_env = preset.azure.then_some("AZURE_OPENAI_API_KEY");
+    if let Some(env) = args.value("--key-env").or(default_env) {
         // A pasted key would fail this too: they carry a `-`.
         let ok = |b: u8| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_';
         if env.is_empty() || !env.bytes().all(ok) {
@@ -265,12 +282,20 @@ fn add(args: &[String]) -> Result<String, String> {
         }
         let _ = writeln!(out, "api_key_env = \"{env}\"");
     }
+    // Azure bills per token, and a zero left in place would write $0 receipts and disarm every
+    // cap, so its prices are left out: the config does not load until they are filled in.
+    let prices = if preset.azure {
+        "# Uncomment and fill in from your Azure price sheet. The config does not load without them.\n\
+         # input_per_mtok =\n\
+         # output_per_mtok =\n"
+    } else {
+        "input_per_mtok = 0.0    # you host it, so the receipt states $0\n\
+         output_per_mtok = 0.0\n"
+    };
     let _ = write!(
         out,
         "\n[[price]]   # one block for each model you put in a ladder\n\
-         model = \"{id}/{model}\"\n\
-         input_per_mtok = 0.0    # you host it, so the receipt states $0\n\
-         output_per_mtok = 0.0\n"
+         model = \"{id}/{model}\"\n{prices}"
     );
     Ok(out)
 }
@@ -305,10 +330,14 @@ impl Probe {
         if def.dialect == Dialect::Gemini {
             probe.url = format!("{base}/v1beta/models");
         }
+        if let Some(version) = &def.api_version {
+            probe.url = format!("{base}/openai/models?api-version={version}");
+        }
         if let Some(env) = &def.api_key_env {
             let key = std::env::var(env).ok().filter(|k| !k.is_empty());
             let key = key.ok_or_else(|| format!("{env} is not set, so nothing was sent"))?;
             probe.header = Some(match def.dialect {
+                _ if def.auth == AuthScheme::AzureApiKey => ("api-key", key),
                 Dialect::Anthropic => ("x-api-key", key),
                 Dialect::Openai => ("authorization", format!("Bearer {key}")),
                 Dialect::Gemini => ("x-goog-api-key", key),
@@ -382,13 +411,14 @@ async fn test(
     } else {
         let config = load().map_err(|e| format!("cannot load the config: {e}"))?;
         let defs = config.map(|c| c.providers).unwrap_or_default();
-        let preset = PRESETS.iter().find(|p| p.name == target);
+        // Azure's preset address is a placeholder: there is nothing to ask until it is configured.
+        let preset = PRESETS.iter().find(|p| p.name == target && !p.azure);
         match (defs.iter().find(|d| d.id == target), preset) {
             (Some(def), _) => Probe::of(def),
             (None, Some(p)) => Ok(Probe::keyless(p.base_url)),
             (None, None) => {
                 return Err(format!(
-                    "{target:?} is not a [[provider]] in the loaded config, a preset or a URL \
+                    "{target:?} is not a [[provider]] in the loaded config, a local preset or a URL \
                      (`firstpass doctor` checks the built-in providers' keys)"
                 ));
             }
@@ -424,41 +454,21 @@ async fn test(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
-
-    use axum::body::Body;
-    use axum::http::{HeaderMap, StatusCode, Uri};
-    use tower::ServiceExt as _;
-
     use super::*;
+    use crate::breadth_tests::{Calls, app_state, post, upstream};
     use crate::loss::tests::openai_ok;
 
-    type Calls = Arc<Mutex<Vec<(String, HeaderMap)>>>;
-
-    /// A host that lists models at `/v1/models` only, and answers chat anywhere, so a doubled
-    /// `/v1` shows up in the recorded path and in the probe's status.
+    /// A host that lists models at `/v1/models` (and Azure's path) only, and answers chat
+    /// anywhere, so a doubled `/v1` shows up in the recorded path and in the probe's status.
     async fn host() -> (String, Calls) {
-        let calls = Calls::default();
-        let log = calls.clone();
-        let service = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
-            let path = uri
-                .path_and_query()
-                .map(ToString::to_string)
-                .unwrap_or_default();
-            log.lock().unwrap().push((path.clone(), headers));
-            let (status, body) = match path.as_str() {
-                "/v1/models" => (200, json!({"data": [{"id": "a"}, {"id": "b"}]})),
-                p if p.ends_with("/models") => (404, json!({})),
-                _ => (200, openai_ok()),
-            };
-            async move { (StatusCode::from_u16(status).unwrap(), axum::Json(body)) }
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, service).await;
-        });
-        (url, calls)
+        upstream(|call| match call.path.as_str() {
+            "/v1/models" | "/openai/models?api-version=2024-10-21" => {
+                (200, json!({"data": [{"id": "a"}, {"id": "b"}]}))
+            }
+            p if p.contains("/models") => (404, json!({})),
+            _ => (200, openai_ok()),
+        })
+        .await
     }
 
     async fn cmd(args: &[&str], config: &str) -> Output {
@@ -469,13 +479,14 @@ mod tests {
         .await
     }
 
-    /// `printed`, with its host and port pointed at `mock` and its path left as printed.
+    /// `printed`, with its scheme, host and port pointed at `mock` and its path left as printed.
     fn aim(printed: &str, mock: &str) -> String {
         let base = Config::parse(printed).unwrap().providers[0]
             .base_url
             .clone();
         let mut url = reqwest::Url::parse(&base).unwrap();
         let to = reqwest::Url::parse(mock).unwrap();
+        url.set_scheme("http").unwrap();
         url.set_host(to.host_str()).unwrap();
         url.set_port(to.port()).unwrap();
         printed.replace(&base, url.as_str().trim_end_matches('/'))
@@ -489,24 +500,34 @@ mod tests {
             let (mock, calls) = host().await;
             let out = cmd(&["add", preset.name], "").await;
             assert_eq!((out.code, out.stderr.as_str()), (0, ""), "{}", preset.name);
-            let block = aim(&out.stdout, &mock);
+            let printed = if preset.azure {
+                // Pasted unedited it must not load, so an unpriced paid provider cannot serve.
+                let e = Config::parse(&out.stdout).unwrap_err().to_string();
+                assert!(e.contains("input_per_mtok"), "{e}");
+                out.stdout
+                    .replace("# input_per_mtok =", "input_per_mtok = 1.0")
+                    .replace("# output_per_mtok =", "output_per_mtok = 1.0")
+                    // Cargo sets this variable for every test process.
+                    .replace("AZURE_OPENAI_API_KEY", "CARGO_PKG_NAME")
+            } else {
+                out.stdout
+            };
+            let block = aim(&printed, &mock);
             let rung = Config::parse(&block).unwrap().price_defs[0].model.clone();
-
-            let (mut state, _rx) = crate::loss::tests::state(&mock, &[&rung], &block);
-            let defs = &state.config.routing.as_ref().unwrap().providers;
-            state.providers = crate::provider::ProviderRegistry::from_config(defs, &mock, &mock);
+            let (state, _rx) = app_state(&mock, &[&rung], &block);
+            let caller = [("authorization", "Bearer caller")];
             let body = json!({"model": "x", "messages": [{"role": "user", "content": "hi"}]});
-            let request = axum::http::Request::post("/v1/chat/completions")
-                .header("authorization", "Bearer caller")
-                .body(Body::from(body.to_string()))
-                .unwrap();
-            let app = crate::proxy::app(state).unwrap();
-            let status = app.oneshot(request).await.unwrap().status();
-            assert_eq!(status, 200, "{}", preset.name);
+            let reply = post(&state, "/v1/chat/completions", &caller, &body).await;
+            assert_eq!(reply.0, 200, "{}: {}", preset.name, reply.1);
             let calls = calls.lock().unwrap();
             assert_eq!(calls.len(), 1, "{}", preset.name);
-            assert_eq!(calls[0].0, "/v1/chat/completions", "{}", preset.name);
-            assert!(calls[0].1.get("authorization").is_none(), "keyless");
+            let want = if preset.azure {
+                "/openai/deployments/gpt-4.1-mini/chat/completions?api-version=2024-10-21"
+            } else {
+                "/v1/chat/completions"
+            };
+            assert_eq!(calls[0].path, want, "{}", preset.name);
+            assert!(calls[0].header("authorization").is_none());
         }
     }
 
@@ -590,7 +611,7 @@ mod tests {
         assert_eq!(report["ok"], true);
         assert_eq!(report["models"], 2);
         assert_eq!(report["url"], format!("{mock}/v1/models"));
-        assert_eq!(calls.lock().unwrap()[0].0, "/v1/models");
+        assert_eq!(calls.lock().unwrap()[0].path, "/v1/models");
 
         let doubled = format!("{mock}/v1");
         for json in [true, false] {
@@ -605,7 +626,9 @@ mod tests {
         let closed = cmd(&["test", "http://127.0.0.1:1", "--json"], "").await;
         assert_eq!(closed.code, 1);
         assert!(closed.stdout.contains("could not connect"));
-        assert_eq!(cmd(&["test", "nope"], "").await.code, 2);
+        for name in ["nope", "azure"] {
+            assert_eq!(cmd(&["test", name], "").await.code, 2, "{name}");
+        }
         assert_eq!(cmd(&["test", "--base-url", &mock], "").await.code, 2);
     }
 
@@ -625,6 +648,11 @@ mod tests {
             + &block("claude", "anthropic", key)
             + &block("bare", "openai", "")
             + &block(
+                "azure",
+                "openai",
+                &format!("{key}\nauth = \"azure_api_key\"\napi_version = \"2024-10-21\""),
+            )
+            + &block(
                 "unset",
                 "openai",
                 "api_key_env = \"FIRSTPASS_TEST_UNSET_KEY\"",
@@ -632,6 +660,7 @@ mod tests {
         for (target, want) in [
             ("own", vec![("authorization", "Bearer firstpass-proxy")]),
             ("claude", vec![("x-api-key", "firstpass-proxy")]),
+            ("azure", vec![("api-key", "firstpass-proxy")]),
             ("bare", vec![]),
             (mock.as_str(), vec![]),
         ] {
@@ -640,12 +669,7 @@ mod tests {
             assert!(!out.stdout.contains("firstpass-proxy"), "{}", out.stdout);
             let sent = std::mem::take(&mut *calls.lock().unwrap());
             assert_eq!(sent.len(), 1, "{target}");
-            let got: Vec<(&str, &str)> =
-                ["x-api-key", "authorization", "x-goog-api-key", "api-key"]
-                    .into_iter()
-                    .filter_map(|h| Some((h, sent[0].1.get(h)?.to_str().unwrap())))
-                    .collect();
-            assert_eq!(got, want, "{target}");
+            assert_eq!(sent[0].credentials(), want, "{target}");
         }
         let unset = cmd(&["test", "unset", "--json"], &config).await;
         assert_eq!(unset.code, 1);

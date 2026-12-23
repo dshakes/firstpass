@@ -2015,8 +2015,7 @@ mod tests {
         let other_provider = crate::provider::OpenAiProvider {
             id: "other".to_owned(),
             base_url: "http://127.0.0.1:1".to_owned(),
-            api_key_env: None,
-            http: reqwest::Client::new(),
+            ..Default::default()
         };
         let anthropic = crate::provider::AnthropicProvider {
             id: "anthropic".to_owned(),

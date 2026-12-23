@@ -1203,8 +1203,8 @@ fn rung_cred<'a>(rung: &str, providers: &'a [ProviderDef]) -> Cred<'a> {
     let pid = rung.split('/').next().unwrap_or_default();
     if let Some(def) = providers.iter().find(|p| p.id == pid) {
         return match (def.auth, def.api_key_env.as_deref()) {
-            (AuthScheme::ApiKey, Some(env)) => Cred::Env(env),
-            (AuthScheme::ApiKey, None) => Cred::Missing,
+            (AuthScheme::ApiKey | AuthScheme::AzureApiKey, Some(env)) => Cred::Env(env),
+            (AuthScheme::ApiKey | AuthScheme::AzureApiKey, None) => Cred::Missing,
             (AuthScheme::AwsSigv4 | AuthScheme::GcpOauth, _) => Cred::OwnChain,
         };
     }

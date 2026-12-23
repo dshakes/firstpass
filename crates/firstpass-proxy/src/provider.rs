@@ -1693,7 +1693,7 @@ fn body_has_cache_control(body: &serde_json::Map<String, Value>) -> bool {
 // LIVE-UNVERIFIED: the `wire_model` prefix-strip fix is applied here too, but the OpenAI path has
 // not yet been exercised against a real endpoint (only Anthropic has). Verify against a real key
 // before relying on it in production.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct OpenAiProvider {
     /// Ladder prefix / trace label for this provider (`"openai"`, `"groq"`, `"together"`, …).
     pub id: String,
@@ -1703,6 +1703,9 @@ pub struct OpenAiProvider {
     /// provider (resolves via [`Auth`]: `authorization` header or `OPENAI_API_KEY`) and for keyless
     /// local endpoints (Ollama / vLLM).
     pub api_key_env: Option<String>,
+    /// Set for Azure OpenAI, which takes the same body at a path naming the deployment, with this
+    /// `api-version`, and its key in `api-key`.
+    pub azure_api_version: Option<String>,
     /// Shared, connection-pooled HTTP client.
     pub http: reqwest::Client,
 }
@@ -1728,7 +1731,7 @@ impl Provider for OpenAiProvider {
     // wrong `true` turns every Codex turn into a 404 on that rung. Add a `[[provider]]` flag when
     // one is verified.
     fn serves_responses(&self) -> bool {
-        self.id == "openai"
+        self.id == "openai" && self.azure_api_version.is_none()
     }
 
     async fn complete(
@@ -1747,10 +1750,21 @@ impl Provider for OpenAiProvider {
             None => (openai_wire_body(req), "/v1/chat/completions"),
         };
 
-        let url = format!("{}{path}", self.base_url.trim_end_matches('/'));
+        let base = self.base_url.trim_end_matches('/');
+        let url = match &self.azure_api_version {
+            // Both names were checked at parse to hold nothing that could change the URL.
+            Some(version) => format!(
+                "{base}/openai/deployments/{}/chat/completions?api-version={version}",
+                wire_model(&req.model)
+            ),
+            None => format!("{base}{path}"),
+        };
         let mut call = self.http.post(url).json(&body);
         if !key.is_empty() {
-            call = call.bearer_auth(key);
+            call = match self.azure_api_version {
+                Some(_) => call.header("api-key", key),
+                None => call.bearer_auth(key),
+            };
         }
         let resp = call
             .send()
@@ -2591,6 +2605,17 @@ pub fn builtin_key_env(id: &str) -> Option<&'static str> {
         .map(|(_, _, k)| *k)
 }
 
+/// The provider for a `[[provider]]` that takes Chat Completions bodies, Azure OpenAI included.
+fn openai_compatible(def: &firstpass_core::ProviderDef, http: &reqwest::Client) -> OpenAiProvider {
+    OpenAiProvider {
+        id: def.id.clone(),
+        base_url: def.base_url.clone(),
+        api_key_env: def.api_key_env.clone(),
+        azure_api_version: def.api_version.clone(),
+        http: http.clone(),
+    }
+}
+
 impl ProviderRegistry {
     /// One HTTP client shared by every provider. The enforce path is request/response (never
     /// streamed through the adapter), so it carries a total request timeout as well as a connect
@@ -2639,8 +2664,8 @@ impl ProviderRegistry {
             Arc::new(OpenAiProvider {
                 id: "openai".to_owned(),
                 base_url: openai_base.into(),
-                api_key_env: None,
                 http: http.clone(),
+                ..OpenAiProvider::default()
             }),
         );
         // Registered BEFORE user `[[provider]]` blocks so an explicit definition overrides the
@@ -2653,6 +2678,7 @@ impl ProviderRegistry {
                     base_url: (*base).to_owned(),
                     api_key_env: Some((*key_env).to_owned()),
                     http: http.clone(),
+                    ..OpenAiProvider::default()
                 }),
             );
         }
@@ -2672,6 +2698,7 @@ impl ProviderRegistry {
                     project: def.project.clone(),
                     http: http.clone(),
                 }),
+                firstpass_core::AuthScheme::AzureApiKey => Arc::new(openai_compatible(def, &http)),
                 firstpass_core::AuthScheme::ApiKey => match def.dialect {
                     firstpass_core::Dialect::Anthropic => Arc::new(AnthropicProvider {
                         id: def.id.clone(),
@@ -2679,12 +2706,7 @@ impl ProviderRegistry {
                         api_key_env: def.api_key_env.clone(),
                         http: http.clone(),
                     }),
-                    firstpass_core::Dialect::Openai => Arc::new(OpenAiProvider {
-                        id: def.id.clone(),
-                        base_url: def.base_url.clone(),
-                        api_key_env: def.api_key_env.clone(),
-                        http: http.clone(),
-                    }),
+                    firstpass_core::Dialect::Openai => Arc::new(openai_compatible(def, &http)),
                     firstpass_core::Dialect::Gemini => Arc::new(GeminiProvider {
                         id: def.id.clone(),
                         base_url: def.base_url.clone(),
@@ -3243,6 +3265,7 @@ mod tests {
             auth: firstpass_core::AuthScheme::ApiKey,
             region: None,
             project: None,
+            api_version: None,
         }];
 
         let reg = ProviderRegistry::from_config(
@@ -3534,6 +3557,7 @@ mod tests {
             auth: firstpass_core::AuthScheme::ApiKey,
             region: None,
             project: None,
+            api_version: None,
         }];
         let reg = ProviderRegistry::from_config(
             &defs,
@@ -3555,6 +3579,7 @@ mod tests {
                 auth: firstpass_core::AuthScheme::ApiKey,
                 region: None,
                 project: None,
+                api_version: None,
             },
             // A custom provider may override a built-in id (e.g. point `openai` at Azure).
             firstpass_core::ProviderDef {
@@ -3566,6 +3591,7 @@ mod tests {
                 auth: firstpass_core::AuthScheme::ApiKey,
                 region: None,
                 project: None,
+                api_version: None,
             },
         ];
         let reg = ProviderRegistry::from_config(
@@ -3722,6 +3748,7 @@ mod tests {
                 auth: firstpass_core::AuthScheme::AwsSigv4,
                 region: Some("us-east-1".to_owned()),
                 project: None,
+                api_version: None,
             },
             firstpass_core::ProviderDef {
                 forward_caller_key: false,
@@ -3732,6 +3759,7 @@ mod tests {
                 auth: firstpass_core::AuthScheme::GcpOauth,
                 region: Some("us-central1".to_owned()),
                 project: Some("my-project".to_owned()),
+                api_version: None,
             },
         ];
         let reg = ProviderRegistry::from_config(

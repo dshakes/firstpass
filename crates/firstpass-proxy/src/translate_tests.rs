@@ -1215,6 +1215,7 @@ async fn a_rung_uses_its_own_key_or_is_skipped() {
             base_url: url.clone(),
             api_key_env: Some(env.to_owned()),
             http: http.clone(),
+            ..OpenAiProvider::default()
         }) as Arc<dyn Provider>
     };
     let anthropic = Arc::new(AnthropicProvider {
