@@ -107,7 +107,8 @@ traffic() { # <requests> <ordinals...>
 step "traffic, then a pod is deleted and comes back to its own chain"
 traffic 10 0 1 2
 kubectl delete "pod/$(pod 1)" --wait
-kubectl wait --for=create "pod/$(pod 1)" --timeout=60s
+# Not `kubectl wait --for=create`: kubectl only has that from 1.31.
+for _ in $(seq 60); do kubectl get "pod/$(pod 1)" >/dev/null 2>&1 && break; sleep 1; done
 kubectl wait --for=condition=ready "pod/$(pod 1)" --timeout=180s
 traffic 10 0 1 2
 sleep 2 # receipts are written after the answer is sent
@@ -121,7 +122,9 @@ done | tee "$work/manifest.txt"
 
 step "scale to 2: the third volume stays"
 deploy 2
-kubectl wait --for=delete "pod/$(pod 2)" --timeout=120s
+# An older kubectl calls an already deleted pod an error.
+kubectl wait --for=delete "pod/$(pod 2)" --timeout=120s 2>/dev/null \
+  || ! kubectl get "pod/$(pod 2)" >/dev/null 2>&1 || fail "the scaled-away replica is still running"
 kubectl get "pvc/data-$(pod 2)" >/dev/null || fail "the scaled-away replica's volume is gone"
 traffic 5 0 1
 sleep 2
@@ -146,7 +149,11 @@ spec:
       volumeMounts: [{ name: data, mountPath: /data }]
   volumes: [{ name: data, persistentVolumeClaim: { claimName: "data-$(pod 2)" } }]
 YAML
-kubectl wait --for=jsonpath='{.status.phase}'=Succeeded pod/export-2 --timeout=120s
+# Not `kubectl wait --for=jsonpath`: kubectl only has that from 1.23.
+for _ in $(seq 120); do
+  [ "$(kubectl get pod/export-2 -o jsonpath='{.status.phase}')" = Succeeded ] && break
+  sleep 1
+done
 # Its log lines (an unset-salt warning) are not receipts.
 kubectl logs export-2 | grep '^{"trace_id"' > "$work/2.jsonl"
 

@@ -1049,6 +1049,28 @@ async fn b8_the_client_always_gets_its_own_dialect() {
 
 // ── The other outcomes ───────────────────────────────────────────────────────────────────────
 
+/// A Messages client on another vendor's rung is told upfront too, though its stream claims
+/// nothing else until it ends.
+#[tokio::test]
+async fn a_translated_window_stream_says_so_in_its_headers() {
+    let up = upstream(&[(GPT, script(says(&WORDS)))]).await;
+    let p = proxy(
+        &up,
+        Setup {
+            ladder: &[GPT],
+            route: WINDOW_20,
+            ..Setup::default()
+        },
+    )
+    .await;
+    let api = Api::Messages;
+    let r = Reader::send(api, api.post(&p.url, &api.body())).await;
+    assert_eq!(r.resp.headers()["x-firstpass-stream-mode"], "window");
+    let a = r.end().await;
+    assert!(a.ended && a.error.is_none());
+    assert!(p.receipt().await.stream_window.is_some());
+}
+
 /// (a) A pass sends the rest; the client ends up with what buffered mode would have sent.
 #[tokio::test]
 async fn a_a_pass_releases_the_tail_and_matches_buffered_mode() {

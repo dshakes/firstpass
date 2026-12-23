@@ -209,13 +209,13 @@ It is not a hosted service or a prompt-based classifier.
 - No autoscaling: the caps and the receipts both depend on the number of replicas.
 
 **Not verified:**
-- Anything in the unreleased work against a live provider.
-- The Helm chart beyond one install of one replica on a local kind cluster. Several replicas are tested as local processes, not on a cluster.
+- Anything in the unreleased work against a hosted provider. One local model (Ollama, `qwen2.5-coder:32b`) has been run through an enforced route by hand: buffered and `stream = "window"` answers on the Messages and Chat APIs, a client leaving mid-stream, and `firstpass verify` over the receipts.
+- The Helm chart beyond a local kind cluster. Three replicas have been installed there, with a pod deleted, a scale-down to two, and all three chains exported and verified (`deploy/helm/tests/kind-replicas.sh`). No cloud cluster, load balancer or storage class has been tried.
 - Session-pinning savings on live traffic.
 - Effort rungs on current Claude models against the live API.
 - The non-Anthropic provider adapters against live endpoints.
 - OpenTelemetry `gen_ai.*` attribute names against the conventions registry (export itself is checked against a real collector).
-- `stream = "window"` against a live provider. It sends text before the gates have run, so a client can see part of an answer that then fails: a [weaker promise](docs/guide/guarantee.html#window) than the default.
+- `stream = "window"` against a hosted provider. It sends text before the gates have run, so a client can see part of an answer that then fails: a [weaker promise](docs/guide/guarantee.html#window) than the default.
 - Proxy overhead against a real provider (there is a [mock-upstream benchmark](docs/benchmarks/proxy-overhead.md)).
 
 **Not built:**
