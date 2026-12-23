@@ -1662,7 +1662,7 @@ impl Grant {
 
     /// The floor a call to `model` is recorded at (see [`Grant::dispatch`]); `None` for an
     /// unpriced observe model or poisoned state.
-    fn floor_of(&self, model: Option<&str>) -> Option<f64> {
+    pub(crate) fn floor_of(&self, model: Option<&str>) -> Option<f64> {
         let f = self.floors.lock().ok()?;
         let floor = match model {
             Some(m) => f
@@ -1707,7 +1707,10 @@ impl Grant {
                 .attempts
                 .iter()
                 .filter(|a| {
-                    a.in_tokens + a.out_tokens + a.cache_read_tokens + a.cache_write_tokens > 0
+                    // A cut window stream has no usage but is on the receipt at its worst case.
+                    a.cost_usd > 0.0
+                        || a.in_tokens + a.out_tokens + a.cache_read_tokens + a.cache_write_tokens
+                            > 0
                 })
                 .count(),
             _ => 0,
@@ -2474,6 +2477,8 @@ mod serving_tests {
         hold: Option<Arc<tokio::sync::Notify>>,
         /// Streams never report usage (as an upstream that ignores `include_usage`).
         no_usage: bool,
+        /// Text deltas an Anthropic stream sends after its opening event.
+        deltas: usize,
         /// Answer every request with `307` to this URL.
         redirect_to: Option<String>,
         /// Answer every request with this status and a complete JSON error body.
@@ -2627,6 +2632,7 @@ mod serving_tests {
         if path == "/v1/messages" && v["stream"] == true {
             let (tx, rx) = mpsc::channel(4);
             let hold = m.hold.clone();
+            let deltas = m.deltas;
             tokio::spawn(async move {
                 let start = json!({ "type": "message_start", "message": {
                     "id": "m1", "type": "message", "role": "assistant",
@@ -2635,6 +2641,16 @@ mod serving_tests {
                 let _ = tx.send(sse("message_start", &start)).await;
                 if let Some(h) = hold {
                     h.notified().await;
+                }
+                if deltas > 0 {
+                    let block = json!({ "type": "content_block_start", "index": 0,
+                        "content_block": { "type": "text", "text": "" } });
+                    let _ = tx.send(sse("content_block_start", &block)).await;
+                }
+                for _ in 0..deltas {
+                    let text = json!({ "type": "content_block_delta", "index": 0,
+                        "delta": { "type": "text_delta", "text": "ab" } });
+                    let _ = tx.send(sse("content_block_delta", &text)).await;
                 }
                 let delta = json!({ "type": "message_delta",
                     "delta": { "stop_reason": "end_turn" }, "usage": { "output_tokens": 500 } });
@@ -5061,6 +5077,120 @@ mod serving_tests {
             "debit equals the receipt's cost"
         );
         assert!(t.final_.total_cost_usd > 0.0);
+    }
+
+    /// `stream = "window"` (ADR 0021): concurrent streams cannot overdraw a key, and a stream cut
+    /// before its usage arrives is charged its worst case once, on the receipt and on the key.
+    #[tokio::test]
+    async fn b4_a_window_stream_is_held_to_its_keys_budget() {
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let mock = Mock {
+            hold: Some(Arc::clone(&hold)),
+            ..Mock::default()
+        };
+        let upstream = spawn_mock(mock.clone()).await;
+        let db = temp_db();
+        // The mock's Anthropic stream has no text, so the gate must not need any.
+        let toml = enforce_toml(r#"["anthropic/claude-haiku-4-5"]"#, "stream = \"window\"\n");
+        let body = r#"{"model":"claude-haiku-4-5","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+        let floor = (body.len() as f64 + 16.0 * 5.0) / 1e6;
+        let mut h = harness(vk_config(&db, &upstream, Some(toml), &["anthropic"], &[])).await;
+        // Room for two worst cases, not three.
+        let spec = KeySpec {
+            daily: 2.5 * floor,
+            ..KeySpec::default()
+        };
+        let k = mk_key(&db, 100.0, &spec);
+        let send = || async {
+            let req = post("/v1/messages")
+                .header("x-api-key", k.plaintext())
+                .body(Body::from(body))
+                .unwrap();
+            app(h.state.clone()).unwrap().oneshot(req).await.unwrap()
+        };
+        let mut open = Vec::new();
+        for i in 0..4 {
+            let resp = send().await;
+            let want = if i < 2 {
+                StatusCode::OK
+            } else {
+                StatusCode::PAYMENT_REQUIRED
+            };
+            assert_eq!(resp.status(), want, "request {i}");
+            if i < 2 {
+                assert_eq!(resp.headers()["x-firstpass-stream-mode"], "window");
+                open.push(resp);
+            }
+        }
+        for _ in 0..200 {
+            if mock.hits().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // Let the proxy see the opening event, so both calls are streams and not just sent.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(mock.hits().len(), 2);
+        assert!((h.grants().key_usage(&k.key_id).1 - 2.0 * floor).abs() < 1e-12);
+
+        // Both clients leave. Each call is charged its floor, once.
+        open.clear();
+        for _ in 0..2 {
+            let t = h.trace().await;
+            assert_eq!(t.key_id.as_deref(), Some(k.key_id.as_str()));
+            assert!((t.final_.total_cost_usd - floor).abs() < 1e-12);
+            let outcome = t.stream_window.map(|w| w.outcome);
+            assert_eq!(
+                outcome,
+                Some(firstpass_core::WindowOutcome::ClientDisconnected)
+            );
+        }
+        let (spent, reserved, inflight) = h.grants().key_usage(&k.key_id);
+        assert!((spent - 2.0 * floor).abs() < 1e-12, "{spent} {floor}");
+        assert_eq!((reserved, inflight), (0.0, 0));
+        // The upstream only ever saw the operator's key.
+        assert!(mock.hits().iter().all(|h| !h.dump.contains(k.plaintext())));
+    }
+
+    /// A client that stops reading with the queue full gives its key's slot back after the stall
+    /// limit, though its connection stays open.
+    #[tokio::test]
+    async fn a_stalled_window_client_does_not_keep_its_keys_slot() {
+        let mock = Mock {
+            // One is held back, the rest fill the queue, so only the end of the answer waits.
+            deltas: 33,
+            ..Mock::default()
+        };
+        let upstream = spawn_mock(mock).await;
+        let db = temp_db();
+        let toml = enforce_toml(
+            r#"["anthropic/claude-haiku-4-5"]"#,
+            "stream = \"window\"\nstream_window_chars = 1\n",
+        );
+        let mut h = harness(vk_config(
+            &db,
+            &upstream,
+            Some(toml),
+            &["anthropic", "openai"],
+            &[],
+        ))
+        .await;
+        let k = mk_key(&db, 100.0, &KeySpec::default());
+        for uri in ["/v1/messages", "/v1/chat/completions"] {
+            let body = r#"{"model":"claude-haiku-4-5","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+            let req = post(uri)
+                .header("x-api-key", k.plaintext())
+                .body(Body::from(body))
+                .unwrap();
+            let unread = app(h.state.clone()).unwrap().oneshot(req).await.unwrap();
+            let t = h.trace().await;
+            assert_eq!(t.stream_window.unwrap().released_chars, 64);
+            tokio::time::pause();
+            tokio::time::sleep(std::time::Duration::from_secs(61)).await;
+            tokio::time::resume();
+            assert_eq!(h.grants().key_usage(&k.key_id).2, 0, "{uri}");
+            drop(unread);
+        }
     }
 
     // ── T10: cache hit ─────────────────────────────────────────────────────────────────────

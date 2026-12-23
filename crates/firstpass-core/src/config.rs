@@ -987,9 +987,30 @@ pub struct Route {
     /// How an enforced answer reaches a streaming client. Absent = `buffer`.
     #[serde(default)]
     pub stream: StreamMode,
+    /// `stream = "window"` only: answer characters held back until the gates have run. Absent =
+    /// [`DEFAULT_STREAM_WINDOW_CHARS`]; `1..=`[`MAX_STREAM_WINDOW_CHARS`]. Read it with
+    /// [`Route::window_chars`].
+    #[serde(default)]
+    pub stream_window_chars: Option<u32>,
     /// What a refusal does to the ladder. Absent = `serve`.
     #[serde(default)]
     pub on_refusal: OnRefusal,
+}
+
+/// Characters `stream = "window"` holds back when the route does not say.
+pub const DEFAULT_STREAM_WINDOW_CHARS: u32 = 400;
+/// Largest accepted `stream_window_chars`. A longer window than this is `buffer` in all but name.
+pub const MAX_STREAM_WINDOW_CHARS: u32 = 100_000;
+
+impl Route {
+    /// The tail to hold back, or `None` when the route is not `stream = "window"`.
+    #[must_use]
+    pub fn window_chars(&self) -> Option<u32> {
+        (self.stream == StreamMode::Window).then(|| {
+            self.stream_window_chars
+                .unwrap_or(DEFAULT_STREAM_WINDOW_CHARS)
+        })
+    }
 }
 
 /// A route's `on_refusal` key: what happens when a rung declines to answer.
@@ -1010,9 +1031,9 @@ pub enum StreamMode {
     /// Generate the whole answer, gate it, then send it (escalation stays possible).
     #[default]
     Buffer,
-    /// Forward chunks as they arrive behind a held-back tail. Reserved: rejected by
-    /// [`Config::parse`] because the enforce path has no streaming upstream call yet, and
-    /// silently buffering a route that asked for it would be a downgrade.
+    /// Forward the first rung's text as it arrives, holding back a tail until the gates have run
+    /// (ADR 0021). An answer can fail after part of it was shown, so the served-failure bound
+    /// covers less than in `buffer`. Rejected with a blocking guard gate on the route.
     Window,
 }
 
@@ -2078,10 +2099,30 @@ impl Config {
         }
         config.breaker.validate()?;
         for (i, route) in config.routes.iter().enumerate() {
-            if route.stream == StreamMode::Window {
+            if let Some(n) = route.stream_window_chars {
+                if route.stream != StreamMode::Window {
+                    return Err(Error::InvalidConfig(format!(
+                        "route[{i}]: stream_window_chars does nothing without stream = \"window\""
+                    )));
+                }
+                if !(1..=MAX_STREAM_WINDOW_CHARS).contains(&n) {
+                    return Err(Error::InvalidConfig(format!(
+                        "route[{i}]: stream_window_chars must be 1 to {MAX_STREAM_WINDOW_CHARS}, \
+                         got {n}"
+                    )));
+                }
+            }
+            if route.stream == StreamMode::Window
+                && let Some(g) = config
+                    .guard
+                    .block_on_fail
+                    .iter()
+                    .find(|g| route.gates.contains(g))
+            {
                 return Err(Error::InvalidConfig(format!(
-                    "route[{i}]: stream = \"window\" is not yet supported (enforce mode has no \
-                     streaming upstream call); remove the key or set \"buffer\""
+                    "route[{i}]: stream = \"window\" sends text before the gates have run, so the \
+                     blocking gate {g:?} (guard.block_on_fail) could not withhold it; use \
+                     stream = \"buffer\" on this route"
                 )));
             }
             // Both parsed for a while and did nothing. The keys stay known so the message can say
@@ -5235,20 +5276,63 @@ discount = 0.98
         assert_eq!((e.rate_limit_retries, e.rate_limit_max_wait_ms), (0, 10));
     }
 
+    fn stream_toml(key: &str) -> String {
+        format!(
+            "[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"anthropic/claude-haiku-4-5\"]\ngates = [\"non-empty\", \"no-secrets\"]\n{key}\n"
+        )
+    }
+
     #[test]
-    fn stream_mode_defaults_to_buffer_and_window_is_rejected() {
-        let toml = |key: &str| {
-            format!(
-                "[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"anthropic/claude-haiku-4-5\"]\ngates = [\"non-empty\"]\n{key}\n"
-            )
-        };
+    fn stream_mode_defaults_to_buffer_and_window_has_a_bounded_tail() {
+        let route = |key: &str| Config::parse(&stream_toml(key)).map(|c| c.routes[0].clone());
         for key in ["", "stream = \"buffer\""] {
-            let cfg = Config::parse(&toml(key)).unwrap();
-            assert_eq!(cfg.routes[0].stream, StreamMode::Buffer, "{key}");
+            let r = route(key).unwrap();
+            assert_eq!(
+                (r.stream, r.window_chars()),
+                (StreamMode::Buffer, None),
+                "{key}"
+            );
         }
-        let err = Config::parse(&toml("stream = \"window\"")).unwrap_err();
-        assert!(err.to_string().contains("not yet supported"), "{err}");
-        assert!(Config::parse(&toml("stream = \"tail\"")).is_err());
+        let window = |n: &str| route(&format!("stream = \"window\"\n{n}"));
+        assert_eq!(
+            window("").unwrap().window_chars(),
+            Some(DEFAULT_STREAM_WINDOW_CHARS)
+        );
+        for (n, ok) in [(0, false), (1, true), (100_000, true), (100_001, false)] {
+            let r = window(&format!("stream_window_chars = {n}"));
+            assert_eq!(
+                r.as_ref().ok().and_then(Route::window_chars),
+                ok.then_some(n),
+                "{n}"
+            );
+            if let Err(e) = r {
+                assert!(e.to_string().contains("stream_window_chars"), "{e}");
+            }
+        }
+        let err = route("stream_window_chars = 10").unwrap_err().to_string();
+        assert!(err.contains("does nothing"), "{err}");
+        assert!(route("stream = \"tail\"").is_err());
+    }
+
+    /// Review B3: `block_on_fail` promises text that fails never leaves.
+    #[test]
+    fn b3_window_on_a_route_with_a_blocking_guard_gate_is_rejected() {
+        let guard = |g: &str, key: &str| {
+            Config::parse(&format!(
+                "[guard]\nblock_on_fail = [\"{g}\"]\n{}",
+                stream_toml(key)
+            ))
+        };
+        let err = guard("no-secrets", "stream = \"window\"")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("no-secrets") && err.contains("buffer"),
+            "{err}"
+        );
+        assert!(guard("no-secrets", "").is_ok());
+        // Blocking somewhere else is no business of this route's.
+        assert!(guard("json-valid", "stream = \"window\"").is_ok());
     }
 
     const ALIASED: &str = r#"

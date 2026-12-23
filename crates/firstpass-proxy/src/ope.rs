@@ -853,6 +853,7 @@ mod tests {
             skipped_rungs: Vec::new(),
             session_pin: None,
             replica: None,
+            stream_window: None,
             audit: None,
         };
         trace.recompute_savings();
@@ -969,6 +970,7 @@ mod tests {
             skipped_rungs: Vec::new(),
             session_pin: None,
             replica: None,
+            stream_window: None,
             audit: None,
         };
         trace.recompute_savings();
@@ -1408,6 +1410,7 @@ serve_threshold = 0.75
             skipped_rungs: Vec::new(),
             session_pin: None,
             replica: None,
+            stream_window: None,
             audit: None,
         };
         trace.recompute_savings();

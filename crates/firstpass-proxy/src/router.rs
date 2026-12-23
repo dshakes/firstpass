@@ -12,6 +12,8 @@ use crate::gate::{Gate, GateHealthRegistry, aggregate_with_policy, evaluate_all}
 use crate::provider::{
     Auth, ModelRequest, ModelResponse, ProviderError, ProviderRegistry, StopReason,
 };
+use crate::window::Window;
+use firstpass_core::WindowOutcome;
 use firstpass_core::config::{OnExhausted, OnRefusal};
 use firstpass_core::verdict::reason;
 use firstpass_core::{
@@ -41,6 +43,9 @@ pub enum EngineOutcome {
     Rejected(UpstreamRejection),
     /// A `[budget]` cap refused the request.
     OverBudget(BudgetCap),
+    /// The answer was being window-streamed and cannot be finished: there is nothing to serve
+    /// after what the client already has.
+    StreamEnded(WindowOutcome),
 }
 
 /// Everything the engine needs for one decision. Borrowed to avoid cloning the ladder/request
@@ -91,6 +96,9 @@ pub struct EnforceCtx<'a> {
     /// runs every gate on every serve, byte-identical to uniform verification. Serial engine only;
     /// the speculative engine ignores it (running more gates never weakens the bound).
     pub elastic: Option<&'a firstpass_core::config::ElasticConfig>,
+    /// Where to stream the first rung's text (`stream = "window"`, ADR 0021). `None` = buffered.
+    /// Serial engine only; the speculative engine ignores it and answers buffered.
+    pub window: Option<&'a Window>,
     /// Feature vector routed on (recorded in the trace).
     pub features: Features,
     /// Index of the first ladder rung to attempt this request (predict-to-start).
@@ -176,6 +184,8 @@ async fn run_ladder(ctx: &EnforceCtx<'_>) -> LadderRun {
         speculation: ctx.speculation,
         serve_threshold: ctx.serve_threshold,
         elastic: ctx.elastic,
+        // Only the first call streams, and it was made.
+        window: None,
         // Retry on the rung with the largest window, unless the caller named another.
         start_rung: if ctx.pinned {
             ctx.start_rung
@@ -229,6 +239,7 @@ async fn run_ladder(ctx: &EnforceCtx<'_>) -> LadderRun {
         },
         elastic: retry.elastic,
         budget_stop: retry.budget_stop,
+        stream_ended: retry.stream_ended,
     }
 }
 
@@ -247,6 +258,7 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
         elastic,
         budget_stop,
         skipped,
+        stream_ended,
     } = run_ladder(&ctx).await;
     // A cap stopped the ladder before anything passed: refuse if the operator asked for errors,
     // or if there is no attempt to serve.
@@ -324,6 +336,9 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
         }
         None => (outcome, served_from, served_tokens),
     };
+    // What the receipt says was served stands (a prefix of a failed attempt is a best attempt), but
+    // there is no whole answer to hand over.
+    let outcome = stream_ended.map_or(outcome, EngineOutcome::StreamEnded);
 
     // Counterfactual: what the top rung would have cost for the served token counts, assuming its
     // prompt cache would have been as warm (see `PriceTable::baseline_usd`).
@@ -387,6 +402,7 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
         skipped_rungs: skipped,
         session_pin: None,
         replica: None,
+        stream_window: ctx.window.and_then(Window::take_record),
         audit: None,
     };
     trace.recompute_savings();
@@ -445,6 +461,8 @@ struct LadderRun {
     skipped: Vec<SkippedRung>,
     /// The cap that kept a further rung from being called.
     budget_stop: Option<BudgetCap>,
+    /// A window-streamed answer ended without anything to serve.
+    stream_ended: Option<WindowOutcome>,
 }
 
 /// Attempts that ended in a 429 after retries, and the shortest `retry-after` among them.
@@ -534,6 +552,17 @@ fn settle_stop(
 /// Why nothing was served when a blocking gate withheld output. Generic on purpose: it reaches
 /// logs, and the client only ever sees the engine-error body.
 pub const WITHHELD_BY_GUARD: &str = "response withheld by a blocking guard gate";
+
+/// Why an answer that will not be served fell short, for a windowed receipt.
+fn shortfall(violation: Option<&'static str>, refused: bool, verdict: Verdict) -> &'static str {
+    violation.unwrap_or(match verdict {
+        // `on_refusal = "escalate"`: whatever the gates said, the refusal is what failed it.
+        _ if refused => "refused",
+        Verdict::Fail => "gate_failed",
+        Verdict::Abstain => "gate_abstained",
+        Verdict::Pass => "below_serve_threshold",
+    })
+}
 
 /// Evaluate the gates for which `include(id)` holds, concurrently, skipping any the error budget
 /// has auto-disabled and feeding each outcome back to the budget. Results are in ladder order.
@@ -691,6 +720,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
     // is what the trace records. Stays `None` while elastic is off.
     let mut last_elastic: Option<ElasticDecision> = None;
     let mut budget_stop: Option<BudgetCap> = None;
+    let mut stream_ended: Option<WindowOutcome> = None;
 
     let (rungs, skipped) = eligible_rungs(ctx);
     for (pos, &j) in rungs.iter().enumerate() {
@@ -726,18 +756,93 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
         let mut req = ctx.base_request.clone();
         req.model = model_str.clone();
 
-        let (called, retries, losses) = call_rung(
+        // Only the first call can stream: whatever is sent has to be the start of the answer.
+        // A batch cannot be taken back once submitted, and other rungs may not stream at all: those
+        // are buffered calls, which a client that leaves does not cancel.
+        let batch = firstpass_core::cost::split_rung(model_str).2;
+        let window = ctx
+            .window
+            .filter(|_| pos == 0 && !batch && provider.streams());
+        let call = call_rung(
             provider.as_ref(),
             &req,
             ctx.auth,
             ctx.rate_limit_retries,
             ctx.rate_limit_max_wait,
-        )
-        .await;
+            window,
+        );
+        let called = match window {
+            None => Some(call.await),
+            // Dropping the call closes its connection, which cancels it upstream.
+            Some(w) => tokio::select! {
+                biased;
+                out = call => (!w.is_gone()).then_some(out),
+                () = w.client_gone() => None,
+            },
+        };
+        // What is recorded when the provider may bill a call and its usage never arrived.
+        let worst = |w: &Window| w.worst_case(model_str, ctx.auth.grant.as_deref());
+        let Some((called, retries, losses)) = called else {
+            let ms = elapsed_ms(start);
+            let cost_usd = window.filter(|w| w.may_be_billed()).map_or(0.0, worst);
+            spent += cost_usd;
+            let outcome = WindowOutcome::ClientDisconnected;
+            if let Some(w) = window.filter(|w| w.is_open()) {
+                w.record(outcome, None, cost_usd > 0.0);
+            }
+            attempts.push(Attempt {
+                cost_usd,
+                ..abstain_attempt(
+                    idx,
+                    model_str,
+                    provider.id(),
+                    reason::CLIENT_DISCONNECTED,
+                    ms,
+                )
+            });
+            stream_ended = Some(outcome);
+            break;
+        };
         lost.insert(idx, losses);
-        hold_lost(ctx, model_str, &called);
-        match called {
-            Err(err) if err.is_failover_eligible() => {
+        // From here only a call that did stream is special; otherwise this rung was buffered.
+        let window = window.filter(|w| w.is_open());
+        if window.is_none() {
+            // A stream that broke is on the receipt at its worst case.
+            hold_lost(ctx, model_str, &called);
+        }
+        match (called, window) {
+            (Err(err), Some(w)) => {
+                // The stream broke or ended early. Whatever arrived is never gated, so it can
+                // never pass, and it was billed.
+                tracing::warn!(%err, model = %model_str, "window stream did not finish");
+                let cost_usd = worst(w);
+                spent += cost_usd;
+                let outcome = WindowOutcome::UpstreamCut;
+                w.record(outcome, Some(w.cut_reason()), true);
+                attempts.push(Attempt {
+                    cost_usd,
+                    rate_limit_retries: retries,
+                    ..abstain_attempt(
+                        idx,
+                        model_str,
+                        provider.id(),
+                        reason::PROVIDER_ERROR,
+                        elapsed_ms(start),
+                    )
+                });
+                if w.has_released() {
+                    stream_ended = Some(outcome);
+                    break;
+                }
+                if let Some(cap) = ctx.budget_per_request_usd
+                    && spent >= cap
+                    && pos + 1 < rungs.len()
+                {
+                    budget_stop = Some(BudgetCap::PerRequestUsd);
+                    break;
+                }
+            }
+            (Err(err), None) if err.is_failover_eligible() => {
                 // Transport / 429 / 5xx: abstain and fail over to the next rung.
                 let ms = elapsed_ms(start);
                 rate_limits.record(&err);
@@ -747,7 +852,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                 });
                 continue;
             }
-            Err(err) => {
+            (Err(err), None) => {
                 let ms = elapsed_ms(start);
                 // A prompt that does not fit THIS rung is not a broken request — the rung above
                 // may have a window twice the size. Climb instead of aborting, and record the
@@ -778,7 +883,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                 }
                 break;
             }
-            Ok(resp) => {
+            (Ok(resp), window) => {
                 let ms = elapsed_ms(start);
                 // Cache-aware: prompt-cache traffic bills at its own rates, and counting only
                 // `in_tokens` understates a cached request by orders of magnitude (a 190k cached
@@ -787,6 +892,9 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                     .prices
                     .cost_usd_with_cache(model_str, resp.usage())
                     .unwrap_or(0.0);
+                // A stream can end well and still never report usage.
+                let unmetered = window.filter(|_| resp.usage() == TokenUse::default());
+                let model_cost = unmetered.map_or(model_cost, worst);
                 spent += model_cost;
 
                 // Which gate ids elastic may skip. Elastic off ⇒ empty ⇒ every gate is "visible"
@@ -856,7 +964,12 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                     } else {
                         should_serve(ctx.serve_threshold, &gate_results, verdict)
                     };
-                let (serve, verdict, halt) = settle_stop(ctx, &resp, blocked, serve, verdict);
+                let violation = window.and_then(|w| w.violation(&resp));
+                let refused = resp.stop_reason() == Some(StopReason::Refusal);
+                let (serve, verdict, halt) = match violation {
+                    Some(_) => (false, Verdict::Fail, false),
+                    None => settle_stop(ctx, &resp, blocked, serve, verdict),
+                };
                 last_elastic = elastic_decision;
                 attempts.push(Attempt {
                     losses: Vec::new(),
@@ -883,8 +996,24 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
                     best = Some((idx, resp));
                 }
 
+                if let Some(w) = window {
+                    let short = Some(shortfall(violation, refused, verdict));
+                    let (outcome, why) = if serve || halt {
+                        (WindowOutcome::Completed, None)
+                    } else if w.has_released() {
+                        // Another model's answer cannot follow this one's opening words.
+                        stream_ended = Some(WindowOutcome::FailedAfterRelease);
+                        (WindowOutcome::FailedAfterRelease, short)
+                    } else {
+                        (WindowOutcome::Held, short)
+                    };
+                    w.record(outcome, why, unmetered.is_some());
+                }
                 if serve {
                     served_rung = Some(idx);
+                    break;
+                }
+                if stream_ended.is_some() {
                     break;
                 }
                 if halt {
@@ -915,6 +1044,7 @@ async fn run_serial(ctx: &EnforceCtx<'_>) -> LadderRun {
         elastic: last_elastic,
         budget_stop,
         skipped,
+        stream_ended,
     }
 }
 
@@ -1188,6 +1318,7 @@ async fn run_speculative(ctx: &EnforceCtx<'_>) -> LadderRun {
         elastic: None,
         budget_stop,
         skipped,
+        stream_ended: None,
     }
 }
 
@@ -1204,7 +1335,7 @@ fn spawn_rung(ctx: &EnforceCtx<'_>, j: usize) -> Option<JoinHandle<RungCall>> {
     let auth = ctx.auth.clone();
     let (retries, max_wait) = (ctx.rate_limit_retries, ctx.rate_limit_max_wait);
     Some(tokio::spawn(async move {
-        call_rung(provider.as_ref(), &req, &auth, retries, max_wait).await
+        call_rung(provider.as_ref(), &req, &auth, retries, max_wait, None).await
     }))
 }
 
@@ -1383,13 +1514,15 @@ async fn call_rung(
     auth: &Auth,
     max_retries: u32,
     max_wait: Duration,
+    window: Option<&Window>,
 ) -> RungCall {
     let once = firstpass_core::cost::split_rung(&req.model).2 || provider.rotates_keys();
     let mut waited = Duration::ZERO;
     let mut retries = 0;
     loop {
         // Each try builds the same body, so the last one's losses stand for the rung.
-        let (out, mut losses) = crate::loss::collect_async(call_once(provider, req, auth)).await;
+        let (out, mut losses) =
+            crate::loss::collect_async(call_once(provider, req, auth, window)).await;
         if let Ok(resp) = &out {
             crate::loss::merge(&mut losses, crate::loss::upstream_edits(&resp.raw));
         }
@@ -1424,6 +1557,7 @@ async fn call_once(
     provider: &dyn crate::provider::Provider,
     req: &ModelRequest,
     auth: &Auth,
+    window: Option<&Window>,
 ) -> Result<ModelResponse, ProviderError> {
     // A VK records the call, and so its floor, before it is sent (ADR 0017, second review).
     if let Some(grant) = &auth.grant
@@ -1437,7 +1571,15 @@ async fn call_once(
         // Frees the floor itself, and only on a refused submit (a later 4xx may follow billing).
         return provider.complete_batch(req, auth).await;
     }
-    let out = provider.complete(req, auth).await;
+    let out = match window {
+        Some(w) => {
+            w.set_in_flight(true);
+            let out = provider.complete_windowed(req, auth, w).await;
+            w.set_in_flight(false);
+            out
+        }
+        None => provider.complete(req, auth).await,
+    };
     // A complete 4xx answer is proven free: the provider rejected the call and does not bill it.
     if let (Some(grant), Err(e)) = (&auth.grant, &out)
         && e.is_rejection()
@@ -1723,6 +1865,7 @@ mod tests {
             speculation: 0,
             serve_threshold: None,
             elastic: None,
+            window: None,
             features: Features::new(firstpass_core::TaskKind::CodeEdit),
             start_rung: 0,
             pinned: false,

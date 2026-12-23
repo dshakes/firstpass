@@ -43,6 +43,7 @@ use crate::router::{EnforceCtx, EngineOutcome, route_enforce};
 use crate::store;
 use crate::tenant_auth::{TenantId, auth_middleware};
 use crate::upstream::{forward_anthropic, forward_anthropic_streaming};
+use crate::window::{self, Window};
 use firstpass_core::Route;
 use firstpass_core::trace::{RiskCertificate, ShadowSignal, ThresholdSource};
 
@@ -229,6 +230,7 @@ fn cache_hit_trace(
         skipped_rungs: Vec::new(),
         session_pin: None,
         replica: None,
+        stream_window: None,
         audit: None,
     }
 }
@@ -952,7 +954,13 @@ fn record_trace_metrics(trace: &Trace) {
                 .increment(u64::from(trace.final_.escalations));
         }
     }
+    if let Some(w) = &trace.stream_window {
+        metrics::counter!("firstpass_stream_window_total", "outcome" => w.outcome.as_str())
+            .increment(1);
+    }
     let served_from = match trace.final_.served_from {
+        // No one's failure: the client hung up.
+        ServedFrom::Error if trace.client_disconnected() => "client_disconnected",
         ServedFrom::Attempt => "attempt",
         ServedFrom::BestAttempt => "best_attempt",
         ServedFrom::Error => "error",
@@ -962,7 +970,7 @@ fn record_trace_metrics(trace: &Trace) {
         ServedFrom::Cache => "cache",
     };
     metrics::counter!("firstpass_served_total", "served_from" => served_from).increment(1);
-    if trace.final_.served_from == ServedFrom::Error {
+    if trace.final_.served_from == ServedFrom::Error && !trace.client_disconnected() {
         // Labeled by the provider that actually failed — an undimensioned failure count says
         // something broke but not which upstream, which is the first question during an incident.
         // The last attempt is the one that gave up. `sum(...)` over the label reproduces the old
@@ -1723,6 +1731,30 @@ struct FeedbackRequest {
     reporter: String,
 }
 
+/// Tell adaptive conformal whether a served answer was right. Reported outcomes only: a window
+/// failure must not reach it (ADR 0021). It raises the threshold on every failure, a higher
+/// threshold fails more windowed answers, and it is shared by every route.
+fn observe_adaptive(state: &AppState, correct: bool) {
+    if let Some(a) = state.adaptive.as_ref()
+        && let Ok(mut g) = a.lock()
+    {
+        g.observe_served(correct);
+        metrics::gauge!("firstpass_serve_threshold").set(g.threshold());
+        metrics::gauge!("firstpass_realized_served_failure").set(g.realized_served_failure());
+        metrics::gauge!("firstpass_served_failure_target").set(g.alpha());
+    }
+}
+
+/// Tell the e-process whether an answer served at `score` was right.
+fn observe_eprocess(state: &AppState, score: f64, correct: bool) {
+    if let Some(e) = state.eprocess.as_ref()
+        && let Ok(mut g) = e.lock()
+    {
+        g.observe_served(score, correct);
+        metrics::counter!("firstpass_eprocess_rounds_total").increment(1);
+    }
+}
+
 /// `POST /v1/feedback` — attach a downstream outcome (deferred verdict) to a past trace, closing
 /// the outcome-feedback loop (SPEC §8.3.4). The verdict is stored in a **separate** table keyed
 /// by `trace_id`; the sealed, hashed trace is never mutated, so the audit chain stays verifiable.
@@ -1847,16 +1879,7 @@ async fn feedback(
     {
         Ok(Ok(())) => {
             // Close the reactive loop: nudge the live serve threshold toward the target.
-            if let (Some(a), Some(correct)) = (state.adaptive.as_ref(), feedback_signal)
-                && let Ok(mut g) = a.lock()
-            {
-                g.observe_served(correct);
-                metrics::gauge!("firstpass_serve_threshold").set(g.threshold());
-                metrics::gauge!("firstpass_realized_served_failure")
-                    .set(g.realized_served_failure());
-                metrics::gauge!("firstpass_served_failure_target").set(g.alpha());
-            }
-
+            //
             // The same outcome also feeds the anytime-valid controller (ADR 0011). It needs the
             // served SCORE as well as correctness, because it maintains one e-process per candidate
             // threshold and only those that WOULD have served this item may be updated — a
@@ -1879,27 +1902,32 @@ async fn feedback(
             // `calibrate::trace_pair` has always derived it this way for offline calibration; the
             // live path now agrees with it, so online and offline calibrate against the same
             // definition of "the score".
-            if let (Some(e), Some(correct)) = (state.eprocess.as_ref(), feedback_signal) {
+            if let Some(correct) =
+                feedback_signal.filter(|_| state.adaptive.is_some() || state.eprocess.is_some())
+            {
                 let db_s = state.config.db_path.clone();
                 let (tenant_s, tid_s) = (tenant.clone(), trace_id.clone());
-                let served = tokio::task::spawn_blocking(move || {
+                let decision = tokio::task::spawn_blocking(move || {
                     store::load_trace_view(&db_s, &tenant_s, &tid_s)
                         .ok()
                         .flatten()
-                        .and_then(|t| {
-                            let rung = t.final_.served_rung?;
-                            let a = t.attempts.iter().find(|a| a.rung == rung)?;
-                            Some(crate::calibrate::gate_score(&a.gates, a.verdict))
-                        })
                 })
                 .await
                 .ok()
                 .flatten();
                 // No served attempt means there is nothing to attribute the outcome to. Skipping is
                 // the only safe move: a guessed score corrupts every threshold at once.
-                if let (Some(sc), Ok(mut g)) = (served, e.lock()) {
-                    g.observe_served(sc, correct);
-                    metrics::counter!("firstpass_eprocess_rounds_total").increment(1);
+                let score = decision.as_ref().and_then(|t| {
+                    let rung = t.final_.served_rung?;
+                    let a = t.attempts.iter().find(|a| a.rung == rung)?;
+                    Some(crate::calibrate::gate_score(&a.gates, a.verdict))
+                });
+                // A window failure was counted when it was served (ADR 0021).
+                if !decision.is_some_and(|t| t.charged_as_shown()) {
+                    observe_adaptive(&state, correct);
+                    if let Some(score) = score {
+                        observe_eprocess(&state, score, correct);
+                    }
                 }
             }
 
@@ -2310,6 +2338,7 @@ async fn evaluate_shadow(job: ShadowJob, actual_cost_usd: f64) -> ShadowSignal {
         speculation: 0,
         serve_threshold: None,
         elastic: None,
+        window: None,
         features: job.features,
         start_rung: 0,
         pinned: false,
@@ -2532,6 +2561,7 @@ fn spawn_paired_challenger(
             speculation: 0,
             serve_threshold: None,
             elastic: None,
+            window: None,
             features,
             start_rung: 0,
             pinned: false,
@@ -3143,6 +3173,7 @@ fn served_note(trace: &Trace, budget: Option<f64>, rungs: usize) -> note::Served
                     "first_pass"
                 }
             }
+            _ if trace.failed_after_release() => "failed_after_release",
             _ if budget_stop => "budget_stop",
             (ServedFrom::BestAttempt, _) => "best_attempt",
             (ServedFrom::Cache, _) => "cache_hit",
@@ -3630,6 +3661,7 @@ async fn handle_enforce(
         vk.clone(),
     );
     if is_stream_request(body) {
+        let (window, client) = open_window(state, body, route, Dialect::Anthropic).unzip();
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<Value, ProxyError>>();
         let (state_c, headers_c, body_c, route_c) =
             (state.clone(), headers.clone(), body.clone(), route.clone());
@@ -3645,6 +3677,7 @@ async fn handle_enforce(
                 tenant,
                 routing_mode,
                 vk,
+                window.as_ref(),
             )
             .await;
             let out = match out {
@@ -3662,8 +3695,14 @@ async fn handle_enforce(
                 }
                 out => out,
             };
-            let _ = tx.send(out);
+            match window {
+                Some(w) => w.finish(out, false, sse_note()).await,
+                None => drop(tx.send(out)),
+            }
         }));
+        if let Some(client) = client {
+            return sse_response(client);
+        }
         return sse_keepalive_response(rx, Box::new(anthropic_sse_from_message), sse_error_event);
     }
     match enforce_pipeline(
@@ -3677,6 +3716,7 @@ async fn handle_enforce(
         tenant,
         routing_mode,
         vk,
+        None,
     )
     .await
     {
@@ -3709,6 +3749,8 @@ async fn enforce_pipeline_inner(
     vk: Option<Arc<crate::vk::Grant>>,
     // The caller's headers and which of them this path forwards as credentials (`per_day_usd`).
     (headers, creds): (&HeaderMap, &[&str]),
+    // Where to stream the first rung's text; `None` = buffered (ADR 0021).
+    window: Option<&Window>,
 ) -> Result<ModelResponse, ProxyError> {
     let gate_defs = state
         .config
@@ -4162,6 +4204,7 @@ async fn enforce_pipeline_inner(
         speculation,
         serve_threshold,
         elastic,
+        window,
         features,
         start_rung,
         pinned: pin.is_some(),
@@ -4384,7 +4427,9 @@ async fn enforce_pipeline_inner(
             rec,
             trace.final_.total_cost_usd,
             // A budget refusal is the operator's cap, not an arm failure.
-            trace.final_.served_from == firstpass_core::ServedFrom::Error && budget_stop.is_none(),
+            trace.final_.served_from == firstpass_core::ServedFrom::Error
+                && budget_stop.is_none()
+                && !trace.client_disconnected(),
             crate::experiment::truncated_attempts(&trace),
         );
         trace.experiment = Some(rec.clone());
@@ -4401,13 +4446,30 @@ async fn enforce_pipeline_inner(
         }
     }
 
+    // A window-streamed answer that failed after part of it was shown, or was shown and never
+    // judged, is charged as a served failure now (ADR 0021). Score 1.0 charges every candidate
+    // threshold: none of them would have kept the text back. Only the e-process: it can withdraw a
+    // certificate but never raise a threshold past its evidence. Adaptive conformal would ratchet
+    // (see `observe_adaptive`), and the guardrail's reaction is to turn the gates off.
+    let window_failed = trace.failed_after_release();
+    if trace.charged_as_shown() {
+        observe_eprocess(state, 1.0, false);
+    }
+    // Where the ladder ended up, for session learning. After a window failure that is the rung
+    // buffered mode would have climbed to: a client that retries must not start at the one that
+    // just failed.
+    let landed = trace.final_.served_rung.map(|r| {
+        let top = u32::try_from(ladder.len().saturating_sub(1)).unwrap_or(u32::MAX);
+        if window_failed { (r + 1).min(top) } else { r }
+    });
+
     // Session promotion bookkeeping: record which rung actually served and whether the ladder had
     // to climb to get there. "Escalated" is judged against where this request *started*, not
     // against rung 0 — a promoted request that served at its promoted rung did not escalate, and
     // counting it as one would ratchet the promotion upward on every turn.
     if let Some(promoter) = state.promoter.as_ref()
         && let Some((tenant_key, session_key)) = promo_key.as_ref()
-        && let Some(served) = trace.final_.served_rung
+        && let Some(served) = landed
     {
         promoter
             .record_async(
@@ -4719,6 +4781,7 @@ async fn enforce_pipeline_inner(
                 .served_rung
                 .and_then(|r| trace.attempts.iter().find(|a| a.rung == r));
             let (written, in_tokens, out_tokens) = served_attempt
+                .filter(|_| !window_failed)
                 .map(|a| {
                     let written = firstpass_core::TokenUse {
                         cache_write: a.cache_write_tokens,
@@ -4731,15 +4794,12 @@ async fn enforce_pipeline_inner(
             let pin_decision = crate::session_pinner::update_after_serve(
                 &state.sessions,
                 ctx,
-                trace.final_.served_rung,
-                trace
-                    .final_
-                    .served_rung
+                landed,
+                landed
                     .and_then(|r| ladder.get(r as usize))
                     .map(String::as_str),
                 trace.attempts.iter().any(|a| {
-                    a.verdict == firstpass_core::Verdict::Fail
-                        && trace.final_.served_rung.is_some_and(|r| a.rung < r)
+                    a.verdict == firstpass_core::Verdict::Fail && landed.is_some_and(|r| a.rung < r)
                 }),
                 written,
                 in_tokens,
@@ -4763,6 +4823,7 @@ async fn enforce_pipeline_inner(
         })),
         EngineOutcome::Rejected(r) => Err(ProxyError::UpstreamRejected(r)),
         EngineOutcome::OverBudget(cap) => Err(ProxyError::SpendCap(cap, state.config.shares())),
+        EngineOutcome::StreamEnded(how) => Err(ProxyError::StreamEnded(how)),
     }
 }
 
@@ -4795,6 +4856,7 @@ async fn enforce_pipeline(
     tenant: String,
     routing_mode: RoutingMode,
     vk: Option<Arc<crate::vk::Grant>>,
+    window: Option<&Window>,
 ) -> Result<Value, ProxyError> {
     let Some(base_request) = parse_model_request(body) else {
         return Err(ProxyError::BadRequest(
@@ -4816,6 +4878,7 @@ async fn enforce_pipeline(
         route_ix,
         vk.clone(),
         (headers, crate::byok::ANTHROPIC_CREDS),
+        window,
     )
     .await?;
     Ok(anthropic_response_json(&resp))
@@ -4835,6 +4898,7 @@ async fn enforce_pipeline_openai(
     tenant: String,
     routing_mode: RoutingMode,
     vk: Option<Arc<crate::vk::Grant>>,
+    window: Option<&Window>,
 ) -> Result<Value, ProxyError> {
     enforce_pipeline_openai_as(
         state,
@@ -4849,6 +4913,7 @@ async fn enforce_pipeline_openai(
         tenant,
         routing_mode,
         vk.clone(),
+        window,
     )
     .await
 }
@@ -4875,6 +4940,7 @@ async fn enforce_pipeline_openai_as(
     tenant: String,
     routing_mode: RoutingMode,
     vk: Option<Arc<crate::vk::Grant>>,
+    window: Option<&Window>,
 ) -> Result<Value, ProxyError> {
     let Some(base_request) = parse_openai_request(body, true) else {
         return Err(ProxyError::BadRequest(
@@ -4896,13 +4962,14 @@ async fn enforce_pipeline_openai_as(
         route_ix,
         vk.clone(),
         (headers, crate::byok::OPENAI_CREDS),
+        window,
     )
     .await?;
     Ok(openai_response_json(&resp))
 }
 
 /// Interval between SSE comment keepalives while the enforce pipeline is still routing.
-const SSE_KEEPALIVE_EVERY: Duration = Duration::from_secs(5);
+pub(crate) const SSE_KEEPALIVE_EVERY: Duration = Duration::from_secs(5);
 
 /// A 200 `text/event-stream` response whose body emits comment keepalives until `rx` resolves,
 /// then the gated result formatted by `format_message` (or an SSE `error` event on failure).
@@ -4921,13 +4988,50 @@ fn sse_keepalive_response(
     let mut ticks = tokio::time::interval(SSE_KEEPALIVE_EVERY);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticks.reset(); // skip the immediate first tick — the first keepalive fires after one period
-    let stream = KeepaliveStream {
+    sse_response(KeepaliveStream {
         rx: Some(rx),
         ticks,
         format_message,
         format_error,
         note: note::current(),
+    })
+}
+
+/// The disclosure comment for a stream whose headers left before the outcome existed.
+fn sse_note() -> String {
+    note::current().map(|n| n.sse_comment()).unwrap_or_default()
+}
+
+/// The window this streaming request's answer goes through (ADR 0021), or `None` to buffer it: the
+/// route is not `stream = "window"`, or the request is not one that can be ([`window::eligible`]).
+fn open_window(
+    state: &AppState,
+    body: &Bytes,
+    route: &Route,
+    dialect: Dialect,
+) -> Option<(Window, window::ClientBody)> {
+    let hold = route.window_chars()?;
+    // `Config::parse` rejects a blocking gate here. This is the boundary it protects, so check.
+    let blocking = block_on_fail(state).iter().any(|g| route.gates.contains(g));
+    // Without a readable output cap there is no worst case to record for a cut stream.
+    let ladders = route.challenger.iter().map(|c| &c.ladder);
+    let models = std::iter::once(&route.ladder).chain(ladders).flatten();
+    let worst = crate::vk::floors(&state.config.prices, models.map(String::as_str), body, 0);
+    let worst = worst
+        .ok()
+        .filter(|_| !blocking && window::eligible(dialect, body));
+    let Some(worst) = worst else {
+        metrics::counter!("firstpass_stream_window_total", "outcome" => "buffered").increment(1);
+        return None;
     };
+    note::windowed();
+    Some(window::open(dialect, hold, worst))
+}
+
+/// A 200 event-stream response.
+fn sse_response(
+    stream: impl Stream<Item = Result<Bytes, std::convert::Infallible>> + Send + 'static,
+) -> Response {
     (
         axum::http::StatusCode::OK,
         [(
@@ -4985,7 +5089,7 @@ impl futures_core::Stream for KeepaliveStream {
 
 /// Render a pipeline error as the Anthropic SSE `error` event (client-safe message only —
 /// internal detail is logged by the error type, never sent).
-fn sse_error_event(e: &ProxyError) -> String {
+pub(crate) fn sse_error_event(e: &ProxyError) -> String {
     let mut out = String::new();
     sse_event(
         &mut out,
@@ -5004,7 +5108,7 @@ fn sse_error_event(e: &ProxyError) -> String {
 }
 
 /// A failed Chat Completions stream: a data frame with the `error` object OpenAI's SDKs raise on.
-fn openai_sse_error(e: &ProxyError) -> String {
+pub(crate) fn openai_sse_error(e: &ProxyError) -> String {
     format!("data: {}\n\n", e.body(Dialect::Openai))
 }
 
@@ -5154,7 +5258,7 @@ fn gemini_finish_reason_to_anthropic(reason: &str) -> &str {
 /// Stop-reason mapping covers Anthropic, OpenAI (`finish_reason`), and Gemini (`finishReason`).
 /// `stop_reason = "tool_use"` is only emitted when the content array actually contains a
 /// `tool_use` block — a clean tool-call check that guards against OpenAI malformed responses.
-fn anthropic_response_json(resp: &ModelResponse) -> Value {
+pub(crate) fn anthropic_response_json(resp: &ModelResponse) -> Value {
     // Build content, detecting raw shape by key presence.
     let content = if let Some(c) = resp.raw.get("content").filter(|c| c.is_array()) {
         c.clone()
@@ -5233,7 +5337,7 @@ fn anthropic_response_json(resp: &ModelResponse) -> Value {
 }
 
 /// Append one `event: <type>\ndata: <json>\n\n` SSE frame.
-fn sse_event(out: &mut String, event: &str, data: &Value) {
+pub(crate) fn sse_event(out: &mut String, event: &str, data: &Value) {
     out.push_str("event: ");
     out.push_str(event);
     out.push_str("\ndata: ");
@@ -5248,6 +5352,15 @@ fn sse_event(out: &mut String, event: &str, data: &Value) {
 /// their `input` is streamed as one `input_json_delta` (invariant I2), so the caller reconstructs
 /// the exact tool call.
 fn anthropic_sse_from_message(message: &Value) -> String {
+    let out_tokens = message
+        .pointer("/usage/output_tokens")
+        .cloned()
+        .unwrap_or_else(|| Value::from(0));
+    anthropic_sse(message, serde_json::json!({ "output_tokens": out_tokens }))
+}
+
+/// [`anthropic_sse_from_message`] with the usage to put on `message_delta`.
+pub(crate) fn anthropic_sse(message: &Value, final_usage: Value) -> String {
     let mut out = String::new();
 
     // message_start carries the envelope with content emptied.
@@ -5376,10 +5489,6 @@ fn anthropic_sse_from_message(message: &Value) -> String {
         );
     }
 
-    let out_tokens = message
-        .pointer("/usage/output_tokens")
-        .cloned()
-        .unwrap_or_else(|| Value::from(0));
     // Use the real stop_reason carried through from the upstream response (never hardcode "end_turn").
     let stop_reason = message
         .get("stop_reason")
@@ -5395,7 +5504,7 @@ fn anthropic_sse_from_message(message: &Value) -> String {
         &mut out,
         "message_delta",
         &serde_json::json!({ "type": "message_delta", "delta": message_delta_delta,
-            "usage": { "output_tokens": out_tokens } }),
+            "usage": final_usage }),
     );
     sse_event(
         &mut out,
@@ -6799,6 +6908,7 @@ fn base_trace(
         skipped_rungs: Vec::new(),
         session_pin: None,
         replica: None,
+        stream_window: None,
         audit: None,
     }
 }
@@ -7392,7 +7502,7 @@ fn stream_options_include_usage(body: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
-fn openai_sse_from_message(message: &Value, include_usage: bool) -> String {
+pub(crate) fn openai_sse_from_message(message: &Value, include_usage: bool) -> String {
     let id = message
         .get("id")
         .and_then(Value::as_str)
@@ -7526,6 +7636,7 @@ async fn handle_enforce_openai(
 ) -> Response {
     if is_stream_request(body) {
         let include_usage = stream_options_include_usage(body);
+        let (window, client) = open_window(state, body, route, Dialect::Openai).unzip();
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<Value, ProxyError>>();
         let (state_c, headers_c, body_c, route_c) =
             (state.clone(), headers.clone(), body.clone(), route.clone());
@@ -7541,10 +7652,17 @@ async fn handle_enforce_openai(
                 tenant,
                 routing_mode,
                 vk.clone(),
+                window.as_ref(),
             )
             .await;
-            let _ = tx.send(out);
+            match window {
+                Some(w) => w.finish(out, include_usage, sse_note()).await,
+                None => drop(tx.send(out)),
+            }
         }));
+        if let Some(client) = client {
+            return sse_response(client);
+        }
         return sse_keepalive_response(
             rx,
             Box::new(move |v| openai_sse_from_message(v, include_usage)),
@@ -7562,6 +7680,7 @@ async fn handle_enforce_openai(
         tenant,
         routing_mode,
         vk.clone(),
+        None,
     )
     .await
     {
@@ -8195,6 +8314,7 @@ async fn responses(
                             tenant,
                             routing_mode,
                             vk.clone(),
+                            None,
                         )
                         .await;
                         let _ = tx.send(out);
@@ -8222,6 +8342,7 @@ async fn responses(
                     tenant,
                     routing_mode,
                     vk.clone(),
+                    None,
                 )
                 .await
                 {
@@ -8395,6 +8516,8 @@ async fn enforce_pipeline_responses_native(
         route_ix,
         vk.clone(),
         (headers, crate::byok::OPENAI_CREDS),
+        // This dialect is always buffered.
+        None,
     )
     .await?;
     // Served from a native rung: its object, untouched. Anything else (a condensed retry rebuilt
@@ -8967,6 +9090,8 @@ async fn enforce_pipeline_gemini_as(
         route_ix,
         vk.clone(),
         (headers, crate::byok::GEMINI_CREDS),
+        // This dialect is always buffered.
+        None,
     )
     .await?;
     Ok(openai_response_json(&resp))
@@ -10249,6 +10374,7 @@ mod tests {
         use firstpass_core::config::{Match, Mode};
         Route {
             stream: Default::default(),
+            stream_window_chars: None,
             on_refusal: Default::default(),
             match_: Match::default(),
             mode: Mode::Enforce,

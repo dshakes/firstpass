@@ -32,6 +32,16 @@
   so traffic and spend can move to it.
 
 ### Added
+- **Streaming while verifying: `stream = "window"`** on an enforce route (ADR 0021). A streaming
+  `/v1/messages` or `/v1/chat/completions` client gets the answer's text while it is generated, except
+  the last `stream_window_chars` characters (default 400), which wait for the gates. **This is a weaker
+  promise than the default**, which is unchanged: a client can be shown part of an answer that then
+  fails. That stream ends in an error, never in another model's answer, and is recorded and counted as a
+  served failure; one the client abandoned after seeing part of it is charged as a failure too. An answer
+  that fails before anything was sent escalates as before. Rejected at parse
+  on a route with a `[guard] block_on_fail` gate. Requests it cannot serve are buffered. New receipt
+  field `stream_window` and metric `firstpass_stream_window_total`. Tested against local mock
+  upstreams, not a live provider.
 - **Receipts can name their replica.** With `FIRSTPASS_REPLICA_ID` (a name ending in a number, `fp-1`)
   and `FIRSTPASS_REPLICAS` set, every receipt carries `replica: {id, of}` inside the hash, and
   `firstpass checkpoint` names the chain `traces@fp-1`. `firstpass verify` takes `--file` more than once
@@ -351,6 +361,8 @@
   on the old config; a refused file changes nothing. Logged and counted in `/metrics`.
 
 ### Changed
+- An enforced OpenAI Chat request no longer forwards `stream_options` to a rung it calls without
+  streaming; OpenAI documents the field as valid only with `stream: true`.
 
 - **`firstpass calibrate` defaults to `--method ltt`** (was `conformal`). On the held-out replays
   in `docs/benchmarks/scorecard.md` the exact-binomial method certifies a threshold where the

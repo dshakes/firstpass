@@ -78,6 +78,6 @@ pub use trace::{
     ElasticAction, ElasticDecision, ExperimentRecord, FamilyRecord, FinalOutcome, LossDirection,
     LossEntry, LossKind, MAX_REPLICAS, PinRule, PolicyRef, ProbeRegime, ProbeSignal, ReplicaRef,
     RequestInfo, ServedFrom, SessionPinDecision, SkippedRung, SwitchArithmetic, Trace,
-    split_replica_id,
+    WindowOutcome, WindowRecord, split_replica_id,
 };
 pub use verdict::{GateResult, Score, Verdict};

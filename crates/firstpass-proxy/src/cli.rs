@@ -565,22 +565,31 @@ pub struct EvalsSummary {
     /// Served, gate-passed answers that later got a downstream Pass/Fail (`/v1/feedback` or a
     /// deferred gate): `(labelled, failed)`. The only measure here the gate did not grade itself.
     pub gate_passed_labelled: (u64, u64),
+    /// Answers that failed after part of them was shown (`stream = "window"`, ADR 0021): served
+    /// failures that never passed, so not among the gate's false accepts above.
+    pub failed_after_release: u64,
+    /// Answers partly shown and never judged: the client left, or the upstream broke off (ADR
+    /// 0021). Not in any rate here; the live and offline risk bounds charge them as failures.
+    pub shown_unjudged: u64,
     /// The same measure over the randomized audit slice (ADR 0019 §D). Absent when no audited
     /// session has a gate-passed answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audit: Option<AuditEvals>,
 }
 
-/// Gate false accepts among sessions drawn at random. The session is the unit: answers within one
-/// are correlated, so each session contributes its first labelled, gate-passed answer and the exact
-/// interval applies to the count.
+/// Wrong answers served among sessions drawn at random. The session is the unit: answers within one
+/// are correlated, so each session contributes its first labelled answer and the exact interval
+/// applies to the count. Answers that count are those that passed their gates and, on a `stream =
+/// "window"` route (ADR 0021), those shown before a verdict: one that then failed is a failure, one
+/// never judged has no outcome. The draw is made before either is known, so including them keeps the
+/// sample random; leaving them out would drop only bad answers.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct AuditEvals {
-    /// Audited sessions with at least one served, gate-passed answer.
+    /// Audited sessions with at least one such answer.
     pub sessions: u64,
-    /// Those with a downstream Pass/Fail on such an answer.
+    /// Those with an outcome on such an answer: a downstream Pass/Fail, or a window failure.
     pub labelled: u64,
-    /// Labelled sessions whose answer failed downstream.
+    /// Labelled sessions whose answer failed.
     pub failed: u64,
     /// Smallest and largest logged propensity; they differ if the rate was changed.
     pub propensity_min: f64,
@@ -664,6 +673,8 @@ pub fn summarize_evals(traces: &[Trace]) -> EvalsSummary {
         gates: std::collections::BTreeMap::new(),
         served_by_rung: std::collections::BTreeMap::new(),
         gate_passed_labelled: (0, 0),
+        failed_after_release: 0,
+        shown_unjudged: 0,
         audit: None,
     };
     // Audited sessions with a gate-passed answer → the outcome of the first labelled one.
@@ -675,41 +686,44 @@ pub fn summarize_evals(traces: &[Trace]) -> EvalsSummary {
         }
         s.enforce_traces += 1;
         s.escalations += u64::from(t.final_.escalations);
-        if let Some(rung) = t.final_.served_rung {
+        let window_failed = t.failed_after_release();
+        s.failed_after_release += u64::from(window_failed);
+        s.shown_unjudged += u64::from(t.shown_unjudged());
+        let served = t.final_.served_rung;
+        if let Some(rung) = served {
             *s.served_by_rung.entry(rung).or_insert(0) += 1;
-            let gate_passed = t
-                .attempts
+        }
+        // A window failure can carry a Pass (its score was under the threshold). It is its own
+        // count, so it must not be a gate-passed answer as well.
+        let gate_passed = !window_failed
+            && t.attempts
                 .iter()
-                .any(|a| a.rung == rung && a.verdict == firstpass_core::Verdict::Pass);
-            // Any downstream Fail counts as a failure; Abstain is not a label.
-            let failed = t
-                .deferred
-                .iter()
-                .any(|d| d.verdict == firstpass_core::Verdict::Fail);
-            let passed = t
-                .deferred
-                .iter()
-                .any(|d| d.verdict == firstpass_core::Verdict::Pass);
-            if gate_passed && (failed || passed) {
-                s.gate_passed_labelled.0 += 1;
-                s.gate_passed_labelled.1 += u64::from(failed);
-            }
-            if gate_passed && let Some(a) = &t.audit {
-                let label = (failed || passed).then_some(failed);
-                let seen = audited
-                    .entry((t.tenant_id.as_str(), t.session_id.as_str()))
-                    .or_default();
-                *seen = seen.or(label);
-                let e = s.audit.get_or_insert(AuditEvals {
-                    sessions: 0,
-                    labelled: 0,
-                    failed: 0,
-                    propensity_min: a.propensity,
-                    propensity_max: a.propensity,
-                });
-                e.propensity_min = e.propensity_min.min(a.propensity);
-                e.propensity_max = e.propensity_max.max(a.propensity);
-            }
+                .any(|a| Some(a.rung) == served && a.verdict == firstpass_core::Verdict::Pass);
+        // Any downstream Fail counts as a failure; Abstain is not a label.
+        let has = |v| t.deferred.iter().any(|d| d.verdict == v);
+        let failed = window_failed || has(firstpass_core::Verdict::Fail);
+        let labelled = failed || has(firstpass_core::Verdict::Pass);
+        if gate_passed && labelled {
+            s.gate_passed_labelled.0 += 1;
+            s.gate_passed_labelled.1 += u64::from(failed);
+        }
+        if let Some(a) = &t.audit
+            && (gate_passed || t.charged_as_shown())
+        {
+            let label = labelled.then_some(failed);
+            let seen = audited
+                .entry((t.tenant_id.as_str(), t.session_id.as_str()))
+                .or_default();
+            *seen = seen.or(label);
+            let e = s.audit.get_or_insert(AuditEvals {
+                sessions: 0,
+                labelled: 0,
+                failed: 0,
+                propensity_min: a.propensity,
+                propensity_max: a.propensity,
+            });
+            e.propensity_min = e.propensity_min.min(a.propensity);
+            e.propensity_max = e.propensity_max.max(a.propensity);
         }
         for attempt in &t.attempts {
             for g in &attempt.gates {
@@ -789,6 +803,19 @@ pub fn format_evals(s: &EvalsSummary) -> String {
     for (rung, n) in &s.served_by_rung {
         out.push_str(&format!("  rung {rung:<2} {n:>6}\n"));
     }
+    if s.failed_after_release > 0 {
+        out.push_str(&format!(
+            "failed after part was sent (stream = \"window\"): {}\n",
+            s.failed_after_release
+        ));
+    }
+    if s.shown_unjudged > 0 {
+        out.push_str(&format!(
+            "partly shown, never judged (stream = \"window\"; client left or upstream broke off): \
+             {}\n",
+            s.shown_unjudged
+        ));
+    }
     let (n, k) = s.gate_passed_labelled;
     if n == 0 {
         out.push_str(
@@ -807,6 +834,12 @@ pub fn format_evals(s: &EvalsSummary) -> String {
     }
     if let Some(a) = &s.audit {
         out.push_str(&format_audit(a));
+        if s.failed_after_release + s.shown_unjudged > 0 {
+            out.push_str(
+                "  includes window answers: failed after part was sent is a failure, shown and \
+                 never judged is no outcome\n",
+            );
+        }
     }
     out.trim_end().to_owned()
 }
@@ -2287,6 +2320,7 @@ mod tests {
             skipped_rungs: Vec::new(),
             session_pin: None,
             replica: None,
+            stream_window: None,
             audit: None,
         };
         let t0 = mk(GENESIS_HASH, "s0");
@@ -2372,6 +2406,130 @@ mod tests {
         );
         assert!(out.contains("not a random sample"), "{out}");
         assert!(format_evals(&summarize_evals(&traces[4..5])).contains("unmeasured"));
+    }
+
+    /// A window failure is a served failure, reported apart from the gate's false accepts.
+    #[test]
+    fn b7_evals_and_scorecard_count_an_answer_that_failed_after_release() {
+        let mut t = trace_with_timing(1, &[(1, 0)]);
+        t.attempts[0].verdict = firstpass_core::Verdict::Fail;
+        t.stream_window = Some(firstpass_core::WindowRecord {
+            hold_chars: 20,
+            released_chars: 40,
+            outcome: firstpass_core::WindowOutcome::FailedAfterRelease,
+            reason: Some("gate_failed".to_owned()),
+            first_release_ms: Some(1),
+            cost_estimated: false,
+        });
+        let s = summarize_evals(std::slice::from_ref(&t));
+        assert_eq!(
+            (s.gate_passed_labelled, s.failed_after_release),
+            ((0, 0), 1)
+        );
+        assert!(format_evals(&s).contains("failed after part was sent"));
+        let card = crate::scorecard::Scorecard::from_traces(
+            vec![t],
+            &crate::scorecard::Options::default(),
+        );
+        assert!(
+            matches!(
+                card.served_failure,
+                crate::scorecard::ServedFailure::Measured {
+                    n: 1,
+                    failed: 1,
+                    ..
+                }
+            ),
+            "{:?}",
+            card.served_failure
+        );
+        assert!(card.render().contains("failed after part sent"));
+    }
+
+    fn window_trace(outcome: firstpass_core::WindowOutcome, released_chars: u64) -> Trace {
+        let mut t = trace_with_timing(1, &[(1, 0)]);
+        t.stream_window = Some(firstpass_core::WindowRecord {
+            hold_chars: 20,
+            released_chars,
+            outcome,
+            reason: None,
+            first_release_ms: Some(1),
+            cost_estimated: false,
+        });
+        if outcome != firstpass_core::WindowOutcome::FailedAfterRelease {
+            t.final_.served_rung = None;
+        }
+        t
+    }
+
+    /// Gates passed, score under the threshold, and a report arrived: still one answer.
+    #[test]
+    fn s3_a_window_failure_with_feedback_is_counted_once() {
+        use firstpass_core::Verdict::{Fail, Pass};
+        for verdict in [Pass, Fail] {
+            let mut t = window_trace(firstpass_core::WindowOutcome::FailedAfterRelease, 40);
+            assert_eq!(t.attempts[0].verdict, Pass);
+            t.deferred.push(firstpass_core::DeferredVerdict {
+                gate_id: "feedback:ci".to_owned(),
+                verdict,
+                score: None,
+                reported_at: jiff::Timestamp::UNIX_EPOCH,
+                reporter: "ci".to_owned(),
+            });
+            let s = summarize_evals(std::slice::from_ref(&t));
+            assert_eq!(
+                (s.gate_passed_labelled, s.failed_after_release),
+                ((0, 0), 1)
+            );
+            let card = crate::scorecard::Scorecard::from_traces(
+                vec![t],
+                &crate::scorecard::Options::default(),
+            );
+            assert!(
+                matches!(
+                    card.served_failure,
+                    crate::scorecard::ServedFailure::Measured {
+                        n: 1,
+                        failed: 1,
+                        ..
+                    }
+                ),
+                "{:?}",
+                card.served_failure
+            );
+        }
+    }
+
+    /// A sampled session's window failure is a failure; an answer shown and never judged is an
+    /// answer without an outcome.
+    #[test]
+    fn s4_the_audit_slice_includes_window_answers() {
+        use firstpass_core::WindowOutcome::{ClientDisconnected, FailedAfterRelease, UpstreamCut};
+        let t = |session: &str, outcome, released| {
+            let mut t = window_trace(outcome, released);
+            t.session_id = session.to_owned();
+            t.audit = Some(firstpass_core::AuditRecord {
+                propensity: 0.01,
+                bucket: 0,
+            });
+            t
+        };
+        let mut failed_gate = t("a", FailedAfterRelease, 40);
+        failed_gate.attempts[0].verdict = firstpass_core::Verdict::Fail;
+        let s = summarize_evals(&[
+            failed_gate,
+            t("b", ClientDisconnected, 40),
+            t("c", UpstreamCut, 40),
+            t("d", ClientDisconnected, 0), // nothing was shown
+        ]);
+        let a = s.audit.expect("audited sessions");
+        assert_eq!((a.sessions, a.labelled, a.failed), (3, 1, 1));
+        let out = format_evals(&s);
+        assert!(
+            out.contains("2 of 3 audited sessions have no outcome"),
+            "{out}"
+        );
+        assert!(out.contains("window"), "{out}");
     }
 
     /// The audit slice is counted by session, only over marked receipts, and says what is missing.
@@ -2520,6 +2678,7 @@ mod tests {
             skipped_rungs: Vec::new(),
             session_pin: None,
             replica: None,
+            stream_window: None,
             audit: None,
         }
     }
@@ -2693,6 +2852,7 @@ mod tests {
             skipped_rungs: Vec::new(),
             session_pin: None,
             replica: None,
+            stream_window: None,
             audit: None,
         };
 
@@ -2814,6 +2974,7 @@ mod tests {
             skipped_rungs: Vec::new(),
             session_pin: None,
             replica: None,
+            stream_window: None,
             audit: None,
         };
         let ex = explain_trace(&t);

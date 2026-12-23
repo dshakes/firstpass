@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::loss::Kind;
+use crate::window::{self, AnthropicEvents, ChatEvents, Window};
 
 /// One message in a normalized chat conversation. `content` is either a plain string (the common
 /// case — serializes byte-identically to a text message) OR the original array of content blocks
@@ -564,6 +565,27 @@ pub trait Provider: Send + Sync + std::fmt::Debug {
         auth: &Auth,
     ) -> Result<ModelResponse, ProviderError>;
 
+    /// Whether [`Provider::complete_windowed`] really streams. The ladder gives a window to no
+    /// other provider, so such a rung is an ordinary buffered call in every respect.
+    fn streams(&self) -> bool {
+        false
+    }
+
+    /// As [`Provider::complete`], handing the answer's text to `window` while it is generated
+    /// (ADR 0021). The result is the same: the whole answer, for the gates. Default: a provider
+    /// with no streaming client answers buffered, and nothing is sent early.
+    ///
+    /// # Errors
+    /// As [`Provider::complete`], plus a stream that broke, or ended before the answer did.
+    async fn complete_windowed(
+        &self,
+        req: &ModelRequest,
+        auth: &Auth,
+        _window: &Window,
+    ) -> Result<ModelResponse, ProviderError> {
+        self.complete(req, auth).await
+    }
+
     /// Call the model through the provider's Batch API (an `@batch` rung), waiting at most
     /// `auth.latency` for the result. Default: unsupported — a failover-eligible error, so the
     /// rung abstains with nothing billed rather than silently running at full price.
@@ -661,6 +683,21 @@ impl Provider for OwnKeyOnly {
         auth: &Auth,
     ) -> Result<ModelResponse, ProviderError> {
         self.0.complete(req, &auth.without_caller_keys()).await
+    }
+
+    fn streams(&self) -> bool {
+        self.0.streams()
+    }
+
+    async fn complete_windowed(
+        &self,
+        req: &ModelRequest,
+        auth: &Auth,
+        window: &Window,
+    ) -> Result<ModelResponse, ProviderError> {
+        self.0
+            .complete_windowed(req, &auth.without_caller_keys(), window)
+            .await
     }
 
     async fn complete_batch(
@@ -1066,6 +1103,25 @@ impl Provider for AnthropicProvider {
         anthropic_response(req, json)
     }
 
+    fn streams(&self) -> bool {
+        true
+    }
+
+    async fn complete_windowed(
+        &self,
+        req: &ModelRequest,
+        auth: &Auth,
+        window: &Window,
+    ) -> Result<ModelResponse, ProviderError> {
+        let mut body = anthropic_wire_body(req);
+        body["stream"] = Value::Bool(true);
+        let resp = self
+            .open(self.http.post(self.url("")).json(&body), auth)
+            .await?;
+        let json = window::read(resp, window, &req.model, AnthropicEvents::default()).await?;
+        anthropic_response(req, json)
+    }
+
     /// Message Batches API: submit one request, poll until it ends (or `auth.latency` runs out,
     /// which cancels it), then read its result.
     async fn complete_batch(
@@ -1191,12 +1247,23 @@ impl AnthropicProvider {
         serde_json::from_slice(&bytes).map_err(|e| ProviderError::Decode(e.to_string()))
     }
 
-    /// Attach credentials + version headers, send, and return the body of a 2xx response.
     async fn send_raw(
+        &self,
+        builder: reqwest::RequestBuilder,
+        auth: &Auth,
+    ) -> Result<bytes::Bytes, ProviderError> {
+        let resp = self.open(builder, auth).await?;
+        resp.bytes()
+            .await
+            .map_err(|e| ProviderError::Transport(e.to_string()))
+    }
+
+    /// Attach credentials + version headers, send, and return a 2xx response with its body unread.
+    async fn open(
         &self,
         mut builder: reqwest::RequestBuilder,
         auth: &Auth,
-    ) -> Result<bytes::Bytes, ProviderError> {
+    ) -> Result<reqwest::Response, ProviderError> {
         match self.credential(auth) {
             Some(AnthropicCredential::ApiKey(key)) => builder = builder.header("x-api-key", key),
             Some(AnthropicCredential::Bearer(token)) => {
@@ -1219,23 +1286,26 @@ impl AnthropicProvider {
             .send()
             .await
             .map_err(|e| ProviderError::sending(&e))?;
-
-        let status = resp.status();
-        let retry_after = parse_retry_after(resp.headers());
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| ProviderError::Transport(e.to_string()))?;
-
-        if !status.is_success() {
-            return Err(ProviderError::Http {
-                status: status.as_u16(),
-                body: String::from_utf8_lossy(&bytes).into_owned(),
-                retry_after,
-            });
-        }
-        Ok(bytes)
+        refuse_non_2xx(resp).await
     }
+}
+
+/// `resp` if it is a 2xx, else its status and body as the error.
+async fn refuse_non_2xx(resp: reqwest::Response) -> Result<reqwest::Response, ProviderError> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let retry_after = parse_retry_after(resp.headers());
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| ProviderError::Transport(e.to_string()))?;
+    Err(ProviderError::Http {
+        status: status.as_u16(),
+        body: String::from_utf8_lossy(&bytes).into_owned(),
+        retry_after,
+    })
 }
 
 /// Normalize an Anthropic Messages response (sync, or one batch result's `message`).
@@ -1341,6 +1411,8 @@ pub fn openai_wire_body(req: &ModelRequest) -> Value {
                 Value::String(wire_model(&req.model).to_owned()),
             );
             body.remove("stream");
+            // OpenAI rejects it on a call that does not stream.
+            body.remove("stream_options");
             body
         }
         Value::Object(raw) => crate::translate::to_chat(raw, &req.model),
@@ -1822,66 +1894,62 @@ impl Provider for OpenAiProvider {
             None => (openai_wire_body(req), "/v1/chat/completions"),
         };
 
-        let base = self.base_url.trim_end_matches('/');
-        let url = match &self.azure_api_version {
-            // Both names were checked at parse to hold nothing that could change the URL.
-            Some(version) => format!(
-                "{base}/openai/deployments/{}/chat/completions?api-version={version}",
-                wire_model(&req.model)
-            ),
-            None => format!("{base}{path}"),
-        };
-        let mut answer = Err(ProviderError::NotSent("no key to call with".to_owned()));
-        for (i, key) in self.keys(auth).iter().enumerate() {
-            answer = self.send(&url, &body, key, auth).await;
-            // Only a rate limit is about the key; any other failure would repeat with the next.
-            if !answer.as_ref().is_err_and(ProviderError::is_rate_limited) {
-                break;
-            }
-            if self.rotates_keys() {
-                tracing::info!(provider = %self.id, key = i + 1, "key of the pool is rate limited");
-            }
-        }
-        let bytes = answer?;
-
+        let resp = self.open(req, path, &body, auth).await?;
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| ProviderError::Transport(e.to_string()))?;
         let json: Value =
             serde_json::from_slice(&bytes).map_err(|e| ProviderError::Decode(e.to_string()))?;
         if responses_raw.is_some() {
             return Ok(crate::responses::model_response(&req.model, json));
         }
+        Ok(chat_response(req, json))
+    }
 
-        // `content` is null for tool-call-only responses; treat as empty text rather than an error.
-        let text = json
-            .pointer("/choices/0/message/content")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
+    fn streams(&self) -> bool {
+        true
+    }
 
-        // `prompt_tokens` includes cached tokens: price that part as a cache read, as observe does.
-        let cache_read_tokens = json
-            .pointer("/usage/prompt_tokens_details/cached_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let in_tokens = json
-            .pointer("/usage/prompt_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            .saturating_sub(cache_read_tokens);
-        let out_tokens = json
-            .pointer("/usage/completion_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+    async fn complete_windowed(
+        &self,
+        req: &ModelRequest,
+        auth: &Auth,
+        window: &Window,
+    ) -> Result<ModelResponse, ProviderError> {
+        if crate::responses::is_responses_body(&req.raw) {
+            return self.complete(req, auth).await;
+        }
+        let mut body = openai_wire_body(req);
+        body["stream"] = Value::Bool(true);
+        // Without it the stream reports no usage.
+        body["stream_options"] = serde_json::json!({ "include_usage": true });
+        let resp = self.open(req, "/v1/chat/completions", &body, auth).await?;
+        let json = window::read(resp, window, &req.model, ChatEvents::default()).await?;
+        Ok(chat_response(req, json))
+    }
+}
 
-        Ok(ModelResponse {
-            // Chat Completions reports no cache writes.
-            cache_write_tokens: 0,
-            cache_read_tokens,
-            model: req.model.clone(),
-            text,
-            in_tokens,
-            out_tokens,
-            raw: json,
-        })
+/// Normalize a Chat Completions response.
+fn chat_response(req: &ModelRequest, json: Value) -> ModelResponse {
+    // `content` is null for tool-call-only responses; treat as empty text rather than an error.
+    let text = json
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let n = |ptr: &str| json.pointer(ptr).and_then(Value::as_u64).unwrap_or(0);
+    // `prompt_tokens` includes cached tokens: price that part as a cache read, as observe does.
+    let cache_read_tokens = n("/usage/prompt_tokens_details/cached_tokens");
+    ModelResponse {
+        // Chat Completions reports no cache writes.
+        cache_write_tokens: 0,
+        cache_read_tokens,
+        model: req.model.clone(),
+        text,
+        in_tokens: n("/usage/prompt_tokens").saturating_sub(cache_read_tokens),
+        out_tokens: n("/usage/completion_tokens"),
+        raw: json,
     }
 }
 
@@ -1905,14 +1973,45 @@ impl OpenAiProvider {
         keys
     }
 
-    /// One call with one key; the body of a 2xx answer.
+    /// POST `body` with each key in turn until one is not rate limited; the 2xx answer, unread.
+    async fn open(
+        &self,
+        req: &ModelRequest,
+        path: &str,
+        body: &Value,
+        auth: &Auth,
+    ) -> Result<reqwest::Response, ProviderError> {
+        let base = self.base_url.trim_end_matches('/');
+        let url = match &self.azure_api_version {
+            // Both names were checked at parse to hold nothing that could change the URL.
+            Some(version) => format!(
+                "{base}/openai/deployments/{}/chat/completions?api-version={version}",
+                wire_model(&req.model)
+            ),
+            None => format!("{base}{path}"),
+        };
+        let mut answer = Err(ProviderError::NotSent("no key to call with".to_owned()));
+        for (i, key) in self.keys(auth).iter().enumerate() {
+            answer = self.send(&url, body, key, auth).await;
+            // Only a rate limit is about the key; any other failure would repeat with the next.
+            if !answer.as_ref().is_err_and(ProviderError::is_rate_limited) {
+                break;
+            }
+            if self.rotates_keys() {
+                tracing::info!(provider = %self.id, key = i + 1, "key of the pool is rate limited");
+            }
+        }
+        answer
+    }
+
+    /// One call with one key; a 2xx answer, unread.
     async fn send(
         &self,
         url: &str,
         body: &Value,
         key: &str,
         auth: &Auth,
-    ) -> Result<bytes::Bytes, ProviderError> {
+    ) -> Result<reqwest::Response, ProviderError> {
         let mut call = self.http.post(url).json(body);
         if self.is_openai {
             call = call.headers(auth.openai_scope.clone());
@@ -1924,20 +2023,7 @@ impl OpenAiProvider {
             };
         }
         let resp = call.send().await.map_err(|e| ProviderError::sending(&e))?;
-        let status = resp.status();
-        let retry_after = parse_retry_after(resp.headers());
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| ProviderError::Transport(e.to_string()))?;
-        if !status.is_success() {
-            return Err(ProviderError::Http {
-                status: status.as_u16(),
-                body: String::from_utf8_lossy(&bytes).into_owned(),
-                retry_after,
-            });
-        }
-        Ok(bytes)
+        refuse_non_2xx(resp).await
     }
 }
 
@@ -3976,6 +4062,10 @@ mod tests {
         );
         assert_eq!(reg.get("bedrock").unwrap().id(), "bedrock");
         assert_eq!(reg.get("vertex").unwrap().id(), "vertex");
+        // `stream = "window"` (ADR 0021) falls back to a buffered call on these.
+        assert!(!reg.get("bedrock").unwrap().streams());
+        assert!(!reg.get("vertex").unwrap().streams());
+        assert!(reg.get("anthropic").unwrap().streams() && reg.get("openai").unwrap().streams());
     }
 
     #[test]

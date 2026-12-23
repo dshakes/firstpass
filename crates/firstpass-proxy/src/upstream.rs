@@ -327,6 +327,9 @@ pub fn client_builder() -> reqwest::ClientBuilder {
     builder
 }
 
+/// Largest answer read from an upstream where the size is bounded.
+pub(crate) const MAX_ANSWER_BYTES: usize = 64 * 1024 * 1024;
+
 /// A response body of at most `max` bytes. A larger one is an error: reading it whole would let an
 /// upstream choose how much memory this process uses.
 ///

@@ -122,7 +122,14 @@ fn attempt_score(attempt: &Attempt) -> f64 {
 /// Build a `(score, correct)` pair for one trace, if it has deferred feedback and a served
 /// attempt. `correct` is whether the MOST RECENT deferred verdict for the trace is `Pass` (later
 /// feedback supersedes earlier — e.g. a flaky CI run retried).
+///
+/// An answer that was partly shown and then failed, or was never judged (`stream = "window"`, ADR
+/// 0021), needs no feedback: it is charged as a served failure that no threshold would have
+/// prevented, hence score 1.0, as the e-process counts it.
 fn trace_pair(trace: &Trace, deferred: &[DeferredVerdict]) -> Option<(f64, bool)> {
+    if trace.charged_as_shown() {
+        return Some((1.0, false));
+    }
     let last = deferred.last()?;
     let served_rung = trace.final_.served_rung?;
     let attempt = trace.attempts.iter().find(|a| a.rung == served_rung)?;
@@ -460,10 +467,38 @@ mod tests {
             skipped_rungs: Vec::new(),
             session_pin: None,
             replica: None,
+            stream_window: None,
             audit: None,
         };
         trace.recompute_savings();
         trace
+    }
+
+    /// ADR 0021: no threshold would have kept the text back, so every threshold is charged, with
+    /// or without feedback, and later feedback cannot undo it.
+    #[test]
+    fn b7_an_answer_that_failed_after_release_charges_every_threshold() {
+        let mut t = trace_with_score(0.2);
+        assert_eq!(trace_pair(&t, &[]), None);
+        t.stream_window = Some(firstpass_core::WindowRecord {
+            hold_chars: 20,
+            released_chars: 40,
+            outcome: firstpass_core::WindowOutcome::FailedAfterRelease,
+            reason: None,
+            first_release_ms: None,
+            cost_estimated: false,
+        });
+        assert_eq!(trace_pair(&t, &[]), Some((1.0, false)));
+        let mut outcome = |outcome, released_chars| {
+            let w = t.stream_window.as_mut().unwrap();
+            (w.outcome, w.released_chars) = (outcome, released_chars);
+            trace_pair(&t, &[])
+        };
+        use firstpass_core::WindowOutcome::{ClientDisconnected, UpstreamCut};
+        for abandoned in [ClientDisconnected, UpstreamCut] {
+            assert_eq!(outcome(abandoned, 40), Some((1.0, false)));
+            assert_eq!(outcome(abandoned, 0), None, "nothing was shown");
+        }
     }
 
     #[test]

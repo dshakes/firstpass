@@ -176,12 +176,12 @@ curl http://localhost:8080/healthz           # 200 when ready</code></pre></div>
   <thead><tr><th>Header</th><th>Meaning</th></tr></thead>
   <tbody>
     <tr><td><code>x-firstpass-served-model</code>, <code>-rung</code>, <code>-route</code></td><td>The model, ladder rung and route index that served.</td></tr>
-    <tr><td><code>x-firstpass-reason</code></td><td><code>first_pass</code>, <code>escalated_gate_fail</code>, <code>escalated_provider_error</code>, <code>pinned</code>, <code>passthrough</code>, <code>cache_hit</code>, <code>best_attempt</code>, <code>budget_stop</code>, <code>error</code>; <code>breaker</code> on a breaker refusal.</td></tr>
+    <tr><td><code>x-firstpass-reason</code></td><td><code>first_pass</code>, <code>escalated_gate_fail</code>, <code>escalated_provider_error</code>, <code>pinned</code>, <code>passthrough</code>, <code>cache_hit</code>, <code>best_attempt</code>, <code>budget_stop</code>, <code>failed_after_release</code>, <code>error</code>; <code>breaker</code> on a breaker refusal.</td></tr>
     <tr><td><code>x-firstpass-gated</code></td><td><code>true</code> or <code>false</code>.</td></tr>
     <tr><td><code>x-firstpass-ungated-reason</code></td><td>Present when an enforce route was bypassed or no gate reached a verdict.</td></tr>
     <tr><td><code>x-firstpass-losses</code></td><td><code>kind=count,kind=count</code> when translation dropped, rewrote or added something (<a href="providers.html#loss">table</a>).</td></tr>
     <tr><td><code>x-firstpass-model-sunset</code></td><td>The served model's configured <code>sunset</code> date, once inside the warning horizon (<a href="configuration.html#model-alias">config</a>).</td></tr>
-    <tr><td><code>x-firstpass-stream-mode</code></td><td><code>buffer</code> on enforced responses: the whole answer is gated before it is sent.</td></tr>
+    <tr><td><code>x-firstpass-stream-mode</code></td><td><code>buffer</code> on enforced responses: the whole answer is gated before it is sent. <code>window</code>: text may be sent before the gates have run (<a href="guarantee.html#window">what that means</a>).</td></tr>
   </tbody>
 </table></div>
 <p class="subh" id="errors">Errors on the model endpoints</p>
