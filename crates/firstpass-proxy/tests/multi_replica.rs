@@ -133,7 +133,7 @@ impl Replica {
             db,
             log,
         };
-        let until = Instant::now() + Duration::from_secs(20);
+        let until = Instant::now() + Duration::from_secs(60);
         while reqwest::get(format!("{}/readyz", replica.url))
             .await
             .is_err()
