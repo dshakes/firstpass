@@ -213,7 +213,7 @@
   <li><b>The guardrail does not see them.</b> It acts on outcomes reported from outside, and its reaction would turn the gates off.</li>
   <li><b>The tail is not a filter.</b> It holds back the end of the answer, not the part that is wrong. For text that must never leave, use a blocking guard gate, which needs <code>buffer</code>.</li>
 </ul>
-<p>An answer no longer than the window is never partly shown and behaves as in <code>buffer</code>. The receipt's <code>stream_window</code> says how many characters left before the verdict and how it ended. Tested against local mock upstreams, not against a live provider.</p>
+<p>An answer no longer than the window is never partly shown and behaves as in <code>buffer</code>. The receipt's <code>stream_window</code> says how many characters left before the verdict and how it ended. Tested against local mock upstreams, and run by hand against Anthropic and OpenAI for v0.12.0.</p>
 
 <h2 id="gauges">The two gauges<a class="anchor" href="#gauges" aria-label="Link to this section">#</a></h2>
 <div class="tldr">The guarantee is observable in Prometheus in real time: <code>firstpass_serve_threshold</code> tracks the live adaptive threshold, and <code>firstpass_realized_served_failure</code> is the measured failure rate from reported outcomes. Alert on the second approaching your target <code>α</code>.</div>

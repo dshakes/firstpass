@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-23
+
 ### Upgrading
 - **The proxy does not start if a config has one of these.** Run `firstpass doctor` with your config
   first. Each error names the rung or gate.

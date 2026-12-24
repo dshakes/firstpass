@@ -67,7 +67,7 @@ These two gates check structure, not correctness. Add your test suite as a gate 
 | Kubernetes | [Helm chart](deploy/helm/firstpass) |
 | Binaries | [Releases](https://github.com/dshakes/firstpass/releases) |
 
-Parts of this README describe `main`, ahead of v0.11.0: budgets per session, breakers, session pinning, `spend`, `checkpoint`, the coding-agent preset and more ([CHANGELOG, Unreleased](CHANGELOG.md)). To get them, build from source:
+This README describes v0.12.0 ([CHANGELOG](CHANGELOG.md)). To build from source instead:
 
 ```bash
 cargo install --git https://github.com/dshakes/firstpass firstpass-proxy
@@ -78,7 +78,7 @@ firstpass onboard --preset coding-agent          # dry run: one config for Claud
 
 ### Verify a release
 
-This applies to releases cut **after** this change. No release has been cut with it yet, so these commands find no attestation for v0.11.0 or earlier. With a [GitHub CLI](https://cli.github.com) that is logged in:
+This applies from v0.12.0 on; there is no attestation for v0.11.0 or earlier. With a [GitHub CLI](https://cli.github.com) that is logged in:
 
 ```bash
 # a file downloaded from the release page (archive, installer script, SBOM)
@@ -208,14 +208,20 @@ It is not a hosted service or a prompt-based classifier.
 - An audit needs every replica's export. `firstpass verify` checks the set and names one that is missing. Reports read one replica's receipts and say so.
 - No autoscaling: the caps and the receipts both depend on the number of replicas.
 
+**Verified by hand against hosted APIs** (2026-12-23, v0.12.0, a few dozen short requests; not a soak or a benchmark):
+- Anthropic, OpenAI and Gemini, each as passthrough and as an enforced ladder, buffered and streamed, with the cost on the receipt.
+- A Messages, Chat or Gemini client served by another vendor's model, including tool calls and a tool result.
+- Escalation on a failed gate within one vendor and across all three.
+- `stream = "window"` on Anthropic and OpenAI rungs from both client dialects, and a client leaving mid-stream.
+- Effort rungs (`@low`, `@high`) on Anthropic, OpenAI and Gemini; an Anthropic `@batch` rung; the embeddings relay; the Responses API.
+- A day cap that serves, then refuses, and still refuses after a restart. `firstpass verify` over all receipts.
+
 **Not verified:**
-- Anything in the unreleased work against a hosted provider. One local model (Ollama, `qwen2.5-coder:32b`) has been run through an enforced route by hand: buffered and `stream = "window"` answers on the Messages and Chat APIs, a client leaving mid-stream, and `firstpass verify` over the receipts.
+- The other built-in hosts (Groq, DeepSeek, Together, Fireworks, Mistral, OpenRouter, xAI, Cerebras), Azure, Bedrock and Vertex against their live endpoints. Of the local runtimes only Ollama has been run.
 - The Helm chart beyond a local kind cluster. Three replicas have been installed there, with a pod deleted, a scale-down to two, and all three chains exported and verified (`deploy/helm/tests/kind-replicas.sh`). No cloud cluster, load balancer or storage class has been tried.
 - Session-pinning savings on live traffic.
-- Effort rungs on current Claude models against the live API.
-- The non-Anthropic provider adapters against live endpoints.
 - OpenTelemetry `gen_ai.*` attribute names against the conventions registry (export itself is checked against a real collector).
-- `stream = "window"` against a hosted provider. It sends text before the gates have run, so a client can see part of an answer that then fails: a [weaker promise](docs/guide/guarantee.html#window) than the default.
+- Release attestations and the SBOM, until the first release built with them has been checked.
 - Proxy overhead against a real provider (there is a [mock-upstream benchmark](docs/benchmarks/proxy-overhead.md)).
 
 **Not built:**
