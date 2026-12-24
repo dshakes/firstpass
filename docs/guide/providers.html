@@ -354,26 +354,28 @@ api_key_envs = [&quot;GATEWAY_KEY_1&quot;, &quot;GATEWAY_KEY_2&quot;]   # 2 to 8
 <div class="recap">Pick the auth mode that matches the <b>endpoint</b> — Bedrock needs SigV4, Vertex needs GCP OAuth, Azure needs <code>azure_api_key</code>, everything else is <code>api_key</code>.</div>
 
 <h2 id="verify">Verification status<a class="anchor" href="#verify" aria-label="Link to this section">#</a></h2>
-<div class="tldr">Anthropic end-to-end and both inbound dialects were <b>live-verified</b> in earlier work. Other outbound dialects are <b>implemented</b> and tested against local mocks. Nothing unreleased has been run against a live provider.</div>
+<div class="tldr">Anthropic, OpenAI and Gemini were run by hand against their live APIs for v0.12.0 (2026-12-23): a few dozen short requests, not a soak. The other hosts are <b>implemented</b> and tested against local mocks.</div>
 <p>What has been run against live provider APIs, and what has not:</p>
 <div class="tblwrap"><table>
   <thead><tr><th>Path</th><th>Status</th></tr></thead>
   <tbody>
     <tr><td>Anthropic, end to end</td><td><span class="badge ok">live-verified</span></td></tr>
     <tr><td>Both inbound dialects</td><td><span class="badge ok">live-verified</span></td></tr>
-    <tr><td>Other outbound dialects</td><td><span class="badge warn">awaiting live wire verification</span></td></tr>
+    <tr><td>OpenAI and Gemini outbound, and serving one vendor's client from another vendor's model</td><td><span class="badge ok">live-verified</span></td></tr>
+    <tr><td>The other OpenAI-compatible hosts, Azure, Bedrock, Vertex</td><td><span class="badge warn">awaiting live wire verification</span></td></tr>
   </tbody>
 </table></div>
 <p class="subh" id="support">How each provider is set up, and what has checked it</p>
 <div class="tblwrap"><table>
   <thead><tr><th>Provider</th><th>Set up with</th><th>Checked by</th></tr></thead>
   <tbody>
-    <tr><td>Anthropic</td><td>built in</td><td>run live in earlier work; tests here against a mock</td></tr>
-    <tr><td>OpenAI</td><td>built in</td><td>tests here against a mock</td></tr>
+    <tr><td>Anthropic</td><td>built in</td><td>run live for v0.12.0; tests here against a mock</td></tr>
+    <tr><td>OpenAI</td><td>built in</td><td>run live for v0.12.0; tests here against a mock</td></tr>
     <tr><td>Groq, DeepSeek, Together, Fireworks, Mistral, OpenRouter, xAI, Cerebras</td><td>built in</td><td>the shared OpenAI-dialect code is tested here against a mock; the hosts themselves not verified</td></tr>
-    <tr><td>Ollama, LM Studio, vLLM, llama.cpp</td><td>preset</td><td>the printed block is tested here against a mock; the servers themselves not verified</td></tr>
+    <tr><td>Ollama</td><td>preset</td><td>run against a local Ollama for v0.12.0; the printed block is tested here against a mock</td></tr>
+    <tr><td>LM Studio, vLLM, llama.cpp</td><td>preset</td><td>the printed block is tested here against a mock; the servers themselves not verified</td></tr>
     <tr><td>Azure OpenAI</td><td>preset</td><td>tests here against a mock; not verified against Azure</td></tr>
-    <tr><td>Gemini</td><td>custom block</td><td>tests here against a mock</td></tr>
+    <tr><td>Gemini</td><td>custom block</td><td>run live for v0.12.0; tests here against a mock</td></tr>
     <tr><td>AWS Bedrock, Google Vertex</td><td>custom block</td><td>request building is tested here; no call has been made to either</td></tr>
     <tr><td>Any other OpenAI-compatible host</td><td>custom block</td><td>not verified</td></tr>
   </tbody>

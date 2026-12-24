@@ -162,7 +162,7 @@ one rung higher instead of streaming the same failure again.
 - `released_chars` counts what the client's connection took when the client left, otherwise what was
   queued for it before the verdict. Neither proves a person saw it.
 - Clients must handle a stream that ends in an error after text. Most SDKs raise.
-- Not run against a live provider.
+- Run by hand against Anthropic and OpenAI (2026-12-23); not under load.
 
 ## Alternatives considered
 
