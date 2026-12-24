@@ -12,6 +12,7 @@
 //! revocations (kept in its SQLite store).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -373,11 +374,18 @@ fn nano_down(usd: f64) -> i64 {
 // fp:vk:ready, fp:vk:owner, fp:vk:beat   hashes by replica: server confirmed, "<server>|<process>",
 //                       last report. A process is named by when it joined, so names have an order.
 //                       An owner from another server is out of date and claims nothing.
+// fp:vk:gen       how many times the state was confirmed by every replica, on any server: one more
+//                 each time. A replica remembers the highest it has seen.
 // fp:vk:ver       changes when keys, revocations or teams do
 
 /// Shared by every script below. The clock is Redis's, so replicas cannot disagree about the day. A
 /// server that was demoted refuses, also what only reads: its state is on the way to being old. So
 /// does one that was told to evict: from then on nothing in it can be relied on.
+///
+/// `SEEN` is set in front of it ([`call_as`]): the latest confirmed state the caller has seen. A
+/// server that holds an earlier one was left behind: another took its place, the replicas confirmed
+/// their state there, and this one was never demoted. Its state is unconfirmed from then on, as
+/// after a restart, until every replica has written back its part here.
 const PRELUDE: &str = r"
 local repl,mem=redis.call('INFO','replication'),redis.call('INFO','memory')
 if not string.find(repl,'role:master',1,true) then
@@ -393,6 +401,12 @@ local t=redis.call('TIME')
 local ms=t[1]*1000+math.floor(t[2]/1000)
 local day=math.floor(t[1]/86400)
 local function s(n) return string.format('%.0f',n) end
+local gen=tonumber(redis.call('GET','fp:vk:gen') or '0')
+if gen<SEEN then
+  gen=SEEN
+  redis.call('SET','fp:vk:gen',s(gen))
+  redis.call('DEL','fp:vk:run','fp:vk:ready')
+end
 local function ready() return run and redis.call('GET','fp:vk:run')==run end
 local function who(o,i)
   local w=redis.call('HGET','fp:vk:owner',o)
@@ -461,7 +475,8 @@ return {'ok'}
 ///
 /// A request that gave up waiting must not be reserved later, so one that arrives after its
 /// deadline does nothing, nor does one that a write-back has already counted. Revocation is read
-/// again: nothing is reserved after a revoke returned. If the key's last request cost more than
+/// again: nothing is reserved after a revoke returned. So is the team's cap: one lowered since the
+/// key was looked up binds this request, and a team that is gone allows nothing. If the key's last request cost more than
 /// `nano`, that is reserved instead; the amount held is the last value of the answer.
 const RESERVE: &str = r"
 if not ready() then return {'restoring',s(ms),s(day)} end
@@ -474,7 +489,9 @@ if tonumber(redis.call('HGET','fp:vk:inflight',key) or '0')>=tonumber(ARGV[10]) 
   return {'full',s(ms),s(day)}
 end
 n=math.max(n,tonumber(redis.call('HGET',U..s(day),'c:'..key) or '0'))
-for p,cap in pairs({['k:'..key]=amount(ARGV[8]),['t:'..team]=amount(ARGV[9])}) do
+local tc,team_cap=tonumber(redis.call('HGET','fp:vk:teams',team) or ''),0
+if tc and tc>0 then team_cap=math.min(amount(ARGV[9]),math.floor(tc*1e9+1e-3)) end
+for p,cap in pairs({['k:'..key]=amount(ARGV[8]),['t:'..team]=team_cap}) do
   local used=tonumber(redis.call('HGET',U..s(day),p) or '0')
   if used>=cap or used+n>cap then return {'full',s(ms),s(day)} end
 end
@@ -508,7 +525,7 @@ return {'ok',s(ms),s(day)}
 ";
 
 /// `replica process silent-ms version-copied replicas`: report, and take back the slots of silent
-/// replicas. Answers with the replicas that have not confirmed the state.
+/// replicas. Answers with the replicas that have not confirmed the state, and the generation.
 ///
 /// Only slots are taken back. The reservations stay open, so that a replica that was cut off and not
 /// killed can still settle them at what they cost. It takes its slots again when it reports. After an
@@ -545,7 +562,7 @@ if not ready() then
   end
 end
 return {'ok',s(ms),s(day),redis.call('GET','fp:vk:ver') or '0',ready() and '1' or '0',
-  table.concat(missing,', ')}
+  table.concat(missing,', '),s(gen)}
 ";
 
 /// `replica process replicas boot|live state deadline-ms`: write back what this replica knows.
@@ -616,7 +633,10 @@ local everyone=true
 for i=0,tonumber(ARGV[3])-1 do
   if redis.call('HGET','fp:vk:ready',s(i))~=run then everyone=false end
 end
-if everyone then redis.call('SET','fp:vk:run',run) end
+if everyone and redis.call('GET','fp:vk:run')~=run then
+  redis.call('SET','fp:vk:run',run)
+  redis.call('SET','fp:vk:gen',s(gen+1))
+end
 redis.call('INCR','fp:vk:ver')
 redis.call('HSET','fp:vk:beat',o,s(ms)..'|0')
 local out={'ok',s(ms),s(day)}
@@ -674,7 +694,18 @@ pub(crate) async fn call(
     script: &str,
     args: &[&str],
 ) -> Result<Vec<String>, SharedError> {
-    let out = conn.eval(&format!("{PRELUDE}{script}"), args).await?;
+    call_as(conn, 0, script, args).await
+}
+
+/// [`call`] by a replica whose latest confirmed state of the shared store was generation `seen`.
+async fn call_as(
+    conn: &Conn,
+    seen: u64,
+    script: &str,
+    args: &[&str],
+) -> Result<Vec<String>, SharedError> {
+    let script = format!("local SEEN={seen}\n{PRELUDE}{script}");
+    let out = conn.eval(&script, args).await?;
     match out.first().map(String::as_str) {
         Some("restoring") => Err(SharedError::Restoring),
         Some("fenced") => Err(SharedError::Fenced),
@@ -793,6 +824,8 @@ pub struct Cluster {
     process: String,
     db_path: String,
     local: Mutex<Local>,
+    /// The latest generation of the state this replica has seen confirmed, also kept in its store.
+    seen: AtomicU64,
     wake: Notify,
 }
 
@@ -811,6 +844,14 @@ impl Cluster {
         let conn = Conn::open(url).await?;
         // Today is Redis's day, not this machine's.
         let ms: i64 = at(&call(&conn, BEATS, &[]).await?, 0)?;
+        let now = Timestamp::from_millisecond(ms)?;
+        let path = db_path.to_owned();
+        let (seeds, defs, seen) = tokio::task::spawn_blocking(move || {
+            let store = VkStore::open(&path)?;
+            let spent = crate::vk::spent_today(&store, &path, now)?;
+            Ok::<_, VkError>((spent, store.defs()?, store.seen_generation()?))
+        })
+        .await??;
         let this = Arc::new(Self {
             conn,
             ordinal: ordinal.to_string(),
@@ -818,15 +859,9 @@ impl Cluster {
             process: format!("{ms:013}-{}", uuid::Uuid::now_v7().simple()),
             db_path: db_path.to_owned(),
             local: Mutex::default(),
+            seen: AtomicU64::new(seen),
             wake: Notify::new(),
         });
-        let now = Timestamp::from_millisecond(ms)?;
-        let path = this.db_path.clone();
-        let (seeds, defs) = tokio::task::spawn_blocking(move || {
-            let store = VkStore::open(&path)?;
-            Ok::<_, VkError>((crate::vk::spent_today(&store, &path, now)?, store.defs()?))
-        })
-        .await??;
         {
             let mut l = this.lock();
             for (key, team, usd) in seeds {
@@ -844,7 +879,8 @@ impl Cluster {
     }
 
     async fn call(&self, script: &str, args: &[&str]) -> Result<Vec<String>, SharedError> {
-        let out = call(&self.conn, script, args).await?;
+        let seen = self.seen.load(Ordering::Acquire);
+        let out = call_as(&self.conn, seen, script, args).await?;
         if let Ok(ms) = at(&out, 1) {
             self.lock().clock = Some((ms, Instant::now()));
         }
@@ -1127,6 +1163,7 @@ impl Cluster {
             self.call(BEAT, &args).await
         };
         let out = beat(copied).await?;
+        self.saw(at(&out, 6)?).await;
         *waiting_for = out.get(5).cloned().unwrap_or_default();
         let confirmed = out.get(4).map(String::as_str) == Some("1");
         // A copy taken before every replica has reported could lack a revocation one of them has.
@@ -1149,10 +1186,28 @@ impl Cluster {
         }
     }
 
+    /// Remember the generation of the state, here and in this replica's store: a server that holds
+    /// an earlier one is not believed again, by this process or the next.
+    // ponytail: learned with the report, so up to SYNC_EVERY after the state was confirmed. Every
+    // script could answer with it if that second ever matters.
+    async fn saw(&self, generation: u64) {
+        if self.seen.fetch_max(generation, Ordering::AcqRel) >= generation {
+            return;
+        }
+        let path = self.db_path.clone();
+        let save = move || VkStore::open(&path)?.saw_generation(generation);
+        if !matches!(tokio::task::spawn_blocking(save).await, Ok(Ok(()))) {
+            tracing::error!(
+                "could not note the shared store's generation in this replica's store: after a \
+                 restart it may believe a redis that was left behind"
+            );
+        }
+    }
+
     /// Redis has lost its state, or part of it: write back this replica's.
     async fn restore(&self) -> Result<(), SharedError> {
         tracing::warn!(
-            "redis restarted, failed over or was flushed: restoring this replica's part. Virtual \
+            "redis restarted, failed over, was flushed or was left behind: restoring this replica's part. Virtual \
              keys are refused until every replica has done so"
         );
         let path = self.db_path.clone();
@@ -1527,8 +1582,23 @@ mod tests {
             assert!(call(&conn, SETTLE, &bad).await.is_err(), "{n}");
         }
         assert!((spent().await - 0.8).abs() < 1e-9);
-        // Settled twice, charged once. `c` was refused, so nothing was sent for it.
-        for (r, usd) in [("a", 0.1), ("a", 0.1), ("c", 0.0)] {
+        // A team cap lowered after the key was looked up binds: the caps a request brings along
+        // are only as new as its lookup. So does a team that is gone.
+        admin.set_team_budget("acme", 0.85).await.unwrap();
+        let stale = c.reserve("stale", id, "acme", 0.1, (1.0, 5.0, 9)).await;
+        assert_eq!(stale.unwrap(), Reserved::Full);
+        let gone = c.reserve("gone", id, "nobody", 0.1, (1.0, 5.0, 9)).await;
+        assert_eq!(gone.unwrap(), Reserved::Full);
+        admin.set_team_budget("acme", 5.0).await.unwrap();
+        assert!((spent().await - 0.8).abs() < 1e-9);
+        // Settled twice, charged once. The refused ones sent nothing.
+        for (r, usd) in [
+            ("a", 0.1),
+            ("a", 0.1),
+            ("c", 0.0),
+            ("stale", 0.0),
+            ("gone", 0.0),
+        ] {
             c.settle(r.to_owned(), usd);
         }
         c.drain(CALL_TIMEOUT).await;
@@ -1638,6 +1708,7 @@ mod tests {
             process: other.to_owned(),
             db_path: String::new(),
             local: Mutex::default(),
+            seen: AtomicU64::new(0),
             wake: Notify::new(),
         };
         busy.lock().done = (0..=BATCH).map(|i| (i.to_string(), 0)).collect();
@@ -1657,6 +1728,27 @@ mod tests {
         busy.lock().open.insert("z".to_owned(), open);
         busy.settle("z".to_owned(), 5e-9);
         assert_eq!(busy.lock().used()["k:k"], 5);
+
+        // A replica that has seen a later confirmed state than this server holds: the server was
+        // left behind. It is unconfirmed until its replicas have written back their part, which
+        // makes a later generation yet, and that is kept in the replica's store.
+        let report = async || c.report(&mut String::new(), &mut String::new()).await;
+        report().await.unwrap();
+        let seen = c.seen.load(Ordering::Acquire);
+        assert!(seen >= 1 && call_as(&conn, seen, LOOKUP, &[id]).await.is_ok());
+        let ahead = call_as(&conn, seen + 4, LOOKUP, &[id]).await;
+        assert!(matches!(ahead, Err(SharedError::Restoring)));
+        assert!(matches!(
+            call(&conn, LOOKUP, &[id]).await,
+            Err(SharedError::Restoring)
+        ));
+        c.restore().await.unwrap();
+        report().await.unwrap();
+        assert_eq!(c.seen.load(Ordering::Acquire), seen + 5);
+        let kept = VkStore::open(db.to_str().unwrap()).unwrap();
+        assert_eq!(kept.seen_generation().unwrap(), seen + 5);
+        kept.saw_generation(1).unwrap();
+        assert_eq!(kept.seen_generation().unwrap(), seen + 5);
 
         assert!(c.verify(key.plaintext()).await.unwrap().is_some());
         admin.revoke(id, now).await.unwrap();

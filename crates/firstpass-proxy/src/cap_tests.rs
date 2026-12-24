@@ -1672,3 +1672,43 @@ async fn the_day_ledger_does_not_confirm_a_guessed_key() {
     drop(stored_days(&state));
     assert_eq!(crate::store::day_spend(&conn, today).unwrap(), rows);
 }
+
+/// With no cap at all, a request that asks for more output than any model has must not leave a
+/// receipt that says it may have cost more money than exists. Relayed on each API, and enforced on a
+/// model whose window nobody knows (one that is known refuses the request before any call).
+#[tokio::test]
+async fn an_absurd_output_cap_does_not_make_an_absurd_receipt() {
+    const UNLISTED: &str = "anthropic/unlisted";
+    let price =
+        "[[price]]\nmodel = \"anthropic/unlisted\"\ninput_per_mtok = 1.0\noutput_per_mtok = 5.0\n";
+    let observe = "x-firstpass-mode: observe\r\n";
+    let calls = every_call()
+        .filter(|(api, _)| *api != Embeddings)
+        .map(|(api, stream)| (api, stream, observe, u64::MAX))
+        // An enforced request is parsed, and one that asks for more than a u32 is refused there.
+        .chain([false, true].map(|s| (Messages, s, "", u64::from(u32::MAX))));
+    for (api, stream, mode, most) in calls {
+        let case = format!("{api:?} stream={stream} {mode:?}");
+        let arrived = Arc::new(Semaphore::new(0));
+        let seen = arrived.clone();
+        let (url, _calls) = vendor(move |_| {
+            seen.add_permits(1);
+            std::future::pending()
+        })
+        .await;
+        let rung = if mode.is_empty() { UNLISTED } else { HAIKU };
+        let (state, mut rx) = app_state(&url, &[rung], price);
+        let state = with_grace(state, Duration::from_millis(300));
+        let addr = serve(&state, 1).await;
+        let (name, value) = api.key();
+        let headers = format!("{mode}{name}: {value}\r\n");
+        let body = api.body(stream, most, "hi");
+        let client = send(addr, api.uri(stream), &headers, &body).await;
+        permit(&arrived).await;
+        drop(client);
+        let t = receipt(&mut rx).await;
+        let cost = t.final_.total_cost_usd;
+        assert!(t.client_gone && t.cost_estimated, "{case}");
+        assert!(cost > 0.0 && cost < 1e3, "{case}: receipt says ${cost}");
+    }
+}

@@ -146,22 +146,41 @@ A connection that times out, breaks or answers that its server is a replica (`RE
 the next call opens a new one to the same address. So a Redis that died without closing its connections, or
 was demoted, is left for the one that now answers there. Scripts that only read refuse a replica as well.
 
-### One Redis, and no unfenced failover
+### Two primaries: a server that was left behind
 
 `run_id` and `master_replid` show that a server is not the one the state was confirmed under, or that it was
-demoted and promoted since. They cannot show that there are **two**. A primary that is cut off from the
-others but still reachable by a Firstpass replica, and not demoted, goes on admitting a key that was revoked on the new primary, and spends the same budget again.
-**Run one Redis. Use automatic failover only if the old primary is fenced: stopped, or made a replica,
-before the new one takes its address.** A failover fenced like that is handled as a restart (tested with
-local servers behind one address, not with a managed service or Sentinel).
+demoted and promoted since. They cannot show that there are **two**: a primary that is cut off from the
+others but still reachable by a Firstpass replica, and never demoted, looks exactly as it did.
 
-The same goes for the way back. If the address returns to the old primary, what it holds is checked again only
-if it was stopped or demoted in the meantime. If it was a primary all along, nothing in it has changed, it is
-believed, and a key revoked on the other server works again.
+So the state has a generation, `fp:vk:gen`. It goes up by one each time every replica has confirmed the state
+on a server. Each replica remembers the highest it has seen, in memory and in its own store, and sends it
+with every script. A server that holds an earlier generation was left behind: its state is unconfirmed from
+that call on, and virtual keys are refused there until **every** replica has written back its part, exactly as
+after a restart. A replica whose address leads back to the old primary is therefore refused, not served from
+its old books, and so is the process that replaces that replica if it has the same store. Measured with two
+local servers and two replicas: before this, the replica that went back was served 15 more $0.10 calls on a
+key with $0.50 left.
+
+What this does not cover:
+
+- **A process with no memory of the later state.** A pod that starts with an empty store (`persistence` off)
+  and whose address leads to the old primary believes it. Keep the replicas' stores on persistent volumes.
+- **The first second.** A replica learns the generation with its report, up to a second after the state was
+  confirmed.
+- **Replicas that never all reach the new server.** Then the new server is never confirmed and serves no
+  key, and the old one goes on alone. Nothing is spent twice, but a key revoked on the new server still works
+  on the old one.
+- **A call that was already reserved** on the old server ends there.
+- **MCP tool lists, pins and sessions** have no generation: a server that was left behind answers with the
+  ones it had.
+
+**Still: run one Redis, or fence the old primary on failover** (stop it, make it a replica, or set
+`min-replicas-to-write 1` so that a primary without a replica refuses writes). Tested with local servers
+behind one address, not with a managed service or Sentinel.
 
 ## Limits
 
-- One Redis, without unfenced failover (above).
+- Two primaries are noticed only by a replica that has seen the later one (above).
 - Redis Cluster and Sentinel are not supported: scripts touch keys in several slots, and the address is
   fixed. Client certificates are not supported.
 - `rediss://` is for `FIRSTPASS_REDIS_URL`. The `redis_url` of a challenger and of the caches takes

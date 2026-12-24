@@ -496,6 +496,10 @@ fn migrate_virtual_keys(conn: &Connection) -> Result<(), StoreError> {
         CREATE TABLE IF NOT EXISTS virtual_key_teams (
             tenant    TEXT PRIMARY KEY,
             daily_usd REAL NOT NULL CHECK (daily_usd > 0)
+        );
+        CREATE TABLE IF NOT EXISTS shared_store_seen (
+            id         INTEGER PRIMARY KEY CHECK (id = 0),
+            generation INTEGER NOT NULL
         );",
     )?;
     // Guarded ALTER (SQLite has no ADD COLUMN IF NOT EXISTS), then the partial index that needs it.

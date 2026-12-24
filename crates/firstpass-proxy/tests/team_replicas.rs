@@ -1197,6 +1197,68 @@ async fn a_dead_or_demoted_redis_is_left_for_the_one_behind_its_address() {
     t.redis.freeze(false);
 }
 
+/// Two servers that both take themselves for the primary: the replicas moved to a second one and
+/// confirmed their state there, and the first was never stopped, demoted or told. A replica whose
+/// address leads back to the first is not served from its old books. Nor is a process that starts
+/// in that replica's place and has only ever talked to the first: what the old one had seen is on
+/// its disk.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redis_that_was_left_behind_is_not_believed_again() {
+    for restarted in [false, true] {
+        let t = team!();
+        let second = Redis::start().await.unwrap();
+        let ways = [(); 2].map(|()| Arc::new(AtomicU64::new(t.redis.port.into())));
+        let urls = [
+            switchboard(Arc::clone(&ways[0])).await,
+            switchboard(Arc::clone(&ways[1])).await,
+        ];
+        let on = [0, 1].map(|i| [("FIRSTPASS_REDIS_URL", urls[i].as_str())]);
+        let (a, mut b) = tokio::join!(t.replica_with(0, &on[0]), t.replica_with(1, &on[1]));
+        t.team_budget(1000.0);
+        let key = t.new_key("--daily-usd 2");
+        a.until(&key, 200, SOON).await;
+        assert_eq!(a.send(&key, 5).await[&200], 5);
+        t.until_copied(1).await;
+
+        // Every open connection to it is closed; the server goes on as before.
+        let hang_up = async |r: &Redis| {
+            r.query::<i64>("CLIENT", &["KILL", "TYPE", "normal"])
+                .await
+                .unwrap();
+        };
+        for way in &ways {
+            way.store(second.port.into(), Ordering::SeqCst);
+        }
+        hang_up(&t.redis).await;
+        a.until(&key, 200, SOON).await;
+        b.until(&key, 200, SOON).await;
+        assert_eq!(b.send(&key, 10).await[&200], 10);
+        // Until both have reported once more, and so know the state was confirmed there.
+        tokio::time::sleep(3 * firstpass_proxy::shared::SYNC_EVERY).await;
+
+        // One address leads back to the first server, whose books say $0.50 of the $1.50 spent.
+        ways[1].store(t.redis.port.into(), Ordering::SeqCst);
+        if restarted {
+            drop(b);
+            b = t.replica_with(1, &on[1]).await;
+        } else {
+            hang_up(&second).await;
+        }
+        a.until(&key, 200, SOON).await;
+        let (x, y) = tokio::join!(a.send(&key, 20), b.send(&key, 20));
+        assert_eq!(
+            y.get(&200),
+            None,
+            "restarted={restarted}: served by a redis that was left behind"
+        );
+        assert_eq!(x[&200], 5, "restarted={restarted}");
+        assert!(
+            (t.provider.usd() - 2.0).abs() < 1e-9,
+            "restarted={restarted}"
+        );
+    }
+}
+
 /// Cut off for more than 15 seconds and not killed: a replica alone, or both because Redis was away.
 /// The call it had open ends after that and cost five times what was reserved. All of it counts.
 #[tokio::test(flavor = "multi_thread")]

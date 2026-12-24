@@ -342,7 +342,8 @@ these is refused for a VK (400), so a route added later is closed until it is li
 team cap set with `key team-budget`; a team with no budget row cannot get keys and its keys are
 refused. Days are UTC. Admission reserves `max(this key's last cost, sum of floors)` on both ledgers
 and refuses with 402 when it does not fit what is left, even with nothing spent. A request whose
-worst case exceeds the whole cap can never be admitted. At most `max_inflight` (default 8) requests
+worst case exceeds the whole cap can never be admitted. The team cap is read again at that
+reservation, so one lowered while the request's body was being read binds it. At most `max_inflight` (default 8) requests
 per key run at once.
 
 *The floor* of one upstream call is the body size in bytes counted as input tokens, plus the output
@@ -859,7 +860,9 @@ tokens plus the output cap, once per answer asked for). Observe passthrough and 
 same. The reservation is taken in one step with the check, and replaced by the actual cost when the
 call ends, so concurrent requests cannot together pass a cap. Spend is what receipts record, plus the
 worst case of a call that may have been billed and whose final usage was never read: a connection lost
-after the request was sent, a stream cut short, a cancelled speculative call. A 4xx or 5xx answer, or
+after the request was sent, a stream cut short, a cancelled speculative call. On a receipt that no cap
+stands behind, that worst case counts no more output than the largest window of any model in the bundled
+catalog, however much the request asked for. A 4xx or 5xx answer, or
 a call the vendor never had in full (no connection, an upload the transport reports as broken),
 releases its whole reservation, as does one that was reserved and then not sent. A connection reset
 part-way through a large upload is not always reported as a broken upload (on Linux it is not), and is
@@ -1185,7 +1188,7 @@ request whose worst case exceeds that or a cap is refused without asking Redis. 
 policy and a memory limit is refused by every script. `/readyz` is 503 while the store is unusable or this
 replica's identity was taken; a process that has not yet seen it confirmed and only waits for other replicas
 is ready, so that a rolling update can go on. A connection that times out or whose server
-is a replica is replaced. There must be one primary: no automatic failover unless the old one is fenced. A
+is a replica is replaced. A server that holds an earlier generation of the state than a replica has seen (`fp:vk:gen`, kept in each replica's store) was left behind by a failover and is unconfirmed until every replica has written back; a process with an empty store cannot tell, so the old primary should still be fenced. A
 replica killed with calls open leaves their reservations charged; one that was only silent settles them at
 their cost, and its in-flight slots are free after 15 s of silence. Redis holds SHA-256 hashes of key secrets and session ids, tool names,
 schemas and hashes, and amounts; no secret, prompt, answer or tool argument.

@@ -61,8 +61,11 @@
     replica, and with an image up to v0.12.0.
   - Use `rediss://`: without TLS, anyone on the network path can take over virtual keys. The certificate is
     checked against the system's CA certificates or `SSL_CERT_FILE`.
-  - Run one Redis, with no automatic failover unless the old primary is fenced. New runbook:
-    `docs/runbooks/shared-redis.md`.
+  - Run one Redis, or fence the old primary on failover. A replica that has seen a later confirmed state
+    refuses a Redis that was left behind, until every replica has written back to it; that memory is in the
+    replica's store, so keep `persistence` on. New runbook: `docs/runbooks/shared-redis.md`.
+  - A team cap is read again when a request's worst case is reserved, with one replica or several: a cap
+    lowered while the request's body was being read binds that request.
   - With virtual keys, `/readyz` answers 503 while the shared store cannot be used, and for good on a process
     whose identity another one took. While Redis is down no pod is ready, so the Service has no address.
   - Optional Helm `redis.networkPolicy`: only the proxy's pods may connect to a Redis in the same namespace.
@@ -71,6 +74,13 @@
   - Tested with local processes and Redis servers, not on a cluster.
 - Metrics `firstpass_shared_store_up`, `firstpass_vk_store_unavailable_total` and
   `firstpass_mcp_store_unavailable_total`.
+
+### Fixed
+- **A receipt could say a call may have cost trillions of dollars.** With no cap set, a relayed request that
+  asked for an absurd `max_tokens` and whose client left before the answer was receipted at that many
+  output tokens: $92 trillion for `u64::MAX` on a $5 model. So was an enforced one on a model whose
+  context window is not known. The estimate now counts no more output than the largest window of any
+  model in the bundled catalog. Caps are unchanged: under a cap such a request was, and is, refused.
 
 ### Security
 These were found by review in the shared store above and **existed only on unreleased `main`**. No release,
@@ -86,6 +96,11 @@ v0.12.0 included, has that code. If you run several replicas from a `main` build
   served it. It is now shared.
 - A steady stream of finished requests could hold up a replica's report, so that others took it for silent and
   released its in-flight slots.
+- **A Redis that was left behind by a failover and never demoted was believed again** by a replica whose
+  address led back to it: with two local servers, that replica was served 15 more $0.10 calls on a key with
+  $0.50 left. The state now has a generation that each replica remembers, also on disk; a server with an
+  earlier one is refused until every replica has written back. A pod with an empty store cannot tell: keep
+  `persistence` on, and still fence the old primary.
 
 ## [0.12.0] - 2026-12-23
 

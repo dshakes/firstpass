@@ -784,9 +784,9 @@ async fn vk_check(
     body: &[u8],
     features: impl FnOnce() -> Option<Features>,
 ) -> Result<(), ProxyError> {
-    if state.vk.is_none() {
+    let Some(vk) = &state.vk else {
         return Ok(());
-    }
+    };
     let Some(grant) = grant else {
         return Err(ProxyError::Unauthorized);
     };
@@ -836,7 +836,7 @@ async fn vk_check(
     )
     .map_err(|why| ProxyError::BadRequest(format!("{why}: not available with virtual keys")))?;
     let inbound_key = priced.filter(|p| floors.contains_key(p));
-    if grant.reserve(floors, inbound_key).await? {
+    if vk.reserve(grant, floors, inbound_key).await? {
         Ok(())
     } else {
         metrics::counter!("firstpass_vk_over_budget_total").increment(1);
@@ -6331,16 +6331,13 @@ fn reports_usage(trace: &Trace) -> bool {
     trace.attempts.iter().any(used)
 }
 
-/// The most one relayed call can cost, as the caps hold it ([`crate::vk::floors`]); 0 for a model
-/// with no price.
+/// The most one relayed call can have cost ([`crate::vk::unread_cost`]); 0 for a model with no
+/// price.
 fn worst_case(config: &ProxyConfig, provider: &str, model: Option<&str>, body: &[u8]) -> f64 {
     let Some(rung) = model.map(|m| rung_of(provider, m)) else {
         return 0.0;
     };
-    crate::vk::floors(&config.prices, std::iter::once(rung.as_str()), body, 0)
-        .ok()
-        .and_then(|f| f.get(&rung).copied())
-        .unwrap_or(0.0)
+    crate::vk::unread_cost(&config.prices, &rung, body).unwrap_or(0.0)
 }
 
 /// The most a stream that broke off can have cost: the input the vendor reported (it does so at the
