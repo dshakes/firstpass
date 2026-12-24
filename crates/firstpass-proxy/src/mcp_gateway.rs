@@ -139,7 +139,7 @@ pub enum McpGatewayError {
     /// The receipt store could not be opened.
     #[error(transparent)]
     Store(#[from] crate::store::StoreError),
-    /// The store shared by several replicas cannot be used (ADR 0023).
+    /// The store shared by several replicas cannot be used (ADR 0025).
     #[error(transparent)]
     Shared(#[from] SharedError),
 }
@@ -553,7 +553,7 @@ fn filter_page(def: &McpServerDef, cache: &mut ToolCache, result: &mut Map<Strin
     result.insert("cacheScope".to_owned(), json!("private"));
 }
 
-// ---- state shared by replicas (ADR 0023) -------------------------------------------------------
+// ---- state shared by replicas (ADR 0025) -------------------------------------------------------
 //
 // fp:mcp:tools:<server>  hash  "t:<tenant>" -> "<version>|<stamp>|<ToolCache as JSON>"
 //                              "gen" -> how often the server said its tools changed
@@ -1349,7 +1349,7 @@ async fn handle(
     serve(gw, tenant, server_id, session, headers, body).await
 }
 
-/// The shared store gave no answer: nothing is forwarded (ADR 0023).
+/// The shared store gave no answer: nothing is forwarded (ADR 0025).
 fn state_unavailable(id: &Value, e: &SharedError) -> Response {
     metrics::counter!("firstpass_mcp_store_unavailable_total").increment(1);
     tracing::warn!(error = %e, "mcp request refused: the shared store gave no answer");

@@ -1,4 +1,4 @@
-//! The state several replicas share through Redis (ADR 0023): virtual keys, their spend, rate and
+//! The state several replicas share through Redis (ADR 0025): virtual keys, their spend, rate and
 //! in-flight counts. The MCP gateway keeps its own scripts and uses [`Conn`] from here.
 //!
 //! Redis decides; nothing here answers from a cache. A key is looked up in Redis on every request,

@@ -1173,7 +1173,7 @@ a shadow's `max_usd_per_day`, and runs the e-process at `delta`/N, at startup an
 `/v1/experiments` and `/v1/capabilities` carry `replica: {id, of}`, and feedback on a receipt another
 replica wrote is a 404 that says so.
 
-**Shared state (ADR 0023).** With `FIRSTPASS_REDIS_URL` set, Redis is the source of truth for virtual
+**Shared state (ADR 0025).** With `FIRSTPASS_REDIS_URL` set, Redis is the source of truth for virtual
 keys, revocations, team caps, spend, open reservations, rates, in-flight counts, MCP tool pins and MCP
 sessions; no replica caches an answer. Key and team caps are not divided by N. One script checks both
 caps and reserves the worst case before the upstream call; the cost replaces it afterwards. A revoked key

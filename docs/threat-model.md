@@ -138,7 +138,7 @@ Anyone who can reach the listener can try to hold its capacity or spend its budg
 | Denial of service | One caller uses up a cap others share | The day cap is reserved before each call and settled after; calls with no credential are metered in their own `nokey:{tenant}` bucket, so they cannot refuse paid traffic | Reservations are worst-case, so abandoned or lost calls are charged in full to the bucket they share. Gate spend is charged after the fact and can pass a cap. Caps are per process: N replicas each enforce cap/N, and changing N during a day can allow up to twice `per_day_usd` that day |
 | Tampering | A restart or crash resets the day cap | Settled spend is stored and read back at start; open reservations are not stored | A kill can lose the last moments of settled spend and any call still in flight |
 
-### 7. The Redis that replicas share (ADR 0023)
+### 7. The Redis that replicas share (ADR 0025)
 
 With virtual keys or the MCP gateway on several replicas, `FIRSTPASS_REDIS_URL` names a Redis that
 decides who may spend how much. It is part of the trusted base.

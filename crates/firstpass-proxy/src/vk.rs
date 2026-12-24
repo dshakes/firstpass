@@ -74,7 +74,7 @@ pub enum VkError {
     /// The database failed.
     #[error(transparent)]
     Store(#[from] StoreError),
-    /// The store shared by several replicas refused or did not answer (ADR 0023).
+    /// The store shared by several replicas refused or did not answer (ADR 0025).
     #[error(transparent)]
     Shared(#[from] crate::shared::SharedError),
     /// A lock was poisoned by a panicking holder (callers must treat this as a denial).
@@ -485,7 +485,7 @@ impl VkStore {
         Ok(created)
     }
 
-    /// Everything in this store that several replicas share (ADR 0023).
+    /// Everything in this store that several replicas share (ADR 0025).
     ///
     /// # Errors
     /// [`VkError::Store`] on a database error.
@@ -1777,7 +1777,7 @@ pub struct Grant {
     shared: Option<Held>,
 }
 
-/// A grant's side of the shared ledger (ADR 0023).
+/// A grant's side of the shared ledger (ADR 0025).
 #[derive(Debug)]
 struct Held {
     cluster: Arc<crate::shared::Cluster>,
@@ -2340,7 +2340,7 @@ fn unavailable(e: &crate::shared::SharedError) -> ProxyError {
     ProxyError::KeyStoreUnavailable
 }
 
-/// [`build`], then join the other replicas when `FIRSTPASS_REDIS_URL` is set (ADR 0023).
+/// [`build`], then join the other replicas when `FIRSTPASS_REDIS_URL` is set (ADR 0025).
 ///
 /// # Errors
 /// As [`build`], or when the shared store cannot be used.

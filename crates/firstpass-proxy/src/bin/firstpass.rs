@@ -332,7 +332,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-/// `firstpass mcp-repin <server_id>` (ADR 0023).
+/// `firstpass mcp-repin <server_id>` (ADR 0025).
 async fn cmd_mcp_repin(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let url = std::env::var("FIRSTPASS_REDIS_URL").unwrap_or_default();
     let [server] = args else {

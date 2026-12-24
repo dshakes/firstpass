@@ -45,7 +45,7 @@ existingSecret: ""
 # Extra plain environment variables, e.g. OTEL_EXPORTER_OTLP_ENDPOINT or FIRSTPASS_MODE.
 env: []
 
-# The Redis that pods share for virtual keys and the MCP gateway (ADR 0023). Needed for those two with
+# The Redis that pods share for virtual keys and the MCP gateway (ADR 0025). Needed for those two with
 # replicaCount above 1, not used otherwise. While it is down, every virtual key and MCP call is refused.
 # Whoever can write to it can create keys and raise budgets: give it a password, a private network and
 # a database number of its own. No TLS, no Redis Cluster; maxmemory-policy must not be allkeys-*.

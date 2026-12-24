@@ -221,7 +221,7 @@ pub enum ProxyError {
     ModelNotAllowed,
 
     /// The store virtual keys share between replicas did not answer, so nothing is known about the
-    /// key (ADR 0023). Nothing is forwarded.
+    /// key (ADR 0025). Nothing is forwarded.
     #[error("virtual key store unavailable")]
     KeyStoreUnavailable,
 

@@ -1,4 +1,4 @@
-# ADR 0023 — Virtual keys and the MCP gateway on several replicas
+# ADR 0025 — Virtual keys and the MCP gateway on several replicas
 
 - **Status:** Accepted (2026-12-23). Virtual keys and the MCP gateway stay **experimental and off by
   default** (ADR 0017, ADR 0018).

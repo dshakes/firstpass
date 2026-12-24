@@ -1661,7 +1661,7 @@ struct KeyListing {
     status: &'static str,
 }
 
-/// Where the keys are: this proxy's own database, or the store its replicas share (ADR 0023).
+/// Where the keys are: this proxy's own database, or the store its replicas share (ADR 0025).
 #[derive(Debug, Clone, Copy)]
 pub enum KeyHome<'a> {
     /// The SQLite database at this path.

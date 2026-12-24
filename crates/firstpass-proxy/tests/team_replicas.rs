@@ -1,5 +1,5 @@
 //! Virtual keys and the MCP gateway on two real `firstpass up` processes that share one real Redis
-//! (ADR 0023). A mock provider adds up what it bills, so a budget is checked at the bill.
+//! (ADR 0025). A mock provider adds up what it bills, so a budget is checked at the bill.
 //!
 //! Each test runs its own Redis, because some of them kill it: `redis-server` from PATH, else a
 //! container. `FIRSTPASS_TEST_REDIS_IMAGE=redis:7` picks a container and its image. With neither

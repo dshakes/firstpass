@@ -121,7 +121,7 @@ pub struct ProxyConfig {
     /// `FIRSTPASS_REPLICAS`, ADR 0022). `None` with both unset. Stamped on every receipt.
     pub replica: Option<ReplicaRef>,
     /// The Redis that virtual keys and the MCP gateway share between replicas
-    /// (`FIRSTPASS_REDIS_URL`, ADR 0023). `None`: both are per process, which needs one replica.
+    /// (`FIRSTPASS_REDIS_URL`, ADR 0025). `None`: both are per process, which needs one replica.
     pub redis_url: Option<RedisUrl>,
 }
 

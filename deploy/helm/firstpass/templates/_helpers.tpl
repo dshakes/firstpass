@@ -61,7 +61,7 @@ true
 {{- end -}}
 {{- end }}
 
-{{- /* Virtual keys and the MCP gateway on several replicas share a Redis (ADR 0023). The proxy refuses
+{{- /* Virtual keys and the MCP gateway on several replicas share a Redis (ADR 0025). The proxy refuses
 to start without it; this says so earlier, for what the values show. */ -}}
 {{- define "firstpass.checkShared" -}}
 {{- $redis := .Values.redis | default dict -}}
