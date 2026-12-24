@@ -33,6 +33,10 @@ async-trait = "0.1"
 # Optional L2 for the verified cache (ADR: multi-instance state). Feature-gated — the default
 # build has no Redis dependency, and a single-instance deployment never needs one.
 redis = { version = "0.27", default-features = false, features = ["tokio-comp", "connection-manager"] }
+# TLS to the shared Redis (ADR 0025). Both were in the tree already, through reqwest and gcp_auth;
+# redis's own TLS feature would add rustls-pemfile, which is unmaintained (RUSTSEC-2025-0134).
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-native-certs = "0.8"
 # Multi-tenant auth: Argon2id password hashing with constant-time verification (ADR 0004 §D1).
 argon2 = { version = "0.5", features = ["std"] }
 

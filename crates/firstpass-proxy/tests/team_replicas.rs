@@ -104,6 +104,21 @@ impl Redis {
         }
     }
 
+    /// Stop answering, with every connection left open, or go on.
+    fn freeze(&self, frozen: bool) {
+        if self.image.is_some() {
+            let verb = if frozen { "pause" } else { "unpause" };
+            let mut c = Command::new("docker");
+            c.args([verb, &self.name()]).stdout(Stdio::null());
+            assert!(c.status().unwrap().success());
+        } else {
+            signal(
+                self.proc.as_ref().unwrap(),
+                if frozen { "-STOP" } else { "-CONT" },
+            );
+        }
+    }
+
     /// No goodbye, as in a crash.
     fn kill(&mut self) {
         if self.image.is_some() {
@@ -144,6 +159,30 @@ impl Drop for Redis {
         self.kill();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+fn signal(proc: &Child, signal: &str) {
+    let pid = proc.id().to_string();
+    let sent = Command::new("kill").args([signal, &pid]).status().unwrap();
+    assert!(sent.success());
+}
+
+/// An address that stays while the server behind it changes, like a Kubernetes Service: open
+/// connections stay where they are, new ones go to the port named now.
+async fn switchboard(to: Arc<AtomicU64>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("redis://{}/0", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut from, _)) = listener.accept().await {
+            let port = u16::try_from(to.load(Ordering::SeqCst)).unwrap();
+            tokio::spawn(async move {
+                if let Ok(mut to) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                    let _ = tokio::io::copy_bidirectional(&mut from, &mut to).await;
+                }
+            });
+        }
+    });
+    url
 }
 
 // ---- mock provider -----------------------------------------------------------------------------
@@ -188,9 +227,18 @@ async fn answer(State(bill): State<Arc<Bill>>, body: Bytes) -> Json<Value> {
     let tokens = req["max_tokens"].as_u64().unwrap();
     let now = bill.now.fetch_add(1, Ordering::SeqCst) + 1;
     bill.most.fetch_max(now, Ordering::SeqCst);
+    // Now and then a provider charges more than anyone asked for.
+    let tokens = if req.to_string().contains("overbill") {
+        tokens * 5
+    } else {
+        tokens
+    };
     bill.tokens.fetch_add(tokens, Ordering::SeqCst);
     if req.to_string().contains("never answered") {
         std::future::pending::<()>().await;
+    }
+    if req.to_string().contains("slowly") {
+        tokio::time::sleep(Duration::from_secs(21)).await;
     }
     tokio::time::sleep(Duration::from_millis(30)).await;
     bill.now.fetch_sub(1, Ordering::SeqCst);
@@ -339,7 +387,7 @@ impl Team {
 
     /// Today's spend of `key` over all replicas, open reservations included.
     async fn spent(&self, key: &str) -> f64 {
-        let (_, spent) = self.admin().await.list(None).await.unwrap();
+        let (_, spent, _) = self.admin().await.list(None).await.unwrap();
         let id = key.split('.').next().unwrap();
         spent.iter().find(|s| s.0 == id).map_or(0.0, |s| s.1)
     }
@@ -472,6 +520,11 @@ async fn a_key_revoked_on_one_replica_is_refused_on_the_other() {
     }
     let again = t.key(1, &format!("revoke {}", key.split('.').next().unwrap()));
     assert!(text(&again).contains("already revoked"), "{}", text(&again));
+    assert!(
+        text(&again).contains("all 2 running replicas have saved it"),
+        "{}",
+        text(&again)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -676,13 +729,259 @@ async fn an_old_snapshot_does_not_revive_a_key_or_a_budget() {
         assert_eq!(a.status(&revoked).await, 503);
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    // And it says so, in every place an operator would look.
+    let metrics = reqwest::get(format!("{}/metrics", a.url)).await.unwrap();
+    let metrics = metrics.text().await.unwrap();
+    assert!(metrics.contains("firstpass_shared_store_up 0"), "{metrics}");
+    let log = a.logged();
+    assert!(
+        log.contains("until these replicas have restored their part"),
+        "{log}"
+    );
+    assert!(log.contains("replicas=1"), "{log}");
+    let listed = t.key(0, "list");
+    assert!(
+        text(&listed).contains("not every replica has confirmed"),
+        "{}",
+        text(&listed)
+    );
+    let id = revoked.split('.').next().unwrap();
+    let o = t.key(0, &format!("revoke {id}"));
+    assert!(text(&o).contains("not confirmed yet"), "{}", text(&o));
+
     let b = t.replica(1).await;
     a.until(&key, 200, SOON).await;
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let metrics = reqwest::get(format!("{}/metrics", a.url)).await.unwrap();
+        if metrics
+            .text()
+            .await
+            .unwrap()
+            .contains("firstpass_shared_store_up 1")
+        {
+            break;
+        }
+        assert!(Instant::now() < until, "the gauge stays at 0");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!text(&t.key(0, "list")).contains("not every replica"));
     assert_eq!(a.status(&revoked).await, 401);
     assert_eq!(b.status(&revoked).await, 401);
     // $1.00 settled, and the $0.30 in the snapshot that fp-1 was killed with.
     let (x, y) = tokio::join!(a.send(&key, 20), b.send(&key, 20));
     assert_eq!(x.get(&200).unwrap_or(&0) + y.get(&200).unwrap_or(&0), 7);
+}
+
+/// The server behind the address dies without closing its connections, and later one is demoted. Both
+/// times the replicas move to the one that answers there now, and nobody is served by the old one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_or_demoted_redis_is_left_for_the_one_behind_its_address() {
+    let mut t = team!();
+    let to = Arc::new(AtomicU64::new(t.redis.port.into()));
+    t.extra
+        .push(("FIRSTPASS_REDIS_URL", switchboard(Arc::clone(&to)).await));
+    let [a, b] = t.pair().await;
+    t.team_budget(1000.0);
+    let key = t.new_key("--daily-usd 2");
+    let revoked = t.new_key("");
+    a.until(&revoked, 200, SOON).await;
+    let o = t.key(1, &format!("revoke {}", revoked.split('.').next().unwrap()));
+    assert!(text(&o).contains("all 2 running"), "{}", text(&o));
+    assert_eq!(a.send(&key, 5).await[&200], 5);
+
+    // Dead: no answer, no error, no closed connection. An empty server takes its address.
+    let mut second = Redis::start().await.unwrap();
+    t.redis.freeze(true);
+    to.store(second.port.into(), Ordering::SeqCst);
+    let took = a.until(&key, 200, SOON).await;
+    println!("left a dead redis after {took:?}");
+    b.until(&revoked, 401, SOON).await;
+    assert_eq!(b.send(&key, 5).await[&200], 5);
+
+    // Demoted, and every connection to it stays open. `third` has a copy of the state, if it can be
+    // reached from it, and is the primary now.
+    let third = Redis::start().await.unwrap();
+    let port = second.port.to_string();
+    if second.image.is_none() {
+        third
+            .query::<String>("REPLICAOF", &["127.0.0.1", &port])
+            .await
+            .unwrap();
+        let until = Instant::now() + SOON;
+        while !third
+            .query::<String>("INFO", &["replication"])
+            .await
+            .unwrap()
+            .contains("link_status:up")
+        {
+            assert!(Instant::now() < until);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        third
+            .query::<String>("REPLICAOF", &["NO", "ONE"])
+            .await
+            .unwrap();
+    }
+    let port = third.port.to_string();
+    second
+        .query::<String>("REPLICAOF", &["127.0.0.1", &port])
+        .await
+        .unwrap();
+    // It still answers reads, but it is not the one to ask.
+    assert_eq!(a.status(&key).await, 503);
+    to.store(third.port.into(), Ordering::SeqCst);
+    let took = a.until(&key, 200, SOON).await;
+    println!("left a demoted redis after {took:?}");
+    second.kill();
+    b.until(&revoked, 401, SOON).await;
+    let (x, y) = tokio::join!(a.send(&key, 20), b.send(&key, 20));
+    assert_eq!(x.get(&200).unwrap_or(&0) + y.get(&200).unwrap_or(&0), 10);
+    assert!((t.provider.usd() - 2.0).abs() < 1e-9);
+    t.redis.freeze(false);
+}
+
+/// Cut off for more than 15 seconds and not killed: a replica alone, or both because Redis was away.
+/// The call it had open ends after that and cost five times what was reserved. All of it counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_outlives_a_silence_is_charged_what_it_cost() {
+    for whole_outage in [false, true] {
+        let t = team!();
+        let [a, b] = t.pair().await;
+        t.team_budget(1000.0);
+        let key = t.new_key("--daily-usd 10 --max-inflight 1");
+        b.until(&key, 200, SOON).await;
+        let open = tokio::spawn(a.request(&key, 200, "slowly, and overbill").send());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(b.status(&key).await, 402, "the one slot is taken");
+        if whole_outage {
+            t.redis.freeze(true);
+        } else {
+            signal(&a.proc, "-STOP");
+        }
+        tokio::time::sleep(Duration::from_millis(16_500)).await;
+        if whole_outage {
+            t.redis.freeze(false);
+            // Nobody was silent but Redis, so the slot is still taken.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert_eq!(b.status(&key).await, 402, "the slot was given away");
+        } else {
+            assert_eq!(
+                b.status(&key).await,
+                200,
+                "the slot of a silent replica is free"
+            );
+            signal(&a.proc, "-CONT");
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert_eq!(b.status(&key).await, 402, "it is back, and so is its call");
+        }
+        assert_eq!(open.await.unwrap().unwrap().status(), 200);
+        b.until(&key, 200, Duration::from_secs(5)).await;
+        let want = if whole_outage { 1.0 } else { 1.1 };
+        let until = Instant::now() + Duration::from_secs(5);
+        while (t.spent(&key).await - want).abs() > 1e-6 {
+            let spent = t.spent(&key).await;
+            assert!(
+                Instant::now() < until,
+                "outage {whole_outage}: {spent}, not {want}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!((t.provider.usd() - want).abs() < 1e-9);
+    }
+}
+
+/// `rediss://`: the certificate is checked, and keys work as without TLS.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shared_store_can_be_reached_over_tls() {
+    let mut t = team!();
+    let port = free_port();
+    let file = |name: &str| t.dir.join(name).to_str().unwrap().to_owned();
+    let made = Command::new("openssl")
+        .args([
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+        ])
+        .args([
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=DNS:localhost",
+        ])
+        // What signs itself is a CA to openssl, and rustls takes no CA for a server.
+        .args(["-addext", "basicConstraints=critical,CA:FALSE"])
+        .args(["-keyout", &file("tls.k"), "-out", &file("tls.crt")])
+        .output();
+    let mut c = Command::new("redis-server");
+    c.args([
+        "--port",
+        "0",
+        "--tls-port",
+        &port.to_string(),
+        "--bind",
+        "127.0.0.1",
+    ]);
+    c.args([
+        "--save",
+        "",
+        "--dir",
+        &file("."),
+        "--tls-auth-clients",
+        "no",
+    ]);
+    c.args([
+        "--tls-cert-file",
+        &file("tls.crt"),
+        "--tls-key-file",
+        &file("tls.k"),
+    ]);
+    c.stdout(Stdio::null()).stderr(Stdio::null());
+    let up = |p: &mut Child| {
+        let until = Instant::now() + SOON;
+        while Instant::now() < until && p.try_wait().unwrap().is_none() {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    };
+    let mut server = made
+        .ok()
+        .filter(|m| m.status.success())
+        .and_then(|_| c.spawn().ok());
+    if !server.as_mut().is_some_and(up) {
+        let required = std::env::var_os("FIRSTPASS_TEST_REDIS_TLS_REQUIRED").is_some();
+        assert!(!required, "openssl or a redis-server with TLS is missing");
+        eprintln!("SKIPPED: no openssl, or a redis-server without TLS");
+        return;
+    }
+    let mut server = server.unwrap();
+    let url = format!("rediss://localhost:{port}/0");
+    let no_ca = file("none");
+    let ca = file("tls.crt");
+    std::fs::write(&no_ca, "").unwrap();
+    t.extra.push(("FIRSTPASS_REDIS_URL", url));
+    // Not signed by anyone this machine trusts.
+    let o = t.command(&["key", "list"], 0).output().unwrap();
+    assert!(!o.status.success());
+    assert!(text(&o).contains("rediss://localhost"), "{}", text(&o));
+    t.extra.push(("SSL_CERT_FILE", no_ca));
+    let o = t.command(&["key", "list"], 0).output().unwrap();
+    assert!(
+        text(&o).contains("no CA certificates found"),
+        "{}",
+        text(&o)
+    );
+    t.extra.push(("SSL_CERT_FILE", ca));
+    let [a, b] = t.pair().await;
+    t.team_budget(1000.0);
+    let key = t.new_key("--daily-usd 1");
+    a.until(&key, 200, SOON).await;
+    let (x, y) = tokio::join!(a.send(&key, 20), b.send(&key, 20));
+    assert_eq!(x.get(&200).unwrap_or(&0) + y.get(&200).unwrap_or(&0), 10);
+    assert!(!a.logged().contains("not encrypted"));
+    let _ = server.kill();
+    let _ = server.wait();
 }
 
 /// Killed with a call open: its cost is unknown, so what was reserved for it stays charged. Its
@@ -884,7 +1183,12 @@ async fn a_redis_that_cannot_be_relied_on_is_refused_at_startup() {
     for (url, says) in [
         ("", "needs FIRSTPASS_REDIS_URL"),
         (&*nobody, "FIRSTPASS_REDIS_URL redis://127.0.0.1"),
-        ("rediss://127.0.0.1:1", "FIRSTPASS_REDIS_URL"),
+        (
+            "rediss://127.0.0.1:1",
+            "FIRSTPASS_REDIS_URL rediss://127.0.0.1:1",
+        ),
+        ("rediss://h:1/#insecure", "#insecure is not supported"),
+        ("unix:///r.sock?pass=hunter2", "must start with rediss://"),
         (&*evicts_url, "Set it to noeviction"),
     ] {
         let mut c = t.command(&["up"], 0);

@@ -563,6 +563,12 @@ fn filter_page(def: &McpServerDef, cache: &mut ToolCache, result: &mut Map<Strin
 // The stamp is Redis's run_id and `gen`. Tools under an older stamp are not used: the server said
 // they changed, or Redis restarted and may have forgotten that it did. Pins and blocks stay.
 
+/// Longest value of one tenant on one server: read whole on every call, and one server's tools must
+/// not fill the store every replica depends on.
+const MAX_STATE_BYTES: usize = 1024 * 1024;
+/// Pins outlive the tools they were made for, so a server that keeps renaming its tools adds up.
+const MAX_PINS: usize = 4 * MAX_TOOLS_PER_SERVER;
+
 /// `server tenant` -> current stamp, stored value.
 const LOAD: &str = r"
 local k='fp:mcp:tools:'..ARGV[1]
@@ -661,6 +667,15 @@ impl SharedGate {
     /// `false`: something changed since `was` was read.
     async fn store(&self, server: &str, tenant: &str, was: &Loaded) -> Result<bool, SharedError> {
         let json = serde_json::to_string(&was.cache).map_err(|_| SharedError::Corrupt("list"))?;
+        if json.len() > MAX_STATE_BYTES || was.cache.pins.len() > MAX_PINS {
+            return Err(SharedError::TooLarge(format!(
+                "the tools of MCP server {server} take {} bytes and {} pins; the replicas share at \
+                 most {MAX_STATE_BYTES} bytes and {MAX_PINS} pins per tenant and server. If they \
+                 add up over time, `firstpass mcp-repin {server}` starts over",
+                json.len(),
+                was.cache.pins.len()
+            )));
+        }
         let version = uuid::Uuid::now_v7().simple();
         let value = format!("{version}|{}|{json}", was.stamp);
         let args = [server, tenant, &was.stamp, &was.version, &value];
@@ -1766,8 +1781,12 @@ impl Exchange {
                 .filter_tools(&self.tenant, &self.server, result)
                 .await
         {
-            tracing::warn!(error = %e, "mcp tool list withheld: the shared store gave no answer");
-            let error = json!({"code": -32015, "message": STATE_UNAVAILABLE});
+            tracing::warn!(error = %e, "mcp tool list withheld: it could not be shared");
+            let message = match &e {
+                SharedError::TooLarge(why) => why,
+                _ => STATE_UNAVAILABLE,
+            };
+            let error = json!({"code": -32015, "message": message});
             let msg = json!({"jsonrpc": "2.0", "id": self.req_id, "error": error});
             return (msg, true, Outcome::RpcError, None);
         }
@@ -4212,6 +4231,22 @@ mod tests {
         let mut pins: Vec<_> = load().await.cache.pins.into_keys().collect();
         pins.sort();
         assert_eq!(pins, ["a1", "a2"]);
+        // What would not fit is refused, and what is there stays.
+        for (schema, pins) in [(MAX_STATE_BYTES, 0), (1, MAX_PINS)] {
+            let mut big = load().await;
+            let pin = |i| (format!("p{i}"), String::new());
+            big.cache.pins.extend((0..pins).map(pin));
+            let tool = CachedTool {
+                schema: Arc::new(json!("x".repeat(schema))),
+                def_hash: String::new(),
+                partial: false,
+            };
+            big.cache.tools.insert("big".to_owned(), tool);
+            let refused = gate.store(&id, "t", &big).await.unwrap_err().to_string();
+            assert!(refused.contains("take"), "{refused}");
+            assert!(refused.contains("1048576 bytes and 4096 pins"), "{refused}");
+        }
+        assert_eq!(load().await.cache.pins.len(), 2);
         // Another tenant's state is its own.
         assert!(gate.load(&id, "u").await.unwrap().cache.pins.is_empty());
         assert_eq!(repin(&url, &id).await.unwrap(), 1);

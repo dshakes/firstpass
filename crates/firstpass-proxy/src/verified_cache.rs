@@ -628,8 +628,11 @@ pub fn redact_redis_url(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return "<malformed redis url>".to_owned();
     };
+    // A `?` starts the query (`?user=..&pass=..`), unless an unescaped one is part of the password.
+    let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
     let host_part = match rest.rfind('@') {
         Some(i) => &rest[i + 1..],
+        None if query.contains('@') => "<redacted>",
         None => rest,
     };
     format!("{scheme}://{host_part}")
@@ -980,6 +983,17 @@ mod tests {
             "redis://cache:6379/0"
         );
         assert_eq!(redact_redis_url("rediss://u:p@h:6380"), "rediss://h:6380");
+        for (url, shown) in [
+            (
+                "redis+unix:///run/r.sock?user=u&pass=hunter2",
+                "redis+unix:///run/r.sock",
+            ),
+            ("redis://cache/0?pass=hun@ter2", "redis://<redacted>"),
+            ("redis://u:hun?ter2@cache/0", "redis://<redacted>"),
+            ("redis://u:hunter2@cache/0?pass=hunter2", "redis://cache/0"),
+        ] {
+            assert_eq!(redact_redis_url(url), shown);
+        }
         assert_eq!(redact_redis_url("nonsense"), "<malformed redis url>");
 
         for u in [

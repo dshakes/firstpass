@@ -1729,18 +1729,18 @@ impl<'a> KeyHome<'a> {
         }
     }
 
-    /// The keys, and what each has spent today.
+    /// The keys, what each has spent today, and whether every replica has confirmed that.
     async fn list(
         self,
         team: Option<&str>,
         now: jiff::Timestamp,
-    ) -> Result<(Vec<crate::vk::KeyRecord>, Vec<(String, f64)>), crate::vk::VkError> {
+    ) -> Result<(Vec<crate::vk::KeyRecord>, Vec<(String, f64)>, bool), crate::vk::VkError> {
         match self {
             Self::Local(db) => {
                 let store = crate::vk::VkStore::open(db)?;
                 let spend = store.spend_since(&crate::vk::utc_day(now))?;
                 let spend = spend.into_iter().map(|(id, _, usd)| (id, usd)).collect();
-                Ok((store.list(team)?, spend))
+                Ok((store.list(team)?, spend, true))
             }
             Self::Shared { url, .. } => Self::admin(url).await?.list(team).await,
         }
@@ -1856,7 +1856,14 @@ pub async fn key_run(
             if !pos.is_empty() {
                 return usage(format!("unexpected argument {:?}", pos[0]));
             }
-            let (keys, spend) = home.list(f.get("--tenant").copied(), now).await?;
+            let (keys, spend, confirmed) = home.list(f.get("--tenant").copied(), now).await?;
+            let stderr = if confirmed {
+                String::new()
+            } else {
+                "warning: not every replica has confirmed this since redis last started. Keys, \
+                 revocations or spend may be missing, and every key is refused until then\n"
+                    .to_owned()
+            };
             let rows: Vec<KeyListing> =
                 keys.into_iter()
                     .map(|record| {
@@ -1885,10 +1892,7 @@ pub async fn key_run(
             } else {
                 render_key_table(&rows)
             };
-            Ok(KeyOutput {
-                stdout,
-                ..KeyOutput::default()
-            })
+            Ok(KeyOutput { stdout, stderr })
         }
         "import" => {
             if !rest.is_empty() {

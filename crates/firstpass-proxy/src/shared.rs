@@ -50,6 +50,9 @@ pub enum SharedError {
          one FIRSTPASS_REPLICA_ID, or two deployments share one database"
     )]
     Fenced,
+    /// A server's tools need more room than one entry may take.
+    #[error("{0}")]
+    TooLarge(String),
     /// A stored value cannot be read.
     #[error("unreadable value in redis: {0}")]
     Corrupt(&'static str),
@@ -58,11 +61,12 @@ pub enum SharedError {
 // ---- connection --------------------------------------------------------------------------------
 
 #[cfg(feature = "redis-cache")]
-type Inner = redis::aio::ConnectionManager;
+type Inner = Arc<link::Link>;
 #[cfg(not(feature = "redis-cache"))]
 type Inner = std::convert::Infallible;
 
-/// A connection that reconnects by itself. Without the `redis-cache` feature it cannot be opened.
+/// A connection that is replaced when it fails. Without the `redis-cache` feature it cannot be
+/// opened.
 #[derive(Clone)]
 pub struct Conn(Inner);
 
@@ -72,69 +76,235 @@ impl std::fmt::Debug for Conn {
     }
 }
 
+#[cfg(not(feature = "redis-cache"))]
 impl Conn {
     /// Without the feature there is nothing to connect with.
     ///
     /// # Errors
     /// Always [`SharedError::Connect`].
-    #[cfg(not(feature = "redis-cache"))]
     pub async fn open(_url: &str) -> Result<Self, SharedError> {
         Err(SharedError::Connect(NO_FEATURE.to_owned()))
     }
 
-    /// Connect, and refuse a Redis that may delete spend to free memory.
+    /// Run one script. Every script here returns an array of strings.
+    pub(crate) async fn eval(&self, _: &str, _: &[&str]) -> Result<Vec<String>, SharedError> {
+        match self.0 {}
+    }
+}
+
+#[cfg(feature = "redis-cache")]
+impl Conn {
+    /// Connect, and refuse a Redis that may delete spend to free memory. `rediss://` is TLS,
+    /// checked against the system's CA certificates (`SSL_CERT_FILE` names others).
     ///
     /// # Errors
     /// [`SharedError::Connect`], naming the server but never its credentials.
-    #[cfg(feature = "redis-cache")]
     pub async fn open(url: &str) -> Result<Self, SharedError> {
         let safe = crate::verified_cache::redact_redis_url(url);
         let bad =
             |what: String| SharedError::Connect(format!("FIRSTPASS_REDIS_URL {safe}: {what}"));
-        let client = redis::Client::open(url).map_err(|e| bad(e.to_string()))?;
-        let config = redis::aio::ConnectionManagerConfig::new()
-            .set_factor(1)
-            .set_max_delay(500)
-            .set_connection_timeout(CALL_TIMEOUT)
-            .set_response_timeout(CALL_TIMEOUT);
-        let opened = redis::aio::ConnectionManager::new_with_config(client, config);
-        let conn = tokio::time::timeout(5 * CALL_TIMEOUT, opened)
+        let link = Arc::new(link::Link::new(url).map_err(bad)?);
+        tokio::time::timeout(5 * CALL_TIMEOUT, link.live())
             .await
             .map_err(|_| bad("no answer".to_owned()))?
-            .map_err(|e| bad(e.to_string()))?;
-        let conn = Self(conn);
-        let info = conn
-            .eval(
-                "return {redis.call('INFO','server')..redis.call('INFO','memory')}",
-                &[],
-            )
-            .await
-            .map_err(|e| bad(e.to_string()))?;
-        check_info(info.first().map_or("", String::as_str)).map_err(bad)?;
-        Ok(conn)
-    }
-
-    /// Run one script. Every script here returns an array of strings.
-    #[cfg(not(feature = "redis-cache"))]
-    pub(crate) async fn eval(&self, _: &str, _: &[&str]) -> Result<Vec<String>, SharedError> {
-        match self.0 {}
+            .map_err(bad)?;
+        if link.in_clear() {
+            tracing::warn!(
+                redis = %safe,
+                "the shared store is not on this machine and its connection is not encrypted: anyone \
+                 on the network path can take over virtual keys. Use rediss://"
+            );
+        }
+        Ok(Self(link))
     }
 
     /// Run one script. Every script here returns an array of strings.
     // ponytail: EVAL sends the source each time (about 2 KB); EVALSHA if that ever shows up.
-    #[cfg(feature = "redis-cache")]
     pub(crate) async fn eval(
         &self,
         script: &str,
         args: &[&str],
     ) -> Result<Vec<String>, SharedError> {
-        let mut conn = self.0.clone();
+        self.0.eval(script, args).await
+    }
+}
+
+/// The connection itself. redis's `ConnectionManager` keeps one that times out or whose server was
+/// demoted, so a server that is gone without a word would be asked for as long as the kernel takes
+/// to notice.
+#[cfg(feature = "redis-cache")]
+mod link {
+    use super::{Arc, CALL_TIMEOUT, Mutex, PoisonError, SharedError, check_info};
+    use redis::aio::MultiplexedConnection;
+    use redis::{ConnectionAddr, ErrorKind, IntoConnectionInfo, RedisConnectionInfo};
+    use tokio::io::{AsyncRead, AsyncWrite};
+    use tokio_rustls::{TlsConnector, rustls};
+
+    #[derive(Clone)]
+    pub(super) struct Live {
+        conn: MultiplexedConnection,
+        task: tokio::task::AbortHandle,
+    }
+
+    pub(super) struct Link {
+        host: String,
+        port: u16,
+        login: RedisConnectionInfo,
+        tls: Option<TlsConnector>,
+        live: Mutex<Option<Live>>,
+        /// Held while connecting, so that everyone waits for one attempt.
+        dial: tokio::sync::Mutex<()>,
+    }
+
+    impl Drop for Link {
+        fn drop(&mut self) {
+            if let Some(live) = self.slot().take() {
+                live.task.abort();
+            }
+        }
+    }
+
+    impl Link {
+        pub(super) fn new(url: &str) -> Result<Self, String> {
+            let (tls, plain) = match url.strip_prefix("rediss://") {
+                Some(_) if url.ends_with("#insecure") => {
+                    return Err("#insecure is not supported: name your CA in SSL_CERT_FILE".into());
+                }
+                Some(rest) => (Some(connector()?), format!("redis://{rest}")),
+                None => (None, url.to_owned()),
+            };
+            let info = plain.into_connection_info().map_err(|e| e.to_string())?;
+            let ConnectionAddr::Tcp(host, port) = info.addr else {
+                return Err("must start with rediss:// or redis://".to_owned());
+            };
+            Ok(Self {
+                host,
+                port,
+                login: info.redis,
+                tls,
+                live: Mutex::default(),
+                dial: tokio::sync::Mutex::default(),
+            })
+        }
+
+        /// Whether the password and the state cross a network unencrypted.
+        pub(super) fn in_clear(&self) -> bool {
+            let ip = self.host.parse::<std::net::IpAddr>();
+            self.tls.is_none() && self.host != "localhost" && !ip.is_ok_and(|ip| ip.is_loopback())
+        }
+
+        fn slot(&self) -> std::sync::MutexGuard<'_, Option<Live>> {
+            self.live.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        /// The connection, or a new one if the last one failed.
+        pub(super) async fn live(&self) -> Result<Live, String> {
+            if let Some(live) = self.slot().clone() {
+                return Ok(live);
+            }
+            let _dial = self.dial.lock().await;
+            if let Some(live) = self.slot().clone() {
+                return Ok(live);
+            }
+            let mut live = self.connect().await?;
+            // On every connection: the server behind the address may be another one by now.
+            let info = "return {redis.call('INFO','server')..redis.call('INFO','memory')}";
+            let info = query(&mut live, info, &[]).await.map_err(|e| e.to_string());
+            let checked = info.and_then(|i| check_info(i.first().map_or("", String::as_str)));
+            if let Err(e) = checked {
+                live.task.abort();
+                return Err(e);
+            }
+            *self.slot() = Some(live.clone());
+            Ok(live)
+        }
+
+        async fn connect(&self) -> Result<Live, String> {
+            let tcp = tokio::net::TcpStream::connect((self.host.as_str(), self.port)).await;
+            let tcp = tcp.map_err(|e| e.to_string())?;
+            tcp.set_nodelay(true).map_err(|e| e.to_string())?;
+            let Some(tls) = &self.tls else {
+                return self.start(tcp).await;
+            };
+            let name = rustls::pki_types::ServerName::try_from(self.host.clone());
+            let name = name.map_err(|e| e.to_string())?;
+            let stream = tls.connect(name, tcp).await;
+            self.start(stream.map_err(|e| format!("TLS: {e}"))?).await
+        }
+
+        async fn start<S>(&self, stream: S) -> Result<Live, String>
+        where
+            S: Unpin + AsyncRead + AsyncWrite + Send + 'static,
+        {
+            let started = MultiplexedConnection::new(&self.login, stream).await;
+            let (conn, driver) = started.map_err(|e| e.to_string())?;
+            let task = tokio::spawn(driver).abort_handle();
+            Ok(Live { conn, task })
+        }
+
+        /// Stop using `failed`. What is still queued on it is not sent.
+        fn discard(&self, failed: &Live) {
+            failed.task.abort();
+            let mut slot = self.slot();
+            if slot
+                .as_ref()
+                .is_some_and(|l| l.task.id() == failed.task.id())
+            {
+                *slot = None;
+            }
+        }
+
+        pub(super) async fn eval(
+            &self,
+            script: &str,
+            args: &[&str],
+        ) -> Result<Vec<String>, SharedError> {
+            let mut used = None;
+            let run = async {
+                let live = self.live().await.map_err(SharedError::Unreachable)?;
+                Ok(query(used.insert(live), script, args).await)
+            };
+            let (error, broken) = match tokio::time::timeout(CALL_TIMEOUT, run).await {
+                Ok(Ok(Ok(out))) => return Ok(out),
+                Ok(Err(e)) => return Err(e),
+                Err(_) => ("timed out".to_owned(), true),
+                // An answer about this one script says nothing against the connection. READONLY (a
+                // demoted server), LOADING and I/O errors do.
+                Ok(Ok(Err(e))) => {
+                    let about_script = [ErrorKind::ResponseError, ErrorKind::TypeError];
+                    (e.to_string(), !about_script.contains(&e.kind()))
+                }
+            };
+            if let (true, Some(live)) = (broken, &used) {
+                self.discard(live);
+            }
+            Err(SharedError::Unreachable(error))
+        }
+    }
+
+    async fn query(
+        live: &mut Live,
+        script: &str,
+        args: &[&str],
+    ) -> Result<Vec<String>, redis::RedisError> {
         let mut cmd = redis::cmd("EVAL");
         cmd.arg(script).arg(0).arg(args);
-        tokio::time::timeout(CALL_TIMEOUT, cmd.query_async(&mut conn))
-            .await
-            .map_err(|_| SharedError::Unreachable("timed out".to_owned()))?
-            .map_err(|e: redis::RedisError| SharedError::Unreachable(e.to_string()))
+        cmd.query_async(&mut live.conn).await
+    }
+
+    fn connector() -> Result<TlsConnector, String> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        if roots.is_empty() {
+            return Err("no CA certificates found: name a file in SSL_CERT_FILE".to_owned());
+        }
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok(TlsConnector::from(Arc::new(config)))
     }
 }
 
@@ -182,16 +352,22 @@ fn nano_down(usd: f64) -> i64 {
 // fp:vk:teams     hash  team -> daily cap in USD
 // fp:vk:use:<day> hash  "k:<key>" and "t:<team>" -> nano-USD spent and reserved by all replicas,
 //                       "<replica>|k:<key>" ... -> the part of it one replica wrote
-// fp:vk:open:<r>  hash  reservation id -> "<day>|<nano>|<key>|<team>", replica r's open ones
+// fp:vk:open:<r>  hash  reservation id -> "<day>|<nano>|<key>|<team>", replica r's open ones.
+//                       With a "-" in front, its in-flight slot was given back while r was silent.
 // fp:vk:inflight  hash  key id -> open reservations of all replicas
 // fp:vk:rate      hash  key id -> when its next request is due (microseconds)
 // fp:vk:run       the run_id every replica has confirmed the state under
 // fp:vk:ready, fp:vk:owner, fp:vk:beat   hashes by replica: run_id confirmed, "<run_id>|<process>",
-//                       last report. An owner from another run_id is out of date and claims nothing.
+//                       last report. A process is named by when it joined, so names have an order.
+//                       An owner from another run_id is out of date and claims nothing.
 // fp:vk:ver       changes when keys, revocations or teams do
 
-/// Shared by every script below. The clock is Redis's, so replicas cannot disagree about the day.
+/// Shared by every script below. The clock is Redis's, so replicas cannot disagree about the day. A
+/// server that was demoted refuses, also what only reads: its state is on the way to being old.
 const PRELUDE: &str = r"
+if not string.find(redis.call('INFO','replication'),'role:master',1,true) then
+  return redis.error_reply('READONLY this redis is a replica')
+end
 local U,OPEN='fp:vk:use:','fp:vk:open:'
 local run=string.match(redis.call('INFO','server'),'run_id:(%w+)')
 local t=redis.call('TIME')
@@ -215,13 +391,14 @@ local function slot(key,n)
   if redis.call('HINCRBY','fp:vk:inflight',key,n)<=0 then redis.call('HDEL','fp:vk:inflight',key) end
 end
 local function parse(v)
-  local d,n,k,te=string.match(v,'^(%d+)|(%d+)|([^|]+)|(.*)$')
-  return tonumber(d),tonumber(n),k,te
+  local free=string.sub(v,1,1)=='-'
+  local d,n,k,te=string.match(v,'^-?(%d+)|(%d+)|([^|]+)|(.*)$')
+  return tonumber(d),tonumber(n),k,te,free
 end
 local function clear(o)
   for _,v in ipairs(redis.call('HVALS',OPEN..o)) do
-    local _,_,k=parse(v)
-    slot(k,-1)
+    local _,_,k,_,free=parse(v)
+    if not free then slot(k,-1) end
   end
   redis.call('DEL',OPEN..o)
 end
@@ -286,10 +463,10 @@ if w then return {w,s(ms),s(day)} end
 for i=3,#ARGV,2 do
   local v=redis.call('HGET',OPEN..o,ARGV[i])
   if v then
-    local d,n,key,team=parse(v)
+    local d,n,key,team,free=parse(v)
     local cost=tonumber(ARGV[i+1])
     redis.call('HDEL',OPEN..o,ARGV[i])
-    slot(key,-1)
+    if not free then slot(key,-1) end
     if d==day then cost=cost-n end
     charge(day,o,key,team,cost)
   end
@@ -297,35 +474,66 @@ end
 return {'ok',s(ms),s(day)}
 ";
 
-/// `replica process silent-ms version-copied`: report, and take back the slots of silent replicas.
+/// `replica process silent-ms version-copied replicas`: report, and take back the slots of silent
+/// replicas. Answers with the replicas that have not confirmed the state.
+///
+/// Only slots are taken back. The reservations stay open, so that a replica that was cut off and not
+/// killed can still settle them at what they cost. It takes its slots again when it reports. After an
+/// outage of Redis everyone looks silent, so a replica that was itself silent judges nobody.
 const BEAT: &str = r"
-local o=ARGV[1]
+local o,silent=ARGV[1],tonumber(ARGV[3])
 local w=who(o,ARGV[2])
 if w then return {w,s(ms),s(day)} end
 if redis.call('HGET','fp:vk:ready',o)~=run then return {'restoring',s(ms),s(day)} end
+local function age(v) return ms-tonumber(string.match(v,'^(%d+)|')) end
+local last=redis.call('HGET','fp:vk:beat',o)
 redis.call('HSET','fp:vk:beat',o,s(ms)..'|'..ARGV[4])
-for k,v in pairs(all('fp:vk:beat')) do
-  if k~=o and ms-tonumber(string.match(v,'^(%d+)|'))>tonumber(ARGV[3]) then
-    clear(k)
-    redis.call('HDEL','fp:vk:beat',k)
+if not last then
+  for id,v in pairs(all(OPEN..o)) do
+    local _,_,k,_,free=parse(v)
+    if free then slot(k,1) redis.call('HSET',OPEN..o,id,string.sub(v,2)) end
+  end
+elseif age(last)<=silent then
+  for r,v in pairs(all('fp:vk:beat')) do
+    if r~=o and age(v)>silent then
+      for id,e in pairs(all(OPEN..r)) do
+        local _,_,k,_,free=parse(e)
+        if not free then slot(k,-1) redis.call('HSET',OPEN..r,id,'-'..e) end
+      end
+      redis.call('HDEL','fp:vk:beat',r)
+    end
   end
 end
 for i=2,4 do redis.call('DEL',U..s(day-i)) end
-return {'ok',s(ms),s(day),redis.call('GET','fp:vk:ver') or '0',ready() and '1' or '0'}
+local missing={}
+if not ready() then
+  for i=0,tonumber(ARGV[5])-1 do
+    if redis.call('HGET','fp:vk:ready',s(i))~=run then missing[#missing+1]=s(i) end
+  end
+end
+return {'ok',s(ms),s(day),redis.call('GET','fp:vk:ver') or '0',ready() and '1' or '0',
+  table.concat(missing,', ')}
 ";
 
-/// `replica process replicas boot|live state`: write back what this replica knows.
+/// `replica process replicas boot|live state deadline-ms`: write back what this replica knows.
 ///
 /// `live` replaces what Redis says this replica spent; it knows better. `boot` (a new process) keeps
 /// the larger of what Redis says and what the receipts say plus the old process's open reservations,
 /// whose cost nobody knows: they stay charged. Keys,
 /// revocations and team caps are merged only while the state is unconfirmed: any revocation holds,
 /// and the lowest team cap.
+///
+/// One that arrives after its deadline does nothing: it would undo what was reserved since. Nor does
+/// a second `live` one, or a `boot` of a process that a later one has replaced.
 const PUBLISH: &str = r"
-if not run then return {'norun',s(ms),s(day)} end
+if ms>tonumber(ARGV[6]) then return {'late',s(ms),s(day)} end
 local o,boot=ARGV[1],ARGV[4]=='boot'
 local p=cjson.decode(ARGV[5])
-if not boot and who(o,ARGV[2])=='fenced' then return {'fenced',s(ms),s(day)} end
+if who(o,ARGV[2])=='fenced'
+  and (not boot or string.sub(redis.call('HGET','fp:vk:owner',o),#run+2)>ARGV[2]) then
+  return {'fenced',s(ms),s(day)}
+end
+if not boot and redis.call('HGET','fp:vk:ready',o)==run then return {'ok',s(ms),s(day)} end
 redis.call('HSET','fp:vk:owner',o,run..'|'..ARGV[2])
 local lost={}
 for _,v in ipairs(redis.call('HVALS',OPEN..o)) do
@@ -396,7 +604,9 @@ return {'ok',tostring(redis.call('INCR','fp:vk:ver'))}
 
 const REVOKE: &str = r"
 if redis.call('HEXISTS','fp:vk:keys',ARGV[1])==0 then return {ready() and 'none' or 'restoring'} end
-if redis.call('HSETNX','fp:vk:revoked',ARGV[1],ARGV[2])==0 then return {'already'} end
+if redis.call('HSETNX','fp:vk:revoked',ARGV[1],ARGV[2])==0 then
+  return {'already',redis.call('GET','fp:vk:ver') or '0'}
+end
 return {'now',tostring(redis.call('INCR','fp:vk:ver'))}
 ";
 
@@ -410,8 +620,9 @@ redis.call('INCR','fp:vk:ver')
 return {'ok',s(n)}
 ";
 
+/// Clock, whether every replica has confirmed the state, and every replica's last report.
 const BEATS: &str = r"
-local out={s(ms)}
+local out={s(ms),ready() and '1' or '0'}
 for _,v in pairs(all('fp:vk:beat')) do out[#out+1]=v end
 return out
 ";
@@ -475,6 +686,14 @@ impl Local {
         }
     }
 
+    /// A [`CALL_TIMEOUT`] from now by Redis's clock. That was read before its answer came, so this is
+    /// never later.
+    fn deadline(&self) -> Result<u64, SharedError> {
+        let (ms, seen) = self.clock.ok_or(SharedError::Corrupt("clock"))?;
+        let wait = seen.elapsed() + CALL_TIMEOUT;
+        Ok(ms.saturating_add(u64::try_from(wait.as_millis()).unwrap_or(0)))
+    }
+
     /// Redis applied (or will never apply) the end of a reservation on `day`.
     fn close(&mut self, id: &str, cost: i64, day: i64) {
         if let Some(o) = self.open.remove(id) {
@@ -521,18 +740,17 @@ impl Cluster {
         db_path: &str,
     ) -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
         let conn = Conn::open(url).await?;
+        // Today is Redis's day, not this machine's.
+        let ms: i64 = at(&call(&conn, BEATS, &[]).await?, 0)?;
         let this = Arc::new(Self {
             conn,
             ordinal: ordinal.to_string(),
             of,
-            process: uuid::Uuid::now_v7().to_string(),
+            process: format!("{ms:013}-{}", uuid::Uuid::now_v7().simple()),
             db_path: db_path.to_owned(),
             local: Mutex::default(),
             wake: Notify::new(),
         });
-        // Today is Redis's day, not this machine's.
-        let now = call(&this.conn, BEATS, &[]).await?;
-        let ms: i64 = at(&now, 0)?;
         let now = Timestamp::from_millisecond(ms)?;
         let path = this.db_path.clone();
         let (seeds, defs) = tokio::task::spawn_blocking(move || {
@@ -626,10 +844,7 @@ impl Cluster {
             let mut l = self.lock();
             let usd = usd.max(l.last_cost.get(key).copied().unwrap_or(0.0));
             let nano = nano_up(usd);
-            let (ms, seen) = l.clock.ok_or(SharedError::Corrupt("clock"))?;
-            // `ms` was read before its answer came, so this is at most a timeout from now by Redis's clock.
-            let since = u64::try_from(seen.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let wait = u64::try_from(CALL_TIMEOUT.as_millis()).unwrap_or(0);
+            let deadline = l.deadline()?;
             let give_up = Instant::now() + CALL_TIMEOUT + Duration::from_millis(20);
             let day = l.day;
             // Counted before the call: a write-back in between must not miss it.
@@ -642,7 +857,7 @@ impl Cluster {
                 not_before: Some(give_up),
             };
             l.open.insert(id.to_owned(), open);
-            (nano, ms.saturating_add(since).saturating_add(wait))
+            (nano, deadline)
         };
         let out = self
             .call(
@@ -719,6 +934,8 @@ impl Cluster {
     async fn keep_in_touch(self: Arc<Self>) {
         let mut copied = "0".to_owned();
         let mut up = true;
+        // Replicas that keep every key refused because they have not confirmed the state.
+        let mut waiting_for = String::new();
         let mut next = tokio::time::Instant::now();
         loop {
             tokio::select! {
@@ -727,19 +944,36 @@ impl Cluster {
             }
             let beat = tokio::time::Instant::now() >= next;
             let mut result = self.tell_settled().await;
+            let was = waiting_for.clone();
             if beat && result.is_ok() {
-                result = self.report(&mut copied).await;
+                result = self.report(&mut copied, &mut waiting_for).await;
             }
             if matches!(result, Err(SharedError::Restoring)) {
-                result = self.restore().await;
                 copied = "0".to_owned();
+                result = self.restore().await;
+                if result.is_ok() {
+                    result = self.report(&mut copied, &mut waiting_for).await;
+                }
+            }
+            if result.is_ok() && waiting_for != was {
+                if waiting_for.is_empty() {
+                    tracing::info!("shared store: every replica has restored its part");
+                } else {
+                    tracing::error!(
+                        replicas = %waiting_for,
+                        "shared store: every virtual key is refused until these replicas have \
+                         restored their part. If one is gone for good, see \
+                         docs/runbooks/shared-redis.md"
+                    );
+                }
             }
             if beat || result.is_err() {
                 next = tokio::time::Instant::now() + SYNC_EVERY;
             }
             match result {
                 Ok(()) => {
-                    metrics::gauge!("firstpass_shared_store_up").set(1.0);
+                    let serving = if waiting_for.is_empty() { 1.0 } else { 0.0 };
+                    metrics::gauge!("firstpass_shared_store_up").set(serving);
                     if !up {
                         tracing::info!("shared store: in touch again");
                     }
@@ -791,14 +1025,18 @@ impl Cluster {
         }
     }
 
-    async fn report(&self, copied: &mut String) -> Result<(), SharedError> {
-        let silent = SILENT_MS.to_string();
-        let args = [&*self.ordinal, &self.process, &silent];
+    async fn report(
+        &self,
+        copied: &mut String,
+        waiting_for: &mut String,
+    ) -> Result<(), SharedError> {
+        let (silent, of) = (SILENT_MS.to_string(), self.of.to_string());
         let beat = async |copied: &str| {
-            let args: Vec<&str> = args.iter().copied().chain([copied]).collect();
+            let args = [&*self.ordinal, &self.process, &silent, copied, &of];
             self.call(BEAT, &args).await
         };
         let out = beat(copied).await?;
+        *waiting_for = out.get(5).cloned().unwrap_or_default();
         let confirmed = out.get(4).map(String::as_str) == Some("1");
         // A copy taken before every replica has reported could lack a revocation one of them has.
         if !confirmed || out.get(3) == Some(copied) {
@@ -838,6 +1076,9 @@ impl Cluster {
     }
 
     async fn publish(&self, boot: bool, defs: Defs) -> Result<(), SharedError> {
+        // The clock for the deadline: this may be another server than the last one heard from.
+        let ms = at(&call(&self.conn, BEATS, &[]).await?, 0)?;
+        self.lock().clock = Some((ms, Instant::now()));
         let state = {
             let l = self.lock();
             let used: HashMap<&str, String> = l
@@ -858,11 +1099,13 @@ impl Cluster {
             .to_string()
         };
         let mode = if boot { "boot" } else { "live" };
-        let of = self.of.to_string();
-        let args = [&*self.ordinal, &self.process, &of, mode, &state];
+        let (of, deadline) = (self.of.to_string(), self.lock().deadline()?.to_string());
+        let args = [&*self.ordinal, &self.process, &of, mode, &state, &deadline];
         let out = self.call(PUBLISH, &args).await?;
         if out[0] != "ok" {
-            return Err(SharedError::Connect("INFO reports no run_id".to_owned()));
+            return Err(SharedError::Unreachable(
+                "the answer came too late".to_owned(),
+            ));
         }
         if boot {
             let mut l = self.lock();
@@ -881,6 +1124,7 @@ struct All {
     version: String,
     defs: Defs,
     used: Vec<(String, f64)>,
+    confirmed: bool,
 }
 
 async fn read_all(conn: &Conn) -> Result<All, SharedError> {
@@ -896,6 +1140,7 @@ async fn read_all(conn: &Conn) -> Result<All, SharedError> {
     let used = body.used.into_iter();
     Ok(All {
         version: out[3].clone(),
+        confirmed: out[4] == "1",
         defs: body.defs,
         used: used
             .map(|(k, n)| (k, n.parse::<f64>().unwrap_or(0.0) / 1e9))
@@ -961,35 +1206,42 @@ impl Admin {
             return Err(VkError::InvalidKeyId(key_id.to_owned()));
         }
         let out = call(&self.0, REVOKE, &[key_id, &now.to_string()]).await?;
-        match out[0].as_str() {
-            "now" => {}
-            "already" => return Ok((Revoked::Already, None)),
+        let revoked = match out[0].as_str() {
+            "now" => Revoked::Now,
+            "already" => Revoked::Already,
             _ => return Ok((Revoked::NotFound, None)),
-        }
+        };
         let version: u64 = at(&out, 1)?;
         let until = Instant::now() + REVOKE_WAIT;
         loop {
-            let (saved, live) = self.copied(version).await?;
-            if (live > 0 && saved == live) || Instant::now() > until {
-                let note = match (saved, live) {
-                    (_, 0) => "no replica is running, so only redis has the revocation".to_owned(),
-                    (s, l) if s == l => format!("all {l} running replicas have saved it"),
-                    (s, l) => format!(
+            let (saved, live, confirmed) = self.copied(version).await?;
+            if (confirmed && live > 0 && saved == live) || Instant::now() > until {
+                let note = match (confirmed, saved, live) {
+                    (false, ..) => "not confirmed yet: redis is waiting for every replica to \
+                                    restore its part, and until then refuses every key. Run this \
+                                    again once `key list` shows no warning"
+                        .to_owned(),
+                    (_, _, 0) => {
+                        "no replica is running, so only redis has the revocation".to_owned()
+                    }
+                    (_, s, l) if s == l => format!("all {l} running replicas have saved it"),
+                    (_, s, l) => format!(
                         "refused everywhere, but only {s} of {l} running replicas have saved it: \
                          if redis loses its data now, revoke it again"
                     ),
                 };
-                return Ok((Revoked::Now, Some(note)));
+                return Ok((revoked, Some(note)));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 
-    /// How many running replicas have copied `version`, and how many are running.
-    async fn copied(&self, version: u64) -> Result<(usize, usize), SharedError> {
+    /// How many running replicas have copied `version`, and how many are running, and
+    /// whether every replica has confirmed the state.
+    async fn copied(&self, version: u64) -> Result<(usize, usize, bool), SharedError> {
         let out = call(&self.0, BEATS, &[]).await?;
         let now: u64 = at(&out, 0)?;
-        let live: Vec<u64> = out[1..]
+        let live: Vec<u64> = out[2..]
             .iter()
             .filter_map(|v| {
                 let (ms, ver) = v.split_once('|')?;
@@ -997,22 +1249,23 @@ impl Admin {
                 fresh.then(|| ver.parse().unwrap_or(0))
             })
             .collect();
-        Ok((live.iter().filter(|v| **v >= version).count(), live.len()))
+        let saved = live.iter().filter(|v| **v >= version).count();
+        Ok((saved, live.len(), out[1] == "1"))
     }
 
-    /// Every key (of one team, if given), and today's spend per key over all replicas, open
-    /// reservations included.
+    /// Every key (of one team, if given), today's spend per key over all replicas, open
+    /// reservations included, and whether every replica has confirmed the state.
     ///
     /// # Errors
     /// When Redis does not answer or holds something unreadable.
     pub async fn list(
         &self,
         team: Option<&str>,
-    ) -> Result<(Vec<KeyRecord>, Vec<(String, f64)>), VkError> {
+    ) -> Result<(Vec<KeyRecord>, Vec<(String, f64)>, bool), VkError> {
         let all = read_all(&self.0).await?;
         let mut keys = all.defs.records()?;
         keys.retain(|k| team.is_none_or(|t| t == k.tenant));
-        Ok((keys, all.used))
+        Ok((keys, all.used, all.confirmed))
     }
 
     /// Copy the keys and teams of a store that ran alone. What Redis already has stays as it is.
@@ -1048,7 +1301,8 @@ mod tests {
         };
         assert!(check_info(&info("0", "allkeys-lru")).is_ok());
         assert!(check_info(&info("100", "noeviction")).is_ok());
-        // Nothing here has a time to live, so these cannot touch it.
+        // `volatile-*` can only delete MCP sessions, which have a time to live: the client has to
+        // start a new one. Keys, spend and pins have none.
         assert!(check_info(&info("100", "volatile-lru")).is_ok());
         assert!(check_info(&info("100", "allkeys-lru")).is_err());
         assert!(check_info("maxmemory:0\r\n").is_err());
@@ -1113,7 +1367,7 @@ mod tests {
         let id = key.key_id.as_str();
         let take = |r: &'static str| c.reserve(r, id, "acme", 0.4, (1.0, 5.0, 9));
         let spent = async || {
-            let (_, spent) = admin.list(None).await.unwrap();
+            let (_, spent, _) = admin.list(None).await.unwrap();
             spent.iter().find(|s| s.0 == id).map_or(0.0, |s| s.1)
         };
 
@@ -1132,9 +1386,30 @@ mod tests {
         }
         c.drain(CALL_TIMEOUT).await;
         assert!((spent().await - 0.5).abs() < 1e-9);
-        // What this replica would write back is what Redis has.
+        // What this replica would write back is what Redis has. One that comes late, or twice,
+        // changes nothing.
+        let publish = async |process: &str, mode: &str, used: &str, deadline: &str| {
+            let state = serde_json::json!({ "day": c.lock().day.to_string(), "keys": {},
+                "used": { format!("k:{id}"): used }, "open": {}, "revoked": {}, "teams": {} });
+            let args = ["0", process, "1", mode, &state.to_string(), deadline];
+            call(&conn, PUBLISH, &args).await.map(|out| out[0].clone())
+        };
+        let unready = "return {tostring(redis.call('HDEL','fp:vk:ready','0'))}";
+        conn.eval(unready, &[]).await.unwrap();
+        assert_eq!(publish(&c.process, "live", "0", "1").await.unwrap(), "late");
         c.restore().await.unwrap();
         assert!((spent().await - 0.5).abs() < 1e-9);
+        publish(&c.process, "live", "0", &far).await.unwrap();
+        assert!((spent().await - 0.5).abs() < 1e-9);
+        // An earlier process whose start arrives late does not shut out this one.
+        assert_eq!(publish("9999", "boot", "0", "1").await.unwrap(), "late");
+        let before = publish("0000000000001-x", "boot", "0", &far).await;
+        assert!(matches!(before, Err(SharedError::Fenced)));
+        assert!(
+            c.report(&mut String::new(), &mut String::new())
+                .await
+                .is_ok()
+        );
 
         // A call that arrives after its sender gave up.
         c.lock().clock = Some((1, Instant::now()));
