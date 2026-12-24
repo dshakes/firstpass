@@ -60,3 +60,40 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 true
 {{- end -}}
 {{- end }}
+
+{{- /* Virtual keys and the MCP gateway on several replicas share a Redis (ADR 0023). The proxy refuses
+to start without it; this says so earlier, for what the values show. */ -}}
+{{- define "firstpass.checkShared" -}}
+{{- $redis := .Values.redis | default dict -}}
+{{- $on := list -}}
+{{- $inEnv := false -}}
+{{- range .Values.env -}}
+{{- if and (has .name (list "FIRSTPASS_VIRTUAL_KEYS" "FIRSTPASS_MCP_GATEWAY")) (not (has (toString .value | lower) (list "" "0" "false" "off" "no" "<nil>"))) -}}
+{{- $on = append $on .name -}}
+{{- end -}}
+{{- if eq .name "FIRSTPASS_REDIS_URL" -}}{{- $inEnv = true -}}{{- end -}}
+{{- end -}}
+{{- $set := or $redis.url $redis.existingSecret -}}
+{{- if and $redis.url $redis.existingSecret -}}
+{{- fail "set redis.url or redis.existingSecret, not both" -}}
+{{- end -}}
+{{- if and $set $inEnv -}}
+{{- fail "FIRSTPASS_REDIS_URL is set in env and by redis: use one" -}}
+{{- end -}}
+{{- if contains "@" (toString $redis.url) -}}
+{{- fail "redis.url holds a credential, which would be readable in the pod spec: put the whole URL in a Secret and name it in redis.existingSecret" -}}
+{{- end -}}
+{{- if hasPrefix "rediss:" (toString $redis.url) -}}
+{{- fail "redis.url: TLS (rediss://) is not supported. Use a private network, or a TLS proxy next to the pod" -}}
+{{- end -}}
+{{- if and $on (eq (include "firstpass.many" .) "true") -}}
+{{- $names := join " and " $on -}}
+{{- if not (or $set $inEnv) -}}
+{{- fail (printf "%s with replicaCount above 1 needs a Redis that the pods share: set redis.url or redis.existingSecret. Without it a key revoked on one pod would keep working on the others, so the pods refuse to start" $names) -}}
+{{- end -}}
+{{- $name := regexReplaceAll "@sha256:[0-9a-f]{64}$" (.Values.image.tag | default .Chart.AppVersion) "" -}}
+{{- if and (regexMatch "^v?(0|[1-9][0-9]*)([.](0|[1-9][0-9]*)){0,2}([-+].*)?$" $name) (semverCompare "<0.12.1-0" $name) -}}
+{{- fail (printf "%s with replicaCount above 1 needs an image later than v0.12.0, and image.tag is %s. Until a later release is out, build the image from this source, give it a tag that is not a version number, and set image.repository, image.tag and image.supportsReplicas=true" $names $name) -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
