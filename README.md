@@ -215,13 +215,13 @@ It is not a hosted service or a prompt-based classifier.
 - `stream = "window"` on Anthropic and OpenAI rungs from both client dialects, and a client leaving mid-stream.
 - Effort rungs (`@low`, `@high`) on Anthropic, OpenAI and Gemini; an Anthropic `@batch` rung; the embeddings relay; the Responses API.
 - A day cap that serves, then refuses, and still refuses after a restart. `firstpass verify` over all receipts.
+- The v0.12.0 release itself: a downloaded binary matches its checksum, and `gh attestation verify` passes for it and for the container image. The SBOM is attached to the release.
 
 **Not verified:**
 - The other built-in hosts (Groq, DeepSeek, Together, Fireworks, Mistral, OpenRouter, xAI, Cerebras), Azure, Bedrock and Vertex against their live endpoints. Of the local runtimes only Ollama has been run.
 - The Helm chart beyond a local kind cluster. Three replicas have been installed there, with a pod deleted, a scale-down to two, and all three chains exported and verified (`deploy/helm/tests/kind-replicas.sh`). No cloud cluster, load balancer or storage class has been tried.
 - Session-pinning savings on live traffic.
 - OpenTelemetry `gen_ai.*` attribute names against the conventions registry (export itself is checked against a real collector).
-- Release attestations and the SBOM, until the first release built with them has been checked.
 - Proxy overhead against a real provider (there is a [mock-upstream benchmark](docs/benchmarks/proxy-overhead.md)).
 
 **Not built:**
