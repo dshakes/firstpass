@@ -360,9 +360,9 @@ uses the floor, so the daily ledger can exceed the sum of receipts. The gauge
 `firstpass_vk_floor_surcharge_usd_total` and a `warn!` naming the key id reconcile it.
 
 *Worked example (from the price table, not a measurement).* A 500 KB body with `max_tokens` 65,536 on
-a ladder of haiku-4-5 ($1/$5 per Mtok), sonnet-5 ($3/$15), opus-4-8 ($15/$75) reserves about $16
-(0.84 + 2.52 + 12.60). Running every rung would cost at most about $8.70. Against a $20 daily cap
-that leaves no room for a second such request in flight. Size caps for the worst-case request, have
+a ladder of haiku-4-5 ($1/$5 per Mtok), sonnet-5 ($2/$10), opus-4-8 ($5/$25) reserves about $6.70
+(0.84 + 1.68 + 4.20). Running every rung would cost at most about $3.70. Against a $20 daily cap
+that leaves room for one more such request in flight, not two. Size caps for the worst-case request, have
 callers send a smaller output cap, and keep the most expensive model out of ladders used with small
 caps.
 

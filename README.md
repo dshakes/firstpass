@@ -143,7 +143,7 @@ The chain shows records were not edited piecemeal. It does not show none are mis
 
 Provider prompt caches are per model. Switching mid-session pays to rebuild the cache, which can cost more than the cheaper model saves. With `[route.session] policy = "pin"`, a session stays on its model unless the arithmetic says moving pays.
 
-<img src="assets/session-pinning.svg" alt="Worked example: a 0.046 dollar cache rewrite against 0.0155 dollars saved per call breaks even after 2.97 calls, or 4.45 with the safety margin. Four calls are expected, so the session stays." width="900">
+<img src="assets/session-pinning.svg" alt="Worked example: a 0.046 dollar cache rewrite against 0.00775 dollars saved per call breaks even after 5.94 calls, or 8.90 with the safety margin. Four calls are expected, so the session stays." width="900">
 
 The numbers are list-price arithmetic ([ADR 0020](docs/adr/0020-cache-aware-session-pinning.md)), not a measured saving.
 
@@ -189,7 +189,7 @@ Each number links to a committed artifact. Each belongs to one dataset and ladde
 
 | Finding | Kind of run |
 |---|---|
-| 974 MBPP coding tasks, haiku to opus: gating added **+15.2 points** of success over always-cheap (95% CI 12.9 to 17.5) and made no task worse than always-cheap. It cost **57% less** per success than always-opus and was **2.3 points less** successful ([artifact](docs/benchmarks/mbpp-policy-974-opus.txt)). On this workload opus is no better than sonnet; against a sonnet top rung the saving is **12%** ([artifact](docs/benchmarks/mbpp-policy-974.txt)). The gate's asserts are also in the prompt. | Live calls |
+| 974 MBPP coding tasks, haiku to opus: gating added **+15.2 points** of success over always-cheap (95% CI 12.9 to 17.5) and made no task worse than always-cheap. It cost **20% less** per success than always-opus and was **2.3 points less** successful ([artifact](docs/benchmarks/mbpp-policy-974-opus.txt)). On this workload opus is no better than sonnet, and with sonnet on top gating cost **11% more** per success than always-sonnet ([artifact](docs/benchmarks/mbpp-policy-974.txt)). The artifacts print 57% less and 12% less, from prices that were too high ([correction](docs/benchmarks/README.md#corrections)). The gate's asserts are also in the prompt. | Live calls |
 | Same tasks, target of at most 10% served failure at 95% confidence: served failure **7.7%**, about 83% (813 of 974) served by the cheap model, gate false-accept rate 14.7%. The exact-binomial `ltt` method (the default) certifies that threshold; the older `conformal` method does not. Measured on the set used to calibrate, not held out ([artifact](docs/benchmarks/mbpp-live-base.txt), [correction](docs/benchmarks/README.md#corrections)). | Live calls, one run |
 | 500 SWE-bench Verified agent runs per model: **no per-request cascade beat always using the top model.** Choosing one model for the whole workload solved 374 against 384 (difference not significant, though non-inferiority within 1 point was not shown) at **71% lower cost** ([numbers](docs/benchmarks/agentic-real-runs.md)). | Replay of public runs |
 | Certified selection: MBPP **halted** the cheaper model (84.6% against 95.4%); APPS (290 problems) stayed **undecided**. The run also exposed three Firstpass bugs, since fixed ([write-up](docs/benchmarks/live-certified-selection.md)). | Live calls |

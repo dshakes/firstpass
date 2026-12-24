@@ -2193,8 +2193,8 @@ mod tests {
         let models: Vec<&str> = trace.attempts.iter().map(|a| a.model.as_str()).collect();
         assert_eq!(models, [low.as_str(), high.as_str()], "batch rung skipped");
         assert_eq!(trace.final_.served_rung, Some(2));
-        // sonnet-5 @ $3/$15: 1000 in + 500 out.
-        assert!((trace.attempts[0].cost_usd - 0.0105).abs() < 1e-9);
+        // sonnet-5 @ $2/$10: 1000 in + 500 out.
+        assert!((trace.attempts[0].cost_usd - 0.0070).abs() < 1e-9);
 
         let auth = Auth {
             latency: Some(std::time::Duration::from_secs(3600)),

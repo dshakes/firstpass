@@ -161,7 +161,6 @@
 <p>The receipt says which applied, in <a href="receipts.html"><code>price_sources</code></a>. <code>firstpass doctor</code> and startup warn when a price in your ladder was read more than 90 days ago, or has a known problem.</p>
 <div class="codeblock"><div class="cb-head"><span>bash</span></div><pre><code>firstpass models --provider openai            # prices, context windows, where each price came from
 firstpass models check xai/grok-4.7           # one model; exits 1 if it has no price</code></pre></div>
-<div class="note warn"><span class="nt">Two prices are known to be too high</span> <code>anthropic/claude-sonnet-5</code> is held at $3 / $15 per million tokens and <code>anthropic/claude-opus-4-8</code> at $15 / $75; Anthropic's page listed $2 / $10 and $5 / $25 on 2026-12-23. Set a <code>[[price]]</code> block if you use them. Why: <a href="https://github.com/dshakes/firstpass/blob/main/docs/adr/0023-model-catalog.md" rel="noopener">ADR 0023</a>.</div>
 <p>Not in the catalog: DeepSeek's own API, whose price depends on the time of day, and any model whose vendor page gave no price. <code>google/*</code> has prices but still needs a <a href="#custom"><code>[[provider]]</code> block</a> with that id. A price does not mean the model was tried through Firstpass: see <a href="#verify">verification status</a>.</p>
 
 <h2 id="custom">Custom providers<a class="anchor" href="#custom" aria-label="Link to this section">#</a></h2>

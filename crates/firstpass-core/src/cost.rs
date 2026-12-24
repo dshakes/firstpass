@@ -441,7 +441,7 @@ mod tests {
     /// cost record, and with `[budget]` caps fed by that same total.
     #[test]
     fn a_cached_prompt_is_billed_not_ignored() {
-        // sonnet-5: $3/1M input, $15/1M output.
+        // A model at $3/1M input, $15/1M output.
         let p = super::ModelPrice {
             input_per_mtok: 3.0,
             output_per_mtok: 15.0,
@@ -488,8 +488,8 @@ mod tests {
         let base = t.get("anthropic/claude-sonnet-5").unwrap();
         assert_eq!(t.get("anthropic/claude-sonnet-5@high"), Some(base));
         let batch = t.get("anthropic/claude-opus-4-8@high@batch").unwrap();
-        assert!((batch.input_per_mtok - 7.5).abs() < 1e-9);
-        assert!((batch.output_per_mtok - 37.5).abs() < 1e-9);
+        assert!((batch.input_per_mtok - 2.5).abs() < 1e-9);
+        assert!((batch.output_per_mtok - 12.5).abs() < 1e-9);
         // Baseline math reads the same table, so a batch top rung's counterfactual is discounted.
         let b = t
             .baseline_usd(
@@ -500,7 +500,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!((b - 7.5).abs() < 1e-9, "got {b}");
+        assert!((b - 2.5).abs() < 1e-9, "got {b}");
         assert!(t.get("anthropic/no-such-model@low").is_none());
         assert!(t.get("anthropic/claude-sonnet-5@turbo").is_none());
     }
@@ -627,12 +627,12 @@ mod tests {
             ..Default::default()
         };
         let t = super::PriceTable::defaults();
-        // sonnet-5 at $3/M: 600k x 1.25 + 400k x 2.
+        // sonnet-5 at $2/M: 600k x 1.25 + 400k x 2.
         let c = t
             .cost_usd_with_cache("anthropic/claude-sonnet-5", use_)
             .unwrap();
         assert!(
-            (c - (0.6 * 3.0 * 1.25 + 0.4 * 3.0 * 2.0)).abs() < 1e-9,
+            (c - (0.6 * 2.0 * 1.25 + 0.4 * 2.0 * 2.0)).abs() < 1e-9,
             "{c}"
         );
         let t = t.with_cache_write_multipliers("anthropic/claude-sonnet-5", None, Some(1.5));
@@ -640,7 +640,7 @@ mod tests {
             .cost_usd_with_cache("anthropic/claude-sonnet-5", use_)
             .unwrap();
         assert!(
-            (c - (0.6 * 3.0 * 1.25 + 0.4 * 3.0 * 1.5)).abs() < 1e-9,
+            (c - (0.6 * 2.0 * 1.25 + 0.4 * 2.0 * 1.5)).abs() < 1e-9,
             "{c}"
         );
         // A price written before the field existed gets the documented default.
@@ -652,7 +652,7 @@ mod tests {
     #[test]
     fn cache_read_multiplier_is_per_model() {
         let t = super::PriceTable::defaults();
-        // 1M cached tokens: GPT-4.1 mini at 0.25 x $0.40, Sonnet at 0.1 x $3.
+        // 1M cached tokens: GPT-4.1 mini at 0.25 x $0.40, Sonnet at 0.1 x $2.
         let g = t.cost_usd_with_cache(
             "openai/gpt-4.1-mini",
             super::TokenUse {
@@ -668,7 +668,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!((a.unwrap() - 0.3).abs() < 1e-9);
+        assert!((a.unwrap() - 0.2).abs() < 1e-9);
     }
 
     /// ADR 0023: an operator's price wins over the catalog's, for the bare model and for its

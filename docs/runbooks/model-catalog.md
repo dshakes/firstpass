@@ -38,8 +38,10 @@ cargo test -p firstpass-proxy --lib models  # the counts in README.md and the pr
 cargo run -q --release -p firstpass-bench -- --suite --check docs/benchmarks/scorecard.json
 ```
 
-If the scorecard check fails, a price the benchmark uses has changed. Do not regenerate the scorecard
-in the same change: that is its own decision, reviewed with its own explanation.
+If the scorecard check fails, a price the benchmark uses has changed. Regenerate both scorecard files in
+the same change, update every page that quotes them, and add a row to Corrections in
+`docs/benchmarks/README.md` for each artifact whose costs no longer hold. Never keep an old price to
+keep an old number. If a figure got worse, CI's comparison with the base branch fails: explain it in the PR.
 
 Read the diff before committing. A price that moved by more than half is as likely to be a changed
 page layout or unit as a new price.

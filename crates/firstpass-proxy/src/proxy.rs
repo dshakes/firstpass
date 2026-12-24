@@ -18487,10 +18487,10 @@ mod tests {
             let want = (10.0 + 750.0 + 800.0 + 50.0 + 100.0) / 1e6;
             assert!((a.cost_usd - want).abs() < 1e-12, "{mode}: {}", a.cost_usd);
             if mode == "balanced" {
-                // Always-top (sonnet, $3/$15) with an equally warm cache.
+                // Always-top (sonnet, $2/$10) with an equally warm cache.
                 let base = t.final_.counterfactual_baseline_usd;
-                assert!((base - 3.0 * want).abs() < 1e-12, "{base}");
-                assert!((t.final_.savings_usd - 2.0 * want).abs() < 1e-12);
+                assert!((base - 2.0 * want).abs() < 1e-12, "{base}");
+                assert!((t.final_.savings_usd - want).abs() < 1e-12);
             }
         }
     }

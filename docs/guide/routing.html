@@ -195,14 +195,14 @@ gates  = [&quot;non-empty&quot;, &quot;tool-args-valid&quot;]</code></pre></div>
 saving   = (L&middot;r_from + d&middot;w_from + o&middot;q_from) &minus; (L&middot;r_to + d&middot;w_to + o&middot;q_to)
 n*       = penalty / saving
 switch   if expected_remaining_calls &gt; n* &times; (1 + safety_margin)</code></pre>
-<p>A session pinned on <code>claude-sonnet-5</code> ($3 / $15 per million input / output), considering <code>claude-haiku-4-5</code> ($1 / $5), with cache reads at 0.1&times; and writes at 1.25&times; of input, and <code>L</code> = 40,000, <code>d</code> = 1,000, <code>o</code> = 500:</p>
+<p>A session pinned on <code>claude-sonnet-5</code> ($2 / $10 per million input / output), considering <code>claude-haiku-4-5</code> ($1 / $5), with cache reads at 0.1&times; and writes at 1.25&times; of input, and <code>L</code> = 40,000, <code>d</code> = 1,000, <code>o</code> = 500:</p>
 <pre><code>penalty        = 40,000 &times; (1.25 &minus; 0.10) / 1e6                        = $0.04600
-sonnet, a call = (40,000&times;0.30 + 1,000&times;3.75 + 500&times;15) / 1e6          = $0.02325
+sonnet, a call = (40,000&times;0.20 + 1,000&times;2.50 + 500&times;10) / 1e6          = $0.01550
 haiku, a call  = (40,000&times;0.10 + 1,000&times;1.25 + 500&times;5) / 1e6           = $0.00775
-saving         = 0.02325 &minus; 0.00775                                   = $0.01550
-n*             = 0.04600 / 0.01550                                     = 2.97 calls
-with margin    = 2.97 &times; 1.5                                             = 4.45 calls</code></pre>
-<p>With 20 calls expected (the default before a turn completes) it switches. With <code>expected_remaining_calls = 4</code> it stays. <code>L</code> is held constant, and these are list prices (built in, or your <code>[[price]]</code>). The arithmetic has not been measured on live traffic.</p>
+saving         = 0.01550 &minus; 0.00775                                   = $0.00775
+n*             = 0.04600 / 0.00775                                     = 5.94 calls
+with margin    = 5.94 &times; 1.5                                             = 8.90 calls</code></pre>
+<p>With 20 calls expected (the default before a turn completes) it switches. With <code>expected_remaining_calls = 4</code> it stays. <code>L</code> is held constant, and these are list prices (the catalog's, or your <code>[[price]]</code>). The arithmetic has not been measured on live traffic.</p>
 <div class="recap">The numbers behind every switch or stay are on the receipt, so you can redo this sum from the record.</div>
 
 <h2 id="startrung">Learned start-rung<a class="anchor" href="#startrung" aria-label="Link to this section">#</a></h2>
@@ -337,7 +337,7 @@ per_day_usd     = 250.00</code></pre></div>
 </table></div>
 <p>Inspect the resolved presets with <code>firstpass modes</code>. The mode in force is recorded on every receipt.</p>
 <div class="note info"><span class="nt">Under the hood</span> <code>latency</code> enables speculation (<code>lookahead&nbsp;=&nbsp;1</code> in the marginal band). <code>quality</code> widens the cascade headroom by one rung. <code>max</code> starts at the top rung and skips cheaper options entirely. <code>observe</code> runs the gate and records the receipt but serves the original provider response byte-for-byte — a zero-risk shadow. The resolved knobs for any mode are visible in <code>firstpass modes</code>.</div>
-<div class="note warn"><span class="nt">Common mistake</span> Using <code>max</code> mode as a blanket default. <code>max</code> starts at the strongest rung, paying the 15–75&times; tier premium on every request — including the easy ones a cheaper model would ace. <code>balanced</code> with a well-tuned gate handles the vast majority of traffic at a fraction of the cost; reserve <code>max</code> for the rare task that genuinely requires it.</div>
+<div class="note warn"><span class="nt">Common mistake</span> Using <code>max</code> mode as a blanket default. <code>max</code> starts at the strongest rung, paying the top tier's price on every request — including the easy ones a cheaper model would ace. <code>balanced</code> with a well-tuned gate handles the vast majority of traffic at a fraction of the cost; reserve <code>max</code> for the rare task that genuinely requires it.</div>
 <div class="recap">Modes are <b>one-word presets</b> over the escalation knobs — the gate still runs on every response; the mode only changes the starting point and headroom.</div>
 
 <h2 id="precedence">Mode precedence<a class="anchor" href="#precedence" aria-label="Link to this section">#</a></h2>

@@ -76,11 +76,11 @@
 <p>That runs the real proxy — the same binary you'd deploy — against a local upstream. Only the upstream is fake; the routing, the gate, the escalation, the cost accounting and the hash chain are all the production code paths. Working from a clone instead? <code>cargo run -p firstpass-proxy --example demo</code> does the same thing from source.</p>
 <div class="codeblock"><div class="cb-head"><span>output</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>── audit receipt ──────────────────────────────────
   rung 0 · anthropic/claude-haiku-4-5   · FAIL · $0.0023
-  rung 1 · anthropic/claude-sonnet-5    · PASS · $0.0069
+  rung 1 · anthropic/claude-sonnet-5    · PASS · $0.0046
   ─────────────────────────────────────────────────
-  total     $0.0092
-  baseline  $0.0345   (always top-tier)
-  SAVED     $0.0253   (73% cheaper at proven quality)
+  total     $0.0069
+  baseline  $0.0115   (always top-tier)
+  SAVED     $0.0046   (40% cheaper at proven quality)
   chain     verified ✓</code></pre></div>
 <p>You don't have to install anything or read the config first. The point is to see the shape of a decision before you learn the parts — everything after this is that same loop, made real.</p>
 <div class="recap">One command, no keys, no toolchain — the demo drives the <b>full routing loop</b> and prints the tamper-evident receipt in seconds.</div>
@@ -94,12 +94,12 @@
   &quot;attempts&quot;: [
     { &quot;rung&quot;: 0, &quot;model&quot;: &quot;anthropic/claude-haiku-4-5&quot;, &quot;cost_usd&quot;: 0.000732,
       &quot;gates&quot;: [{ &quot;gate_id&quot;: &quot;json-valid&quot;, &quot;verdict&quot;: &quot;fail&quot; }], &quot;verdict&quot;: &quot;fail&quot; },
-    { &quot;rung&quot;: 1, &quot;model&quot;: &quot;anthropic/claude-sonnet-5&quot;, &quot;cost_usd&quot;: 0.002196,
+    { &quot;rung&quot;: 1, &quot;model&quot;: &quot;anthropic/claude-sonnet-5&quot;, &quot;cost_usd&quot;: 0.001464,
       &quot;gates&quot;: [{ &quot;gate_id&quot;: &quot;json-valid&quot;, &quot;verdict&quot;: &quot;pass&quot; }], &quot;verdict&quot;: &quot;pass&quot; }
   ],
   &quot;final&quot;: { &quot;served_rung&quot;: 1, &quot;served_from&quot;: &quot;attempt&quot;, &quot;escalations&quot;: 1,
-             &quot;total_cost_usd&quot;: 0.002928,
-             &quot;counterfactual_baseline_usd&quot;: 0.002196, &quot;savings_usd&quot;: -0.000732 }
+             &quot;total_cost_usd&quot;: 0.002196,
+             &quot;counterfactual_baseline_usd&quot;: 0.001464, &quot;savings_usd&quot;: -0.000732 }
 }</code></pre></div>
 <p>Rung&nbsp;0 answered, the gate rejected it, so Firstpass escalated to rung&nbsp;1, which passed and was served. The all-zero <code>prev_hash</code> marks the first link in the chain, which <a href="cli.html#audit"><code>firstpass verify</code></a> re-derives. The saving is negative because this request paid for both rungs. <a href="receipts.html">Receipts &amp; audit</a> takes the record apart.</p>
 <div class="recap">Every request produces one receipt: <b>attempts, verdicts, cost vs counterfactual</b>, and a hash link that lets <code>firstpass verify</code> re-derive the full chain from scratch and catch any edit.</div>

@@ -31,21 +31,20 @@ were wrong, and nothing on a receipt said where its price came from.
    input. A price that one rate and one long-prompt tier cannot express (it depends on the time of
    day, has more tiers, or a per-request fee) is left out, and the operator prices that model.
 
-## Two entries held at a value known to be wrong
+## Prices this corrected
 
-| Model | Shipped before, and still | Vendor's page, 2026-12-23 |
+| Model | Shipped before | Vendor's page, 2026-12-23 |
 |---|---|---|
 | `anthropic/claude-sonnet-5` | $3 in, $15 out | $2 in, $10 out |
 | `anthropic/claude-opus-4-8` | $15 in, $75 out | $5 in, $25 out |
+| `openai/gpt-5.5` | $5 in, $15 out | $5 in, $30 out; over 272,000 tokens $10 and $45 |
+| `openai/gpt-4.1-mini` | cached input 0.1x | cached input 0.25x |
+| `google/gemini-2.5-pro` | $1.25 in, $10 out | retired; billed as `gemini-3.8-flash`, $1.50 and $7.50 |
 
-The benchmark scorecard prices its simulated ladder with this table. With the vendor's rates its
-simulated cost per success against always-top goes from -65% to -47%, which its own check rejects as
-a regression. Correcting a published number is a decision for a maintainer, not a side effect of
-adding a catalog. Until it is made, both entries carry a `note`, so `doctor`, startup and
-`firstpass models check` say so. **Receipts for these two models overstate cost, and savings measured
-against opus are overstated too,** unless a `[[price]]` block gives the real rate. To close it:
-correct the two entries, then either regenerate the scorecard or give the benchmark its own frozen
-prices.
+The sonnet $3 / $15 was announced for September 2026 and never took effect, so every recorded run was
+billed at $2 / $10. The benchmark used the two Anthropic prices, so its published costs were wrong too.
+The scorecard restates recorded costs at the billed rates; the recordings are unchanged. Old and new
+figures are in the [corrections table](../benchmarks/README.md#corrections).
 
 ## Consequences
 
