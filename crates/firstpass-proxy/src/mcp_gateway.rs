@@ -4180,4 +4180,41 @@ mod tests {
         drop(sh.rx);
         let _ = &sh.gw;
     }
+
+    /// Two replicas that read the same state cannot both write it: the later one starts over, so a
+    /// pin or a page of tools is never overwritten. Nor is a list stored that the server has since
+    /// said is out of date.
+    /// Run: `FIRSTPASS_TEST_REDIS=redis://127.0.0.1:6379 cargo test --features redis-cache`
+    #[cfg(feature = "redis-cache")]
+    #[tokio::test]
+    async fn a_stale_write_to_the_shared_state_is_refused() {
+        let url = std::env::var("FIRSTPASS_TEST_REDIS").expect("FIRSTPASS_TEST_REDIS is not set");
+        let url = format!("{}/9", url.trim_end_matches('/'));
+        let gate = SharedGate {
+            conn: Conn::open(&url).await.unwrap(),
+            unrecorded: Arc::default(),
+        };
+        let id = format!("s{}", uuid::Uuid::now_v7().simple());
+        let with = |mut l: Loaded, pin: &str| {
+            l.cache.pins.insert(pin.to_owned(), "h".to_owned());
+            l
+        };
+        let load = async || gate.load(&id, "t").await.unwrap();
+        for round in ["1", "2"] {
+            let (a, b) = (load().await, load().await);
+            let (a, b) = (with(a, &format!("a{round}")), with(b, &format!("b{round}")));
+            assert!(gate.store(&id, "t", &a).await.unwrap());
+            assert!(!gate.store(&id, "t", &b).await.unwrap(), "round {round}");
+        }
+        let before = with(load().await, "c");
+        gate.tools_changed(&id).await;
+        assert!(!gate.store(&id, "t", &before).await.unwrap());
+        let mut pins: Vec<_> = load().await.cache.pins.into_keys().collect();
+        pins.sort();
+        assert_eq!(pins, ["a1", "a2"]);
+        // Another tenant's state is its own.
+        assert!(gate.load(&id, "u").await.unwrap().cache.pins.is_empty());
+        assert_eq!(repin(&url, &id).await.unwrap(), 1);
+        assert!(load().await.cache.pins.is_empty());
+    }
 }
