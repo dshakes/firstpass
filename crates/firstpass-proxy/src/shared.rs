@@ -432,7 +432,8 @@ return {'ok'}
 /// `replica process deadline-ms reservation nano key team key-cap team-cap max-inflight`.
 ///
 /// A request that gave up waiting must not be reserved later, so one that arrives after its
-/// deadline does nothing, nor does one that a write-back has already counted. Revocation is read again: nothing is reserved after a revoke returned.
+/// deadline does nothing, nor does one that a write-back has already counted. Revocation is read
+/// again: nothing is reserved after a revoke returned.
 const RESERVE: &str = r"
 if not ready() then return {'restoring',s(ms),s(day)} end
 local o,id,n,key,team=ARGV[1],ARGV[4],tonumber(ARGV[5]),ARGV[6],ARGV[7]
@@ -1418,6 +1419,46 @@ mod tests {
             Err(SharedError::Unreachable(_))
         ));
         assert!((spent().await - 0.5).abs() < 1e-9);
+
+        // Another replica finds this one silent. Its slot is free, its reservation is not, and the
+        // cost is charged without giving the slot back a second time.
+        let state = r#"{"day":"0","keys":{},"used":{},"open":{},"revoked":{},"teams":{}}"#;
+        let other = "9999999999999-x";
+        let boot = ["1", other, "1", "boot", state, &far];
+        call(&conn, PUBLISH, &boot).await.unwrap();
+        let beat = ["1", other, "15000", "0", "1"];
+        call(&conn, BEAT, &beat).await.unwrap();
+        let silence = async |replicas: &str| {
+            let script = "for o in string.gmatch(ARGV[1],'%d') do \
+                          redis.call('HSET','fp:vk:beat',o,'1|0') end return {'ok'}";
+            conn.eval(script, &[replicas]).await.unwrap();
+            call(&conn, BEAT, &beat).await.unwrap();
+        };
+        let slots = async || {
+            let script = "return {redis.call('HGET','fp:vk:inflight',ARGV[1]) or '0'}";
+            conn.eval(script, &[id]).await.unwrap()[0].clone()
+        };
+        silence("0 1").await;
+        assert_eq!(slots().await, "1", "after an outage nobody is judged");
+        silence("0").await;
+        assert_eq!(slots().await, "0");
+        let theirs = [
+            "1",
+            other,
+            &far,
+            "x",
+            "100000000",
+            id,
+            "acme",
+            "9e9",
+            "9e9",
+            "9",
+        ];
+        assert_eq!(call(&conn, RESERVE, &theirs).await.unwrap()[0], "ok");
+        c.settle("b".to_owned(), id, 0.6);
+        c.drain(CALL_TIMEOUT).await;
+        assert!((spent().await - 0.8).abs() < 1e-9);
+        assert_eq!(slots().await, "1");
 
         assert!(c.verify(key.plaintext()).await.unwrap().is_some());
         admin.revoke(id, now).await.unwrap();

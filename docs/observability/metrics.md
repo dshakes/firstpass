@@ -106,7 +106,7 @@ No metric carries a tenant, session or prompt.
 | `firstpass_request_slots` | gauge | | `FIRSTPASS_MAX_CONCURRENCY`. Probes and `/metrics` take none. |
 | `firstpass_request_slots_in_use` | gauge | | Requests holding a slot. When it stays equal to the limit, others are queueing. |
 | `firstpass_detached_calls` | gauge | | Requests still running after their client left. Each ends within `FIRSTPASS_DISCONNECT_GRACE_SECS`. |
-| `firstpass_shared_store_up` | gauge | | Several replicas with virtual keys: 1 while this one is in touch with the shared Redis. At 0 every virtual key is refused. |
+| `firstpass_shared_store_up` | gauge | | Several replicas with virtual keys: 1 while this one is in touch with the shared Redis and every replica has confirmed its state. At 0 every virtual key is refused: see the [runbook](../runbooks/shared-redis.md). |
 
 ## Upstream
 

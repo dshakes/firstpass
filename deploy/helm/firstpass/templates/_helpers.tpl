@@ -71,7 +71,12 @@ to start without it; this says so earlier, for what the values show. */ -}}
 {{- if and (has .name (list "FIRSTPASS_VIRTUAL_KEYS" "FIRSTPASS_MCP_GATEWAY")) (not (has (toString .value | lower) (list "" "0" "false" "off" "no" "<nil>"))) -}}
 {{- $on = append $on .name -}}
 {{- end -}}
-{{- if eq .name "FIRSTPASS_REDIS_URL" -}}{{- $inEnv = true -}}{{- end -}}
+{{- if eq .name "FIRSTPASS_REDIS_URL" -}}
+{{- $inEnv = true -}}
+{{- if regexMatch "@|pass(word)?=" (toString .value) -}}
+{{- fail "FIRSTPASS_REDIS_URL in env holds a credential, which would be readable in the pod spec: put the whole URL in a Secret and name it in redis.existingSecret" -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- $set := or $redis.url $redis.existingSecret -}}
 {{- if and $redis.url $redis.existingSecret -}}
@@ -80,11 +85,8 @@ to start without it; this says so earlier, for what the values show. */ -}}
 {{- if and $set $inEnv -}}
 {{- fail "FIRSTPASS_REDIS_URL is set in env and by redis: use one" -}}
 {{- end -}}
-{{- if contains "@" (toString $redis.url) -}}
+{{- if regexMatch "@|pass(word)?=" (toString $redis.url) -}}
 {{- fail "redis.url holds a credential, which would be readable in the pod spec: put the whole URL in a Secret and name it in redis.existingSecret" -}}
-{{- end -}}
-{{- if hasPrefix "rediss:" (toString $redis.url) -}}
-{{- fail "redis.url: TLS (rediss://) is not supported. Use a private network, or a TLS proxy next to the pod" -}}
 {{- end -}}
 {{- if and $on (eq (include "firstpass.many" .) "true") -}}
 {{- $names := join " and " $on -}}

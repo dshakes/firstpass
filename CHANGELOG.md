@@ -59,6 +59,10 @@
     import` and `firstpass mcp-repin <server_id>`.
   - Helm: `redis.url` and `redis.existingSecret`. The chart refuses either feature without them above one
     replica, and with an image up to v0.12.0.
+  - Use `rediss://`: without TLS, anyone on the network path can take over virtual keys. The certificate is
+    checked against the system's CA certificates or `SSL_CERT_FILE`.
+  - Run one Redis, with no automatic failover unless the old primary is fenced. New runbook:
+    `docs/runbooks/shared-redis.md`.
   - Tested with local processes and Redis servers, not on a cluster.
 - Metrics `firstpass_shared_store_up`, `firstpass_vk_store_unavailable_total` and
   `firstpass_mcp_store_unavailable_total`.

@@ -628,11 +628,11 @@ pub fn redact_redis_url(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return "<malformed redis url>".to_owned();
     };
-    // A `?` starts the query (`?user=..&pass=..`), unless an unescaped one is part of the password.
+    // A `?` starts the query (`?user=..&pass=..`), or is part of a password that was not escaped.
     let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
     let host_part = match rest.rfind('@') {
+        _ if query.contains('@') => "<redacted>",
         Some(i) => &rest[i + 1..],
-        None if query.contains('@') => "<redacted>",
         None => rest,
     };
     format!("{scheme}://{host_part}")
@@ -990,6 +990,7 @@ mod tests {
             ),
             ("redis://cache/0?pass=hun@ter2", "redis://<redacted>"),
             ("redis://u:hun?ter2@cache/0", "redis://<redacted>"),
+            ("redis://me@corp:hun?ter2@cache/0", "redis://<redacted>"),
             ("redis://u:hunter2@cache/0?pass=hunter2", "redis://cache/0"),
         ] {
             assert_eq!(redact_redis_url(url), shown);

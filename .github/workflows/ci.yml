@@ -60,6 +60,7 @@ jobs:
         env:
           FIRSTPASS_TEST_REDIS: redis://127.0.0.1:6390
           FIRSTPASS_TEST_REDIS_REQUIRED: "1"
+          FIRSTPASS_TEST_REDIS_TLS_REQUIRED: "1"
         run: cargo test -p firstpass-proxy --features redis-cache
 
   scorecard:

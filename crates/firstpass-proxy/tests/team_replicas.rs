@@ -773,6 +773,44 @@ async fn an_old_snapshot_does_not_revive_a_key_or_a_budget() {
     assert_eq!(x.get(&200).unwrap_or(&0) + y.get(&200).unwrap_or(&0), 7);
 }
 
+/// The two ways out of `docs/runbooks/shared-redis.md` when a replica is lost with its store and Redis
+/// comes back empty: an empty one in its place, or one replica less.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_that_is_lost_for_good_can_be_replaced_or_dropped() {
+    let mut t = team!();
+    let [mut a, mut b] = t.pair().await;
+    t.team_budget(1000.0);
+    let key = t.new_key("--daily-usd 1");
+    for replace in [true, false] {
+        assert_eq!(a.send(&key, 1).await[&200], 1);
+        assert_eq!(b.send(&key, 2).await[&200], 2);
+        // Both have copied the key.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        drop(b);
+        for end in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{end}", t.db(1).display()));
+        }
+        t.redis.kill();
+        t.redis.up().await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(a.status(&key).await, 503);
+        if replace {
+            b = t.replica(1).await;
+            a.until(&key, 200, SOON).await;
+            b.until(&key, 200, SOON).await;
+        } else {
+            drop(a);
+            t.extra.push(("FIRSTPASS_REPLICAS", "1".to_owned()));
+            a = t.replica(0).await;
+            a.until(&key, 200, SOON).await;
+            // What this one spent is remembered. The $0.40 of the lost ones are not, as the runbook
+            // says.
+            assert!((t.spent(&key).await - 0.2).abs() < 1e-9);
+            return;
+        }
+    }
+}
+
 /// The server behind the address dies without closing its connections, and later one is demoted. Both
 /// times the replicas move to the one that answers there now, and nobody is served by the old one.
 #[tokio::test(flavor = "multi_thread")]
@@ -830,6 +868,12 @@ async fn a_dead_or_demoted_redis_is_left_for_the_one_behind_its_address() {
         .unwrap();
     // It still answers reads, but it is not the one to ask.
     assert_eq!(a.status(&key).await, 503);
+    let wrong = format!("{}.{}", key.split('.').next().unwrap(), "0".repeat(64));
+    assert_eq!(
+        a.status(&wrong).await,
+        503,
+        "an answer read from a demoted redis"
+    );
     to.store(third.port.into(), Ordering::SeqCst);
     let took = a.until(&key, 200, SOON).await;
     println!("left a demoted redis after {took:?}");

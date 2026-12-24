@@ -1179,8 +1179,10 @@ sessions; no replica caches an answer. Key and team caps are not divided by N. O
 caps and reserves the worst case before the upstream call; the cost replaces it afterwards. A revoked key
 is refused from the next request on every replica. Redis not answering within 1 s means 503
 `key_store_unavailable`, and after it restarts every virtual key is refused until all replicas have
-written back their spend, reservations, keys and revocations. A replica killed with calls open leaves
-their reservations charged. Redis holds SHA-256 hashes of key secrets and session ids, tool names,
+written back their spend, reservations, keys and revocations. A connection that times out or whose server
+is a replica is replaced. There must be one primary: no automatic failover unless the old one is fenced. A
+replica killed with calls open leaves their reservations charged; one that was only silent settles them at
+their cost, and its in-flight slots are free after 15 s of silence. Redis holds SHA-256 hashes of key secrets and session ids, tool names,
 schemas and hashes, and amounts; no secret, prompt, answer or tool argument.
 
 ### 9.6 Certificate statement and gate false accepts

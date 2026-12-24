@@ -48,9 +48,13 @@ env: []
 # The Redis that pods share for virtual keys and the MCP gateway (ADR 0025). Needed for those two with
 # replicaCount above 1, not used otherwise. While it is down, every virtual key and MCP call is refused.
 # Whoever can write to it can create keys and raise budgets: give it a password, a private network and
-# a database number of its own. No TLS, no Redis Cluster; maxmemory-policy must not be allkeys-*.
+# a database number of its own. Use rediss://: without TLS the password and all state cross the network in
+# clear, and anyone on the path can take over virtual keys. If Redis has no TLS, use loopback plus a TLS
+# sidecar, or an encrypted network. For a private CA, mount it and set SSL_CERT_FILE in env.
+# One Redis: no Cluster, and no automatic failover unless the old primary is fenced.
+# maxmemory-policy must not be allkeys-*.
 redis:
-  # redis://host:6379/0, without a password. With one, use existingSecret.
+  # rediss://host:6379/0, without a password. With one, use existingSecret.
   url: ""
   # Name of a Secret whose key below holds the whole URL.
   existingSecret: ""
