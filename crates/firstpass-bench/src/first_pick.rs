@@ -1,18 +1,18 @@
 //! First-pick replayed on recorded outcomes (`docs/benchmarks/first-pick-replay.md`, ADR 0023).
 //!
-//! The rule under test is the shipped one, [`firstpass_core::first_pick`]; this file only plays the
-//! recordings back to it in random orders and applies the criterion fixed in that document.
+//! The rule under test is [`crate::first_pick_rule`]; this file only plays the recordings back to it in
+//! random orders and applies the criterion fixed in that document.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
-use firstpass_core::first_pick::FirstPick;
 use firstpass_core::hashchain::sha256_hex;
 use serde::Serialize;
 
 use crate::coding_policy::{RungOutcome, load_matrix};
 use crate::costaware::first_pass_from;
+use crate::first_pick_rule::FirstPick;
 use crate::sim::Rng;
 use crate::stats::Ci;
 

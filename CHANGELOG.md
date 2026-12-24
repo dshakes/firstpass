@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+- **`firstpass calibrate` warns when answers began above rung 0** (`ltt` and `conformal`). A rung reached by
+  climbing answers harder requests than one started at, so the threshold holds only for the start-rung mix
+  it was learned on. Recalibrate after changing the bandit, the prior, promotion, pinning or max mode.
+- **Study: choosing the start rung per traffic class** (`docs/benchmarks/first-pick-replay.md`, ADR 0023).
+  It missed three of its five pre-registered criteria, so no default changed and the proxy still starts at
+  the cheapest rung. The scorecard has a new section that compares start rules.
+
 ## [0.12.0] - 2026-12-23
 
 ### Upgrading

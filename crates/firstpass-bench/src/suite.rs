@@ -272,6 +272,26 @@ impl BoundCheck {
     }
 }
 
+/// Another way to choose the start rung, against starting at the cheapest rung as Firstpass does by
+/// default. The gates run either way, so only cost and the mix of rungs can change.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StartRung {
+    /// `<scenario id>/<rule>`; [`check`] matches on it.
+    pub id: String,
+    /// Where the numbers come from.
+    pub provenance: Provenance,
+    /// Relative change in cost per successful task. Negative is cheaper.
+    pub cost_per_success_change: Estimate,
+    /// Success-rate difference. Negative is worse.
+    pub success_delta: Estimate,
+    /// Model calls per request under this rule.
+    pub calls_per_request: f64,
+    /// Model calls per request when every request starts at the cheapest rung.
+    pub calls_per_request_default: f64,
+    /// Share of requests that started above the cheapest rung.
+    pub started_higher: f64,
+}
+
 /// A published result this suite does not recompute, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recorded {
@@ -294,6 +314,9 @@ pub struct Scorecard {
     pub scenarios: Vec<Scenario>,
     /// Checked bounds.
     pub bounds: Vec<BoundCheck>,
+    /// Start-rung rules against the default. Absent from scorecards older than the comparison.
+    #[serde(default)]
+    pub start_rungs: Vec<StartRung>,
     /// Published results listed but not recomputed.
     pub recorded_not_rescored: Vec<Recorded>,
     /// Questions no row here answers.
@@ -372,6 +395,8 @@ pub fn run(data: &Path, certificates: bool) -> Result<Scorecard, String> {
         bounds.extend(b);
     }
 
+    let start_rungs = start_rungs(data, &scenarios)?;
+
     bounds.push(elastic());
     if certificates {
         bounds.extend(false_certification()?);
@@ -382,9 +407,46 @@ pub fn run(data: &Path, certificates: bool) -> Result<Scorecard, String> {
         seed: SEED,
         scenarios,
         bounds,
+        start_rungs,
         recorded_not_rescored: recorded(),
         not_measured: NOT_MEASURED.map(str::to_owned).to_vec(),
     })
+}
+
+/// The replays, with the start rung chosen another way (`first-pick-replay.md`). The oracle row is
+/// what knowing each outcome in advance would save: the ceiling for any rule.
+fn start_rungs(data: &Path, scenarios: &[Scenario]) -> Result<Vec<StartRung>, String> {
+    let streams = crate::first_pick::request_streams(data)?;
+    let replays: Vec<&Scenario> = scenarios
+        .iter()
+        .filter(|s| matches!(s.provenance, Provenance::Replay { .. }))
+        .collect();
+    if replays.len() != streams.len() {
+        return Err("start-rung streams and replay scenarios differ".to_owned());
+    }
+    let mut out = Vec::new();
+    for (stream, scenario) in streams.iter().zip(replays) {
+        let study = crate::first_pick::study(stream);
+        let estimate = |c: crate::stats::Ci| Estimate {
+            point: tidy(c.point),
+            lo: tidy(c.lo),
+            hi: tidy(c.hi),
+            n: study.n,
+            method: Method::Bootstrap,
+        };
+        for arm in study.arms.iter().filter(|a| a.arm != "start at top") {
+            out.push(StartRung {
+                id: format!("{}/{}", scenario.id, arm.arm.replace(' ', "-")),
+                provenance: scenario.provenance.clone(),
+                cost_per_success_change: estimate(arm.change),
+                success_delta: estimate(arm.success_delta),
+                calls_per_request: tidy(arm.attempts),
+                calls_per_request_default: tidy(study.base_attempts),
+                started_higher: tidy(arm.raised),
+            });
+        }
+    }
+    Ok(out)
 }
 
 fn read(data: &Path, file: &str) -> Result<(Provenance, String), String> {
@@ -716,11 +778,12 @@ fn false_certification() -> Result<Vec<BoundCheck>, String> {
     ])
 }
 
-const NOT_MEASURED: [&str; 7] = [
+const NOT_MEASURED: [&str; 8] = [
     "Your traffic. Run `firstpass scorecard` on your own receipts.",
     "Live provider quality or price today: no row in this suite makes a network call.",
     "Answer quality where no executable check exists (prose, chat, open-ended agent work).",
     "Provider latency on real traffic: the recordings hold no timings, so added latency is simulated only.",
+    "Whether a learned start rung can tell easy traffic from hard: each recording is one traffic class, with no prompts.",
     "A gate independent of the grader on MBPP. The two overlap, so real gate precision is likely lower.",
     "Whole agent sessions as the unit of success. On 500 recorded runs, per-run cascades did not beat always-top (agentic-real-runs.md).",
     "Ladders outside Anthropic: the committed recordings are haiku, sonnet and opus only.",
@@ -757,6 +820,11 @@ fn recorded() -> Vec<Recorded> {
             "openjev-prior-replay.md, prior-blend-replay.md",
             "A learned start-rung prior: 4.6% cheaper per success, n = 2418. Blending it with traffic statistics: neutral.",
             "Two of the three outcome files were never committed. The third (n = 974) replays with `firstpass-bench --replay-prior`.",
+        ),
+        (
+            "first-pick-replay.md",
+            "Learning the start rung per traffic class. Three of five pre-registered criteria missed, so it is not built into the proxy. 47% cheaper per success on one of three recorded agent ladders.",
+            "The single-request streams are rows above. The agent runs are the same uncommitted data. Rerun: `firstpass-bench --first-pick <dir>`.",
         ),
         (
             "decision-gate-study.md, verifier-bakeoff.md",
@@ -854,6 +922,20 @@ pub fn check(baseline: &Scorecard, current: &Scorecard) -> Vec<Regression> {
         }
         if let Some(detail) = moved(false, b.observed, c.observed) {
             fail(&b.id, "observed", detail);
+        }
+    }
+    for b in &baseline.start_rungs {
+        let Some(c) = current.start_rungs.iter().find(|c| c.id == b.id) else {
+            fail(&b.id, "row", "missing from the current run".to_owned());
+            continue;
+        };
+        let cost = |s: &StartRung| Some(s.cost_per_success_change);
+        if let Some(detail) = moved(false, cost(b), cost(c)) {
+            fail(&b.id, "cost_per_success_change", detail);
+        }
+        let success = |s: &StartRung| Some(s.success_delta);
+        if let Some(detail) = moved(true, success(b), success(c)) {
+            fail(&b.id, "success_delta", detail);
         }
     }
     out
@@ -992,6 +1074,30 @@ impl Scorecard {
                     || "not recorded".to_owned(),
                     |l| format!("{:+.0} / {:+.0} ms", l.p50_ms, l.p95_ms)
                 ),
+            );
+        }
+        o.push_str(
+            "\n## Choosing the start rung\n\n\
+             Against starting every request at the cheapest rung, which is the default. The gates run \
+             either way. `first-pick` learns from what earlier requests cost; it is not in the proxy \
+             (first-pick-replay.md). `ucb1-bandit` is `[escalation.bandit]`, off by default. \
+             `oracle-start` knows each outcome in advance and spends the least a start rule can.\n\n\
+             | rule | provenance | n | $/success | success | calls per request | started higher |\n\
+             |---|---|---|---|---|---|---|\n",
+        );
+        for s in &self.start_rungs {
+            let c = s.cost_per_success_change;
+            let [p, l, h] = [c.point, c.lo, c.hi].map(|x| x * 100.0);
+            let _ = writeln!(
+                o,
+                "| {} | {} | {} | {p:+.1}% [{l:+.1}, {h:+.1}] | {} | {:.2}, default {:.2} | {:.0}% |",
+                s.id,
+                s.provenance.label(),
+                c.n,
+                points(Some(s.success_delta)),
+                s.calls_per_request,
+                s.calls_per_request_default,
+                s.started_higher * 100.0,
             );
         }
         o.push_str(
@@ -1247,6 +1353,23 @@ mod tests {
         now.bounds[1].limit = 0.5;
         let metrics: Vec<String> = check(&base, &now).into_iter().map(|r| r.metric).collect();
         assert_eq!(metrics, ["row", "provenance", "status", "limit"]);
+    }
+
+    #[test]
+    fn a_dearer_or_lost_start_rung_row_fails_and_an_older_baseline_still_loads() {
+        let base = committed();
+        let mut now = base.clone();
+        let at = |rule| base.start_rungs.iter().position(|r| r.id == rule).unwrap();
+        let judged = at("mbpp-974-haiku-sonnet-judged/first-pick");
+        now.start_rungs[judged].cost_per_success_change.point = 0.0;
+        now.start_rungs.remove(0);
+        let metrics: Vec<String> = check(&base, &now).into_iter().map(|r| r.metric).collect();
+        assert_eq!(metrics, ["row", "cost_per_success_change"]);
+
+        let mut old: serde_json::Value = serde_json::from_str(&base.to_json().unwrap()).unwrap();
+        old.as_object_mut().unwrap().remove("start_rungs");
+        let old: Scorecard = serde_json::from_value(old).unwrap();
+        assert!(check(&old, &base).is_empty());
     }
 
     #[test]

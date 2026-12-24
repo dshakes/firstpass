@@ -40,6 +40,8 @@ pub struct CalibrationReport {
     /// Number of `(score, correct)` pairs calibration ran on — one per trace with at least one
     /// deferred verdict recorded.
     pub n_pairs: usize,
+    /// Pairs whose request began above rung 0. See [`start_mix_note`].
+    pub raised: usize,
     /// The conformal calibration result (threshold, feasibility, calibration risk).
     pub conformal: ConformalResult,
     /// Empirical served-failure rate at `conformal.threshold`, measured on the same pairs used
@@ -60,7 +62,8 @@ impl CalibrationReport {
              feasible: {feasible}\n\
              target alpha: {alpha:.4} (delta {delta:.4})\n\
              calibration risk: {calib_risk:.4}\n\
-             empirical served-failure: {empirical:.4}\n",
+             empirical served-failure: {empirical:.4}\n{note}",
+            note = start_mix_note(self.raised, self.n_pairs),
             n_pairs = self.n_pairs,
             n_served = self.n_served,
             threshold = self.conformal.threshold,
@@ -88,6 +91,7 @@ pub fn calibrate_pairs(
         conformal::served_failure_rate(pairs, result.threshold);
     CalibrationReport {
         n_pairs: pairs.len(),
+        raised: 0,
         conformal: result,
         empirical_served_failure,
         n_served,
@@ -136,11 +140,50 @@ fn trace_pair(trace: &Trace, deferred: &[DeferredVerdict]) -> Option<(f64, bool)
     Some((attempt_score(attempt), last.verdict == Verdict::Pass))
 }
 
+/// Every `(score, correct)` pair in the tenant's store, and how many of those requests began above
+/// rung 0. An unreadable store is zero pairs.
+fn feedback_pairs(db_path: &Path, tenant: &str) -> Result<(Vec<(f64, bool)>, usize), StoreError> {
+    let mut traces = store::load_tenant_traces(db_path, tenant).unwrap_or_default();
+    // Challenger-arm traces index a different ladder and score differently; see `is_incumbent_trace`.
+    traces.retain(crate::experiment::is_incumbent_trace);
+    let mut pairs = Vec::with_capacity(traces.len());
+    let mut raised = 0;
+    for trace in &traces {
+        let deferred = store::load_deferred(db_path, &trace.trace_id.to_string())?;
+        if let Some(pair) = trace_pair(trace, &deferred) {
+            pairs.push(pair);
+            raised += usize::from(trace.attempts.iter().map(|a| a.rung).min() > Some(0));
+        }
+    }
+    Ok((pairs, raised))
+}
+
+/// What a fixed-sample threshold does not cover when some requests began above rung 0 (ADR 0023).
+///
+/// A higher rung reached by climbing answers the requests a cheaper rung failed; started there, it
+/// answers all of them. On the recorded MBPP runs that moved the share of wrong answers among its
+/// gate passes from 9.2% to 2.9%. So a threshold holds for the start-rung mix it was calibrated on
+/// and for no other. Empty when every request began at rung 0, the default.
+fn start_mix_note(raised: usize, n_pairs: usize) -> String {
+    if raised == 0 {
+        return String::new();
+    }
+    format!(
+        "warning: {raised} of {n_pairs} answers began above rung 0 (bandit, prior, promotion, \
+         pinning, a pinned model, max mode or a rung that did not fit). The threshold holds only \
+         while that mix stays the same: \
+         recalibrate after changing any of these settings. If one of them is still learning, the \
+         mix is still moving; --method eprocess does not assume it is fixed.\n"
+    )
+}
+
 /// The result of LTT calibration against real deferred feedback.
 #[derive(Debug, Clone)]
 pub struct LttReport {
     /// Number of `(score, correct)` pairs — one per trace with a deferred verdict.
     pub n_pairs: usize,
+    /// Pairs whose request began above rung 0. See [`start_mix_note`].
+    pub raised: usize,
     /// The LTT calibration result (threshold, feasibility, empirical risk, diagnostics).
     pub ltt: LttResult,
 }
@@ -161,7 +204,8 @@ impl LttReport {
              feasible: {feasible}\n\
              target alpha: {alpha:.4} (delta {delta:.4})\n\
              empirical risk: {risk:.4}\n\
-             false-accept rate: {far}  (P(score >= lambda | incorrect); verifier ROC point)\n",
+             false-accept rate: {far}  (P(score >= lambda | incorrect); verifier ROC point)\n{note}",
+            note = start_mix_note(self.raised, self.n_pairs),
             n_pairs = self.n_pairs,
             n_served = self.ltt.n_served,
             threshold = self.ltt.threshold,
@@ -184,6 +228,7 @@ pub fn calibrate_pairs_ltt(
 ) -> LttReport {
     LttReport {
         n_pairs: pairs.len(),
+        raised: 0,
         ltt: ltt::calibrate(pairs, alpha, delta, min_n),
     }
 }
@@ -299,17 +344,7 @@ pub fn calibrate_from_store_eprocess(
     alpha: f64,
     delta: f64,
 ) -> Result<EProcessReport, StoreError> {
-    let db_path = db_path.as_ref();
-    let mut traces = store::load_tenant_traces(db_path, tenant).unwrap_or_default();
-    // Challenger-arm traces index a different ladder and score differently; see `is_incumbent_trace`.
-    traces.retain(crate::experiment::is_incumbent_trace);
-    let mut pairs = Vec::with_capacity(traces.len());
-    for trace in &traces {
-        let deferred = store::load_deferred(db_path, &trace.trace_id.to_string())?;
-        if let Some(pair) = trace_pair(trace, &deferred) {
-            pairs.push(pair);
-        }
-    }
+    let (pairs, _) = feedback_pairs(db_path.as_ref(), tenant)?;
     Ok(calibrate_pairs_eprocess(&pairs, alpha, delta))
 }
 
@@ -326,17 +361,11 @@ pub fn calibrate_from_store_ltt(
     delta: f64,
     min_n: usize,
 ) -> Result<LttReport, StoreError> {
-    let mut traces = store::load_tenant_traces(&db_path, tenant).unwrap_or_default();
-    // Challenger-arm traces index a different ladder and score differently; see `is_incumbent_trace`.
-    traces.retain(crate::experiment::is_incumbent_trace);
-    let mut pairs = Vec::with_capacity(traces.len());
-    for trace in &traces {
-        let deferred = store::load_deferred(&db_path, &trace.trace_id.to_string())?;
-        if let Some(pair) = trace_pair(trace, &deferred) {
-            pairs.push(pair);
-        }
-    }
-    Ok(calibrate_pairs_ltt(&pairs, alpha, delta, min_n))
+    let (pairs, raised) = feedback_pairs(db_path.as_ref(), tenant)?;
+    Ok(LttReport {
+        raised,
+        ..calibrate_pairs_ltt(&pairs, alpha, delta, min_n)
+    })
 }
 
 /// Calibrate a conformal threshold from every trace in the store that has a deferred outcome
@@ -357,17 +386,11 @@ pub fn calibrate_from_store(
     // Tenant-scoped (ADR 0004 §D3): a tenant only ever calibrates against its own feedback. The
     // per-trace `load_deferred` below is safe unscoped because every `trace` here already belongs
     // to `tenant`.
-    let mut traces = store::load_tenant_traces(&db_path, tenant).unwrap_or_default();
-    // Challenger-arm traces index a different ladder and score differently; see `is_incumbent_trace`.
-    traces.retain(crate::experiment::is_incumbent_trace);
-    let mut pairs = Vec::with_capacity(traces.len());
-    for trace in &traces {
-        let deferred = store::load_deferred(&db_path, &trace.trace_id.to_string())?;
-        if let Some(pair) = trace_pair(trace, &deferred) {
-            pairs.push(pair);
-        }
-    }
-    Ok(calibrate_pairs(&pairs, alpha, delta, min_n))
+    let (pairs, raised) = feedback_pairs(db_path.as_ref(), tenant)?;
+    Ok(CalibrationReport {
+        raised,
+        ..calibrate_pairs(&pairs, alpha, delta, min_n)
+    })
 }
 
 #[cfg(test)]
@@ -616,6 +639,53 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    /// A threshold learned from requests that began at different rungs says so, and one learned
+    /// from the default start says nothing new.
+    #[tokio::test]
+    async fn a_mixed_start_calibration_is_labelled_by_both_fixed_sample_methods() {
+        for (starts, want) in [(vec![0, 0, 0], None), (vec![0, 1, 1], Some("2 of 3"))] {
+            let db = std::env::temp_dir().join(format!("fp-start-mix-{}.db", uuid::Uuid::now_v7()));
+            let (tx, handle) = store::open(&db).unwrap();
+            let mut ids = Vec::new();
+            for rung in starts {
+                let mut t = trace_with_score(0.9);
+                t.attempts[0].rung = rung;
+                t.final_.served_rung = Some(rung);
+                ids.push(t.trace_id.to_string());
+                tx.try_send(t).unwrap();
+            }
+            drop(tx);
+            handle.await.unwrap();
+            for id in &ids {
+                let dv = DeferredVerdict {
+                    gate_id: "outcome".to_owned(),
+                    verdict: Verdict::Pass,
+                    score: None,
+                    reported_at: jiff::Timestamp::now(),
+                    reporter: "unit-test".to_owned(),
+                };
+                store::append_deferred(&db, id, &dv).unwrap();
+            }
+            for text in [
+                calibrate_from_store(&db, "tenant-a", 0.1, 0.05, 1)
+                    .unwrap()
+                    .render(),
+                calibrate_from_store_ltt(&db, "tenant-a", 0.1, 0.05, 1)
+                    .unwrap()
+                    .render(),
+            ] {
+                match want {
+                    Some(mix) => assert!(
+                        text.contains(&format!("warning: {mix} answers began above rung 0")),
+                        "{text}"
+                    ),
+                    None => assert!(!text.contains("warning"), "{text}"),
+                }
+            }
+            let _ = std::fs::remove_file(&db);
+        }
     }
 
     /// A challenger-arm trace's gate score means something different (another model), so none of

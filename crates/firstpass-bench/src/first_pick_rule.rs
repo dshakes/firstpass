@@ -6,7 +6,10 @@
 //!
 //! The estimate is the mean **total** cost of a request that starts at rung `s`, gates included, and
 //! not `price × P(pass)`: requests that climb are longer and dearer than the rest, so multiplying
-//! averages understates what climbing costs. See `docs/benchmarks/first-pick-replay.md`.
+//! averages understates what climbing costs.
+//!
+//! **Not used by the proxy.** It missed its pre-registered criterion
+//! (`docs/benchmarks/first-pick-replay.md`, ADR 0023), so it lives with the study that tests it.
 
 use std::collections::HashMap;
 use std::hash::Hash;

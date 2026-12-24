@@ -746,6 +746,308 @@
       "status": "under"
     }
   ],
+  "start_rungs": [
+    {
+      "id": "mbpp-974-haiku-opus/first-pick",
+      "provenance": {
+        "kind": "replay",
+        "file": "mbpp-974-opus.checkpoint.jsonl",
+        "sha256": "51ce1947bd6b9a022852687f7e0460fa938ad6ca9a336ea8588b230ce580311e"
+      },
+      "cost_per_success_change": {
+        "point": 0.0,
+        "lo": 0.0,
+        "hi": 0.0,
+        "n": 974,
+        "method": "bootstrap"
+      },
+      "success_delta": {
+        "point": 0.0,
+        "lo": 0.0,
+        "hi": 0.0,
+        "n": 974,
+        "method": "bootstrap"
+      },
+      "calls_per_request": 1.1909651,
+      "calls_per_request_default": 1.1909651,
+      "started_higher": 0.0
+    },
+    {
+      "id": "mbpp-974-haiku-opus/ucb1-bandit",
+      "provenance": {
+        "kind": "replay",
+        "file": "mbpp-974-opus.checkpoint.jsonl",
+        "sha256": "51ce1947bd6b9a022852687f7e0460fa938ad6ca9a336ea8588b230ce580311e"
+      },
+      "cost_per_success_change": {
+        "point": 0.0,
+        "lo": 0.0,
+        "hi": 0.0,
+        "n": 974,
+        "method": "bootstrap"
+      },
+      "success_delta": {
+        "point": 0.0,
+        "lo": 0.0,
+        "hi": 0.0,
+        "n": 974,
+        "method": "bootstrap"
+      },
+      "calls_per_request": 1.1909651,
+      "calls_per_request_default": 1.1909651,
+      "started_higher": 0.0
+    },
+    {
+      "id": "mbpp-974-haiku-opus/oracle-start",
+      "provenance": {
+        "kind": "replay",
+        "file": "mbpp-974-opus.checkpoint.jsonl",
+        "sha256": "51ce1947bd6b9a022852687f7e0460fa938ad6ca9a336ea8588b230ce580311e"
+      },
+      "cost_per_success_change": {
+        "point": -0.1529866,
+        "lo": -0.1670388,
+        "hi": -0.1389272,
+        "n": 974,
+        "method": "bootstrap"
+      },
+      "success_delta": {
+        "point": 0.0,
+        "lo": 0.0,
+        "hi": 0.0,
+        "n": 974,
+        "method": "bootstrap"
+      },
+      "calls_per_request": 1.0,
+      "calls_per_request_default": 1.1909651,
+      "started_higher": 0.1909651
+    },
+    {
+      "id": "mbpp-974-haiku-sonnet-judged/first-pick",
+      "provenance": {
+        "kind": "replay",
+        "file": "mbpp-974-sonnet-k5.checkpoint.jsonl",
+        "sha256": "c800e5193d21da5390003a5a77fbf1ee9e09ff6b2b02f144e22c1339856ee8c0"
+      },
+      "cost_per_success_change": {
+        "point": -0.029947,
+        "lo": -0.0410513,
+        "hi": -0.0172214,
+        "n": 974,
+        "method": "bootstrap"
+      },
+      "success_delta": {
+        "point": 0.0026951,
+        "lo": -0.000308,
+        "hi": 0.0057854,
+        "n": 974,
+        "method": "bootstrap"
+      },
+      "calls_per_request": 1.1288552,
+      "calls_per_request_default": 1.1755647,
+      "started_higher": 0.2686961
+    },
+    {
+      "id": "mbpp-974-haiku-sonnet-judged/ucb1-bandit",
+      "provenance": {
+        "kind": "replay",
+        "file": "mbpp-974-sonnet-k5.checkpoint.jsonl",
+        "sha256": "c800e5193d21da5390003a5a77fbf1ee9e09ff6b2b02f144e22c1339856ee8c0"
+      },
+      "cost_per_success_change": {
+        "point": 0.0,
+        "lo": 0.0,
+        "hi": 0.0,
+        "n": 974,
+        "method": "bootstrap"
+      },
+      "success_delta": {
+        "point": 0.0,
+        "lo": 0.0,
+        "hi": 0.0,
+        "n": 974,
+        "method": "bootstrap"
+      },
+      "calls_per_request": 1.1755647,
+      "calls_per_request_default": 1.1755647,
+      "started_higher": 0.0
+    },
+    {
+      "id": "mbpp-974-haiku-sonnet-judged/oracle-start",
+      "provenance": {
+        "kind": "replay",
+        "file": "mbpp-974-sonnet-k5.checkpoint.jsonl",
+        "sha256": "c800e5193d21da5390003a5a77fbf1ee9e09ff6b2b02f144e22c1339856ee8c0"
+      },
+      "cost_per_success_change": {
+        "point": -0.2908126,
+        "lo": -0.3122227,
+        "hi": -0.2679404,
+        "n": 974,
+        "method": "bootstrap"
+      },
+      "success_delta": {
+        "point": 0.0030801,
+        "lo": -0.0041068,
+        "hi": 0.0112936,
+        "n": 974,
+        "method": "bootstrap"
+      },
+      "calls_per_request": 1.0,
+      "calls_per_request_default": 1.1755647,
+      "started_higher": 0.4599589
+    },
+    {
+      "id": "mbpp-974-haiku-sonnet-turn1/first-pick",
+      "provenance": {
+        "kind": "replay",
+        "file": "mbpp-974-agentic-multiturn.checkpoint.jsonl",
+        "sha256": "2f5e3cd07e0cdddbf7b0ab7d3a25ca5227f8b4ac35b0cae97c9fa7e00b5ed51e"
+      },
+      "cost_per_success_change": {
+        "point": 0.0017861,
+        "lo": 0.0012555,
+        "hi": 0.002444,
+        "n": 974,
+        "method": "bootstrap"
+      },
+      "success_delta": {
+        "point": 0.0000308,
+        "lo": -0.0000462,
+        "hi": 0.0001129,
+        "n": 974,
+        "method": "bootstrap"
+      },
+      "calls_per_request": 1.1502002,
+      "calls_per_request_default": 1.150924,
+      "started_higher": 0.0049435
+    },
+    {
+      "id": "mbpp-974-haiku-sonnet-turn1/ucb1-bandit",
+      "provenance": {
+        "kind": "replay",
+        "file": "mbpp-974-agentic-multiturn.checkpoint.jsonl",
+        "sha256": "2f5e3cd07e0cdddbf7b0ab7d3a25ca5227f8b4ac35b0cae97c9fa7e00b5ed51e"
+      },
+      "cost_per_success_change": {
+        "point": 0.0,
+        "lo": 0.0,
+        "hi": 0.0,
+        "n": 974,
+        "method": "bootstrap"
+      },
+      "success_delta": {
+        "point": 0.0,
+        "lo": 0.0,
+        "hi": 0.0,
+        "n": 974,
+        "method": "bootstrap"
+      },
+      "calls_per_request": 1.150924,
+      "calls_per_request_default": 1.150924,
+      "started_higher": 0.0
+    },
+    {
+      "id": "mbpp-974-haiku-sonnet-turn1/oracle-start",
+      "provenance": {
+        "kind": "replay",
+        "file": "mbpp-974-agentic-multiturn.checkpoint.jsonl",
+        "sha256": "2f5e3cd07e0cdddbf7b0ab7d3a25ca5227f8b4ac35b0cae97c9fa7e00b5ed51e"
+      },
+      "cost_per_success_change": {
+        "point": -0.1652829,
+        "lo": -0.1970597,
+        "hi": -0.1353395,
+        "n": 974,
+        "method": "bootstrap"
+      },
+      "success_delta": {
+        "point": 0.0020534,
+        "lo": -0.0041068,
+        "hi": 0.0071869,
+        "n": 974,
+        "method": "bootstrap"
+      },
+      "calls_per_request": 1.0,
+      "calls_per_request_default": 1.150924,
+      "started_higher": 0.1827515
+    },
+    {
+      "id": "swebench-60-stratified-turn1/first-pick",
+      "provenance": {
+        "kind": "replay",
+        "file": "swebench-60-stratified.checkpoint.jsonl",
+        "sha256": "e0a16b9f5ead144212627b56cffdff9409b674bd7bc77abc950e4a4496412b41"
+      },
+      "cost_per_success_change": {
+        "point": 0.019239,
+        "lo": -0.0141893,
+        "hi": 0.0678583,
+        "n": 60,
+        "method": "bootstrap"
+      },
+      "success_delta": {
+        "point": -0.0034167,
+        "lo": -0.00875,
+        "hi": 0.0,
+        "n": 60,
+        "method": "bootstrap"
+      },
+      "calls_per_request": 1.8153333,
+      "calls_per_request_default": 1.9166667,
+      "started_higher": 0.1108333
+    },
+    {
+      "id": "swebench-60-stratified-turn1/ucb1-bandit",
+      "provenance": {
+        "kind": "replay",
+        "file": "swebench-60-stratified.checkpoint.jsonl",
+        "sha256": "e0a16b9f5ead144212627b56cffdff9409b674bd7bc77abc950e4a4496412b41"
+      },
+      "cost_per_success_change": {
+        "point": 0.0036582,
+        "lo": -0.00025,
+        "hi": 0.009386,
+        "n": 60,
+        "method": "bootstrap"
+      },
+      "success_delta": {
+        "point": -0.0004167,
+        "lo": -0.0010833,
+        "hi": 0.0,
+        "n": 60,
+        "method": "bootstrap"
+      },
+      "calls_per_request": 1.9146667,
+      "calls_per_request_default": 1.9166667,
+      "started_higher": 0.003
+    },
+    {
+      "id": "swebench-60-stratified-turn1/oracle-start",
+      "provenance": {
+        "kind": "replay",
+        "file": "swebench-60-stratified.checkpoint.jsonl",
+        "sha256": "e0a16b9f5ead144212627b56cffdff9409b674bd7bc77abc950e4a4496412b41"
+      },
+      "cost_per_success_change": {
+        "point": -0.1175542,
+        "lo": -0.1567245,
+        "hi": -0.0912713,
+        "n": 60,
+        "method": "bootstrap"
+      },
+      "success_delta": {
+        "point": 0.0,
+        "lo": 0.0,
+        "hi": 0.0,
+        "n": 60,
+        "method": "bootstrap"
+      },
+      "calls_per_request": 1.0,
+      "calls_per_request_default": 1.9166667,
+      "started_higher": 0.9166667
+    }
+  ],
   "recorded_not_rescored": [
     {
       "artifact": "agent-paired-replay.txt",
@@ -778,6 +1080,11 @@
       "not_rescored_because": "Two of the three outcome files were never committed. The third (n = 974) replays with `firstpass-bench --replay-prior`."
     },
     {
+      "artifact": "first-pick-replay.md",
+      "result": "Learning the start rung per traffic class. Three of five pre-registered criteria missed, so it is not built into the proxy. 47% cheaper per success on one of three recorded agent ladders.",
+      "not_rescored_because": "The single-request streams are rows above. The agent runs are the same uncommitted data. Rerun: `firstpass-bench --first-pick <dir>`."
+    },
+    {
       "artifact": "decision-gate-study.md, verifier-bakeoff.md",
       "result": "Model-based verifiers on MBPP, checked against hidden tests. All NOT-RECOMMENDED.",
       "not_rescored_because": "Needs local model servers and a sandbox."
@@ -798,6 +1105,7 @@
     "Live provider quality or price today: no row in this suite makes a network call.",
     "Answer quality where no executable check exists (prose, chat, open-ended agent work).",
     "Provider latency on real traffic: the recordings hold no timings, so added latency is simulated only.",
+    "Whether a learned start rung can tell easy traffic from hard: each recording is one traffic class, with no prompts.",
     "A gate independent of the grader on MBPP. The two overlap, so real gate precision is likely lower.",
     "Whole agent sessions as the unit of success. On 500 recorded runs, per-run cascades did not beat always-top (agentic-real-runs.md).",
     "Ladders outside Anthropic: the committed recordings are haiku, sonnet and opus only."

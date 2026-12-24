@@ -21,6 +21,7 @@ pub mod dataset;
 pub mod decision_study;
 pub mod elastic;
 pub mod first_pick;
+pub mod first_pick_rule;
 pub mod jev_replay;
 pub mod live;
 pub mod metaverify;

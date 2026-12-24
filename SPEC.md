@@ -1236,6 +1236,9 @@ structurally lack. The harness (`crates/firstpass-bench`) is the proof machine.
   held-out set via split-conformal risk control to *guarantee* served-failure rate ≤ α at a
   chosen confidence. This converts "trust our gate" into a certificate, and is the next-gen edge
   no competitor ships.
+  The threshold is tied to the start-rung mix it was calibrated on: a rung reached by climbing answers
+  harder requests than one started at (ADR 0023). `firstpass calibrate` warns when answers in the store
+  began above rung 0; recalibrate after changing anything that moves the start rung.
 - **Off-policy evaluation (proving improvement without risk):** every trace logs the
   counterfactual and the policy's action propensity, enabling inverse-propensity / doubly-robust
   estimates of a *candidate* policy's value from logged data alone — so "we got better" is proven
