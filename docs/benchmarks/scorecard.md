@@ -26,6 +26,25 @@ Negative cost is cheaper. Negative success is worse.
 | mbpp-974-haiku-sonnet-turn1 | replay | 974 | -0.8 pts [-2.1, +0.4] | -23% [-28, -18] | +11.2 pts [+9.2, +13.2] | +65% [+43, +91] | not recorded |
 | swebench-60-stratified-turn1 | replay | 60 | +3.3 pts [+0.0, +8.3] | -20% [-63, +15] | +8.3 pts [+1.7, +15.0] | +200% [-100, +541] | not recorded |
 
+## Choosing the start rung
+
+Against starting every request at the cheapest rung, which is the default. The gates run either way. `first-pick` learns from what earlier requests cost; it is not in the proxy (first-pick-replay.md). `ucb1-bandit` is `[escalation.bandit]`, off by default. `oracle-start` knows each outcome in advance and spends the least a start rule can.
+
+| rule | provenance | n | $/success | success | calls per request | started higher |
+|---|---|---|---|---|---|---|
+| mbpp-974-haiku-opus/first-pick | replay | 974 | +0.0% [+0.0, +0.0] | +0.0 pts [+0.0, +0.0] | 1.19, default 1.19 | 0% |
+| mbpp-974-haiku-opus/ucb1-bandit | replay | 974 | +0.0% [+0.0, +0.0] | +0.0 pts [+0.0, +0.0] | 1.19, default 1.19 | 0% |
+| mbpp-974-haiku-opus/oracle-start | replay | 974 | -15.3% [-16.7, -13.9] | +0.0 pts [+0.0, +0.0] | 1.00, default 1.19 | 19% |
+| mbpp-974-haiku-sonnet-judged/first-pick | replay | 974 | -3.0% [-4.1, -1.7] | +0.3 pts [-0.0, +0.6] | 1.13, default 1.18 | 27% |
+| mbpp-974-haiku-sonnet-judged/ucb1-bandit | replay | 974 | +0.0% [+0.0, +0.0] | +0.0 pts [+0.0, +0.0] | 1.18, default 1.18 | 0% |
+| mbpp-974-haiku-sonnet-judged/oracle-start | replay | 974 | -29.1% [-31.2, -26.8] | +0.3 pts [-0.4, +1.1] | 1.00, default 1.18 | 46% |
+| mbpp-974-haiku-sonnet-turn1/first-pick | replay | 974 | +0.2% [+0.1, +0.2] | +0.0 pts [-0.0, +0.0] | 1.15, default 1.15 | 0% |
+| mbpp-974-haiku-sonnet-turn1/ucb1-bandit | replay | 974 | +0.0% [+0.0, +0.0] | +0.0 pts [+0.0, +0.0] | 1.15, default 1.15 | 0% |
+| mbpp-974-haiku-sonnet-turn1/oracle-start | replay | 974 | -16.5% [-19.7, -13.5] | +0.2 pts [-0.4, +0.7] | 1.00, default 1.15 | 18% |
+| swebench-60-stratified-turn1/first-pick | replay | 60 | +1.9% [-1.4, +6.8] | -0.3 pts [-0.9, +0.0] | 1.82, default 1.92 | 11% |
+| swebench-60-stratified-turn1/ucb1-bandit | replay | 60 | +0.4% [-0.0, +0.9] | -0.0 pts [-0.1, +0.0] | 1.91, default 1.92 | 0% |
+| swebench-60-stratified-turn1/oracle-start | replay | 60 | -11.8% [-15.7, -9.1] | +0.0 pts [+0.0, +0.0] | 1.00, default 1.92 | 92% |
+
 ## Bounds
 
 `held-out` = the threshold was chosen on a seeded half and measured on the other. Nothing here is in-sample. `ltt` (exact binomial) is the default method of `firstpass calibrate`; `conformal` is its Hoeffding-bound alternative.
@@ -89,6 +108,7 @@ What is bounded:
 | mbpp-live-base.txt | Served-failure at a calibrated threshold on MBPP, n = 974. | Only the printed report survives. Its bound is in-sample, and its calibration risk came from a tie-handling defect fixed since. Use the held-out rows above. |
 | mbpp-policy-974.txt, mbpp-policy-974-opus.txt | Two live routing comparisons on MBPP, n = 974 each: 12% and 57% cheaper per success than always-top. | Only the printed reports survive. `mbpp-974-haiku-opus` and `mbpp-974-haiku-sonnet-turn1` are independent runs of the same ladders. |
 | openjev-prior-replay.md, prior-blend-replay.md | A learned start-rung prior: 4.6% cheaper per success, n = 2418. Blending it with traffic statistics: neutral. | Two of the three outcome files were never committed. The third (n = 974) replays with `firstpass-bench --replay-prior`. |
+| first-pick-replay.md | Learning the start rung per traffic class. Three of five pre-registered criteria missed, so it is not built into the proxy. 47% cheaper per success on one of three recorded agent ladders. | The single-request streams are rows above. The agent runs are the same uncommitted data. Rerun: `firstpass-bench --first-pick <dir>`. |
 | decision-gate-study.md, verifier-bakeoff.md | Model-based verifiers on MBPP, checked against hidden tests. All NOT-RECOMMENDED. | Needs local model servers and a sandbox. |
 | proxy-overhead.md | Time the proxy adds against an instant mock upstream: p50 85 us, p95 117 us, n = 2000. | Wall-clock timing on one machine is not deterministic. Rerun the ignored test named in the file. |
 | swebench-22, -30, -50, -150 and swebench-gate-precision | Early SWE-bench runs. | Excluded on purpose: each is an alphabetical prefix of the dataset (2 of 12 repositories), so no rate in them generalises. Only the stratified 60 is scored. |
@@ -99,6 +119,7 @@ What is bounded:
 - Live provider quality or price today: no row in this suite makes a network call.
 - Answer quality where no executable check exists (prose, chat, open-ended agent work).
 - Provider latency on real traffic: the recordings hold no timings, so added latency is simulated only.
+- Whether a learned start rung can tell easy traffic from hard: each recording is one traffic class, with no prompts.
 - A gate independent of the grader on MBPP. The two overlap, so real gate precision is likely lower.
 - Whole agent sessions as the unit of success. On 500 recorded runs, per-run cascades did not beat always-top (agentic-real-runs.md).
 - Ladders outside Anthropic: the committed recordings are haiku, sonnet and opus only.

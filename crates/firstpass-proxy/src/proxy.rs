@@ -19084,6 +19084,35 @@ mod tests {
         assert_eq!(trace.attempts[0].rung, 1);
     }
 
+    /// A learned start skips rung 0 but not the gates, and a pin wins over it.
+    #[tokio::test]
+    async fn a_learned_start_is_still_gated_and_a_pin_overrides_it() {
+        let (mut state, mut rx) =
+            disclosure_state("enforce", &[HAIKU, SONNET], "\"json-valid\"", "ok").await;
+        let mut bandit = crate::bandit::StartRungBandit::new(1, 0.0);
+        for bucket in 0..8 {
+            let ctx = crate::bandit::ContextBucket {
+                task_kind: firstpass_core::TaskKind::Other,
+                prompt_bucket_coarse: bucket,
+            };
+            bandit.observe(&ctx, 0, Verdict::Fail);
+        }
+        state.bandit = Some(Arc::new(std::sync::Mutex::new(bandit)));
+
+        post(&state, "/v1/messages", &[], ANTHROPIC_PLAIN).await;
+        let learned = next_trace(&mut rx).await;
+        assert_eq!(learned.attempts.len(), 1, "rung 0 is skipped");
+        assert_eq!(learned.attempts[0].rung, 1);
+        assert_eq!(learned.attempts[0].gates.len(), 1, "the gate ran");
+        assert_eq!(learned.attempts[0].verdict, Verdict::Fail);
+
+        let pin = [("x-firstpass-model", HAIKU)];
+        post(&state, "/v1/messages", &pin, ANTHROPIC_PLAIN).await;
+        let pinned = next_trace(&mut rx).await;
+        assert_eq!(pinned.policy.id, "pinned@v0");
+        assert_eq!(pinned.attempts[0].rung, 0);
+    }
+
     #[tokio::test]
     async fn pin_runs_the_configured_ladder_even_on_a_challenger_arm() {
         // Nearly every session is on the challenger arm; the trailing comment swallows the

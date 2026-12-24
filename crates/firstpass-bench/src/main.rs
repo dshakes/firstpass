@@ -13,6 +13,7 @@
 //!   firstpass-bench --replay-blend <mbpp.jsonl> <matrix1> <priors1> [<matrix2> <priors2> ...]  # Study A: prior+learned blend, offline
 //!   firstpass-bench --decision-study <candidates.jsonl> <mbpp.jsonl> <base_url> <labels.jsonl> <scores.jsonl>  # Study B: decision gate error rates (sandbox + live OpenJev)
 //!   firstpass-bench --verifier-bakeoff <candidates.jsonl> <mbpp.jsonl> <scratch_dir>  # V0-V3 held-out bake-off (specs/verifier-bakeoff.md; sandbox + live OpenJev + live local judge/test-writer)
+//!   firstpass-bench --first-pick [agent_dir]  # start-rung replay and its pre-registered criterion, offline
 //!   firstpass-bench --paired-replay <dir|checkpoint.jsonl|sessions.jsonl>  # ADR 0014 selection replayed on recorded paired outcomes, $0
 //!   firstpass-bench --multiturn-selfcheck  # prove the multi-turn harness + pre-registered bar work, no spend
 //!   firstpass-bench --certificate-v2  # ADR 0019 §F: split-sample vs same-data false-adopt rates, no spend
@@ -61,6 +62,14 @@ fn main() {
 
     if args.iter().any(|a| a == "--agentic-multiturn") {
         agentic_multiturn(json);
+        return;
+    }
+
+    if let Some(i) = args.iter().position(|a| a == "--first-pick") {
+        if let Err(e) = first_pick(args.get(i + 1).filter(|p| !p.starts_with("--"))) {
+            eprintln!("--first-pick: {e}");
+            std::process::exit(1);
+        }
         return;
     }
 
@@ -1593,6 +1602,30 @@ fn swe_agentic(json: bool) {
         );
         println!("\n## Pre-registered verdict\n\n{}", result.verdict);
     }
+}
+
+/// docs/benchmarks/first-pick-replay.md. Without the agent files the criterion cannot be decided.
+fn first_pick(agent_dir: Option<&String>) -> Result<(), String> {
+    use firstpass_bench::first_pick as fp;
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/benchmarks");
+    let mut streams = fp::request_streams(&data)?;
+    let mut hashes = Default::default();
+    if let Some(dir) = agent_dir {
+        let (agents, h) = fp::agent_streams(std::path::Path::new(dir))?;
+        streams.extend(agents);
+        hashes = h;
+    } else {
+        println!(
+            "INCOMPLETE: agent streams not given, so the criterion below is not the registered one.\n"
+        );
+    }
+    let studies: Vec<_> = streams.iter().map(fp::study).collect();
+    let verdict = fp::verdict(&studies);
+    print!(
+        "{}",
+        fp::render(&studies, &verdict, &fp::top_rung_risk(&streams), &hashes)
+    );
+    Ok(())
 }
 
 /// `--suite [--json] [--data DIR] [--check BASELINE.json]`: every offline scenario, one scorecard.
