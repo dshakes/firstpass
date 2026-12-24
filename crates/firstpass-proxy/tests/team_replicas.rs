@@ -96,12 +96,17 @@ impl Redis {
         c.args(["--save", "", "--appendonly", "no"])
             .args(self.config);
         c.stdout(Stdio::null()).stderr(Stdio::null());
-        self.proc = Some(c.spawn().unwrap());
-        let until = Instant::now() + Duration::from_secs(30);
+        let mut proc = c.spawn().unwrap();
+        let until = Instant::now() + SOON;
         while self.query::<String>("PING", &[]).await.is_err() {
             assert!(Instant::now() < until, "redis did not start");
+            // See `free_port`.
+            if proc.try_wait().unwrap().is_some() {
+                proc = c.spawn().unwrap();
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        self.proc = Some(proc);
     }
 
     /// Stop answering, with every connection left open, or go on.
@@ -269,7 +274,9 @@ fn scratch() -> PathBuf {
 }
 
 /// Below the range the system hands out by itself, so that no outgoing connection takes a port
-/// between here and its use, or while its Redis is down.
+/// between here and its use, or while its Redis is down. On macOS a process that another test starts
+/// at this very moment can inherit the listener and hold the port until it ends, so whoever finds
+/// the port taken tries again.
 fn free_port() -> u16 {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     loop {
@@ -342,17 +349,25 @@ impl Team {
     async fn replica_with(&self, ordinal: u32, env: &[(&str, &str)]) -> Replica {
         let bind = format!("127.0.0.1:{}", free_port());
         let log = self.dir.join(format!("fp-{ordinal}-{}.log", free_port()));
-        let out = std::fs::File::create(&log).unwrap();
-        let mut c = self.command(&["up"], ordinal);
-        c.env("FIRSTPASS_BIND", &bind).envs(env.iter().copied());
-        c.stderr(out.try_clone().unwrap()).stdout(out);
-        let r = Replica {
-            proc: c.spawn().unwrap(),
+        let spawn = || {
+            let out = std::fs::File::create(&log).unwrap();
+            let mut c = self.command(&["up"], ordinal);
+            c.env("FIRSTPASS_BIND", &bind).envs(env.iter().copied());
+            c.stderr(out.try_clone().unwrap()).stdout(out);
+            c.spawn().unwrap()
+        };
+        let mut r = Replica {
+            proc: spawn(),
             url: format!("http://{bind}"),
-            log,
+            log: log.clone(),
         };
         let until = Instant::now() + SOON;
         while reqwest::get(format!("{}/readyz", r.url)).await.is_err() {
+            if let Some(gone) = r.proc.try_wait().unwrap() {
+                let why = r.logged();
+                assert!(why.contains("Address already in use"), "{gone}:\n{why}");
+                r.proc = spawn();
+            }
             assert!(Instant::now() < until, "not ready:\n{}", r.logged());
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -753,12 +768,10 @@ async fn redis_down_refuses_keys_and_an_empty_one_is_restored() {
     assert_eq!(t.provider.usd(), billed, "sent while redis was down");
     assert!(!t.key(0, "list").status.success());
 
+    // Not looked for in the new server: the replicas write to it as soon as it answers.
+    let kept = t.redis.dir.join("dump.rdb").exists();
+    assert!(!kept, "the point is that it lost everything");
     t.redis.up().await;
-    assert_eq!(
-        t.redis.dump().await,
-        "",
-        "the point is that it lost everything"
-    );
     let took = a.until(&key, 200, SOON).await;
     println!("restored after {took:?}");
     for r in [&a, &b] {
@@ -1703,7 +1716,10 @@ impl Replica {
             (Value::Bool(true), _) => "invalid".to_owned(),
             (_, e) if e["code"] == -32602 => "unknown".to_owned(),
             (_, e) if e["code"] == -32015 => "unavailable".to_owned(),
-            (_, e) => e["data"]["reason"].as_str().unwrap_or("?").to_owned(),
+            (_, e) => match e["data"]["reason"].as_str() {
+                Some(why) => why.to_owned(),
+                None => format!("{v}\n{}", self.logged()),
+            },
         }
     }
 }
