@@ -35,6 +35,7 @@ pub mod drift;
 pub mod eprocess;
 pub mod error;
 pub mod features;
+pub mod first_pick;
 pub mod guardrail;
 pub mod hashchain;
 pub mod ltt;

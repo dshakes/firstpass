@@ -397,7 +397,10 @@ fn read(data: &Path, file: &str) -> Result<(Provenance, String), String> {
 }
 
 /// The first turn of every recorded conversation, as a task-by-rung matrix.
-fn first_turns(file: &str, text: &str) -> Result<(Vec<Vec<RungOutcome>>, Vec<String>), String> {
+pub(crate) fn first_turns(
+    file: &str,
+    text: &str,
+) -> Result<(Vec<Vec<RungOutcome>>, Vec<String>), String> {
     let mut matrix = Vec::new();
     let mut ladder: Vec<String> = Vec::new();
     for (i, line) in text.lines().enumerate() {
