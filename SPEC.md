@@ -360,9 +360,9 @@ uses the floor, so the daily ledger can exceed the sum of receipts. The gauge
 `firstpass_vk_floor_surcharge_usd_total` and a `warn!` naming the key id reconcile it.
 
 *Worked example (from the price table, not a measurement).* A 500 KB body with `max_tokens` 65,536 on
-a ladder of haiku-4-5 ($1/$5 per Mtok), sonnet-5 ($3/$15), opus-4-8 ($15/$75) reserves about $16
-(0.84 + 2.52 + 12.60). Running every rung would cost at most about $8.70. Against a $20 daily cap
-that leaves no room for a second such request in flight. Size caps for the worst-case request, have
+a ladder of haiku-4-5 ($1/$5 per Mtok), sonnet-5 ($2/$10), opus-4-8 ($5/$25) reserves about $6.70
+(0.84 + 1.68 + 4.20). Running every rung would cost at most about $3.70. Against a $20 daily cap
+that leaves room for one more such request in flight, not two. Size caps for the worst-case request, have
 callers send a smaller output cap, and keep the most expensive model out of ladders used with small
 caps.
 
@@ -811,7 +811,11 @@ A suffixed rung prices as its base model, `@batch` at 0.5x. An `@batch` rung is 
 attempt recorded, unless the request sends `x-firstpass-latency` (`<int>s|m|h|d`, clamped to 24h);
 only the Anthropic provider has a batch path.
 
-A `[[price]]` block may set `context_window` (tokens, input plus output; no built-in values). A rung
+A rung's price is the operator's `[[price]]` block, else the bundled catalog's entry (list price, source
+page and date, compiled in, never fetched), else the config is refused at parse (ADR 0024). `doctor` and
+startup warn about a catalog price read more than 90 days ago.
+
+A `[[price]]` block may set `context_window` (tokens, input plus output; default the catalog's). A rung
 whose window the request cannot fit, by a lower bound of text bytes / 8 plus the output cap, is not
 called: it is listed in the receipt's `skipped_rungs` (not an attempt) and counted in
 `firstpass_preflight_skips_total{reason}`. Unknown windows are never skipped. Rungs the request cannot
@@ -1013,7 +1017,7 @@ provider drift from workload change, **never changes routing**, and is per proce
     "features": { /* §9.2 */ }
   },
   // Optional fields, omitted when absent (§9.4): "ungated_reason", "skipped_rungs", "session_pin",
-  // "stream_window", "client_gone", "cost_estimated".
+  // "stream_window", "client_gone", "cost_estimated", "price_sources".
   "attempts": [
     {
       "rung": 0, "model": "claude-haiku-4-5", "provider": "anthropic",
@@ -1097,6 +1101,7 @@ All are optional and omitted when absent, so older receipts re-derive the same h
 | `skipped_rungs[]` | `{rung, model, reason}` for rungs not called: the request could not fit, could not be translated for the rung, or its provider had no credential; on a `translation_rejected` or `native_shape_unsupported` relay also rungs called and refused, `rejected_<status>` |
 | `client_gone` | `true` when the client hung up before its response was complete (§8.4) |
 | `cost_estimated` | `true` when `total_cost_usd` holds an estimate, because a call's usage was never read to its end |
+| `price_sources` | `{model: "operator" \| "catalog:<date>"}`: where each price came from (ADR 0024). Every ladder rung in enforce mode, the billed model on passthrough; a model with no price is absent |
 | `session_pin` | `{rule, pinned_before, pinned_after, switch}` (§8.4) |
 | `replica` | `{id, of}`: the replica that wrote the receipt, and how many were configured (§9.5) |
 | `stream_window` | `{hold_chars, released_chars, outcome, reason, first_release_ms, cost_estimated}` (§7.1a): the answer was streamed while being checked. `released_chars` left before the verdict |

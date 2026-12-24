@@ -412,6 +412,7 @@ pub async fn route_enforce(ctx: EnforceCtx<'_>) -> (EngineOutcome, Trace) {
         stream_window: ctx.window.and_then(Window::take_record),
         client_gone: false,
         cost_estimated,
+        price_sources: ctx.prices.sources(ctx.ladder.iter().map(String::as_str)),
         audit: None,
     };
     trace.recompute_savings();
@@ -2192,8 +2193,8 @@ mod tests {
         let models: Vec<&str> = trace.attempts.iter().map(|a| a.model.as_str()).collect();
         assert_eq!(models, [low.as_str(), high.as_str()], "batch rung skipped");
         assert_eq!(trace.final_.served_rung, Some(2));
-        // sonnet-5 @ $3/$15: 1000 in + 500 out.
-        assert!((trace.attempts[0].cost_usd - 0.0105).abs() < 1e-9);
+        // sonnet-5 @ $2/$10: 1000 in + 500 out.
+        assert!((trace.attempts[0].cost_usd - 0.0070).abs() < 1e-9);
 
         let auth = Auth {
             latency: Some(std::time::Duration::from_secs(3600)),
@@ -4268,9 +4269,28 @@ mod tests {
 
     #[tokio::test]
     async fn an_unknown_window_is_never_skipped() {
-        let trace = run_sized(&sized_request(10_000_000, 100), &PriceTable::defaults(), 0).await;
+        // Priced by the operator with no window, and no catalog behind the table.
+        let no_window = [HAIKU, SONNET]
+            .iter()
+            .fold(PriceTable::new(), |t, m| t.with_rates(m, 1.0, 1.0, None));
+        let huge = sized_request(10_000_000, 100);
+        let trace = run_sized(&huge, &no_window, 0).await;
         assert_eq!(trace.attempts[0].model, HAIKU);
         assert!(trace.skipped_rungs.is_empty());
+        assert_eq!(trace.price_sources[HAIKU], "operator");
+
+        // The catalog's window is used without any `[[price]]`: 10 MB is over 1.2M tokens, and
+        // both models take fewer.
+        let trace = run_sized(&huge, &PriceTable::defaults(), 0).await;
+        assert!(trace.attempts.is_empty());
+        assert_eq!(trace.skipped_rungs.len(), 2);
+        // The receipt names both rungs' catalog entry, called or not.
+        for rung in [HAIKU, SONNET] {
+            assert!(
+                trace.price_sources[rung].starts_with("catalog:20"),
+                "{rung}"
+            );
+        }
     }
 
     #[tokio::test]

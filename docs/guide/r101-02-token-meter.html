@@ -58,9 +58,9 @@
   <div class="lp-bar"><span style="width:15.4%"></span></div>
 </div>
 <h1>The token meter</h1>
-<div class="tldr">You pay <b>per token</b>, quoted per-million (per&nbsp;Mtok), at two rates: input (read) and output (written, ~5× dearer). Two ratios run the whole page — <b>output ≈ 5× input</b>, and the <b>strong tier costs 15–75× the cheap tier</b>. Every cost lever below is one of three numbers getting bigger: tier, input tokens, output tokens.</div>
+<div class="tldr">You pay <b>per token</b>, quoted per-million (per&nbsp;Mtok), at two rates: input (read) and output (written, ~5× dearer). Two ratios run the whole page — <b>output ≈ 5× input</b>, and the <b>strong tier costs about 5× the cheap tier</b>. Every cost lever below is one of three numbers getting bigger: tier, input tokens, output tokens.</div>
 <div class="figure"><svg class="fp-svg" viewBox="0 0 1000 238" role="img" aria-labelledby="tmCost">
-<title id="tmCost">Two cost levers shown side by side. Left: proportional horizontal bars for INPUT ($1/Mtok, 60 units wide) and OUTPUT ($5/Mtok, 300 units wide) showing that output tokens cost roughly 5 times more. Right: a three-rung tier ladder with bars proportional to input rate — cheap tier (Haiku, $1) at 18 units, mid tier (Sonnet, $3) at 54 units, strong tier (Opus, $15) at 270 units.</title>
+<title id="tmCost">Two cost levers shown side by side. Left: proportional horizontal bars for INPUT ($1/Mtok, 60 units wide) and OUTPUT ($5/Mtok, 300 units wide) showing that output tokens cost roughly 5 times more. Right: a three-rung tier ladder with bars proportional to input rate — cheap tier (Haiku, $1) at 18 units, mid tier (Sonnet, $2) at 36 units, strong tier (Opus, $5) at 90 units.</title>
 <!-- divider -->
 <line x1="500" y1="46" x2="500" y2="222" class="grid" stroke-width="1"/>
 <!-- ── LEFT: rate asymmetry ──────────────────────── -->
@@ -88,44 +88,43 @@
 <text x="670" y="80" class="pass m" font-size="11" font-weight="700">Haiku · $1 · 1×</text>
 <!-- mid rung -->
 <text x="637" y="134" text-anchor="end" class="ink m" font-size="11" font-weight="600">mid</text>
-<rect x="645" y="118" width="54" height="24" rx="4" class="n-fill n-stroke" stroke-width="1.4"/>
-<text x="706" y="134" class="ink-mut m" font-size="11">Sonnet · $3 · 3×</text>
+<rect x="645" y="118" width="36" height="24" rx="4" class="n-fill n-stroke" stroke-width="1.4"/>
+<text x="688" y="134" class="ink-mut m" font-size="11">Sonnet · $2 · 2×</text>
 <!-- strong rung -->
 <text x="637" y="188" text-anchor="end" class="ink m" font-size="11" font-weight="600">strong</text>
-<rect x="645" y="172" width="270" height="24" rx="4" class="warn"/>
-<text x="653" y="188" font-size="11" font-weight="700" fill="var(--text-inv)" class="m">Opus · $15 · 15×</text>
-<line x1="645" y1="184" x2="915" y2="184" class="flow w d3" stroke-width="2.2"/>
+<rect x="645" y="172" width="90" height="24" rx="4" class="warn"/>
+<text x="742" y="188" font-size="11" font-weight="700" class="warn m">Opus · $5 · 5×</text>
+<line x1="645" y1="184" x2="735" y2="184" class="flow w d3" stroke-width="2.2"/>
 <!-- note -->
-<text x="745" y="222" text-anchor="middle" class="ink-mut" font-size="10">Output rates: Haiku $5 · Sonnet $15 · Opus $75 / Mtok (each 5× its input rate)</text>
+<text x="745" y="222" text-anchor="middle" class="ink-mut" font-size="10">Output rates: Haiku $5 · Sonnet $10 · Opus $25 / Mtok (each 5× its input rate)</text>
 </svg>
-  <figcaption>Two levers set your bill: output tokens cost ~5× input tokens, and the strong tier costs up to 15× the cheap tier — model choice is the biggest single knob.</figcaption>
+  <figcaption>Two levers set your bill: output tokens cost ~5× input tokens, and the strong tier costs 5× the cheap tier here — model choice is the biggest single knob.</figcaption>
 </div>
 <p>Every provider prices by the token, quoted <strong>per million tokens (per&nbsp;Mtok)</strong>, with two rates: one for input (tokens the model reads) and a higher one for output (tokens it writes). The bill for one call is just:</p>
 <div class="codeblock"><div class="cb-head"><span>text</span><button class="copy-btn" type="button" aria-label="Copy code"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg><span class="lbl">Copy</span></button></div><pre><code>cost = input_tokens/1e6 × input_rate  +  output_tokens/1e6 × output_rate</code></pre></div>
-<p>Two facts fall out of this and drive every optimization in the rest of the page. <strong>First, output is the expensive half</strong> — roughly 5× the input rate across the frontier lineups. <strong>Second, the model tier matters enormously</strong>: the strongest models cost 15–75× the cheapest. Here is Firstpass's built-in default price table (a calibration knob you override in config — real prices move, so treat these as illustrative defaults):</p>
+<p>Two facts fall out of this and drive every optimization in the rest of the page. <strong>First, output is the expensive half</strong> — roughly 5× the input rate across the frontier lineups. <strong>Second, the model tier matters enormously</strong>: the strong model below costs 5× the cheap one from the same vendor. Here are some prices from Firstpass's <a href="providers.html#catalog">model catalog</a>, read 2026-12-23 (override any of them in config — real prices move):</p>
 <div class="tblwrap"><table>
 <thead><tr><th>Model</th><th>Input · $/Mtok</th><th>Output · $/Mtok</th><th>Tier</th></tr></thead>
 <tbody>
 <tr><td><code>anthropic/claude-haiku-4-5</code></td><td>1.00</td><td>5.00</td><td>cheap</td></tr>
-<tr><td><code>anthropic/claude-sonnet-5</code></td><td>3.00</td><td>15.00</td><td>mid</td></tr>
-<tr><td><code>anthropic/claude-opus-4-8</code></td><td>15.00</td><td>75.00</td><td>strong</td></tr>
+<tr><td><code>anthropic/claude-sonnet-5</code></td><td>2.00</td><td>10.00</td><td>mid</td></tr>
+<tr><td><code>anthropic/claude-opus-4-8</code></td><td>5.00</td><td>25.00</td><td>strong</td></tr>
 <tr><td><code>openai/gpt-4.1-mini</code></td><td>0.40</td><td>1.60</td><td>cheap</td></tr>
-<tr><td><code>openai/gpt-5.5</code></td><td>5.00</td><td>15.00</td><td>strong</td></tr>
+<tr><td><code>openai/gpt-5.5</code></td><td>5.00</td><td>30.00</td><td>strong</td></tr>
 <tr><td><code>google/gemini-3.5-flash-lite</code></td><td>0.30</td><td>2.50</td><td>cheap</td></tr>
 <tr><td><code>google/gemini-3.6-flash</code></td><td>1.50</td><td>7.50</td><td>mid</td></tr>
-<tr><td><code>google/gemini-2.5-pro</code></td><td>1.25</td><td>10.00</td><td>top</td></tr>
 </tbody>
 </table></div>
-<p>Put numbers on it. That first <code>/orders</code> question — 32 in, 14 out — costs almost nothing on <em>any</em> model. But the <em>ratio</em> between tiers is the whole game: send it to the strong model instead of the cheap one and you pay ~15× more for a one-line answer you'd have gotten either way.</p>
+<p>Put numbers on it. That first <code>/orders</code> question — 32 in, 14 out — costs almost nothing on <em>any</em> model. But the <em>ratio</em> between tiers is the whole game: send it to the strong model instead of the cheap one and you pay 5× more for a one-line answer you'd have gotten either way.</p>
 <div class="chips">
   <div class="chip good"><div class="cn">$0.0001<span class="u"></span></div><div class="cl">the <code>/orders</code> question on haiku (32 in · 14 out)</div></div>
-  <div class="chip"><div class="cn">$0.0015<span class="u"></span></div><div class="cl">same question on opus — ~15× more, same answer</div></div>
+  <div class="chip"><div class="cn">$0.0005<span class="u"></span></div><div class="cl">same question on opus — 5× more, same answer</div></div>
   <div class="chip"><div class="cn">$0.0102<span class="u"></span></div><div class="cl">a 200-in / 2 000-out reply on haiku</div></div>
   <div class="chip"><div class="cn">98%<span class="u"></span></div><div class="cl">of that reply's cost is the output half</div></div>
 </div>
 <div class="note"><span class="nt">The module that carries the whole page</span> A model call's cost is set by three numbers you can influence: <strong>which tier</strong> you send it to, <strong>how many input tokens</strong> you make it re-read, and <strong>how many output tokens</strong> it writes. Every module below is one of those three quietly getting bigger — and every Firstpass move in Part B is one of them getting smaller.</div>
-<div class="note warn"><span class="nt">Common mistake</span> &ldquo;Send everything to the best model, it's only fractions of a cent.&rdquo; True for <em>one</em> call — that opus answer above is $0.0005. But an agent makes hundreds of calls, each re-reading a growing transcript (multi-turn), and the easy calls vastly outnumber the hard ones. Paying the 15–75× tier premium on every one of them is how a fractions-of-a-cent call becomes a four-figure monthly bill. The premium is only worth it on the calls that actually need it.</div>
-<div class="recap">Cost = tier × (input tokens + ~5× output tokens); the strong tier is 15–75× the cheap one, so <b>which model answers</b> is the biggest single lever.</div>
+<div class="note warn"><span class="nt">Common mistake</span> &ldquo;Send everything to the best model, it's only fractions of a cent.&rdquo; True for <em>one</em> call — that opus answer above is $0.0005. But an agent makes hundreds of calls, each re-reading a growing transcript (multi-turn), and the easy calls vastly outnumber the hard ones. Paying the tier premium on every one of them is how a fractions-of-a-cent call becomes a four-figure monthly bill. The premium is only worth it on the calls that actually need it.</div>
+<div class="recap">Cost = tier × (input tokens + ~5× output tokens); the strong tier is about 5× the cheap one, so <b>which model answers</b> is the biggest single lever.</div>
 <nav class="pager" aria-label="Module navigation"><a class="prev" href="r101-01-one-request.html"><span class="dir">&larr; Previous</span><span class="t">One request, one response</span></a><a class="next" href="r101-03-multi-turn.html"><span class="dir">Next &rarr;</span><span class="t">Statelessness &amp; multi-turn</span></a></nav>
 </main>
 </div>

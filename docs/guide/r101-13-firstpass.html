@@ -83,7 +83,7 @@
 
 <rect x="216" y="36" width="148" height="40" rx="8" class="n-fill fail-s glow-f" stroke-width="1.5"/>
 <text x="290" y="55" text-anchor="middle" class="fail m" font-size="11" font-weight="700">strong model</text>
-<text x="290" y="69" text-anchor="middle" class="ink-mut" font-size="9.5">top price · $15/Mtok</text>
+<text x="290" y="69" text-anchor="middle" class="ink-mut" font-size="9.5">top price · $5/Mtok</text>
 
 <text x="378" y="62" class="fail m" font-size="17" font-weight="800">$$$</text>
 
@@ -217,7 +217,7 @@ curl https://firstpass.internal/v1/messages \   <span class="tk-c"># was api.ant
 <div class="tblwrap"><table>
 <thead><tr><th>Fundamental (Part A)</th><th>The cost it creates</th><th>What Firstpass does</th></tr></thead>
 <tbody>
-<tr><td><b>Model tier</b> (M2)</td><td>The strong model costs 15–75× the cheap one, paid even on easy calls.</td><td>Opens every call on the <strong>cheapest</strong> rung and escalates only when a gate proves it necessary. This is the core lever. → <a href="request-flow.html#simple">simple</a> / <a href="request-flow.html#complex">complex</a></td></tr>
+<tr><td><b>Model tier</b> (M2)</td><td>The strong model costs several times the cheap one, paid even on easy calls.</td><td>Opens every call on the <strong>cheapest</strong> rung and escalates only when a gate proves it necessary. This is the core lever. → <a href="request-flow.html#simple">simple</a> / <a href="request-flow.html#complex">complex</a></td></tr>
 <tr><td><b>Output tokens</b> (M2)</td><td>Output is ~5× input; strong-model output is the priciest thing you buy.</td><td>Serves the <strong>cheap rung's</strong> output whenever it passes the gate, so most output tokens are billed at the cheap rate.</td></tr>
 <tr><td><b>Multi-turn</b> (M3)</td><td>The whole transcript is re-read every turn; input cost compounds.</td><td>Re-proves <strong>each turn independently</strong>, cheapest-first — so a long session doesn't pin every turn to a strong model. Caps total spend with a per-session budget. <em>It does not summarize history — that stays the client's job.</em></td></tr>
 <tr><td><b>Tool loops</b> (M4)</td><td>One task = many calls, each re-billing transcript + tools.</td><td>Routes and proves <strong>every call</strong> in the loop on its own. Tool presence is a routing/fidelity signal (kept verbatim), <em>not</em> something Firstpass verifies or re-prices.</td></tr>

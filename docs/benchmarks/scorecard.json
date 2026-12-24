@@ -22,9 +22,9 @@
         "method": "exact"
       },
       "cost_per_success_usd": {
-        "point": 0.046874,
-        "lo": 0.0413396,
-        "hi": 0.0526866,
+        "point": 0.023982,
+        "lo": 0.021773,
+        "hi": 0.0264504,
         "n": 500,
         "method": "bootstrap"
       },
@@ -72,9 +72,9 @@
           "method": "bootstrap"
         },
         "cost_per_success_change": {
-          "point": -0.6537789,
-          "lo": -0.6957429,
-          "hi": -0.6098637,
+          "point": -0.4685918,
+          "lo": -0.5197843,
+          "hi": -0.4165476,
           "n": 500,
           "method": "bootstrap"
         },
@@ -90,9 +90,9 @@
           "method": "bootstrap"
         },
         "cost_per_success_change": {
-          "point": 2.752748,
-          "lo": 2.3568297,
-          "hi": 3.1402279,
+          "point": 0.9200072,
+          "lo": 0.7593669,
+          "hi": 1.0791344,
           "n": 500,
           "method": "bootstrap"
         },
@@ -128,9 +128,9 @@
         "method": "exact"
       },
       "cost_per_success_usd": {
-        "point": 0.0032961,
-        "lo": 0.0029681,
-        "hi": 0.0036763,
+        "point": 0.0020812,
+        "lo": 0.0019282,
+        "hi": 0.002243,
         "n": 974,
         "method": "bootstrap"
       },
@@ -178,9 +178,9 @@
           "method": "bootstrap"
         },
         "cost_per_success_change": {
-          "point": -0.5841967,
-          "lo": -0.6193262,
-          "hi": -0.5471675,
+          "point": -0.2123713,
+          "lo": -0.2578997,
+          "hi": -0.1660743,
           "n": 974,
           "method": "bootstrap"
         },
@@ -196,9 +196,9 @@
           "method": "bootstrap"
         },
         "cost_per_success_change": {
-          "point": 0.8773252,
-          "lo": 0.7636681,
-          "hi": 1.0036254,
+          "point": 0.1853644,
+          "lo": 0.1506512,
+          "hi": 0.2274756,
           "n": 974,
           "method": "bootstrap"
         },
@@ -207,6 +207,7 @@
       },
       "added_latency": null,
       "caveats": [
+        "Recorded costs charged claude-sonnet-5 at 1.5 times and claude-opus-4-8 at 3 times the billed rate. They are restated here at the billed rate; the recorded file is unchanged.",
         "The gate runs 2 of the 3 asserts the grader runs, and shows them in the prompt. It can never reject a correct answer, so recall is 1 by construction and precision is partly self-grading."
       ]
     },
@@ -311,6 +312,7 @@
       "added_latency": null,
       "caveats": [
         "Five judge calls are billed into every rung, for every policy, which flattens the price gap between rungs. Do not use this row to compare costs with always-top.",
+        "Costs are as recorded, with claude-sonnet-5 at 1.5 times the billed rate. The judge's haiku calls are in the same figure, so it cannot be restated.",
         "The gate runs 2 of the 3 asserts the grader runs, and shows them in the prompt. It can never reject a correct answer, so recall is 1 by construction and precision is partly self-grading."
       ]
     },
@@ -335,9 +337,9 @@
         "method": "exact"
       },
       "cost_per_success_usd": {
-        "point": 0.0020833,
-        "lo": 0.0017657,
-        "hi": 0.0024917,
+        "point": 0.0017593,
+        "lo": 0.0015363,
+        "hi": 0.0020402,
         "n": 974,
         "method": "bootstrap"
       },
@@ -385,9 +387,9 @@
           "method": "bootstrap"
         },
         "cost_per_success_change": {
-          "point": -0.229838,
-          "lo": -0.2846971,
-          "hi": -0.1774915,
+          "point": -0.0244217,
+          "lo": -0.0782772,
+          "hi": 0.0274909,
           "n": 974,
           "method": "bootstrap"
         },
@@ -403,9 +405,9 @@
           "method": "bootstrap"
         },
         "cost_per_success_change": {
-          "point": 0.646584,
-          "lo": 0.4342305,
-          "hi": 0.9137337,
+          "point": 0.3905054,
+          "lo": 0.2495155,
+          "hi": 0.5684995,
           "n": 974,
           "method": "bootstrap"
         },
@@ -415,6 +417,7 @@
       "added_latency": null,
       "caveats": [
         "First turn only. Later turns exist only for tasks that failed, so they are not a sample of anything.",
+        "Recorded costs charged claude-sonnet-5 at 1.5 times and claude-opus-4-8 at 3 times the billed rate. They are restated here at the billed rate; the recorded file is unchanged.",
         "The gate runs 2 of the 3 asserts the grader runs, and shows them in the prompt. It can never reject a correct answer, so recall is 1 by construction and precision is partly self-grading."
       ]
     },
@@ -439,9 +442,9 @@
         "method": "exact"
       },
       "cost_per_success_usd": {
-        "point": 0.7536972,
-        "lo": 0.3897128,
-        "hi": 1.89701,
+        "point": 0.5338194,
+        "lo": 0.278894,
+        "hi": 1.327616,
         "n": 60,
         "method": "bootstrap"
       },
@@ -489,9 +492,9 @@
           "method": "bootstrap"
         },
         "cost_per_success_change": {
-          "point": -0.2025351,
-          "lo": -0.6266716,
-          "hi": 0.1454521,
+          "point": -0.1527721,
+          "lo": -0.6029553,
+          "hi": 0.2238253,
           "n": 60,
           "method": "bootstrap"
         },
@@ -507,9 +510,9 @@
           "method": "bootstrap"
         },
         "cost_per_success_change": {
-          "point": 2.0047372,
+          "point": 1.1281581,
           "lo": -1.0,
-          "hi": 5.4082217,
+          "hi": 3.5025001,
           "n": 60,
           "method": "bootstrap"
         },
@@ -520,7 +523,8 @@
       "caveats": [
         "60 instances spread round-robin over 12 repositories. The interval on success is wide, and the solver is weak: read the cost figures with the success rate.",
         "The gate runs the benchmark's own target tests, which a real caller would not have.",
-        "Cost counts only the rungs Firstpass would have paid for. The write-up's $0.80 per resolved task charges both rungs on every instance."
+        "Recorded costs charged claude-sonnet-5 at 1.5 times and claude-opus-4-8 at 3 times the billed rate. They are restated here at the billed rate; the recorded file is unchanged.",
+        "Cost counts only the rungs Firstpass would have paid for. The write-up's $0.80 per resolved task charges both rungs on every instance, at the old rates."
       ]
     }
   ],
@@ -1071,12 +1075,12 @@
     },
     {
       "artifact": "mbpp-policy-974.txt, mbpp-policy-974-opus.txt",
-      "result": "Two live routing comparisons on MBPP, n = 974 each: 12% and 57% cheaper per success than always-top.",
+      "result": "Two live routing comparisons on MBPP, n = 974 each. As printed: 12% (sonnet on top) and 57% (opus on top) cheaper per success than always-top. At the billed rates: 11% dearer and 20% cheaper.",
       "not_rescored_because": "Only the printed reports survive. `mbpp-974-haiku-opus` and `mbpp-974-haiku-sonnet-turn1` are independent runs of the same ladders."
     },
     {
       "artifact": "openjev-prior-replay.md, prior-blend-replay.md",
-      "result": "A learned start-rung prior: 4.6% cheaper per success, n = 2418. Blending it with traffic statistics: neutral.",
+      "result": "A learned start-rung prior: 4.6% cheaper per success as printed, n = 2418, with sonnet and opus overpriced. Blending it with traffic statistics: neutral.",
       "not_rescored_because": "Two of the three outcome files were never committed. The third (n = 974) replays with `firstpass-bench --replay-prior`."
     },
     {

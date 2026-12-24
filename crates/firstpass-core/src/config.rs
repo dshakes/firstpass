@@ -189,7 +189,7 @@ pub struct Config {
     /// `deferred_gates`. Declared as `[[gate]]` sections in TOML.
     #[serde(rename = "gate", default)]
     pub gate_defs: Vec<GateDef>,
-    /// Per-deployment price overrides, replacing the built-in defaults for the named models.
+    /// Per-deployment price overrides, replacing the bundled catalog's price for the named models.
     /// List prices drift and enterprise contracts differ — savings math is only honest when the
     /// operator can pin THEIR prices. Declared as `[[price]]` sections in TOML.
     #[serde(rename = "price", default)]
@@ -273,13 +273,10 @@ pub enum AuthScheme {
 /// `groq/…` or `deepseek/…` without a `[[provider]]` block. A user block with the same id still
 /// wins — this is a default, not a lock.
 ///
-/// **Endpoints only, deliberately no prices.** A base URL is a stable fact; a price is not. Model
-/// pricing on these platforms changes without notice, and a stale built-in price would write a
-/// wrong `cost_usd` into a tamper-evident receipt and quietly mis-feed `[budget]` caps — the exact
-/// defect class 0.4.0 shipped a breaking change to eliminate. So a rung on one of these providers
-/// still requires an explicit `[[price]]`, and `Config::parse` refuses to start without it, naming
-/// the model and printing the block to paste. Declaring the number you are actually billed is a
-/// second of work; discovering months later that every receipt was wrong is not.
+/// **Endpoints only.** Prices are in the bundled [`crate::catalog`], each with its source and date
+/// (ADR 0024), because they change without notice and a base URL does not. A model in neither the
+/// catalog nor a `[[price]]` block is refused by `Config::parse`, which names it and prints the
+/// block to paste.
 ///
 /// A self-hosted runtime (Ollama, vLLM, LM Studio) has no key and no fixed host, so it stays a
 /// `[[provider]]` block: guessing `localhost:11434` for someone would be a default that silently
@@ -690,18 +687,19 @@ pub struct PriceDef {
     /// USD per 1M output (completion) tokens, for requests at or below the long-context threshold.
     pub output_per_mtok: f64,
     /// Fraction of the input rate billed for prompt-cache reads. Omit to keep the model's
-    /// built-in value (0.1, or 0.25 for Gemini 2.5).
+    /// catalog value, or 0.1 for a model the catalog does not have.
     #[serde(default)]
     pub cache_read_multiplier: Option<f64>,
     /// Fraction of the input rate billed for prompt-cache writes. Omit to keep the model's
-    /// built-in value (1.25); set 1.0 for a provider that charges no write premium.
+    /// catalog value, or 1.25 for a model the catalog does not have; set 1.0 for a provider that
+    /// charges no write premium.
     #[serde(default)]
     pub cache_write_multiplier: Option<f64>,
-    /// The same for writes with a one-hour lifetime. Omit to keep the built-in value (2.0).
+    /// The same for writes with a one-hour lifetime. Omit to keep the catalog value, or 2.0.
     #[serde(default)]
     pub cache_write_1h_multiplier: Option<f64>,
     /// Context window in tokens (input plus output). A rung whose window the request cannot fit
-    /// is skipped before it is called. Omit when unsure: unknown is never skipped.
+    /// is skipped before it is called. Omit to keep the catalog's; unknown is never skipped.
     #[serde(default)]
     pub context_window: Option<u64>,
     /// The date (`YYYY-MM-DD`) the provider retires this model, as announced to YOU. Never
@@ -2699,10 +2697,8 @@ impl Config {
         find(model).or_else(|| find(crate::cost::split_rung(model).0))
     }
 
-    /// Every model this config can call (route and challenger rungs, judge and consistency gates)
-    /// that has a sunset date, keyed by base model id.
-    #[must_use]
-    pub fn configured_sunsets(&self) -> std::collections::BTreeMap<String, jiff::civil::Date> {
+    /// Every model this config can call: route and challenger rungs, judge and consistency gates.
+    pub fn configured_models(&self) -> impl Iterator<Item = &str> {
         let rungs = self.routes.iter().flat_map(|r| {
             r.ladder
                 .iter()
@@ -2712,8 +2708,13 @@ impl Config {
             let judge = g.judge.iter().map(|j| &j.model);
             judge.chain(g.consistency.iter().map(|c| &c.model))
         });
-        rungs
-            .chain(gates)
+        rungs.chain(gates).map(String::as_str)
+    }
+
+    /// The configured models that have a sunset date, keyed by base model id.
+    #[must_use]
+    pub fn configured_sunsets(&self) -> std::collections::BTreeMap<String, jiff::civil::Date> {
+        self.configured_models()
             .filter_map(|m| {
                 let base = crate::cost::split_rung(m).0.to_owned();
                 self.sunset_of(m).map(|d| (base, d))
@@ -2727,7 +2728,8 @@ impl Config {
         self.routes.iter().find(|r| r.match_.matches(f))
     }
 
-    /// The effective price table: built-in defaults with this config's `[[price]]` blocks applied.
+    /// The effective price table: the bundled catalog with this config's `[[price]]` blocks applied
+    /// on top.
     #[must_use]
     pub fn price_table(&self) -> crate::cost::PriceTable {
         self.price_defs
@@ -2948,8 +2950,8 @@ impl Config {
     ///
     /// An unpriced rung is not a missing number, it is a **fabricated one**: the router falls
     /// back to `$0.00` for that call, so the receipt reports a spend nobody measured and a
-    /// `[budget]` cap fed by that total can never trip. The built-in table only knows the
-    /// first-party models, so this is precisely the bring-your-own-provider path.
+    /// `[budget]` cap fed by that total can never trip. The bundled catalog does not know every
+    /// model, and knows none you host, so this is the bring-your-own-provider path.
     ///
     /// A genuinely free rung (a local model you host) is still legal — declare it as an
     /// explicit `[[price]]` of `0`, so the receipt's `$0.00` is a stated fact rather than a
@@ -4667,6 +4669,51 @@ discount = 0.98
         // The built-in first-party models still need no ceremony.
         assert!(
             Config::parse("[[route]]\nmatch = {}\nmode = \"enforce\"\nladder = [\"anthropic/claude-haiku-4-5\"]\n").is_ok()
+        );
+    }
+
+    /// ADR 0024: naming a catalog model is enough. The dollar amounts are worked by hand from the
+    /// vendors' pages (each entry's `source`), read 2026-12-23.
+    #[test]
+    fn a_catalog_model_needs_no_price_block_and_bills_the_published_rate() {
+        const GPT: &str = "openai/gpt-5.4";
+        const HAIKU: &str = "anthropic/claude-haiku-4-5";
+        let route = format!(
+            "[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"{HAIKU}\", \"{GPT}@high\"]\n"
+        );
+        let prices = Config::parse(&route).unwrap().price_table();
+        let usd = |m: &str, input, cache_read, output| {
+            let usage = crate::TokenUse {
+                input,
+                cache_read,
+                output,
+                ..Default::default()
+            };
+            prices.cost_usd_with_cache(m, usage).unwrap()
+        };
+        for (got, by_hand) in [
+            // $1 in, $5 out: 0.10 + 0.05.
+            (usd(HAIKU, 100_000, 0, 10_000), 0.15),
+            // $2.50 in, $0.25 cached, $15 out: 0.50 + 0.01 + 0.15.
+            (usd(GPT, 200_000, 40_000, 10_000), 0.66),
+            // Over 272K tokens, $5 in and $22.50 out: 2.00 + 0.225.
+            (usd(GPT, 400_000, 0, 10_000), 2.225),
+        ] {
+            assert!((got - by_hand).abs() < 1e-9, "{got} is not {by_hand}");
+        }
+
+        // An operator's block replaces it; a name the catalog does not have is still refused.
+        let own = format!(
+            "[[price]]\nmodel = \"{HAIKU}\"\ninput_per_mtok = 0.8\noutput_per_mtok = 4.0\n{route}"
+        );
+        let own = Config::parse(&own).unwrap().price_table();
+        assert_eq!(own.get(HAIKU).unwrap().input_per_mtok, 0.8);
+        assert_eq!(own.source(HAIKU), Some(crate::PriceSource::Operator));
+        let unknown = route.replace(HAIKU, "anthropic/claude-haiku-4-55");
+        let err = Config::parse(&unknown).unwrap_err().to_string();
+        assert!(
+            err.contains("claude-haiku-4-55") && err.contains("[[price]]"),
+            "{err}"
         );
     }
 

@@ -135,6 +135,34 @@
 <div class="note info"><span class="nt">Under the hood</span> Keys are read from environment variables (<code>ANTHROPIC_API_KEY</code>, <code>OPENAI_API_KEY</code>). Firstpass injects the key into the outbound request's auth header and never logs or stores it. The call goes directly from the proxy to the provider — no intermediate billing account.</div>
 <div class="recap">BYOK: <b>your key, your provider bill</b>, zero Firstpass markup.</div>
 
+<h2 id="catalog">The model catalog<a class="anchor" href="#catalog" aria-label="Link to this section">#</a></h2>
+<div class="tldr">Firstpass ships list prices and context windows for 463 models. Name one in a ladder and it works, with no <code>[[price]]</code> block.</div>
+<div class="tblwrap"><table>
+  <thead><tr><th>Prefix</th><th>Models in the catalog</th></tr></thead>
+  <tbody>
+    <tr><td><code>anthropic/*</code></td><td>18</td></tr>
+    <tr><td><code>cerebras/*</code></td><td>3</td></tr>
+    <tr><td><code>fireworks/*</code></td><td>20</td></tr>
+    <tr><td><code>google/*</code></td><td>12</td></tr>
+    <tr><td><code>groq/*</code></td><td>4</td></tr>
+    <tr><td><code>mistral/*</code></td><td>14</td></tr>
+    <tr><td><code>openai/*</code></td><td>26</td></tr>
+    <tr><td><code>openrouter/*</code></td><td>336</td></tr>
+    <tr><td><code>together/*</code></td><td>23</td></tr>
+    <tr><td><code>xai/*</code></td><td>7</td></tr>
+  </tbody>
+</table></div>
+<p>Each entry has the vendor page it was read from and the date. It is a <b>dated snapshot</b>: vendors change prices, and Firstpass never fetches them. The order is:</p>
+<ol>
+  <li>your <code>[[price]]</code> block, if there is one;</li>
+  <li>the catalog;</li>
+  <li>otherwise the config is refused, and the message prints the block to add.</li>
+</ol>
+<p>The receipt says which applied, in <a href="receipts.html"><code>price_sources</code></a>. <code>firstpass doctor</code> and startup warn when a price in your ladder was read more than 90 days ago, or has a known problem.</p>
+<div class="codeblock"><div class="cb-head"><span>bash</span></div><pre><code>firstpass models --provider openai            # prices, context windows, where each price came from
+firstpass models check xai/grok-4.7           # one model; exits 1 if it has no price</code></pre></div>
+<p>Not in the catalog: DeepSeek's own API, whose price depends on the time of day, and any model whose vendor page gave no price. <code>google/*</code> has prices but still needs a <a href="#custom"><code>[[provider]]</code> block</a> with that id. A price does not mean the model was tried through Firstpass: see <a href="#verify">verification status</a>.</p>
+
 <h2 id="custom">Custom providers<a class="anchor" href="#custom" aria-label="Link to this section">#</a></h2>
 <div class="tldr">Any OpenAI-compatible endpoint becomes a rung with a handful of config lines: an id, a base URL, a dialect, and an auth mode. Once declared, reference it as <code>id/model</code> in any ladder — same as a built-in.</div>
 <p>Any OpenAI-compatible endpoint becomes a provider with a <code>[[provider]]</code> block — self-hosted models, a gateway, or a cloud-managed endpoint:</p>
@@ -386,7 +414,7 @@ api_key_envs = [&quot;GATEWAY_KEY_1&quot;, &quot;GATEWAY_KEY_2&quot;]   # 2 to 8
 
 <nav class="pager" aria-label="Pagination"><a class="prev" href="receipts.html"><span class="dir">← Previous</span><span class="t">Receipts & audit</span></a><a class="next" href="configuration.html"><span class="dir">Next →</span><span class="t">Configuration</span></a></nav>
 </main>
-<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#model" class="">The provider model</a><a href="#builtin" class="">Built-in providers</a><a href="#custom" class="">Custom providers</a><a href="#presets" class="">Local servers</a><a href="#azure" class="">Azure OpenAI</a><a href="#pool" class="">Several keys</a><a href="#dialects" class="">Wire dialects</a><a href="#loss" class="">What translation loses</a><a href="#auth" class="">Auth modes</a><a href="#verify" class="">Verification status</a></nav>
+<nav class="toc" aria-label="On this page"><p class="toc-t">On this page</p><a href="#model" class="">The provider model</a><a href="#builtin" class="">Built-in providers</a><a href="#catalog" class="">The model catalog</a><a href="#custom" class="">Custom providers</a><a href="#presets" class="">Local servers</a><a href="#azure" class="">Azure OpenAI</a><a href="#pool" class="">Several keys</a><a href="#dialects" class="">Wire dialects</a><a href="#loss" class="">What translation loses</a><a href="#auth" class="">Auth modes</a><a href="#verify" class="">Verification status</a></nav>
 </div>
 <footer class="foot"><div class="wrap">
   <div class="cols">

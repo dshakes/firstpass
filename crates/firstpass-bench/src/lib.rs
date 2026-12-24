@@ -370,12 +370,22 @@ mod tests {
         // The gate actually gates.
         assert!(fp.gate_precision.is_some() && fp.gate_recall.is_some());
 
-        // Guarantee is real and the go/no-go fires PROCEED on this healthy data.
         assert!(r.conformal.feasible && r.conformal.threshold.is_finite());
-        assert!(
-            r.kill.proceed,
-            "kill criterion should PROCEED on the default (healthy) sim"
-        );
+
+        // The pre-registered go/no-go says STOP on the default sim, although firstpass is cheaper
+        // per success: the cheap rung clears less often than break-even against the next rung. It
+        // said PROCEED until claude-sonnet-5's price was corrected from $3/$15 to $2/$10
+        // (docs/benchmarks/README.md, Corrections). Do not tune the simulation to flip it back.
+        assert!(r.kill.firstpass_cheaper_per_success);
+        assert!(!r.kill.clearance_above_break_even);
+        assert!(!r.kill.proceed);
+    }
+
+    #[test]
+    fn kill_criterion_proceeds_when_the_cheap_tier_clears_enough() {
+        let mut cfg = BenchConfig::default();
+        cfg.ladder[0].strength = 0.7;
+        assert!(run_benchmark(&cfg).kill.proceed);
     }
 
     #[test]

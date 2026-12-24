@@ -170,7 +170,7 @@
   "messages": [{ "role": "user", "content": "Fix the handler bug and open a PR." }]
 }
 <span class="tk-c">// MCP overhead: ~560 extra input tokens × 6 calls = ~3 400 extra tokens for the task</span>
-<span class="tk-c">// On a strong-tier model at $15/Mtok input: ~$0.05 of MCP overhead per task</span></code></pre></div>
+<span class="tk-c">// On a strong-tier model at $5/Mtok input: ~$0.02 of MCP overhead per task</span></code></pre></div>
 <p>That overhead is constant — it doesn't grow with the transcript the way multi-turn history does. But it starts on call&nbsp;one, never shrinks during the session, and multiplies with both call count and tier price. Ten servers with detailed input schemas can add thousands of tokens to every call. The pattern is also invisible unless you log <code>usage.input_tokens</code> per call and notice it creeping up from session to session.</p>
 
 <div class="note"><span class="nt">Key idea</span> MCP tool schemas are input tokens that ride the request on every call <em>whether or not those tools are actually used</em>. Connect only the servers a given task needs. Disconnect them when the task is done. Fewer connected servers means a smaller <code>tools</code> array and lower input cost on every call for the rest of the session.</div>

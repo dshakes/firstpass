@@ -323,6 +323,29 @@ pub struct Scorecard {
     pub not_measured: Vec<String>,
 }
 
+/// What the price table charged for these models when the checkpoints were recorded, over what the
+/// vendor bills: $15/$75 against $5/$25, and $3/$15 against $2/$10 (the $3/$15 was announced for
+/// September 2026 and never took effect). Input, output and cache rates were all off by the same
+/// factor, so dividing a recorded cost by it gives exactly the cost at the billed rates.
+const OVERSTATED: [(&str, f64); 2] = [
+    ("anthropic/claude-opus-4-8", 3.0),
+    ("anthropic/claude-sonnet-5", 1.5),
+];
+
+/// Restate recorded costs at the billed rates. Only for runs without a judge: a rung's cost must be
+/// its own model's calls and nothing else.
+fn reprice(matrix: &mut [Vec<RungOutcome>], ladder: &[String]) {
+    for row in matrix {
+        for (rung, model) in row.iter_mut().zip(ladder) {
+            for (m, factor) in OVERSTATED {
+                if model == m {
+                    rung.cost_usd /= factor;
+                }
+            }
+        }
+    }
+}
+
 /// Run the suite over the artifacts in `data` (normally `docs/benchmarks`).
 ///
 /// `certificates` adds the false-certification simulations: a couple of seconds optimised, two
@@ -344,20 +367,28 @@ pub fn run(data: &Path, certificates: bool) -> Result<Scorecard, String> {
                    and precision is partly self-grading.";
     let k5 = "Five judge calls are billed into every rung, for every policy, which flattens the \
               price gap between rungs. Do not use this row to compare costs with always-top.";
+    let repriced = "Recorded costs charged claude-sonnet-5 at 1.5 times and claude-opus-4-8 at 3 \
+                    times the billed rate. They are restated here at the billed rate; the \
+                    recorded file is unchanged.";
+    let not_repriced = "Costs are as recorded, with claude-sonnet-5 at 1.5 times the billed rate. \
+                        The judge's haiku calls are in the same figure, so it cannot be restated.";
     for (id, file, caveats) in [
         (
             "mbpp-974-haiku-opus",
             "mbpp-974-opus.checkpoint.jsonl",
-            vec![overlap],
+            vec![repriced, overlap],
         ),
         (
             "mbpp-974-haiku-sonnet-judged",
             "mbpp-974-sonnet-k5.checkpoint.jsonl",
-            vec![k5, overlap],
+            vec![k5, not_repriced, overlap],
         ),
     ] {
         let (prov, _) = read(data, file)?;
-        let (matrix, ladder) = load_matrix(&data.join(file), None)?;
+        let (mut matrix, ladder) = load_matrix(&data.join(file), None)?;
+        if caveats.contains(&repriced) {
+            reprice(&mut matrix, &ladder);
+        }
         let (s, b) = replay(id, prov, "task", ladder, &matrix, &caveats)?;
         scenarios.push(s);
         bounds.extend(b);
@@ -371,6 +402,7 @@ pub fn run(data: &Path, certificates: bool) -> Result<Scorecard, String> {
             vec![
                 "First turn only. Later turns exist only for tasks that failed, so they are not \
                  a sample of anything.",
+                repriced,
                 overlap,
             ],
         ),
@@ -383,13 +415,15 @@ pub fn run(data: &Path, certificates: bool) -> Result<Scorecard, String> {
                  is wide, and the solver is weak: read the cost figures with the success rate.",
                 "The gate runs the benchmark's own target tests, which a real caller would not \
                  have.",
+                repriced,
                 "Cost counts only the rungs Firstpass would have paid for. The write-up's $0.80 \
-                 per resolved task charges both rungs on every instance.",
+                 per resolved task charges both rungs on every instance, at the old rates.",
             ],
         ),
     ] {
         let (prov, text) = read(data, file)?;
-        let (matrix, ladder) = first_turns(file, &text)?;
+        let (mut matrix, ladder) = first_turns(file, &text)?;
+        reprice(&mut matrix, &ladder);
         let (s, b) = replay(id, prov, unit, ladder, &matrix, &caveats)?;
         scenarios.push(s);
         bounds.extend(b);
@@ -813,12 +847,12 @@ fn recorded() -> Vec<Recorded> {
         ),
         (
             "mbpp-policy-974.txt, mbpp-policy-974-opus.txt",
-            "Two live routing comparisons on MBPP, n = 974 each: 12% and 57% cheaper per success than always-top.",
+            "Two live routing comparisons on MBPP, n = 974 each. As printed: 12% (sonnet on top) and 57% (opus on top) cheaper per success than always-top. At the billed rates: 11% dearer and 20% cheaper.",
             "Only the printed reports survive. `mbpp-974-haiku-opus` and `mbpp-974-haiku-sonnet-turn1` are independent runs of the same ladders.",
         ),
         (
             "openjev-prior-replay.md, prior-blend-replay.md",
-            "A learned start-rung prior: 4.6% cheaper per success, n = 2418. Blending it with traffic statistics: neutral.",
+            "A learned start-rung prior: 4.6% cheaper per success as printed, n = 2418, with sonnet and opus overpriced. Blending it with traffic statistics: neutral.",
             "Two of the three outcome files were never committed. The third (n = 974) replays with `firstpass-bench --replay-prior`.",
         ),
         (
@@ -1262,7 +1296,13 @@ mod tests {
             ),
         ] {
             let row = card.scenarios.iter().find(|s| s.id == id).unwrap();
-            let (matrix, ladder) = load_matrix(&data().join(file), None).unwrap();
+            let (mut matrix, ladder) = load_matrix(&data().join(file), None).unwrap();
+            if id == "mbpp-974-haiku-opus" {
+                // First task: haiku $0.002198 stays, opus $0.022875 at $15/$75 is $0.007625.
+                reprice(&mut matrix, &ladder);
+                assert!((matrix[0][0].cost_usd - 0.002_198).abs() < 1e-12);
+                assert!((matrix[0][1].cost_usd - 0.007_625).abs() < 1e-12);
+            }
             let study = crate::coding_policy::replay(&matrix, &ladder, "replay");
             let fp = study
                 .policies

@@ -233,6 +233,7 @@ fn cache_hit_trace(
         stream_window: None,
         client_gone: false,
         cost_estimated: false,
+        price_sources: Default::default(),
         audit: None,
     }
 }
@@ -6624,12 +6625,7 @@ fn response_usage(body: &[u8]) -> ResponseUsage {
     }
 }
 
-/// What a relayed call cost, or `None` when its model has no price. Model names are compared
-/// without a leading `{provider}/`, which a caller may or may not have written.
-///
-/// A dated snapshot in the response (`claude-haiku-4-5-20251001`) may have no price of its own: it
-/// takes the request model's, but only when it is a snapshot of it. Any other unpriced response
-/// model must not be billed at the request model's price.
+/// What a relayed call cost, or `None` when its model has no price.
 fn billed_cost(
     config: &ProxyConfig,
     provider: &str,
@@ -6637,18 +6633,29 @@ fn billed_cost(
     req_model: Option<&str>,
     billed: firstpass_core::TokenUse,
 ) -> Option<f64> {
+    let key = billed_as(config, provider, model, req_model)?;
+    config.prices.cost_usd_with_cache(&key, billed).ok()
+}
+
+/// The `provider/model` whose price a relayed call is billed at, or `None` when it has none. Model
+/// names are compared without a leading `{provider}/`, which a caller may or may not have written.
+///
+/// A dated snapshot in the response (`claude-haiku-4-5-20251001`) may have no price of its own: it
+/// takes the request model's, but only when it is a snapshot of it. Any other unpriced response
+/// model must not be billed at the request model's price.
+fn billed_as(
+    config: &ProxyConfig,
+    provider: &str,
+    model: &str,
+    req_model: Option<&str>,
+) -> Option<String> {
     let prefix = format!("{provider}/");
     let bare = |m: &str| m.strip_prefix(&prefix).unwrap_or(m).to_owned();
-    let price = |m: &str| {
-        let priced = config
-            .prices
-            .cost_usd_with_cache(&format!("{prefix}{m}"), billed);
-        priced.ok()
-    };
+    let priced = |m: &str| Some(format!("{prefix}{m}")).filter(|k| config.prices.get(k).is_some());
     let (model, req_model) = (bare(model), bare(req_model.unwrap_or("unknown")));
-    price(&model).or_else(|| {
+    priced(&model).or_else(|| {
         is_snapshot_of(&model, &req_model)
-            .then(|| price(&req_model))
+            .then(|| priced(&req_model))
             .flatten()
     })
 }
@@ -6693,6 +6700,7 @@ fn build_trace(
 
     let cost_usd =
         billed_cost(config, provider, &model, req_model.as_deref(), billed).unwrap_or(0.0);
+    let billed_as = billed_as(config, provider, &model, req_model.as_deref());
 
     let resp_json: Value = serde_json::from_slice(resp_body).unwrap_or_default();
     let attempt = Attempt {
@@ -6717,6 +6725,7 @@ fn build_trace(
     };
 
     let mut trace = base_trace(config, req_body, latency_ms, session_header, api);
+    trace.price_sources = config.prices.sources(billed_as.as_deref());
     trace.request.features.prompt_token_bucket = token_bucket(in_tokens);
     trace.request.features.tool_count = tool_count;
     trace.request.features.has_images = has_images;
@@ -6808,6 +6817,7 @@ fn build_stream_trace_from_usage(
 
     let cost_usd =
         billed_cost(config, provider, &model, req_model.as_deref(), billed).unwrap_or(0.0);
+    let billed_as = billed_as(config, provider, &model, req_model.as_deref());
 
     // `"max_tokens"` is Anthropic's stop_reason; `"length"` is OpenAI's finish_reason for
     // the same condition.
@@ -6845,6 +6855,7 @@ fn build_stream_trace_from_usage(
     };
 
     let mut trace = base_trace(config, req_body, latency_ms, session_header, api);
+    trace.price_sources = config.prices.sources(billed_as.as_deref());
     trace.request.features.prompt_token_bucket = token_bucket(in_tokens);
     trace.request.features.tool_count = tool_count;
     trace.request.features.has_images = has_images;
@@ -7011,6 +7022,7 @@ fn base_trace(
         stream_window: None,
         client_gone: false,
         cost_estimated: false,
+        price_sources: Default::default(),
         audit: None,
     }
 }
@@ -15565,8 +15577,8 @@ mod tests {
 
     // ── Finding 3: dated model snapshot falls back to request model for pricing ─
 
-    /// A response model like `claude-haiku-4-5-20251001` (a dated snapshot not in the price
-    /// table) produces a non-zero cost by falling back to the request model `claude-haiku-4-5`,
+    /// A response model like `claude-haiku-4-5-20991231` (a dated snapshot with no
+    /// price) produces a non-zero cost by falling back to the request model `claude-haiku-4-5`,
     /// while keeping the snapshot name on the attempt for auditability.
     ///
     /// Mutation checks run by the author:
@@ -15580,7 +15592,7 @@ mod tests {
         let req = Bytes::from_static(br#"{"model":"claude-haiku-4-5","messages":[]}"#);
         // Response carries the dated snapshot name, which is not in the price table.
         let resp = Bytes::from_static(
-            br#"{"model":"claude-haiku-4-5-20251001","usage":{"input_tokens":500,"output_tokens":100}}"#,
+            br#"{"model":"claude-haiku-4-5-20991231","usage":{"input_tokens":500,"output_tokens":100}}"#,
         );
         let trace = build_trace(
             &config,
@@ -15599,9 +15611,14 @@ mod tests {
             attempt.cost_usd > 0.0,
             "dated snapshot model must fall back to request model for pricing; got $0"
         );
+        // The receipt names the model whose price was used, and where that price came from.
+        assert_eq!(
+            trace.price_sources.keys().collect::<Vec<_>>(),
+            ["anthropic/claude-haiku-4-5"]
+        );
         // The attempt must record the snapshot name as seen on the wire, not the fallback.
         assert_eq!(
-            attempt.model, "claude-haiku-4-5-20251001",
+            attempt.model, "claude-haiku-4-5-20991231",
             "attempt model must be the dated snapshot name, not the canonical request model"
         );
     }
@@ -15616,7 +15633,7 @@ mod tests {
         let req = Bytes::from_static(br#"{"model":"claude-haiku-4-5","messages":[]}"#);
         // SseUsage carries the dated snapshot model name from the SSE events.
         let usage = SseUsage {
-            model: Some("claude-haiku-4-5-20251001".to_owned()),
+            model: Some("claude-haiku-4-5-20991231".to_owned()),
             in_tokens: 500,
             out_tokens: 100,
             ..Default::default()
@@ -15638,8 +15655,13 @@ mod tests {
             attempt.cost_usd > 0.0,
             "dated snapshot model must fall back to request model for pricing; got $0"
         );
+        // The receipt names the model whose price was used, and where that price came from.
         assert_eq!(
-            attempt.model, "claude-haiku-4-5-20251001",
+            trace.price_sources.keys().collect::<Vec<_>>(),
+            ["anthropic/claude-haiku-4-5"]
+        );
+        assert_eq!(
+            attempt.model, "claude-haiku-4-5-20991231",
             "attempt model must be the dated snapshot name, not the canonical request model"
         );
     }
@@ -15701,6 +15723,7 @@ mod tests {
             attempt.cost_usd, 0.0,
             "an unrelated unpriced response model must NOT fall back to the request model's price"
         );
+        assert!(trace.price_sources.is_empty(), "no price, so no source");
         assert_eq!(
             attempt.model, "gpt-99-turbo",
             "the unpriced response model name must still appear on the attempt"
@@ -18464,10 +18487,10 @@ mod tests {
             let want = (10.0 + 750.0 + 800.0 + 50.0 + 100.0) / 1e6;
             assert!((a.cost_usd - want).abs() < 1e-12, "{mode}: {}", a.cost_usd);
             if mode == "balanced" {
-                // Always-top (sonnet, $3/$15) with an equally warm cache.
+                // Always-top (sonnet, $2/$10) with an equally warm cache.
                 let base = t.final_.counterfactual_baseline_usd;
-                assert!((base - 3.0 * want).abs() < 1e-12, "{base}");
-                assert!((t.final_.savings_usd - 2.0 * want).abs() < 1e-12);
+                assert!((base - 2.0 * want).abs() < 1e-12, "{base}");
+                assert!((t.final_.savings_usd - want).abs() < 1e-12);
             }
         }
     }
@@ -19452,12 +19475,13 @@ mod tests {
                 (600, 400, 0),
                 "{uri}"
             );
+            // 600 at $0.40, 400 cached at $0.10, 200 out at $1.60 per million.
             assert!(
-                (a.cost_usd - 0.000_576).abs() < 1e-12,
+                (a.cost_usd - 0.000_600).abs() < 1e-12,
                 "{uri} {}",
                 a.cost_usd
             );
-            assert!((trace.final_.total_cost_usd - 0.000_576).abs() < 1e-12);
+            assert!((trace.final_.total_cost_usd - 0.000_600).abs() < 1e-12);
             // The client still sees OpenAI's inclusive prompt count.
             let usage = &serde_json::from_slice::<Value>(&served).unwrap()["usage"];
             let prompt = usage.get("prompt_tokens").unwrap_or(&usage["input_tokens"]);

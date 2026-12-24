@@ -17,6 +17,7 @@ use crate::select::Arm;
 use crate::verdict::{GateResult, Score, Verdict};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 /// Regime classification from the k-sample visible-pass count (ADR 0008).
@@ -328,6 +329,13 @@ pub struct Trace {
     /// otherwise, so earlier receipts re-derive the same hash.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cost_estimated: bool,
+    /// Where the price of each model on this receipt came from (ADR 0024): `operator` for a
+    /// `[[price]]` block, `catalog:<date>` for the bundled catalog's entry of that date. In enforce
+    /// mode, one entry per ladder rung, so the baseline's model is covered too; a passthrough
+    /// receipt names the model it was billed as. An attempt whose model is missing here had no price,
+    /// so its zero cost is "unknown", not "free"; a cache hit called no model and has no entry. Absent when empty, so earlier receipts re-derive the same hash.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub price_sources: BTreeMap<String, String>,
 }
 
 /// Most replicas one deployment may be configured with. Also bounds what an auditor's tool will
@@ -1246,6 +1254,7 @@ mod tests {
             stream_window: None,
             client_gone: false,
             cost_estimated: false,
+            price_sources: Default::default(),
             audit: None,
         };
         t.recompute_savings();
@@ -1659,6 +1668,36 @@ mod tests {
         assert_eq!(serde_json::from_str::<Trace>(&j).unwrap(), with);
         let all: Vec<&str> = with.experiment.as_ref().unwrap().fingerprints().collect();
         assert_eq!(all, ["aa", "bb"], "each fingerprint once");
+    }
+
+    // ── price_sources backward-compat ────────────────────────────────────────
+
+    /// A receipt with no price sources is the bytes it always was: the hash below was pinned before
+    /// the field existed. Recorded sources are inside the chain.
+    #[test]
+    fn price_sources_empty_is_absent_and_recorded_ones_are_chained() {
+        const PRE_CHANGE_HASH: &str =
+            "f852fae7fb684dd1ae81b5e700cac7460d8a764977f64cb1e9f960380025607d";
+        let mut t = sample_trace(GENESIS_HASH, 1);
+        t.request.features.version = 3;
+        let old_wire = serde_json::to_string(&t).unwrap();
+        assert!(!old_wire.contains("price_sources"), "{old_wire}");
+        let old: Trace = serde_json::from_str(&old_wire).unwrap();
+        assert_eq!(old.hash().unwrap(), PRE_CHANGE_HASH);
+
+        t.price_sources = crate::PriceTable::defaults()
+            .with_rates("a/b", 1.0, 1.0, None)
+            .sources(["a/b", "anthropic/claude-haiku-4-5@low", "no/price"]);
+        let wire = serde_json::to_string(&t).unwrap();
+        assert!(
+            wire.contains(
+                r#""price_sources":{"a/b":"operator","anthropic/claude-haiku-4-5@low":"catalog:20"#
+            ),
+            "{wire}"
+        );
+        assert!(!wire.contains("no/price"));
+        assert_ne!(t.hash().unwrap(), PRE_CHANGE_HASH);
+        assert_eq!(serde_json::from_str::<Trace>(&wire).unwrap(), t);
     }
 
     // ── key_id backward-compat ───────────────────────────────────────────────

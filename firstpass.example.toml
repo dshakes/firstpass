@@ -269,7 +269,7 @@ speculation = 0
 
 # Per-deployment price overrides (USD per 1M tokens). List prices drift and enterprise
 # contracts differ; savings math is only honest when it uses YOUR prices. Overrides replace
-# the built-in defaults for the named models — everything else keeps the defaults.
+# the bundled catalog's price for the named models (`firstpass models` lists it).
 #
 # [[price]]
 # model           = "anthropic/claude-haiku-4-5"

@@ -2,7 +2,37 @@
 
 ## [Unreleased]
 
+### Upgrading
+- **Auditors upgrade before the proxy does.** Nearly every new receipt has `price_sources`. An older
+  `firstpass verify` drops fields it does not know before hashing, so it reports the chain as tampered.
+- **Other costs change,** because these built-in prices did not match the vendor's page on 2026-12-23:
+  `openai/gpt-5.5` output is $30, not $15, per million tokens, and prompts over 272,000 tokens bill at
+  $10 / $45; `openai/gpt-4.1-mini` cached input is 0.25x the input rate, not 0.1x; `google/gemini-2.5-pro`
+  is retired and Google bills it as `gemini-3.8-flash`. Spend caps count the new amounts.
+- **Two built-in prices were too high.** `anthropic/claude-sonnet-5` was $3 / $15 per million tokens and is
+  $2 / $10 (1.5 times too high); `anthropic/claude-opus-4-8` was $15 / $75 and is $5 / $25 (3 times too
+  high). **Receipts written before this release overstate cost for those two models**, and overstate
+  savings when either is the top rung. They are not rewritten: the chain is append-only. Spend caps now
+  count the lower amounts, so a cap admits more calls.
+- **Published benchmark figures changed for the same reason.** The simulated cost per success against
+  always-top goes from -65% to -47%, and the simulation's go/no-go test from PROCEED to STOP. On 974
+  recorded MBPP tasks, gating against always-opus goes from 57% less to 20% less per success; against
+  always-sonnet, from 12% less to 11% **more**. Old and new figures, by artifact: `docs/benchmarks/README.md`,
+  Corrections.
+- **A rung can now be skipped as too small without `context_window` being set:** the catalog has the
+  window. If no rung fits, the caller gets the vendor-style "prompt is too long" error without a call
+  being made. A `[[price]]` `context_window` overrides the catalog's.
+- **With virtual keys, a model that was refused for having no price may now be served.** Key model lists
+  and caps apply as before.
+
 ### Added
+- **A bundled model catalog (ADR 0024).** 463 models can be named in a ladder with no `[[price]]` block:
+  127 at 9 vendors and 336 through OpenRouter. Each has its list price, the page it was read from and the
+  date. A `[[price]]` block wins over it, and a model in neither is still refused.
+- `firstpass models [--provider NAME] [--json]` and `firstpass models check <provider/model>`.
+- `price_sources` on receipts: whether each price was the operator's or the catalog's, and of what date.
+- `firstpass doctor` and startup warn about a catalog price that is over 90 days old or has a known
+  problem.
 - **`firstpass calibrate` warns when answers began above rung 0** (`ltt` and `conformal`). A rung reached by
   climbing answers harder requests than one started at, so the threshold holds only for the start-rung mix
   it was learned on. Recalibrate after changing the bandit, the prior, promotion, pinning or max mode.

@@ -72,7 +72,7 @@
 </table></div>
 
 <h2 id="scorecard">The product scorecard<a class="anchor" href="#scorecard" aria-label="Link to this section">#</a></h2>
-<div class="tldr">On recorded coding tasks, gating cost less per success than always calling the top model when the price gap was wide, and lost about a point of success. When every answer also paid for judge calls, it cost more.</div>
+<div class="tldr">On recorded coding tasks with opus on top, gating cost about a fifth less per success than always calling opus, and lost about a point of success. With sonnet on top, the cost difference is not separated from zero. When every answer also paid for judge calls, gating cost more.</div>
 <div class="figure"><svg class="fp-svg" viewBox="0 0 1000 300" role="img" aria-labelledby="evT">
 <title id="evT">Cost per success and success rate against always calling the top model, with 95 percent intervals, for four replays. The table below holds the same figures.</title>
 <text x="20" y="74" class="ink" font-size="12" font-weight="600">Coding tasks</text><text x="20" y="89" class="ink-mut" font-size="10.5">haiku to opus</text>
@@ -85,10 +85,10 @@
 <line x1="425" y1="46" x2="425" y2="262" class="grid" stroke-width="1" stroke-dasharray="2 4"/><text x="425" y="280" text-anchor="middle" class="ink-mut m" font-size="10">-20%</text>
 <line x1="491" y1="46" x2="491" y2="262" class="grid" stroke-width="1.8"/><text x="491" y="280" text-anchor="middle" class="ink-mut m" font-size="10">0%</text>
 <line x1="557" y1="46" x2="557" y2="262" class="grid" stroke-width="1" stroke-dasharray="2 4"/><text x="557" y="280" text-anchor="middle" class="ink-mut m" font-size="10">+20%</text>
-<rect x="286.4" y="73" width="23.1" height="6" rx="3" class="pass" opacity=".45"/><circle cx="299.6" cy="76" r="6" class="pass"/><text x="260" y="63" class="ink-mut" font-size="11">-58% [-62, -55]</text>
-<rect x="398.6" y="123" width="33.0" height="6" rx="3" class="pass" opacity=".45"/><circle cx="415.1" cy="126" r="6" class="pass"/><text x="260" y="113" class="ink-mut" font-size="11">-23% [-28, -18]</text>
+<rect x="405.2" y="73" width="29.7" height="6" rx="3" class="pass" opacity=".45"/><circle cx="421.7" cy="76" r="6" class="pass"/><text x="260" y="63" class="ink-mut" font-size="11">-21% [-26, -17]</text>
+<rect x="464.6" y="123" width="36.3" height="6" rx="3" class="ink-mut" opacity=".45"/><circle cx="484.4" cy="126" r="6" class="ink-mut"/><text x="260" y="113" class="ink-mut" font-size="11">-2% [-8, +3]</text>
 <rect x="514.1" y="173" width="39.6" height="6" rx="3" class="fail" opacity=".45"/><circle cx="533.9" cy="176" r="6" class="fail"/><text x="260" y="163" class="ink-mut" font-size="11">+13% [+7, +19]</text>
-<rect x="283.1" y="223" width="257.4" height="6" rx="3" class="ink-mut" opacity=".45"/><circle cx="425.0" cy="226" r="6" class="ink-mut"/><text x="260" y="213" class="ink-mut" font-size="11">-20% [-63, +15]</text>
+<rect x="293.0" y="223" width="270.6" height="6" rx="3" class="ink-mut" opacity=".45"/><circle cx="441.5" cy="226" r="6" class="ink-mut"/><text x="260" y="213" class="ink-mut" font-size="11">-15% [-60, +22]</text>
 <text x="640" y="30" class="ink" font-size="13" font-weight="640">Success, points (right is better)</text>
 <line x1="640" y1="46" x2="640" y2="262" class="grid" stroke-width="1" stroke-dasharray="2 4"/><text x="640" y="280" text-anchor="middle" class="ink-mut m" font-size="10">-4</text>
 <line x1="734" y1="46" x2="734" y2="262" class="grid" stroke-width="1.8"/><text x="734" y="280" text-anchor="middle" class="ink-mut m" font-size="10">0</text>
@@ -102,14 +102,15 @@
 <div class="tblwrap"><table>
   <thead><tr><th>Scenario</th><th>Provenance</th><th>Wrong answers served</th><th>Cost per success vs always-top</th><th>Success vs always-top</th></tr></thead>
   <tbody>
-    <tr><td>Coding tasks, haiku to opus<br><code>mbpp-974-haiku-opus</code></td><td><span class="badge ok">replay</span><br>n = 974</td><td>6.7% [5.2, 8.4]</td><td>-58% [-62, -55]</td><td>-1.0 pts [-2.0, -0.1]</td></tr>
-    <tr><td>Coding tasks, haiku to sonnet<br><code>mbpp-974-haiku-sonnet-turn1</code></td><td><span class="badge ok">replay</span><br>n = 974</td><td>8.0% [6.4, 9.9]</td><td>-23% [-28, -18]</td><td>-0.8 pts [-2.1, +0.4]</td></tr>
+    <tr><td>Coding tasks, haiku to opus<br><code>mbpp-974-haiku-opus</code></td><td><span class="badge ok">replay</span><br>n = 974</td><td>6.7% [5.2, 8.4]</td><td>-21% [-26, -17]</td><td>-1.0 pts [-2.0, -0.1]</td></tr>
+    <tr><td>Coding tasks, haiku to sonnet<br><code>mbpp-974-haiku-sonnet-turn1</code></td><td><span class="badge ok">replay</span><br>n = 974</td><td>8.0% [6.4, 9.9]</td><td>-2% [-8, +3]</td><td>-0.8 pts [-2.1, +0.4]</td></tr>
     <tr><td>Coding tasks, haiku to sonnet, judge billed<br><code>mbpp-974-haiku-sonnet-judged</code></td><td><span class="badge ok">replay</span><br>n = 974</td><td>7.7% [6.1, 9.6]</td><td>+13% [+7, +19]</td><td>-1.0 pts [-2.2, +0.1]</td></tr>
-    <tr><td>SWE-bench, 60 tasks, haiku to sonnet<br><code>swebench-60-stratified-turn1</code></td><td><span class="badge ok">replay</span><br>n = 60</td><td>86.7% [75.4, 94.1]</td><td>-20% [-63, +15]</td><td>+3.3 pts [+0.0, +8.3]</td></tr>
-    <tr><td>Three-rung simulation<br><code>sim-default</code></td><td><span class="badge">simulation</span><br>n = 500</td><td>15.8% [12.7, 19.3]</td><td>-65% [-70, -61]</td><td>+15.0 pts [+11.2, +19.0]</td></tr>
+    <tr><td>SWE-bench, 60 tasks, haiku to sonnet<br><code>swebench-60-stratified-turn1</code></td><td><span class="badge ok">replay</span><br>n = 60</td><td>86.7% [75.4, 94.1]</td><td>-15% [-60, +22]</td><td>+3.3 pts [+0.0, +8.3]</td></tr>
+    <tr><td>Three-rung simulation<br><code>sim-default</code></td><td><span class="badge">simulation</span><br>n = 500</td><td>15.8% [12.7, 19.3]</td><td>-47% [-52, -42]</td><td>+15.0 pts [+11.2, +19.0]</td></tr>
   </tbody>
 </table></div>
 <p>All rows are <code>firstpass-bench --suite</code>, which takes seconds and prints the same bytes for the same commit. The <a href="https://github.com/dshakes/firstpass/blob/main/docs/benchmarks/scorecard.md">full scorecard</a> adds gate precision and recall, escalation, held-out bounds, data hashes and the caveats to read before quoting a row. The <a href="https://github.com/dshakes/firstpass/blob/main/docs/benchmarks/README.md">benchmarks README</a> gives a second command for each row that has one.</p>
+<div class="note"><span class="nt">These costs were restated</span> The recordings charged <code>claude-sonnet-5</code> at 1.5 times and <code>claude-opus-4-8</code> at 3 times the price Anthropic bills. The suite now restates them at the billed price, except in the judged row, where judge calls are mixed into the same figure: that row understates how much more gating cost. Old and new figures: <a href="https://github.com/dshakes/firstpass/blob/main/docs/benchmarks/README.md#corrections" rel="noopener">Corrections</a>. At the billed prices the simulation's own go/no-go test also changes from PROCEED to STOP: its cheap model clears the gate on 44% of tasks, and 46% is now the break-even.</div>
 <div class="note warn"><span class="nt">Read the bounds table too</span> With the suite's held-out split, the older <code>conformal</code> method (the default before this release) certified no threshold on these replays: about 487 calibration items are too few for it at a 10% target. The exact-binomial <code>ltt</code> method certified one on each 974-task replay. Neither certified one on SWE-bench.</div>
 
 <h2 id="labels">What the labels mean<a class="anchor" href="#labels" aria-label="Link to this section">#</a></h2>
