@@ -12,7 +12,9 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
 # Both binaries: the server (`firstpass-proxy`, the default entrypoint) and the unified CLI
 # (`firstpass up | doctor | trace | mcp`).
-RUN cargo build --release --bin firstpass-proxy --bin firstpass
+# `redis-cache`: several replicas share virtual keys and MCP state through Redis (ADR 0023). Unused
+# unless a Redis URL is set.
+RUN cargo build --release --features redis-cache --bin firstpass-proxy --bin firstpass
 
 # Distroless runtime: no shell, no package manager, minimal attack surface.
 FROM gcr.io/distroless/cc-debian12 AS runtime
