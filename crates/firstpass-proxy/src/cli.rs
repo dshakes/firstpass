@@ -1549,7 +1549,11 @@ USAGE:
     firstpass key create --tenant T --daily-usd X [--rps N] [--max-inflight N]
                          [--models a,b*] [--expires 30d|12h] [--label S]
     firstpass key revoke <key_id>
-    firstpass key list [--tenant T] [--json]";
+    firstpass key list [--tenant T] [--json]
+    firstpass key import      (copy this store's keys and teams into the shared store)
+
+With FIRSTPASS_REDIS_URL set, every command works on the store all replicas share, from any
+machine that can reach it. Otherwise on the database FIRSTPASS_DB names.";
 
 /// What `firstpass key` prints: `stdout` is the machine-readable result, `stderr` the guidance.
 #[derive(Debug, Default)]
@@ -1569,6 +1573,9 @@ pub enum KeyCliError {
     /// The key store refused or failed.
     #[error(transparent)]
     Vk(#[from] crate::vk::VkError),
+    /// The environment says several replicas but not which store they share.
+    #[error("{0}")]
+    Refused(&'static str),
     /// JSON output could not be produced.
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
@@ -1654,7 +1661,93 @@ struct KeyListing {
     status: &'static str,
 }
 
-/// Run `firstpass key <args…>` against the database at `db_path`, at time `now`.
+/// Where the keys are: this proxy's own database, or the store its replicas share (ADR 0023).
+#[derive(Debug, Clone, Copy)]
+pub enum KeyHome<'a> {
+    /// The SQLite database at this path.
+    Local(&'a str),
+    /// The Redis at `url`. `db_path` is only read, by `key import`.
+    Shared {
+        /// `FIRSTPASS_REDIS_URL`.
+        url: &'a str,
+        /// `FIRSTPASS_DB`.
+        db_path: &'a str,
+    },
+}
+
+impl<'a> KeyHome<'a> {
+    /// Decide from the environment. Refuses a multi-replica environment without a shared store:
+    /// changing one replica's database would look like it worked.
+    ///
+    /// # Errors
+    /// [`KeyCliError::Refused`] in that case.
+    pub fn new(
+        redis_url: Option<&'a str>,
+        replicas: Option<&str>,
+        db_path: &'a str,
+    ) -> Result<Self, KeyCliError> {
+        match redis_url.map(str::trim).filter(|u| !u.is_empty()) {
+            Some(url) => Ok(Self::Shared { url, db_path }),
+            None if replicas.is_some_and(|n| n.trim() != "1") => Err(KeyCliError::Refused(
+                "FIRSTPASS_REPLICAS says there are several replicas: set FIRSTPASS_REDIS_URL to \
+                 the store they share",
+            )),
+            None => Ok(Self::Local(db_path)),
+        }
+    }
+
+    async fn admin(url: &str) -> Result<crate::shared::Admin, crate::vk::VkError> {
+        Ok(crate::shared::Admin::open(url).await?)
+    }
+
+    async fn set_team_budget(self, team: &str, usd: f64) -> Result<(), crate::vk::VkError> {
+        match self {
+            Self::Local(db) => crate::vk::VkStore::open(db)?.set_team_budget(team, usd),
+            Self::Shared { url, .. } => Self::admin(url).await?.set_team_budget(team, usd).await,
+        }
+    }
+
+    async fn create(
+        self,
+        new: &crate::vk::NewKey,
+        now: jiff::Timestamp,
+    ) -> Result<crate::vk::CreatedKey, crate::vk::VkError> {
+        match self {
+            Self::Local(db) => crate::vk::VkStore::open(db)?.create(new, now),
+            Self::Shared { url, .. } => Self::admin(url).await?.create(new, now).await,
+        }
+    }
+
+    async fn revoke(
+        self,
+        id: &str,
+        now: jiff::Timestamp,
+    ) -> Result<(crate::vk::Revoked, Option<String>), crate::vk::VkError> {
+        match self {
+            Self::Local(db) => Ok((crate::vk::VkStore::open(db)?.revoke(id, now)?, None)),
+            Self::Shared { url, .. } => Self::admin(url).await?.revoke(id, now).await,
+        }
+    }
+
+    /// The keys, and what each has spent today.
+    async fn list(
+        self,
+        team: Option<&str>,
+        now: jiff::Timestamp,
+    ) -> Result<(Vec<crate::vk::KeyRecord>, Vec<(String, f64)>), crate::vk::VkError> {
+        match self {
+            Self::Local(db) => {
+                let store = crate::vk::VkStore::open(db)?;
+                let spend = store.spend_since(&crate::vk::utc_day(now))?;
+                let spend = spend.into_iter().map(|(id, _, usd)| (id, usd)).collect();
+                Ok((store.list(team)?, spend))
+            }
+            Self::Shared { url, .. } => Self::admin(url).await?.list(team).await,
+        }
+    }
+}
+
+/// Run `firstpass key <args…>` against `home`, at time `now`.
 ///
 /// # Errors
 /// [`KeyCliError::Usage`] for bad arguments; [`KeyCliError::Vk`] when the store refuses (for
@@ -1662,13 +1755,13 @@ struct KeyListing {
 /// `legacy_tenants` are the `FIRSTPASS_TENANT_KEYS` tenant ids when the caller could read them
 /// (see [`tenant_ids_of`]); `team-budget` and `create` refuse those names (finding 6). Server
 /// startup re-checks against the store either way.
-pub fn key_run(
+pub async fn key_run(
     args: &[String],
-    db_path: &str,
+    home: KeyHome<'_>,
     now: jiff::Timestamp,
     legacy_tenants: &[String],
 ) -> Result<KeyOutput, KeyCliError> {
-    use crate::vk::{self, NewKey, Revoked, VkStore};
+    use crate::vk::{self, NewKey, Revoked};
     let Some((sub, rest)) = args.split_first() else {
         return usage("missing subcommand");
     };
@@ -1682,7 +1775,7 @@ pub fn key_run(
             if legacy_tenants.iter().any(|t| t == tenant) {
                 return Err(vk::VkError::TenantCollision(tenant.to_owned()).into());
             }
-            VkStore::open(db_path)?.set_team_budget(tenant, usd)?;
+            home.set_team_budget(tenant, usd).await?;
             Ok(KeyOutput {
                 stdout: format!("team {tenant}: daily budget ${usd:.2}\n"),
                 ..KeyOutput::default()
@@ -1732,7 +1825,7 @@ pub fn key_run(
                     None => None,
                 },
             };
-            let created = VkStore::open(db_path)?.create(&new, now)?;
+            let created = home.create(&new, now).await?;
             Ok(KeyOutput {
                 stdout: format!("{}\n", created.plaintext()),
                 stderr: format!(
@@ -1747,14 +1840,15 @@ pub fn key_run(
             let [id] = pos[..] else {
                 return usage("revoke takes <key_id>");
             };
-            let msg = match VkStore::open(db_path)?.revoke(id, now)? {
+            let (revoked, note) = home.revoke(id, now).await?;
+            let msg = match revoked {
                 Revoked::Now => format!("revoked {id}\n"),
                 Revoked::Already => format!("{id} was already revoked\n"),
                 Revoked::NotFound => return Err(KeyCliError::NotFound(id.to_owned())),
             };
             Ok(KeyOutput {
                 stdout: msg,
-                ..KeyOutput::default()
+                stderr: note.map(|n| format!("{n}\n")).unwrap_or_default(),
             })
         }
         "list" => {
@@ -1762,18 +1856,15 @@ pub fn key_run(
             if !pos.is_empty() {
                 return usage(format!("unexpected argument {:?}", pos[0]));
             }
-            let store = VkStore::open(db_path)?;
-            let spend = store.spend_since(&vk::utc_day(now))?;
-            let rows: Vec<KeyListing> = store
-                .list(f.get("--tenant").copied())?
-                .into_iter()
-                .map(|record| {
-                    let spent = spend
-                        .iter()
-                        .find(|(id, _, _)| *id == record.key_id)
-                        .map_or(0.0, |s| s.2);
-                    let status =
-                        if record.revoked_at.is_some() {
+            let (keys, spend) = home.list(f.get("--tenant").copied(), now).await?;
+            let rows: Vec<KeyListing> =
+                keys.into_iter()
+                    .map(|record| {
+                        let spent = spend
+                            .iter()
+                            .find(|(id, _)| *id == record.key_id)
+                            .map_or(0.0, |s| s.1);
+                        let status = if record.revoked_at.is_some() {
                             "revoked"
                         } else if record.expires_at.as_deref().is_some_and(|e| {
                             e.parse::<jiff::Timestamp>().map_or(true, |t| t <= now)
@@ -1782,13 +1873,13 @@ pub fn key_run(
                         } else {
                             "active"
                         };
-                    KeyListing {
-                        record,
-                        spent_today_usd: spent,
-                        status,
-                    }
-                })
-                .collect();
+                        KeyListing {
+                            record,
+                            spent_today_usd: spent,
+                            status,
+                        }
+                    })
+                    .collect();
             let stdout = if f.contains_key("--json") {
                 format!("{}\n", serde_json::to_string_pretty(&rows)?)
             } else {
@@ -1796,6 +1887,24 @@ pub fn key_run(
             };
             Ok(KeyOutput {
                 stdout,
+                ..KeyOutput::default()
+            })
+        }
+        "import" => {
+            if !rest.is_empty() {
+                return usage("import takes no arguments: it reads FIRSTPASS_DB");
+            }
+            let KeyHome::Shared { url, db_path } = home else {
+                return usage("import needs FIRSTPASS_REDIS_URL: the store to copy into");
+            };
+            let defs = vk::VkStore::open(db_path)?.defs()?;
+            let n = crate::shared::Admin::open(url)
+                .await
+                .map_err(vk::VkError::from)?
+                .import(&defs)
+                .await?;
+            Ok(KeyOutput {
+                stdout: format!("imported {n} new keys from {db_path}\n"),
                 ..KeyOutput::default()
             })
         }
@@ -3321,6 +3430,38 @@ mod key_tests {
 
     fn now() -> jiff::Timestamp {
         NOW.parse().unwrap()
+    }
+
+    /// The CLI against one database, as it is without a shared store.
+    fn key_run(
+        args: &[String],
+        db: &str,
+        now: jiff::Timestamp,
+        legacy: &[String],
+    ) -> Result<KeyOutput, KeyCliError> {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(super::key_run(args, KeyHome::Local(db), now, legacy))
+    }
+
+    /// Several replicas and no shared store: one database is not where the keys are.
+    #[test]
+    fn several_replicas_need_the_shared_store_named() {
+        let home = |url, n| KeyHome::new(url, n, "x.db");
+        assert!(matches!(home(None, None), Ok(KeyHome::Local("x.db"))));
+        assert!(matches!(home(Some(" "), Some("1")), Ok(KeyHome::Local(_))));
+        assert!(matches!(
+            home(None, Some("2")),
+            Err(KeyCliError::Refused(_))
+        ));
+        let shared = home(Some("redis://r"), Some("2"));
+        assert!(matches!(
+            shared,
+            Ok(KeyHome::Shared {
+                url: "redis://r",
+                ..
+            })
+        ));
     }
 
     fn db() -> String {
