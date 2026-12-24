@@ -2020,9 +2020,10 @@ type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Sen
 /// drops the upstream response, which closes the upstream connection: that is cancellation.
 ///
 /// Judging an event may wait for the shared store, so the stream is the future of its next item.
-struct SseTap(Pin<Box<dyn Future<Output = (Box<Tap>, Option<Relayed>)> + Send>>);
+struct SseTap(Pin<Box<dyn Future<Output = Step> + Send>>);
 
 type Relayed = Result<Bytes, std::io::Error>;
+type Step = (Box<Tap>, Option<Relayed>);
 
 struct Tap {
     inner: ByteStream,
@@ -2232,7 +2233,7 @@ impl Tap {
     }
 
     /// Relay up to the next output, and hand the tap back for the one after.
-    async fn next(mut self: Box<Self>) -> (Box<Self>, Option<Relayed>) {
+    async fn next(mut self: Box<Self>) -> Step {
         let item = self.advance().await;
         (self, item)
     }

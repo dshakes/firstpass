@@ -1075,4 +1075,80 @@ mod tests {
         l.close("b", 10, 2);
         assert_eq!(l.used["k:k"], 40);
     }
+
+    /// What the process tests cannot time: a revocation between lookup and reservation, a call that
+    /// arrives late, one a write-back has already counted, and settling twice.
+    /// Run: `FIRSTPASS_TEST_REDIS=redis://127.0.0.1:6379 cargo test --features redis-cache`
+    #[cfg(feature = "redis-cache")]
+    #[tokio::test]
+    async fn the_scripts_hold_at_the_edges() {
+        let url = std::env::var("FIRSTPASS_TEST_REDIS").expect("FIRSTPASS_TEST_REDIS is not set");
+        let url = format!("{}/9", url.trim_end_matches('/'));
+        let conn = Conn::open(&url).await.unwrap();
+        let clear = "for _,k in ipairs(redis.call('KEYS','fp:vk:*')) do redis.call('DEL',k) end \
+                     return {'ok'}";
+        conn.eval(clear, &[]).await.unwrap();
+        let db = std::env::temp_dir().join(format!("fp-shared-{}.db", uuid::Uuid::now_v7()));
+        let c = Cluster::join(&url, 0, 1, db.to_str().unwrap())
+            .await
+            .unwrap();
+        let admin = Admin::open(&url).await.unwrap();
+        let new = NewKey {
+            tenant: "acme".to_owned(),
+            daily_usd: 1.0,
+            rps: None,
+            max_inflight: 9,
+            models: vec![],
+            label: None,
+            expires_at: None,
+        };
+        let now = Timestamp::now();
+        assert!(matches!(
+            admin.create(&new, now).await,
+            Err(VkError::NoTeamBudget(_))
+        ));
+        admin.set_team_budget("acme", 5.0).await.unwrap();
+        let key = admin.create(&new, now).await.unwrap();
+        assert!(c.verify(key.plaintext()).await.unwrap().is_some());
+        let id = key.key_id.as_str();
+        let take = |r: &'static str| c.reserve(r, id, "acme", 0.4, (1.0, 5.0, 9));
+        let spent = async || {
+            let (_, spent) = admin.list(None).await.unwrap();
+            spent.iter().find(|s| s.0 == id).map_or(0.0, |s| s.1)
+        };
+
+        assert_eq!(take("a").await.unwrap(), Reserved::Yes);
+        assert_eq!(take("b").await.unwrap(), Reserved::Yes);
+        assert_eq!(take("c").await.unwrap(), Reserved::Full);
+        // Sent again, as by a retry or behind a write-back: held once.
+        let far = u64::MAX.to_string();
+        let again = ["0", &c.process, &far, "a", "400000000", id, "acme"];
+        let again: Vec<&str> = again.into_iter().chain(["9e9", "9e9", "9"]).collect();
+        assert_eq!(call(&conn, RESERVE, &again).await.unwrap()[0], "late");
+        assert!((spent().await - 0.8).abs() < 1e-9);
+        // Settled twice, charged once. `c` was refused, so nothing was sent for it.
+        for (r, usd) in [("a", 0.1), ("a", 0.1), ("c", 0.0)] {
+            c.settle(r.to_owned(), id, usd);
+        }
+        c.drain(CALL_TIMEOUT).await;
+        assert!((spent().await - 0.5).abs() < 1e-9);
+        // What this replica would write back is what Redis has.
+        c.restore().await.unwrap();
+        assert!((spent().await - 0.5).abs() < 1e-9);
+
+        // A call that arrives after its sender gave up.
+        c.lock().clock = Some((1, Instant::now()));
+        assert!(matches!(
+            take("late").await,
+            Err(SharedError::Unreachable(_))
+        ));
+        assert!((spent().await - 0.5).abs() < 1e-9);
+
+        assert!(c.verify(key.plaintext()).await.unwrap().is_some());
+        admin.revoke(id, now).await.unwrap();
+        assert_eq!(take("d").await.unwrap(), Reserved::Revoked);
+        assert!(c.verify(key.plaintext()).await.unwrap().is_none());
+        conn.eval(clear, &[]).await.unwrap();
+        let _ = std::fs::remove_file(db);
+    }
 }
