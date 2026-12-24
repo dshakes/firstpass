@@ -204,7 +204,10 @@ It is not a hosted service or a prompt-based classifier.
 
 **More than one replica** works, with limits ([guide](https://dshakes.github.io/firstpass/guide/quickstart.html#replicas)):
 - Each of N replicas enforces an equal share of the session, day and shadow caps. Together they stay under the cap, but a caller whose requests all reach one replica is refused at cap/N.
-- Virtual keys, the MCP gateway, and a challenger without a shared Redis log need one replica. With more, the proxy does not start.
+- Virtual keys and the MCP gateway need a Redis that the replicas share (`FIRSTPASS_REDIS_URL`), and a challenger needs a shared log. Without them the proxy does not start. While that Redis is down, every virtual key and MCP call is refused.
+- Key and team budgets see no overshoot from running several replicas, and are not divided. The reservation
+  is still [an estimate](docs/adr/0025-shared-state-for-replicas.md#bounds): a provider that bills more is
+  charged in full afterwards.
 - An audit needs every replica's export. `firstpass verify` checks the set and names one that is missing. Reports read one replica's receipts and say so.
 - No autoscaling: the caps and the receipts both depend on the number of replicas.
 

@@ -38,6 +38,31 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+  # The build the container image ships. The replica tests start and kill Redis servers of their own;
+  # the others share the one started here.
+  redis:
+    name: redis-cache feature (clippy · test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.93.1"
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Redis
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy redis-server
+          redis-server --port 6390 --save "" --daemonize yes
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --features redis-cache -- -D warnings
+      - name: Test
+        env:
+          FIRSTPASS_TEST_REDIS: redis://127.0.0.1:6390
+          FIRSTPASS_TEST_REDIS_REQUIRED: "1"
+          FIRSTPASS_TEST_REDIS_TLS_REQUIRED: "1"
+        run: cargo test -p firstpass-proxy --features redis-cache
+
   scorecard:
     name: evaluation scorecard (current · no regression)
     runs-on: ubuntu-latest

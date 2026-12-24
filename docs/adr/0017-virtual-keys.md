@@ -3,6 +3,7 @@
 - **Status:** Accepted (2026-12-15). Implemented in #294 and #297 as an experimental, default-off
   feature; the implementation notes at the end record what was built and override this text where
   they differ.
+- **Extended by:** ADR 0025, for more than one replica. What this ADR says of one process holds without it.
 - **Amends:** ADR 0004 §D1 (a second key kind on the same middleware) and §D5 (stated: nothing new is
   stored). **Relates:** ADR 0004 §D2/§D3/§D4/§D6/§D7, ADR 0006 (dialect-scoped credentials), ADR 0014
   (challenger ladders).

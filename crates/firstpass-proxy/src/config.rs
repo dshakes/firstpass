@@ -120,6 +120,27 @@ pub struct ProxyConfig {
     /// Which replica this process is, and of how many (`FIRSTPASS_REPLICA_ID` and
     /// `FIRSTPASS_REPLICAS`, ADR 0022). `None` with both unset. Stamped on every receipt.
     pub replica: Option<ReplicaRef>,
+    /// The Redis that virtual keys and the MCP gateway share between replicas
+    /// (`FIRSTPASS_REDIS_URL`, ADR 0025). `None`: both are per process, which needs one replica.
+    pub redis_url: Option<RedisUrl>,
+}
+
+/// A Redis URL, which may hold a password. `Debug` never prints it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RedisUrl(String);
+
+impl RedisUrl {
+    /// The URL itself, for connecting.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for RedisUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<set>")
+    }
 }
 
 /// The operator's provider API keys, as read from `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and
@@ -368,18 +389,27 @@ impl ProxyConfig {
             gemini: operator_key("GEMINI_API_KEY"),
         };
 
+        let redis_url = lookup("FIRSTPASS_REDIS_URL")
+            .map(|u| u.trim().to_owned())
+            .filter(|u| !u.is_empty())
+            .map(RedisUrl);
+        let mcp_gateway = lookup("FIRSTPASS_MCP_GATEWAY").as_deref() == Some("1");
+        if redis_url.is_some() && (virtual_keys || mcp_gateway) && !cfg!(feature = "redis-cache") {
+            return Err(ConfigError::Replica(crate::shared::NO_FEATURE.to_owned()));
+        }
         if shares(replica.as_ref()).is_some() {
             let refuse = |why: &str| Err(ConfigError::Replica(why.to_owned()));
-            if virtual_keys {
+            if virtual_keys && redis_url.is_none() {
                 return refuse(
-                    "FIRSTPASS_VIRTUAL_KEYS needs one replica: each replica has its own key table, \
-                     so a key revoked on one keeps working on the others",
+                    "FIRSTPASS_VIRTUAL_KEYS with more than one replica needs FIRSTPASS_REDIS_URL: \
+                     without a shared store a key revoked on one replica keeps working on the \
+                     others, and each enforces the whole of every budget",
                 );
             }
-            if lookup("FIRSTPASS_MCP_GATEWAY").as_deref() == Some("1") {
+            if mcp_gateway && redis_url.is_none() {
                 return refuse(
-                    "FIRSTPASS_MCP_GATEWAY needs one replica: MCP sessions and tool pins are kept \
-                     in one process",
+                    "FIRSTPASS_MCP_GATEWAY with more than one replica needs FIRSTPASS_REDIS_URL: \
+                     without a shared store MCP sessions and tool pins are kept in one process",
                 );
             }
             if prompt_salt == DEFAULT_PROMPT_SALT {
@@ -415,6 +445,7 @@ impl ProxyConfig {
             require_metrics_auth,
             require_panel_auth,
             replica,
+            redis_url,
         })
     }
 
@@ -731,6 +762,26 @@ mod tests {
              ladder = [\"anthropic/claude-sonnet-5\"]\ngates = [\"non-empty\"]\n\
              [[route.challenger]]\nladder = [\"anthropic/claude-haiku-4-5\"]\npercent = 50.0\n";
         let shared = format!("{challenger}redis_url = \"redis://127.0.0.1:1\"\n");
+        for name in ["FIRSTPASS_VIRTUAL_KEYS", "FIRSTPASS_MCP_GATEWAY"] {
+            for url in ["", "  "] {
+                let err = of_two(&[(name, "1"), ("FIRSTPASS_REDIS_URL", url)]).unwrap_err();
+                assert!(err.to_string().contains(name), "{err}");
+                assert!(
+                    err.to_string().contains("needs FIRSTPASS_REDIS_URL"),
+                    "{err}"
+                );
+            }
+            let url = "redis://u:hunter2@r:6379";
+            let with = of_two(&[(name, "1"), ("FIRSTPASS_REDIS_URL", url)]);
+            if cfg!(feature = "redis-cache") {
+                let config = with.unwrap();
+                assert_eq!(config.redis_url.as_ref().unwrap().expose(), url);
+                assert!(!format!("{config:?}").contains("hunter2"));
+            } else {
+                let err = with.unwrap_err().to_string();
+                assert!(err.contains("without the redis-cache feature"), "{err}");
+            }
+        }
         for (env, names) in [
             (("FIRSTPASS_VIRTUAL_KEYS", "1"), "FIRSTPASS_VIRTUAL_KEYS"),
             (("FIRSTPASS_MCP_GATEWAY", "1"), "FIRSTPASS_MCP_GATEWAY"),

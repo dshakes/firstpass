@@ -65,6 +65,7 @@ hashing, and reports the chain as tampered. That holds for every optional field.
 
 Reports that read one store describe one replica and must say so. Features needing one shared view
 (virtual keys, the MCP gateway, unshared challengers) refuse to start with more than one replica.
+**Since ADR 0025** virtual keys and the MCP gateway do start when the replicas share a Redis.
 
 **What stays undetectable without published checkpoints:** a volume lost before its first checkpoint, if
 the operator then presents it as a replica with no traffic. In best-effort mode a receipt dropped before

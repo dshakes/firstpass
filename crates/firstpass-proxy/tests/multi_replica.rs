@@ -516,12 +516,12 @@ async fn what_replicas_cannot_do_correctly_does_not_start() {
         (
             "FIRSTPASS_VIRTUAL_KEYS",
             "1",
-            "FIRSTPASS_VIRTUAL_KEYS needs one replica",
+            "FIRSTPASS_VIRTUAL_KEYS with more than one replica needs FIRSTPASS_REDIS_URL",
         ),
         (
             "FIRSTPASS_MCP_GATEWAY",
             "1",
-            "FIRSTPASS_MCP_GATEWAY needs one replica",
+            "FIRSTPASS_MCP_GATEWAY with more than one replica needs FIRSTPASS_REDIS_URL",
         ),
         (
             "FIRSTPASS_PROMPT_SALT",

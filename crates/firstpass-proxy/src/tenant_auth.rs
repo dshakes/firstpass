@@ -233,32 +233,20 @@ async fn vk_auth(
         (Presented::One(k), _) => k,
     };
     let now = jiff::Timestamp::now();
-    // Finding 5: bounded concurrent verifications; the excess is 429 (retryable load shedding,
-    // the same answer for every key, so it says nothing about validity).
-    let Some(slot) = vk.verify_slot().await else {
-        metrics::counter!("firstpass_vk_verify_shed_total").increment(1);
-        return ProxyError::RateLimited.into_response();
+    let (key, team_cap) = match vk.authenticate(presented, now).await {
+        Ok(found) => found,
+        Err(e) => return e.into_response(),
     };
-    let v = std::sync::Arc::clone(&vk);
-    let verified = tokio::task::spawn_blocking(move || {
-        let _slot = slot;
-        v.verify(&presented, now)
-    })
-    .await;
-    let (key, team_cap) = match verified {
-        Ok(Ok(Some(found))) => found,
-        Ok(Ok(None)) => return ProxyError::Unauthorized.into_response(),
-        Ok(Err(e)) => {
-            tracing::warn!(error = %e, "virtual key verification failed; denying");
-            return ProxyError::Unauthorized.into_response();
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "virtual key verification task failed; denying");
-            return ProxyError::Unauthorized.into_response();
-        }
-    };
-    if !vk.rate_ok(&key) {
-        return ProxyError::RateLimited.into_response();
+    // With one replica the startup check covers this. A shared store can gain a team at any time.
+    if vk.shared().is_some()
+        && state
+            .config
+            .tenant_keys
+            .tenant_ids()
+            .any(|t| t == key.tenant)
+    {
+        tracing::error!(team = %key.tenant, "virtual key refused: its team has the name of a FIRSTPASS_TENANT_KEYS tenant");
+        return ProxyError::Unauthorized.into_response();
     }
     if class == RouteClass::Unmetered {
         // No route at all: the same 404 as without a virtual key.
@@ -298,7 +286,7 @@ async fn vk_auth(
     crate::vk::filter_anthropic_beta(req.headers_mut());
     crate::vk::strip_openai_scope(req.headers_mut());
     if let RouteClass::Model(_) = class {
-        let Some(grant) = vk.meter().admit(&key, team_cap, now) else {
+        let Some(grant) = vk.admit(&key, team_cap, now) else {
             metrics::counter!("firstpass_vk_over_budget_total").increment(1);
             tracing::warn!(key_id = %key.key_id, "virtual key over budget or in-flight bound: blocked");
             return ProxyError::BudgetExceeded.into_response();

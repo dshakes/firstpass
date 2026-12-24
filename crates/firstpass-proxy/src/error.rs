@@ -220,6 +220,11 @@ pub enum ProxyError {
     #[error("model not allowed")]
     ModelNotAllowed,
 
+    /// The store virtual keys share between replicas did not answer, so nothing is known about the
+    /// key (ADR 0025). Nothing is forwarded.
+    #[error("virtual key store unavailable")]
+    KeyStoreUnavailable,
+
     /// The operator credential this request needs is not configured (ADR 0017 D2). Nothing is
     /// forwarded.
     #[error("upstream credential unavailable")]
@@ -254,6 +259,7 @@ impl ProxyError {
             ProxyError::BreakerTripped(..) => "breaker_tripped",
             ProxyError::ModelNotAllowed => "model_not_allowed",
             ProxyError::CredentialUnavailable => "upstream_credential_unavailable",
+            ProxyError::KeyStoreUnavailable => "key_store_unavailable",
         }
     }
 
@@ -276,7 +282,9 @@ impl ProxyError {
             | ProxyError::SpendCap(..)
             | ProxyError::BreakerTripped(..) => StatusCode::PAYMENT_REQUIRED,
             ProxyError::ModelNotAllowed => StatusCode::FORBIDDEN,
-            ProxyError::CredentialUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            ProxyError::CredentialUnavailable | ProxyError::KeyStoreUnavailable => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
         }
     }
 
@@ -336,6 +344,9 @@ impl ProxyError {
                 breaker_reason(*kind)
             ),
             ProxyError::ModelNotAllowed => "this key is not allowed to use this model".to_owned(),
+            ProxyError::KeyStoreUnavailable => {
+                "virtual keys cannot be checked right now; retry shortly".to_owned()
+            }
             ProxyError::CredentialUnavailable => {
                 "no upstream credential is configured for this endpoint".to_owned()
             }

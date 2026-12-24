@@ -1,6 +1,8 @@
 {{- /* One replica: a Deployment, exactly as before. More: a StatefulSet, where each pod has a stable
 name and its own volume, so its own receipt chain (ADR 0022). */ -}}
 {{- $many := eq (include "firstpass.many" .) "true" -}}
+{{- $redis := .Values.redis | default dict -}}
+{{- include "firstpass.checkShared" . -}}
 apiVersion: apps/v1
 kind: {{ $many | ternary "StatefulSet" "Deployment" }}
 metadata:
@@ -78,6 +80,16 @@ spec:
             {{- end }}
             {{- with .Values.env }}
             {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- if $redis.url }}
+            - name: FIRSTPASS_REDIS_URL
+              value: {{ $redis.url | quote }}
+            {{- else if $redis.existingSecret }}
+            - name: FIRSTPASS_REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $redis.existingSecret | quote }}
+                  key: {{ $redis.existingSecretKey | default "FIRSTPASS_REDIS_URL" | quote }}
             {{- end }}
             {{- if $many }}
             # After `env`, so a value there cannot replace them: receipts and cap shares use both.

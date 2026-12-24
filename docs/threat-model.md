@@ -138,14 +138,33 @@ Anyone who can reach the listener can try to hold its capacity or spend its budg
 | Denial of service | One caller uses up a cap others share | The day cap is reserved before each call and settled after; calls with no credential are metered in their own `nokey:{tenant}` bucket, so they cannot refuse paid traffic | Reservations are worst-case, so abandoned or lost calls are charged in full to the bucket they share. Gate spend is charged after the fact and can pass a cap. Caps are per process: N replicas each enforce cap/N, and changing N during a day can allow up to twice `per_day_usd` that day |
 | Tampering | A restart or crash resets the day cap | Settled spend is stored and read back at start; open reservations are not stored | A kill can lose the last moments of settled spend and any call still in flight |
 
-### 7. Text shown before it is verified (`stream = "window"`)
+### 7. The Redis that replicas share (ADR 0025)
+
+With virtual keys or the MCP gateway on several replicas, `FIRSTPASS_REDIS_URL` names a Redis that
+decides who may spend how much. It is part of the trusted base.
+
+It holds: key ids with their team, caps, limits, model list, label and dates; the **SHA-256 of each
+key's secret** (256 random bits, so not guessable from the hash); revocations and team caps; amounts
+spent and reserved per key and team; MCP tool names, input schemas and definition hashes; and the
+SHA-256 of MCP session ids with their tenant. It never holds a key's secret, a provider or MCP
+credential, a prompt, an answer or tool arguments.
+
+| STRIDE | Risk | Mitigation in place | Residual risk |
+| --- | --- | --- | --- |
+| Elevation of privilege | Someone who can write to it creates a key, raises a cap, undoes a revocation or clears a tool pin | None in Firstpass: values are not signed | Full control of virtual keys. A password, TLS, a private network and a database of its own are the operator's job |
+| Tampering | It restarts empty or from an old snapshot, reviving a revoked key or forgetting spend | The server's `run_id` is checked by every script; after a change keys are refused until every replica has written back its spend, reservations, keys and revocations | A revocation made less than about a second before the loss, and not yet copied by any replica, is gone: `key revoke` says how many have it. A replica lost at the same moment returns with its receipts and any reservation still in the snapshot |
+| Elevation of privilege | A failover leaves two primaries: one that is cut off from the others but reachable by a replica keeps admitting a key revoked on the other, and allows the budget twice | None in Firstpass: `run_id` cannot show a second server. A demoted or dead one is left, also for reads | Run one Redis, with no automatic failover unless the old primary is fenced (stopped or demoted) before the new one takes its address |
+| Information disclosure | Someone reads it, or the connection to it | Hashes only, no request content. The URL is read from the environment and never logged with its credentials. `rediss://` encrypts the connection and always checks the certificate; the proxy warns when a plain one leaves the machine | Whoever can read Redis sees team names, labels, spend and tool schemas. **Without TLS the password and all state cross the network in clear, and anyone on the path can take over virtual keys**: use `rediss://`, loopback plus a TLS sidecar, or an encrypted network |
+| Denial of service | It is down or slow | Requests are refused within about a second, without reaching a provider; `firstpass_shared_store_up` shows it. What one MCP server can store per tenant is limited to 1 MiB | All virtual-key and MCP traffic stops until it is back. After a restart, one missing replica keeps keys refused; the log names it ([runbook](runbooks/shared-redis.md)) |
+
+### 8. Text shown before it is verified (`stream = "window"`)
 
 In window mode a client reads the first rung's answer while it is produced, and the gates run at the
 end. A failure after text was released ends the stream with an error event and is recorded and counted
 as a served failure. The mode is off by default and is refused on a route with a blocking guard gate.
 The residual risk is the point of the mode: a client can act on text that then fails its gates.
 
-### 8. Release artifacts
+### 9. Release artifacts
 
 Release files and the container image are configured to carry GitHub artifact attestations and an
 SBOM. No release has been cut with that configuration yet, so the attestations are **unproven** until
@@ -161,7 +180,8 @@ one is, and a user who does not verify them gets no protection from them.
 | Gate subprocess | Injection via candidate | Stdin-only contract closes the injection vector; gate binary itself is operator-trusted |
 | Gate error budget | Cross-tenant DoS | Not a live risk single-tenant; would need per-tenant budgets before multi-tenant GA |
 | Request capacity | Slots held by absent clients | Bounded by grace and body time limits; headers-only clients still need a front proxy when authentication is off |
-| Spend caps | A shared cap used up, or passed | Reserved before each call; per process, and gate spend is charged afterwards |
+| Spend caps | A shared cap used up, or passed | Reserved before each call; per process (virtual-key caps are shared through Redis), and gate spend is charged afterwards |
+| Redis shared by replicas | Whoever writes to it controls virtual keys | Fails closed when unreachable or restarted; access control is operator's job |
 | Window streaming | Text read before its gates ran | Opt-in; failures are recorded and counted, not prevented |
 | Release artifacts | A tampered binary or image | Attestations and SBOM configured, not yet proven by a release |
 | Multi-tenant / hosted plane | Everything above, at higher stakes | Does not exist — ADR 0001 proposed, not built |

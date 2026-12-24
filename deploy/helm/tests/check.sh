@@ -73,6 +73,36 @@ else
   helm template fp "$chart" --set replicaCount=2 >/dev/null || fail "refused its own $default"
 fi
 helm template fp "$chart" --set replicaCount=2,image.tag=v0.12.0 >/dev/null || fail "refused v0.12.0"
+# Virtual keys and the MCP gateway on several replicas need a shared Redis, and a release that uses it.
+two=(--set 'replicaCount=2,image.tag=next,image.supportsReplicas=true')
+url=redis.url=rediss://redis:6379/0
+for on in FIRSTPASS_VIRTUAL_KEYS FIRSTPASS_MCP_GATEWAY; do
+  flag=(--set "env[0].name=$on" --set-string 'env[0].value=1')
+  refused "$on with replicaCount above 1 needs a Redis" "${two[@]}" "${flag[@]}"
+  refused 'needs an image later than v0.12.0' \
+    --set replicaCount=2,image.tag=v0.12.0 "${flag[@]}" --set "$url"
+  many=$(helm template fp "$chart" "${two[@]}" "${flag[@]}" --set "$url")
+  has 'value: "rediss://redis:6379/0"'
+  many=$(helm template fp "$chart" "${two[@]}" "${flag[@]}" --set redis.existingSecret=shared)
+  has 'name: "shared"'
+  has 'key: "FIRSTPASS_REDIS_URL"'
+  helm template fp "$chart" "${two[@]}" "${flag[@]}" --set 'env[1].name=FIRSTPASS_REDIS_URL' \
+    --set 'env[1].value=redis://r' >/dev/null || fail "refused a URL in env"
+  # One replica needs none, on any release. Nor does a feature that is off.
+  helm template fp "$chart" "${flag[@]}" >/dev/null || fail "$on needs redis at one replica"
+  helm template fp "$chart" "${two[@]}" --set "env[0].name=$on" --set-string 'env[0].value=0' \
+    >/dev/null || fail "$on=0 needs redis"
+done
+for with in 'redis://:secret@r:6379' 'redis://r:6379?user=u&pass=secret'; do
+  refused 'redis.url holds a credential' "${two[@]}" --set "redis.url=$with"
+  refused 'in env holds a credential' "${two[@]}" --set 'env[0].name=FIRSTPASS_REDIS_URL' \
+    --set "env[0].value=$with"
+done
+refused 'not both' "${two[@]}" --set "$url,redis.existingSecret=x"
+refused 'in env and by redis' "${two[@]}" --set "$url" --set 'env[0].name=FIRSTPASS_REDIS_URL' \
+  --set 'env[0].value=redis://r'
+# Values kept from a chart that had no `redis`.
+helm template fp "$chart" --set redis=null >/dev/null || fail "redis=null"
 for n in 0 -1 1.5 1001 two; do refused 'whole number from 1 to 1000' --set replicaCount="$n"; done
 helm lint --quiet "$chart"
 helm lint --quiet "$chart" --set replicaCount=3,image.tag=next,image.supportsReplicas=true

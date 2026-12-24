@@ -24,6 +24,14 @@
   being made. A `[[price]]` `context_window` overrides the catalog's.
 - **With virtual keys, a model that was refused for having no price may now be served.** Key model lists
   and caps apply as before.
+- **Nothing changes with one replica.** `FIRSTPASS_REDIS_URL` is read only with virtual keys or the MCP
+  gateway on.
+- **From one replica to several with virtual keys:** run `firstpass key import` with `FIRSTPASS_DB` naming
+  the old store and `FIRSTPASS_REDIS_URL` the shared one, then start the replicas. What the old store
+  spent that day is not carried over, so do it at 00:00 UTC or accept up to twice each cap that day.
+- **Back to one replica:** each replica keeps a copy of the keys, so any of the stores works on its own
+  with `FIRSTPASS_REDIS_URL` unset. It knows only its own spend of that day.
+- The container image is now built with the `redis-cache` feature. The release binaries are not.
 
 ### Added
 - **A bundled model catalog (ADR 0024).** 463 models can be named in a ladder with no `[[price]]` block:
@@ -39,6 +47,25 @@
 - **Study: choosing the start rung per traffic class** (`docs/benchmarks/first-pick-replay.md`, ADR 0023).
   It missed three of its five pre-registered criteria, so no default changed and the proxy still starts at
   the cheapest rung. The scorecard has a new section that compares start rules.
+- **Virtual keys and the MCP gateway on several replicas** (experimental, off by default, ADR 0025). They
+  share a Redis named by `FIRSTPASS_REDIS_URL`; without it they still refuse to start.
+  - Key and team budgets, `--rps` and `--max-inflight` hold over all replicas, and budgets are not divided
+    by their number. A revoked key is refused from the next request everywhere.
+  - While Redis gives no answer, virtual keys and MCP calls get a 503 and nothing is sent. After it
+    restarts, keys are refused until every replica has written back its spend and revocations.
+  - MCP tool lists, pins and sessions are shared. `max_streams_per_tenant` is divided by the number of
+    replicas.
+  - `firstpass key` works on the shared store when `FIRSTPASS_REDIS_URL` is set. New: `firstpass key
+    import` and `firstpass mcp-repin <server_id>`.
+  - Helm: `redis.url` and `redis.existingSecret`. The chart refuses either feature without them above one
+    replica, and with an image up to v0.12.0.
+  - Use `rediss://`: without TLS, anyone on the network path can take over virtual keys. The certificate is
+    checked against the system's CA certificates or `SSL_CERT_FILE`.
+  - Run one Redis, with no automatic failover unless the old primary is fenced. New runbook:
+    `docs/runbooks/shared-redis.md`.
+  - Tested with local processes and Redis servers, not on a cluster.
+- Metrics `firstpass_shared_store_up`, `firstpass_vk_store_unavailable_total` and
+  `firstpass_mcp_store_unavailable_total`.
 
 ## [0.12.0] - 2026-12-23
 

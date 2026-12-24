@@ -78,8 +78,9 @@ PROVE:
     firstpass experiment [--json] [--tenant ID]  certified model selection live results
 
 ADVANCED:
-    firstpass key <subcommand>    virtual keys: create, revoke, list (run `firstpass key`)
+    firstpass key <subcommand>    virtual keys: create, revoke, list, import (run `firstpass key`)
     firstpass store stats         row count, oldest/newest timestamp, chain head, DB size
+    firstpass mcp-repin <server>  MCP gateway: accept a server's changed tools (several replicas)
     firstpass mcp                 MCP over stdio (agent reads traces + submits feedback)
     firstpass --help | --version
 
@@ -232,9 +233,15 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
             "firstpass modes\n\nList routing-mode profiles, what each sets, and honest tradeoffs.",
         ),
         "key" => Some(
-            "firstpass key create|revoke|list [flags]\n\
+            "firstpass key team-budget|create|revoke|list|import [flags]\n\
              \n\
              Virtual keys (operator-only). Run `firstpass key` for subcommand usage.",
+        ),
+        "mcp-repin" => Some(
+            "firstpass mcp-repin <server_id>\n\n\
+             MCP gateway on several replicas: accept a server's tools as they are now. Pins are kept\n\
+             in FIRSTPASS_REDIS_URL and outlive a restart. Clients must list the tools again.\n\
+             Without FIRSTPASS_REDIS_URL, restart the proxy instead.",
         ),
         "mcp" => {
             Some("firstpass mcp\n\nServe MCP over stdio. Agents read traces and submit feedback.")
@@ -297,8 +304,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "ope" => cmd_ope(&args),
         "experiment" => cmd_experiment(&args),
         "modes" => cmd_modes(),
-        "key" => cmd_key(&args[2..]),
+        "key" => cmd_key(&args[2..]).await,
         "store" => cmd_store(&args[2..]),
+        "mcp-repin" => cmd_mcp_repin(&args[2..]).await,
         "mcp" => {
             // Synchronous stdio server; run it off the async runtime so nothing else contends.
             // Scoped to a single tenant (ADR 0004 §D3): `--tenant <id>` or the configured default.
@@ -324,9 +332,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+/// `firstpass mcp-repin <server_id>` (ADR 0025).
+async fn cmd_mcp_repin(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let url = std::env::var("FIRSTPASS_REDIS_URL").unwrap_or_default();
+    let [server] = args else {
+        eprintln!("usage: firstpass mcp-repin <server_id>");
+        std::process::exit(2);
+    };
+    if url.trim().is_empty() {
+        eprintln!(
+            "firstpass mcp-repin: FIRSTPASS_REDIS_URL is not set. With one replica, restart the \
+             proxy to accept changed tools"
+        );
+        std::process::exit(2);
+    }
+    let n = firstpass_proxy::mcp_gateway::repin(url.trim(), server).await?;
+    println!("{server}: tools and pins forgotten for {n} tenants; the next list pins them anew");
+    Ok(())
+}
+
 /// `firstpass key …` (ADR 0017 D6). Prints the plaintext key once on stdout; usage errors exit 2,
 /// store errors exit 1.
-fn cmd_key(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+async fn cmd_key(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     // Only the DB path, never the full config: a broken `FIRSTPASS_CONFIG` must not stop an
     // emergency `key revoke`. Same variable and default as `ProxyConfig`.
     let db_path = std::env::var("FIRSTPASS_DB").unwrap_or_else(|_| "firstpass.db".to_owned());
@@ -342,7 +369,13 @@ fn cmd_key(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 .and_then(|p| std::fs::read_to_string(p).ok())
         });
     let legacy = cli::tenant_ids_of(roster.as_deref());
-    match cli::key_run(args, &db_path, now, &legacy) {
+    let env = |k: &str| std::env::var(k).ok();
+    let (redis, replicas) = (env("FIRSTPASS_REDIS_URL"), env("FIRSTPASS_REPLICAS"));
+    let ran = match cli::KeyHome::new(redis.as_deref(), replicas.as_deref(), &db_path) {
+        Ok(home) => cli::key_run(args, home, now, &legacy).await,
+        Err(e) => Err(e),
+    };
+    match ran {
         Ok(out) => {
             print!("{}", out.stdout);
             eprint!("{}", out.stderr);
@@ -1905,6 +1938,7 @@ mod tests {
             "modes",
             "key",
             "mcp",
+            "mcp-repin",
             "upgrade",
         ];
         for cmd in cmds {
@@ -1945,6 +1979,7 @@ mod tests {
             "modes",
             "key",
             "mcp",
+            "mcp-repin",
             "upgrade",
         ];
         for cmd in cmds {

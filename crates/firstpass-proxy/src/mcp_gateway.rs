@@ -34,12 +34,14 @@ use firstpass_core::config::{
 use firstpass_core::hashchain::sha256_hex;
 use firstpass_core::tool_receipt::{Decision, DenyReason, Outcome, SchemaCheck, ToolCallReceipt};
 use futures_core::Stream;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use crate::config::ProxyConfig;
 use crate::proxy::AppState;
+use crate::shared::{Conn, SharedError};
 use crate::tenant_auth::TenantId;
 
 /// Tools cached per (tenant, server); tools beyond this are dropped from lists (ADR 0018 D3).
@@ -137,6 +139,9 @@ pub enum McpGatewayError {
     /// The receipt store could not be opened.
     #[error(transparent)]
     Store(#[from] crate::store::StoreError),
+    /// The store shared by several replicas cannot be used (ADR 0025).
+    #[error(transparent)]
+    Shared(#[from] SharedError),
 }
 
 fn server_err(id: &str, msg: impl Into<String>) -> McpGatewayError {
@@ -493,20 +498,263 @@ impl reqwest::dns::Resolve for GuardedResolver {
 
 // ---- tool cache --------------------------------------------------------------------------------
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 struct CachedTool {
+    #[serde(with = "arc_value")]
     schema: Arc<Value>,
     def_hash: String,
     partial: bool,
 }
 
-#[derive(Debug, Default)]
+/// serde's `Arc` support is a feature that is not enabled here.
+mod arc_value {
+    use super::{Arc, Value};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(v: &Arc<Value>, s: S) -> Result<S::Ok, S::Error> {
+        v.as_ref().serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<Value>, D::Error> {
+        Value::deserialize(d).map(Arc::new)
+    }
+}
+
+/// What a call needs of its tool: schema, definition hash, partly checked, pin-blocked.
+type Found = (Arc<Value>, String, bool, bool);
+
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct ToolCache {
     tools: HashMap<String, CachedTool>,
     /// First-seen `def_hash` per tool, kept across list refreshes (pins are until restart).
     pins: HashMap<String, String>,
     /// Pin-blocked under `on_tool_change = "deny"`.
     blocked: HashSet<String>,
+}
+
+impl ToolCache {
+    fn find(&self, tool: &str) -> Option<Found> {
+        let t = self.tools.get(tool)?;
+        let blocked = self.blocked.contains(tool);
+        Some((
+            Arc::clone(&t.schema),
+            t.def_hash.clone(),
+            t.partial,
+            blocked,
+        ))
+    }
+}
+
+/// Filter one `tools/list` page through [`admit_tool`].
+fn filter_page(def: &McpServerDef, cache: &mut ToolCache, result: &mut Map<String, Value>) {
+    if let Some(Value::Array(tools)) = result.get_mut("tools") {
+        tools.retain(|t| admit_tool(def, cache, t));
+    }
+    result.insert("cacheScope".to_owned(), json!("private"));
+}
+
+// ---- state shared by replicas (ADR 0025) -------------------------------------------------------
+//
+// fp:mcp:tools:<server>  hash  "t:<tenant>" -> "<version>|<stamp>|<ToolCache as JSON>"
+//                              "gen" -> how often the server said its tools changed
+// fp:mcp:sid:<hash>      the tenant a session belongs to, 24 h. The hash is of server and session.
+// fp:mcp:sids:<tenant>   that tenant's session hashes by age
+//
+// The stamp is Redis's run_id and `gen`. Tools under an older stamp are not used: the server said
+// they changed, or Redis restarted and may have forgotten that it did. Pins and blocks stay.
+
+/// Longest value of one tenant on one server: read whole on every call, and one server's tools must
+/// not fill the store every replica depends on.
+const MAX_STATE_BYTES: usize = 1024 * 1024;
+/// Pins outlive the tools they were made for, so a server that keeps renaming its tools adds up.
+const MAX_PINS: usize = 4 * MAX_TOOLS_PER_SERVER;
+
+/// `server tenant` -> current stamp, stored value.
+const LOAD: &str = r"
+local k='fp:mcp:tools:'..ARGV[1]
+return {'ok',(run or '')..':'..(redis.call('HGET',k,'gen') or '0'),redis.call('HGET',k,'t:'..ARGV[2]) or ''}
+";
+
+/// `server tenant stamp version-read value`: store unless somebody else did, or the stamp moved.
+const STORE: &str = r"
+local k,f='fp:mcp:tools:'..ARGV[1],'t:'..ARGV[2]
+if (run or '')..':'..(redis.call('HGET',k,'gen') or '0')~=ARGV[3] then return {'again'} end
+if string.match(redis.call('HGET',k,f) or '','^[^|]*')~=ARGV[4] then return {'again'} end
+redis.call('HSET',k,f,ARGV[5])
+return {'ok'}
+";
+
+const TOOLS_CHANGED: &str = r"
+redis.call('HINCRBY','fp:mcp:tools:'..ARGV[1],'gen',1)
+return {'ok'}
+";
+
+/// `server`: forget pins, blocks and tools, for every tenant.
+const REPIN: &str = r"
+local k,n='fp:mcp:tools:'..ARGV[1],0
+for _,f in ipairs(redis.call('HKEYS',k)) do
+  if string.sub(f,1,2)=='t:' then n=n+redis.call('HDEL',k,f) end
+end
+return {'ok',s(n)}
+";
+
+/// `session-hash tenant ttl-ms max`: [`McpGateway::bind_session`].
+const BIND: &str = r"
+local k,z,ttl='fp:mcp:sid:'..ARGV[1],'fp:mcp:sids:'..ARGV[2],tonumber(ARGV[3])
+local owner=redis.call('GET',k)
+if owner then return {owner==ARGV[2] and 'ok' or 'no'} end
+redis.call('ZREMRANGEBYSCORE',z,'-inf',s(ms-ttl))
+while redis.call('ZCARD',z)>=tonumber(ARGV[4]) do
+  local old='fp:mcp:sid:'..redis.call('ZPOPMIN',z)[1]
+  if redis.call('GET',old)==ARGV[2] then redis.call('DEL',old) end
+end
+redis.call('ZADD',z,s(ms),ARGV[1])
+redis.call('PEXPIRE',z,ARGV[3])
+redis.call('SET',k,ARGV[2],'PX',ARGV[3])
+return {'ok'}
+";
+
+const OWNED: &str = r"
+return {redis.call('GET','fp:mcp:sid:'..ARGV[1])==ARGV[2] and 'ok' or 'no'}
+";
+
+/// The state of every replica's gateway. Read before each request and never cached: a call that
+/// cannot be judged by the current state is not forwarded.
+#[derive(Debug, Clone)]
+struct SharedGate {
+    conn: Conn,
+    /// Servers whose change is still to be recorded.
+    unrecorded: Arc<Mutex<HashSet<String>>>,
+}
+
+/// One pair's state as read, to be replaced only if it is still that.
+struct Loaded {
+    stamp: String,
+    version: String,
+    cache: ToolCache,
+}
+
+impl SharedGate {
+    async fn call(&self, script: &str, args: &[&str]) -> Result<Vec<String>, SharedError> {
+        crate::shared::call(&self.conn, script, args).await
+    }
+
+    // ponytail: the whole list is read per call; one field per tool if lists get large.
+    async fn load(&self, server: &str, tenant: &str) -> Result<Loaded, SharedError> {
+        let out = self.call(LOAD, &[server, tenant]).await?;
+        let [_, stamp, value] = &out[..] else {
+            return Err(SharedError::Corrupt("answer"));
+        };
+        let (mut version, mut cache) = (String::new(), ToolCache::default());
+        if !value.is_empty() {
+            let mut parts = value.splitn(3, '|');
+            let (Some(v), Some(at), Some(json)) = (parts.next(), parts.next(), parts.next()) else {
+                return Err(SharedError::Corrupt("tool list"));
+            };
+            version = v.to_owned();
+            cache = serde_json::from_str(json).map_err(|_| SharedError::Corrupt("tool list"))?;
+            if at != stamp {
+                cache.tools.clear();
+            }
+        }
+        Ok(Loaded {
+            stamp: stamp.clone(),
+            version,
+            cache,
+        })
+    }
+
+    /// `false`: something changed since `was` was read.
+    async fn store(&self, server: &str, tenant: &str, was: &Loaded) -> Result<bool, SharedError> {
+        let json = serde_json::to_string(&was.cache).map_err(|_| SharedError::Corrupt("list"))?;
+        if json.len() > MAX_STATE_BYTES || was.cache.pins.len() > MAX_PINS {
+            return Err(SharedError::TooLarge(format!(
+                "the tools of MCP server {server} take {} bytes and {} pins; the replicas share at \
+                 most {MAX_STATE_BYTES} bytes and {MAX_PINS} pins per tenant and server. If they \
+                 add up over time, `firstpass mcp-repin {server}` starts over",
+                json.len(),
+                was.cache.pins.len()
+            )));
+        }
+        let version = uuid::Uuid::now_v7().simple();
+        let value = format!("{version}|{}|{json}", was.stamp);
+        let args = [server, tenant, &was.stamp, &was.version, &value];
+        Ok(self.call(STORE, &args).await?[0] == "ok")
+    }
+
+    async fn filter(
+        &self,
+        def: &McpServerDef,
+        tenant: &str,
+        result: &mut Map<String, Value>,
+    ) -> Result<(), SharedError> {
+        for _ in 0..20 {
+            let mut now = self.load(&def.id, tenant).await?;
+            let mut page = result.clone();
+            filter_page(def, &mut now.cache, &mut page);
+            if self.store(&def.id, tenant, &now).await? {
+                *result = page;
+                return Ok(());
+            }
+        }
+        Err(SharedError::Unreachable(
+            "too many lists at once".to_owned(),
+        ))
+    }
+
+    /// Record that a server's tools changed. Without an answer it is repeated in the background:
+    /// Redis being away, no replica forwards anything meanwhile, and if it comes back restarted
+    /// the old lists are void anyway.
+    async fn tools_changed(&self, server: &str) {
+        let failed = self.call(TOOLS_CHANGED, &[server]).await.is_err();
+        let unrecorded = || {
+            self.unrecorded
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        if !failed || !unrecorded().insert(server.to_owned()) {
+            return;
+        }
+        let (this, server) = (self.clone(), server.to_owned());
+        tokio::spawn(async move {
+            while this.call(TOOLS_CHANGED, &[&server]).await.is_err() {
+                tokio::time::sleep(crate::shared::SYNC_EVERY).await;
+            }
+            this.unrecorded
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&server);
+        });
+    }
+
+    fn session(server: &str, sid: &str) -> String {
+        sha256_hex(format!("{server}\0{sid}").as_bytes())
+    }
+
+    async fn session_owned(&self, server: &str, sid: &str, t: &str) -> Result<bool, SharedError> {
+        let out = self.call(OWNED, &[&Self::session(server, sid), t]).await?;
+        Ok(out[0] == "ok")
+    }
+
+    async fn bind_session(&self, server: &str, sid: &str, t: &str) -> Result<bool, SharedError> {
+        let ttl = SESSION_TTL.as_millis().to_string();
+        let max = MAX_SESSIONS_PER_TENANT.to_string();
+        let args = [&*Self::session(server, sid), t, &ttl, &max];
+        Ok(self.call(BIND, &args).await?[0] == "ok")
+    }
+}
+
+/// `firstpass mcp-repin`: forget what `server_id`'s tools looked like, so that the next list pins
+/// them as they are now. Returns for how many tenants something was forgotten.
+///
+/// # Errors
+/// [`SharedError`] when the shared store cannot be used.
+pub async fn repin(url: &str, server_id: &str) -> Result<u64, SharedError> {
+    let conn = Conn::open(url).await?;
+    let out = crate::shared::call(&conn, REPIN, &[server_id]).await?;
+    out.get(1)
+        .and_then(|n| n.parse().ok())
+        .ok_or(SharedError::Corrupt("answer"))
 }
 
 /// `(server_id, Mcp-Session-Id)`.
@@ -585,6 +833,8 @@ pub struct McpGateway {
     caches: Mutex<HashMap<(String, String), ToolCache>>,
     sessions: Mutex<Sessions>,
     streams: Mutex<HashMap<(String, String), u32>>,
+    /// Several replicas: used instead of `caches` and `sessions`.
+    shared: Option<SharedGate>,
 }
 
 impl std::fmt::Debug for McpGateway {
@@ -653,14 +903,21 @@ fn should_build(config: &ProxyConfig, switch_on: bool) -> Result<bool, McpGatewa
 ///
 /// # Errors
 /// Any startup refusal from [`check_startup`] or [`McpGateway::build_with`], or a store error.
-pub fn from_env(config: &ProxyConfig) -> Result<Option<Arc<McpGateway>>, McpGatewayError> {
+pub async fn from_env(config: &ProxyConfig) -> Result<Option<Arc<McpGateway>>, McpGatewayError> {
     let switch_on = std::env::var("FIRSTPASS_MCP_GATEWAY").as_deref() == Ok("1");
     if !should_build(config, switch_on)? {
         return Ok(None);
     }
     let (sink, _writer) = ReceiptSink::spawn_writer(&config.db_path)?;
     let env = |k: &str| std::env::var(k).ok();
-    McpGateway::build_with(config, &env, sink, system_lookup())
+    let mut gw = McpGateway::build_with(config, &env, sink, system_lookup())?;
+    if let (Some(gw), Some(url)) = (gw.as_mut().and_then(Arc::get_mut), &config.redis_url) {
+        gw.shared = Some(SharedGate {
+            conn: Conn::open(url.expose()).await?,
+            unrecorded: Arc::default(),
+        });
+    }
+    Ok(gw)
 }
 
 impl McpGateway {
@@ -682,9 +939,22 @@ impl McpGateway {
         if defs.is_empty() {
             return Ok(None);
         }
+        let of = config.replica.as_ref().map_or(1, |r| r.of.max(1));
         let mut servers = HashMap::new();
         for def in defs {
+            let mut def = def.clone();
             let id = def.id.as_str();
+            // Slots are counted in each process. Rounded down, all of them never exceed the setting.
+            if def.max_streams_per_tenant / of == 0 {
+                return Err(server_err(
+                    id,
+                    format!(
+                        "max_streams_per_tenant = {} is shared by {of} replicas and leaves none for \
+                         each: set it to {of} or more",
+                        def.max_streams_per_tenant
+                    ),
+                ));
+            }
             let name = validate_auth_header(&def.auth_header).map_err(|m| server_err(id, m))?;
             let credential = match def.auth_env.as_deref() {
                 None => None,
@@ -726,10 +996,11 @@ impl McpGateway {
                 }))
                 .build()
                 .map_err(|e| server_err(id, e.to_string()))?;
+            def.max_streams_per_tenant /= of;
             servers.insert(
                 def.id.clone(),
                 Arc::new(Server {
-                    def: def.clone(),
+                    def,
                     url,
                     client,
                     credential,
@@ -743,6 +1014,7 @@ impl McpGateway {
             caches: Mutex::default(),
             sessions: Mutex::default(),
             streams: Mutex::default(),
+            shared: None,
         })))
     }
 
@@ -814,16 +1086,28 @@ impl McpGateway {
     }
 
     /// Merge one `tools/list` page into the cache and filter it for the caller (D3).
-    fn filter_tools(&self, tenant: &str, server: &Server, result: &mut Map<String, Value>) {
-        let def = &server.def;
+    async fn filter_tools(
+        &self,
+        tenant: &str,
+        server: &Server,
+        result: &mut Map<String, Value>,
+    ) -> Result<(), SharedError> {
+        if let Some(shared) = &self.shared {
+            return shared.filter(&server.def, tenant, result).await;
+        }
         let mut caches = self.caches.lock().unwrap_or_else(PoisonError::into_inner);
         let cache = caches
-            .entry((tenant.to_owned(), def.id.clone()))
+            .entry((tenant.to_owned(), server.def.id.clone()))
             .or_default();
-        if let Some(Value::Array(tools)) = result.get_mut("tools") {
-            tools.retain(|t| admit_tool(def, cache, t));
-        }
-        result.insert("cacheScope".to_owned(), json!("private"));
+        filter_page(&server.def, cache, result);
+        Ok(())
+    }
+
+    fn cached_tool(&self, tenant: &str, server_id: &str, tool: &str) -> Option<Found> {
+        let caches = self.caches.lock().unwrap_or_else(PoisonError::into_inner);
+        caches
+            .get(&(tenant.to_owned(), server_id.to_owned()))?
+            .find(tool)
     }
 
     /// `args_hash = sha256(tenant_salt ‖ canonical_json(arguments))` (D5).
@@ -1080,6 +1364,21 @@ async fn handle(
     serve(gw, tenant, server_id, session, headers, body).await
 }
 
+/// The shared store gave no answer: nothing is forwarded (ADR 0025).
+fn state_unavailable(id: &Value, e: &SharedError) -> Response {
+    metrics::counter!("firstpass_mcp_store_unavailable_total").increment(1);
+    tracing::warn!(error = %e, "mcp request refused: the shared store gave no answer");
+    rpc_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        id,
+        -32015,
+        STATE_UNAVAILABLE,
+        None,
+    )
+}
+
+const STATE_UNAVAILABLE: &str = "gateway state unavailable; retry shortly";
+
 /// Inbound checks (D2), policy (D3), then forward. Check order deviates from D2 in one place:
 /// the server/tenant lookup runs before the per-server size check, so a size probe cannot reveal
 /// whether a server the caller is not admitted to exists.
@@ -1206,9 +1505,24 @@ async fn serve(
             );
         }
     };
-    if let Some(sid) = session_id.as_deref()
-        && (sid.len() > MAX_SESSION_ID_BYTES || !gw.session_owned(&server.def.id, sid, &tenant))
-    {
+    // Read for every method, so that nothing is sent upstream whose answer could not be judged.
+    let current = match &gw.shared {
+        None => None,
+        Some(shared) => match shared.load(&server.def.id, &tenant).await {
+            Ok(now) => Some(now.cache),
+            Err(e) => return state_unavailable(&id, &e),
+        },
+    };
+    let owned = match (session_id.as_deref(), &gw.shared) {
+        (None, _) => true,
+        (Some(sid), _) if sid.len() > MAX_SESSION_ID_BYTES => false,
+        (Some(sid), None) => gw.session_owned(&server.def.id, sid, &tenant),
+        (Some(sid), Some(s)) => match s.session_owned(&server.def.id, sid, &tenant).await {
+            Ok(owned) => owned,
+            Err(e) => return state_unavailable(&id, &e),
+        },
+    };
+    if !owned {
         return rpc_error(
             StatusCode::NOT_FOUND,
             &id,
@@ -1227,7 +1541,13 @@ async fn serve(
         );
     };
     let guard = if kind == Kind::Call {
-        match tool_call_policy(&gw, &server, &tenant, session, &headers, &msg, &id, started) {
+        let found = |tool: &str| match &current {
+            Some(now) => now.find(tool),
+            None => gw.cached_tool(&tenant, &server.def.id, tool),
+        };
+        match tool_call_policy(
+            &gw, &server, &tenant, session, &headers, &msg, &id, started, found,
+        ) {
             Ok(g) => Some(g),
             Err(resp) => return resp,
         }
@@ -1270,6 +1590,7 @@ fn tool_call_policy(
     msg: &Value,
     id: &Value,
     started: Instant,
+    found: impl Fn(&str) -> Option<Found>,
 ) -> Result<ReceiptGuard, Response> {
     let def = &server.def;
     let Some(tool) = msg
@@ -1360,23 +1681,8 @@ fn tool_call_policy(
         )
     };
 
-    let cached = {
-        let caches = gw.caches.lock().unwrap_or_else(PoisonError::into_inner);
-        caches
-            .get(&(tenant.to_owned(), def.id.clone()))
-            .and_then(|c| {
-                c.tools.get(tool).map(|t| {
-                    (
-                        Arc::clone(&t.schema),
-                        t.def_hash.clone(),
-                        t.partial,
-                        c.blocked.contains(tool),
-                    )
-                })
-            })
-    };
     // 1. Unknown ⇒ deny. Fail closed: never "pass" a tool the gateway has no schema for.
-    let Some((schema, def_hash, partial, blocked)) = cached else {
+    let Some((schema, def_hash, partial, blocked)) = found(tool) else {
         return deny(
             receipt,
             DenyReason::UnknownTool,
@@ -1462,9 +1768,34 @@ fn input_request_method(k: McpInputRequest) -> &'static str {
 }
 
 impl Exchange {
+    /// A `tools/list` answer, filtered. One that cannot be filtered is not relayed.
+    async fn listed(
+        &self,
+        mut msg: Value,
+        outcome: Outcome,
+        is_error: Option<bool>,
+    ) -> (Value, bool, Outcome, Option<bool>) {
+        if let Some(result) = msg.get_mut("result").and_then(Value::as_object_mut)
+            && let Err(e) = self
+                .gw
+                .filter_tools(&self.tenant, &self.server, result)
+                .await
+        {
+            tracing::warn!(error = %e, "mcp tool list withheld: it could not be shared");
+            let message = match &e {
+                SharedError::TooLarge(why) => why,
+                _ => STATE_UNAVAILABLE,
+            };
+            let error = json!({"code": -32015, "message": message});
+            let msg = json!({"jsonrpc": "2.0", "id": self.req_id, "error": error});
+            return (msg, true, Outcome::RpcError, None);
+        }
+        (msg, true, outcome, is_error)
+    }
+
     /// Apply the result policy to the response whose id is the request's. Returns the message to
     /// relay, whether it was rewritten, the receipt outcome, and the raw `isError`.
-    fn on_response(&self, mut msg: Value) -> (Value, bool, Outcome, Option<bool>) {
+    async fn on_response(&self, mut msg: Value) -> (Value, bool, Outcome, Option<bool>) {
         if msg.get("error").is_some() {
             return (msg, false, Outcome::RpcError, None);
         }
@@ -1497,14 +1828,12 @@ impl Exchange {
                 return (blocked, true, Outcome::InputRequestBlocked, is_error);
             }
             if self.kind == Kind::List {
-                self.gw.filter_tools(&self.tenant, &self.server, result);
-                return (msg, true, Outcome::InputRequired, is_error);
+                return self.listed(msg, Outcome::InputRequired, is_error).await;
             }
             return (msg, false, Outcome::InputRequired, is_error);
         }
         if self.kind == Kind::List {
-            self.gw.filter_tools(&self.tenant, &self.server, result);
-            return (msg, true, Outcome::Complete, is_error);
+            return self.listed(msg, Outcome::Complete, is_error).await;
         }
         let outcome = if is_error == Some(true) {
             Outcome::ToolError
@@ -1619,11 +1948,21 @@ async fn forward(
     if status.is_success()
         && let Some(sid) = resp.headers().get("mcp-session-id")
     {
-        let ok = sid
-            .to_str()
-            .ok()
-            .filter(|s| s.len() <= MAX_SESSION_ID_BYTES)
-            .is_some_and(|s| ex.gw.bind_session(&def.id, s, &ex.tenant));
+        let sid = sid.to_str().ok();
+        let ok = match (
+            sid.filter(|s| s.len() <= MAX_SESSION_ID_BYTES),
+            &ex.gw.shared,
+        ) {
+            (None, _) => false,
+            (Some(sid), None) => ex.gw.bind_session(&def.id, sid, &ex.tenant),
+            (Some(sid), Some(s)) => match s.bind_session(&def.id, sid, &ex.tenant).await {
+                Ok(ok) => ok,
+                Err(e) => {
+                    finish(&mut guard, Outcome::TransportError, None);
+                    return state_unavailable(&ex.req_id, &e);
+                }
+            },
+        };
         if !ok {
             return upstream_error(&mut guard, &ex.req_id, Outcome::TransportError);
         }
@@ -1680,7 +2019,7 @@ async fn forward(
         Ok(v) if v.get("id") == Some(&ex.req_id) && v.get("method").is_none() => v,
         _ => return upstream_error(&mut guard, &ex.req_id, Outcome::TransportError),
     };
-    let (msg, changed, outcome, is_error) = ex.on_response(msg);
+    let (msg, changed, outcome, is_error) = ex.on_response(msg).await;
     finish(&mut guard, outcome, is_error);
     if !changed {
         return (status, out_headers, bytes).into_response();
@@ -1698,14 +2037,20 @@ type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Sen
 /// response with the request's id is policy-checked (and rewritten if needed) before it is
 /// relayed; server→client requests and responses to other ids are dropped. Dropping the tap
 /// drops the upstream response, which closes the upstream connection: that is cancellation.
-struct SseTap {
+///
+/// Judging an event may wait for the shared store, so the stream is the future of its next item.
+struct SseTap(Pin<Box<dyn Future<Output = Step> + Send>>);
+
+type Relayed = Result<Bytes, std::io::Error>;
+type Step = (Box<Tap>, Option<Relayed>);
+
+struct Tap {
     inner: ByteStream,
     ex: Exchange,
     guard: Option<ReceiptGuard>,
     _slot: StreamSlot,
     max: usize,
     idle: Duration,
-    sleep: Pin<Box<tokio::time::Sleep>>,
     /// The line being assembled (bounded by `max`).
     line: Vec<u8>,
     /// The previous chunk ended in `\r`: a leading `\n` in the next chunk completes a CRLF.
@@ -1735,14 +2080,13 @@ impl SseTap {
         max: usize,
         idle: Duration,
     ) -> Self {
-        Self {
+        let tap = Box::new(Tap {
             inner: Box::pin(inner),
             ex,
             guard,
             _slot: slot,
             max,
             idle,
-            sleep: Box::pin(tokio::time::sleep(idle)),
             line: Vec::new(),
             pending_cr: false,
             first_line: true,
@@ -1753,14 +2097,17 @@ impl SseTap {
             event_bytes: 0,
             final_seen: false,
             done: false,
-        }
+        });
+        Self(Box::pin(tap.next()))
     }
+}
 
+impl Tap {
     /// Parse `chunk` with the WHATWG event-stream rules clients use: a line ends at `\r\n`, `\n`
     /// or a bare `\r` (also across chunk boundaries), and one leading BOM is dropped. Output is
     /// only ever re-serialized from parsed fields, never raw upstream lines, so nothing can be
     /// framed differently for the client than it was for the policy.
-    fn feed(&mut self, chunk: &[u8]) -> Result<Vec<u8>, TooLarge> {
+    async fn feed(&mut self, chunk: &[u8]) -> Result<Vec<u8>, TooLarge> {
         let mut out = Vec::new();
         let mut rest = chunk;
         if std::mem::take(&mut self.pending_cr)
@@ -1771,7 +2118,7 @@ impl SseTap {
         while let Some(i) = rest.iter().position(|b| *b == b'\r' || *b == b'\n') {
             self.push_line_bytes(&rest[..i])?;
             let line = std::mem::take(&mut self.line);
-            self.on_line(&line, &mut out)?;
+            self.on_line(&line, &mut out).await?;
             rest = match (rest[i], rest.get(i + 1)) {
                 (b'\r', Some(b'\n')) => &rest[i + 2..],
                 (b'\r', None) => {
@@ -1793,14 +2140,14 @@ impl SseTap {
         Ok(())
     }
 
-    fn on_line(&mut self, line: &[u8], out: &mut Vec<u8>) -> Result<(), TooLarge> {
+    async fn on_line(&mut self, line: &[u8], out: &mut Vec<u8>) -> Result<(), TooLarge> {
         let line = if std::mem::take(&mut self.first_line) {
             line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(line)
         } else {
             line
         };
         if line.is_empty() {
-            self.dispatch(out);
+            self.dispatch(out).await;
             return Ok(());
         }
         if line.starts_with(b":") {
@@ -1836,7 +2183,7 @@ impl SseTap {
     }
 
     /// End of an event (blank line): judge it and, if relayed, re-serialize it.
-    fn dispatch(&mut self, out: &mut Vec<u8>) {
+    async fn dispatch(&mut self, out: &mut Vec<u8>) {
         let data = std::mem::take(&mut self.data);
         let has_data = std::mem::replace(&mut self.has_data, false);
         let ev_type = self.ev_type.take();
@@ -1845,7 +2192,9 @@ impl SseTap {
         if !has_data {
             return; // clients dispatch nothing for an event without data
         }
-        let Some(msg) = self.judge(&data) else { return };
+        let Some(msg) = self.judge(&data).await else {
+            return;
+        };
         if let Some(t) = ev_type {
             out.extend_from_slice(b"event: ");
             out.extend_from_slice(&t);
@@ -1862,7 +2211,7 @@ impl SseTap {
     }
 
     /// The message to relay for one event's data, or `None` to drop the event.
-    fn judge(&mut self, data: &[u8]) -> Option<Value> {
+    async fn judge(&mut self, data: &[u8]) -> Option<Value> {
         let Ok(msg @ Value::Object(_)) = serde_json::from_slice::<Value>(data) else {
             metrics::counter!("firstpass_mcp_sse_events_dropped_total").increment(1);
             return None;
@@ -1871,7 +2220,11 @@ impl SseTap {
         match (method, msg.get("id")) {
             (Some(m), None) => {
                 if m == "notifications/tools/list_changed" {
-                    self.ex.gw.invalidate_tools(&self.ex.server.def.id);
+                    let (gw, id) = (&self.ex.gw, &self.ex.server.def.id);
+                    match &gw.shared {
+                        None => gw.invalidate_tools(id),
+                        Some(shared) => shared.tools_changed(id).await,
+                    }
                 }
                 Some(msg)
             }
@@ -1882,7 +2235,7 @@ impl SseTap {
             }
             (None, Some(i)) if *i == self.ex.req_id && !self.final_seen => {
                 self.final_seen = true;
-                let (msg, _, outcome, is_error) = self.ex.on_response(msg);
+                let (msg, _, outcome, is_error) = self.ex.on_response(msg).await;
                 finish(&mut self.guard, outcome, is_error);
                 Some(msg)
             }
@@ -1897,52 +2250,50 @@ impl SseTap {
         self.done = true;
         finish(&mut self.guard, outcome, None);
     }
+
+    /// Relay up to the next output, and hand the tap back for the one after.
+    async fn next(mut self: Box<Self>) -> Step {
+        let item = self.advance().await;
+        (self, item)
+    }
+
+    async fn advance(&mut self) -> Option<Relayed> {
+        while !self.done {
+            let chunk = std::future::poll_fn(|cx| self.inner.as_mut().poll_next(cx));
+            let (outcome, error) = match tokio::time::timeout(self.idle, chunk).await {
+                Ok(Some(Ok(chunk))) => match self.feed(&chunk).await {
+                    Ok(out) if out.is_empty() => continue,
+                    Ok(out) => return Some(Ok(Bytes::from(out))),
+                    Err(TooLarge) => (
+                        Outcome::ResultTooLarge,
+                        std::io::Error::other("mcp upstream SSE event exceeds max_response_bytes"),
+                    ),
+                },
+                Ok(Some(Err(e))) => (Outcome::TransportError, std::io::Error::other(e)),
+                // EOF before the response (if any is still owed) is a transport failure.
+                Ok(None) => {
+                    self.end(Outcome::TransportError);
+                    return None;
+                }
+                Err(_) => (
+                    Outcome::Timeout,
+                    std::io::Error::other("mcp upstream SSE idle timeout"),
+                ),
+            };
+            self.end(outcome);
+            return Some(Err(error));
+        }
+        None
+    }
 }
 
 impl Stream for SseTap {
-    type Item = Result<Bytes, std::io::Error>;
+    type Item = Relayed;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        loop {
-            if this.done {
-                return Poll::Ready(None);
-            }
-            match this.inner.as_mut().poll_next(cx) {
-                Poll::Ready(Some(Ok(chunk))) => {
-                    let deadline = tokio::time::Instant::now() + this.idle;
-                    this.sleep.as_mut().reset(deadline);
-                    match this.feed(&chunk) {
-                        Ok(out) if out.is_empty() => {}
-                        Ok(out) => return Poll::Ready(Some(Ok(Bytes::from(out)))),
-                        Err(TooLarge) => {
-                            this.end(Outcome::ResultTooLarge);
-                            return Poll::Ready(Some(Err(std::io::Error::other(
-                                "mcp upstream SSE event exceeds max_response_bytes",
-                            ))));
-                        }
-                    }
-                }
-                Poll::Ready(Some(Err(e))) => {
-                    this.end(Outcome::TransportError);
-                    return Poll::Ready(Some(Err(std::io::Error::other(e))));
-                }
-                Poll::Ready(None) => {
-                    // EOF before the response (if any is still owed) is a transport failure.
-                    this.end(Outcome::TransportError);
-                    return Poll::Ready(None);
-                }
-                Poll::Pending => {
-                    if this.sleep.as_mut().poll(cx).is_ready() {
-                        this.end(Outcome::Timeout);
-                        return Poll::Ready(Some(Err(std::io::Error::other(
-                            "mcp upstream SSE idle timeout",
-                        ))));
-                    }
-                    return Poll::Pending;
-                }
-            }
-        }
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let (tap, item) = std::task::ready!(self.0.as_mut().poll(cx));
+        self.0 = Box::pin(tap.next());
+        Poll::Ready(item)
     }
 }
 
@@ -3067,7 +3418,7 @@ mod tests {
             "router 404, not a gateway handler: {body:?}"
         );
         // `from_env` never builds without the switch (the test env does not set it).
-        assert!(from_env(&config(&[], &toml)).unwrap().is_none());
+        assert!(from_env(&config(&[], &toml)).await.unwrap().is_none());
 
         let sink = || ReceiptSink::new(mpsc::channel(1).0);
         let open = [("FIRSTPASS_BIND", "0.0.0.0:8080".to_owned())];
@@ -3847,5 +4198,58 @@ mod tests {
         );
         drop(sh.rx);
         let _ = &sh.gw;
+    }
+
+    /// Two replicas that read the same state cannot both write it: the later one starts over, so a
+    /// pin or a page of tools is never overwritten. Nor is a list stored that the server has since
+    /// said is out of date.
+    /// Run: `FIRSTPASS_TEST_REDIS=redis://127.0.0.1:6379 cargo test --features redis-cache`
+    #[cfg(feature = "redis-cache")]
+    #[tokio::test]
+    async fn a_stale_write_to_the_shared_state_is_refused() {
+        let url = std::env::var("FIRSTPASS_TEST_REDIS").expect("FIRSTPASS_TEST_REDIS is not set");
+        let url = format!("{}/9", url.trim_end_matches('/'));
+        let gate = SharedGate {
+            conn: Conn::open(&url).await.unwrap(),
+            unrecorded: Arc::default(),
+        };
+        let id = format!("s{}", uuid::Uuid::now_v7().simple());
+        let with = |mut l: Loaded, pin: &str| {
+            l.cache.pins.insert(pin.to_owned(), "h".to_owned());
+            l
+        };
+        let load = async || gate.load(&id, "t").await.unwrap();
+        for round in ["1", "2"] {
+            let (a, b) = (load().await, load().await);
+            let (a, b) = (with(a, &format!("a{round}")), with(b, &format!("b{round}")));
+            assert!(gate.store(&id, "t", &a).await.unwrap());
+            assert!(!gate.store(&id, "t", &b).await.unwrap(), "round {round}");
+        }
+        let before = with(load().await, "c");
+        gate.tools_changed(&id).await;
+        assert!(!gate.store(&id, "t", &before).await.unwrap());
+        let mut pins: Vec<_> = load().await.cache.pins.into_keys().collect();
+        pins.sort();
+        assert_eq!(pins, ["a1", "a2"]);
+        // What would not fit is refused, and what is there stays.
+        for (schema, pins) in [(MAX_STATE_BYTES, 0), (1, MAX_PINS)] {
+            let mut big = load().await;
+            let pin = |i| (format!("p{i}"), String::new());
+            big.cache.pins.extend((0..pins).map(pin));
+            let tool = CachedTool {
+                schema: Arc::new(json!("x".repeat(schema))),
+                def_hash: String::new(),
+                partial: false,
+            };
+            big.cache.tools.insert("big".to_owned(), tool);
+            let refused = gate.store(&id, "t", &big).await.unwrap_err().to_string();
+            assert!(refused.contains("take"), "{refused}");
+            assert!(refused.contains("1048576 bytes and 4096 pins"), "{refused}");
+        }
+        assert_eq!(load().await.cache.pins.len(), 2);
+        // Another tenant's state is its own.
+        assert!(gate.load(&id, "u").await.unwrap().cache.pins.is_empty());
+        assert_eq!(repin(&url, &id).await.unwrap(), 1);
+        assert!(load().await.cache.pins.is_empty());
     }
 }

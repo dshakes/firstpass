@@ -77,6 +77,7 @@ pub mod run;
 pub mod scorecard;
 pub mod session_pinner;
 pub mod shadow;
+pub mod shared;
 mod slots;
 pub mod spend;
 pub mod store;

@@ -16,13 +16,13 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use argon2::password_hash::Output;
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension as _};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use axum::extract::Request;
@@ -74,6 +74,9 @@ pub enum VkError {
     /// The database failed.
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// The store shared by several replicas refused or did not answer (ADR 0025).
+    #[error(transparent)]
+    Shared(#[from] crate::shared::SharedError),
     /// A lock was poisoned by a panicking holder (callers must treat this as a denial).
     #[error("virtual-key state lock poisoned")]
     Poisoned,
@@ -135,7 +138,7 @@ impl std::fmt::Debug for CreatedKey {
 }
 
 /// A stored key, WITHOUT its hash. This is the only shape the CLI and JSON output ever see.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KeyRecord {
     /// `vk_<16hex>`.
     pub key_id: String,
@@ -251,6 +254,164 @@ fn check_tenant(t: &str) -> Result<(), VkError> {
     }
 }
 
+/// The rules for a team's name and daily cap.
+///
+/// # Errors
+/// [`VkError::InvalidTenant`], [`VkError::InvalidBudget`].
+pub(crate) fn check_team_budget(tenant: &str, usd: f64) -> Result<(), VkError> {
+    check_tenant(tenant)?;
+    check_budget(usd)
+}
+
+/// A key as it is stored: its settings and the hash of its secret.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct StoredKey {
+    #[serde(flatten)]
+    pub(crate) record: KeyRecord,
+    pub(crate) secret_hash: String,
+}
+
+/// Check what the operator asked for and make the key: what to store, and the plaintext to show.
+///
+/// # Errors
+/// As [`VkStore::create`], except for the team's budget, which the caller checks.
+pub(crate) fn mint(new: &NewKey, now: Timestamp) -> Result<(StoredKey, CreatedKey), VkError> {
+    check_tenant(&new.tenant)?;
+    check_budget(new.daily_usd)?;
+    if new.max_inflight == 0 {
+        return Err(VkError::InvalidSetting("max_inflight must be > 0"));
+    }
+    if new.rps == Some(0) {
+        return Err(VkError::InvalidSetting(
+            "rps must be > 0 (omit for no limit)",
+        ));
+    }
+    if !new.models.iter().all(|m| is_model_pattern(m)) {
+        return Err(VkError::InvalidSetting(
+            "model patterns must be provider/model, optionally ending in *",
+        ));
+    }
+    let key_id = format!("{KEY_PREFIX}{}", random_hex(ID_HEX_LEN / 2)?);
+    let secret = random_hex(SECRET_HEX_LEN / 2)?;
+    let stored = StoredKey {
+        secret_hash: hex::encode(digest(&secret)),
+        record: KeyRecord {
+            key_id: key_id.clone(),
+            tenant: new.tenant.clone(),
+            daily_usd: new.daily_usd,
+            rps: new.rps,
+            max_inflight: new.max_inflight,
+            allowed_models: new.models.clone(),
+            label: new.label.clone(),
+            created_at: now.to_string(),
+            expires_at: new.expires_at.map(|t| t.to_string()),
+            revoked_at: None,
+        },
+    };
+    let plaintext = format!("{key_id}.{secret}");
+    Ok((stored, CreatedKey { key_id, plaintext }))
+}
+
+/// The one decision on a presented credential, given the row its id names (if any).
+///
+/// One code path for every outcome: a malformed credential or an unknown id has no row, and both
+/// fall through to the same single constant-time comparison, against a fixed decoy. Revoked and
+/// expired keys are rejected after that comparison, with the same result as a wrong secret.
+pub(crate) fn check(
+    presented: &str,
+    row: Option<(KeyRecord, String)>,
+    now: Timestamp,
+) -> Verification {
+    let parsed = parse_presented(presented);
+    let presented_digest = digest(parsed.map_or(presented, |(_, s)| s));
+    let stored = row
+        .as_ref()
+        .and_then(|(_, h)| hex::decode(h).ok())
+        .and_then(|v| <[u8; 32]>::try_from(v).ok());
+    let matched = digests_equal(&presented_digest, &stored.unwrap_or_else(decoy_digest));
+    match row {
+        Some((rec, _))
+            if matched
+                && parsed.is_some()
+                && stored.is_some()
+                && rec.revoked_at.is_none()
+                && !is_expired(rec.expires_at.as_deref(), now) =>
+        {
+            Verification::Valid(rec)
+        }
+        _ => Verification::Invalid,
+    }
+}
+
+/// Every key, revocation and team cap, as text: what replicas copy to and from the shared store.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Defs {
+    /// Key id to [`StoredKey`] JSON.
+    pub(crate) keys: HashMap<String, String>,
+    /// Key id to the time it was revoked.
+    pub(crate) revoked: HashMap<String, String>,
+    /// Team to daily cap in USD.
+    pub(crate) teams: HashMap<String, String>,
+}
+
+impl std::fmt::Debug for Defs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Defs")
+            .field("keys", &self.keys.len())
+            .field("teams", &self.teams.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Defs {
+    fn stored(&self) -> Result<Vec<StoredKey>, VkError> {
+        self.keys
+            .iter()
+            .map(|(id, json)| {
+                let mut k: StoredKey = serde_json::from_str(json).map_err(StoreError::from)?;
+                k.record.revoked_at = self.revoked.get(id).cloned();
+                Ok(k)
+            })
+            .collect()
+    }
+
+    /// The keys without their hashes, oldest first.
+    ///
+    /// # Errors
+    /// [`VkError::Store`] if one cannot be read.
+    pub(crate) fn records(&self) -> Result<Vec<KeyRecord>, VkError> {
+        let mut keys: Vec<_> = self.stored()?.into_iter().map(|k| k.record).collect();
+        keys.sort_by(|a, b| (&a.created_at, &a.key_id).cmp(&(&b.created_at, &b.key_id)));
+        Ok(keys)
+    }
+}
+
+/// What this store's receipts of `now`'s UTC day add up to, per key: the stored ones plus any
+/// spilled and not yet drained. Call before the trace writer starts draining the spill file, so a
+/// spilled receipt is counted exactly once.
+///
+/// # Errors
+/// [`VkError::Store`] if the store or the spill file cannot be read.
+pub(crate) fn spent_today(
+    store: &VkStore,
+    db_path: &str,
+    now: Timestamp,
+) -> Result<Vec<(String, String, f64)>, VkError> {
+    let mut spent = store.spend_since(&utc_day(now))?;
+    let lines = match std::fs::read_to_string(store::spill_path(Path::new(db_path))) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(VkError::Store(e.into())),
+    };
+    let today = crate::shadow::day_of(now);
+    let spilled = lines
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Trace>(l).ok())
+        .filter(|t| crate::shadow::day_of(t.ts) == today);
+    spent.extend(spilled.filter_map(|t| Some((t.key_id?, t.tenant_id, t.final_.total_cost_usd))));
+    Ok(spent)
+}
+
 /// The key store. One SQLite connection; the serving phase wraps it in a `Mutex` behind
 /// `spawn_blocking` (ADR 0017 D1).
 #[derive(Debug)]
@@ -274,8 +435,7 @@ impl VkStore {
     /// # Errors
     /// [`VkError::InvalidBudget`] unless `usd` is finite and > 0; [`VkError::InvalidTenant`].
     pub fn set_team_budget(&self, tenant: &str, usd: f64) -> Result<(), VkError> {
-        check_tenant(tenant)?;
-        check_budget(usd)?;
+        check_team_budget(tenant, usd)?;
         self.conn.execute(
             "INSERT INTO virtual_key_teams (tenant, daily_usd) VALUES (?1, ?2)
              ON CONFLICT(tenant) DO UPDATE SET daily_usd = excluded.daily_usd",
@@ -317,49 +477,67 @@ impl VkStore {
     /// [`VkError::InvalidBudget`] (0, negative, NaN, inf), [`VkError::NoTeamBudget`],
     /// [`VkError::InvalidTenant`], [`VkError::InvalidSetting`], [`VkError::Rng`], [`VkError::Store`].
     pub fn create(&self, new: &NewKey, now: Timestamp) -> Result<CreatedKey, VkError> {
-        check_tenant(&new.tenant)?;
-        check_budget(new.daily_usd)?;
-        if new.max_inflight == 0 {
-            return Err(VkError::InvalidSetting("max_inflight must be > 0"));
-        }
-        if new.rps == Some(0) {
-            return Err(VkError::InvalidSetting(
-                "rps must be > 0 (omit for no limit)",
-            ));
-        }
-        if !new.models.iter().all(|m| is_model_pattern(m)) {
-            return Err(VkError::InvalidSetting(
-                "model patterns must be provider/model, optionally ending in *",
-            ));
-        }
+        let (stored, created) = mint(new, now)?;
         if self.team_budget(&new.tenant)?.is_none() {
             return Err(VkError::NoTeamBudget(new.tenant.clone()));
         }
-        let key_id = format!("{KEY_PREFIX}{}", random_hex(ID_HEX_LEN / 2)?);
-        let secret = random_hex(SECRET_HEX_LEN / 2)?;
-        let models = serde_json::to_string(&new.models).map_err(StoreError::from)?;
-        self.conn.execute(
-            "INSERT INTO virtual_keys
-               (key_id, tenant, secret_hash, daily_usd, rps, max_inflight, allowed_models,
-                label, created_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            rusqlite::params![
-                key_id,
-                new.tenant,
-                hex::encode(digest(&secret)),
-                new.daily_usd,
-                new.rps,
-                new.max_inflight,
-                models,
-                new.label,
-                now.to_string(),
-                new.expires_at.map(|t| t.to_string()),
-            ],
-        )?;
-        Ok(CreatedKey {
-            plaintext: format!("{key_id}.{secret}"),
-            key_id,
-        })
+        insert_key(&self.conn, "INSERT", &stored)?;
+        Ok(created)
+    }
+
+    /// Everything in this store that several replicas share (ADR 0025).
+    ///
+    /// # Errors
+    /// [`VkError::Store`] on a database error.
+    pub fn defs(&self) -> Result<Defs, VkError> {
+        let mut defs = Defs::default();
+        let mut st = self.conn.prepare(SELECT_KEY)?;
+        for row in st.query_map([], read_row)? {
+            let (mut record, secret_hash) = row?;
+            let id = record.key_id.clone();
+            if let Some(at) = record.revoked_at.take() {
+                defs.revoked.insert(id.clone(), at);
+            }
+            let stored = StoredKey {
+                record,
+                secret_hash,
+            };
+            let json = serde_json::to_string(&stored).map_err(StoreError::from)?;
+            defs.keys.insert(id, json);
+        }
+        let mut st = self
+            .conn
+            .prepare("SELECT tenant, daily_usd FROM virtual_key_teams")?;
+        for row in st.query_map([], |r| Ok((r.get(0)?, r.get::<_, f64>(1)?)))? {
+            let (team, usd): (String, f64) = row?;
+            defs.teams.insert(team, usd.to_string());
+        }
+        Ok(defs)
+    }
+
+    /// Take over the shared store's keys, revocations and team caps. A key or a revocation this
+    /// store has is never removed.
+    ///
+    /// # Errors
+    /// [`VkError::Store`] on a database error or an unreadable value; then nothing is written.
+    pub fn mirror(&self, defs: &Defs) -> Result<(), VkError> {
+        let tx = self.conn.unchecked_transaction()?;
+        for key in defs.stored()? {
+            insert_key(&tx, "INSERT OR IGNORE", &key)?;
+            tx.execute(
+                "UPDATE virtual_keys SET revoked_at = ?2 WHERE key_id = ?1 AND revoked_at IS NULL",
+                [Some(&key.record.key_id), key.record.revoked_at.as_ref()],
+            )?;
+        }
+        for (team, usd) in &defs.teams {
+            let usd: f64 = usd.parse().map_err(|_| VkError::InvalidBudget)?;
+            tx.execute(
+                "INSERT INTO virtual_key_teams (tenant, daily_usd) VALUES (?1, ?2)
+                 ON CONFLICT(tenant) DO UPDATE SET daily_usd = excluded.daily_usd",
+                rusqlite::params![team, usd],
+            )?;
+        }
+        Ok(tx.commit()?)
     }
 
     /// Look a key up by id. The id format is checked first: a malformed id never reaches SQL.
@@ -384,39 +562,17 @@ impl VkStore {
             .optional()?)
     }
 
-    /// Verify a presented `vk_<id>.<secret>` at time `now`.
-    ///
-    /// One code path for every outcome: a malformed credential skips the database, an unknown id
-    /// has no row, and both fall through to the same single constant-time comparison, against a
-    /// fixed decoy. Revoked and expired keys are rejected after that comparison, with the same
-    /// result as a wrong secret.
+    /// Verify a presented `vk_<id>.<secret>` at time `now`: one row read (none for a malformed
+    /// credential), then one constant-time comparison whatever the outcome.
     ///
     /// # Errors
     /// [`VkError::Store`] on a database error (callers must treat that as a denial).
     pub fn verify(&self, presented: &str, now: Timestamp) -> Result<Verification, VkError> {
-        let parsed = parse_presented(presented);
-        let row = match parsed {
+        let row = match parse_presented(presented) {
             Some((id, _)) => self.lookup_with_hash(id)?,
             None => None,
         };
-        let presented_digest = digest(parsed.map_or(presented, |(_, s)| s));
-        let stored = row
-            .as_ref()
-            .and_then(|(_, h)| hex::decode(h).ok())
-            .and_then(|v| <[u8; 32]>::try_from(v).ok());
-        let matched = digests_equal(&presented_digest, &stored.unwrap_or_else(decoy_digest));
-        Ok(match row {
-            Some((rec, _))
-                if matched
-                    && parsed.is_some()
-                    && stored.is_some()
-                    && rec.revoked_at.is_none()
-                    && !is_expired(rec.expires_at.as_deref(), now) =>
-            {
-                Verification::Valid(rec)
-            }
-            _ => Verification::Invalid,
-        })
+        Ok(check(presented, row, now))
     }
 
     /// Revoke a key. Takes effect on the next [`verify`](Self::verify). Idempotent.
@@ -462,6 +618,31 @@ impl VkStore {
     pub fn spend_since(&self, day: &str) -> Result<Vec<(String, String, f64)>, VkError> {
         Ok(store::key_spend_since(&self.conn, day)?)
     }
+}
+
+fn insert_key(conn: &Connection, verb: &str, key: &StoredKey) -> Result<(), VkError> {
+    let r = &key.record;
+    conn.execute(
+        &format!(
+            "{verb} INTO virtual_keys
+               (key_id, tenant, secret_hash, daily_usd, rps, max_inflight, allowed_models,
+                label, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+        ),
+        rusqlite::params![
+            r.key_id,
+            r.tenant,
+            key.secret_hash,
+            r.daily_usd,
+            r.rps,
+            r.max_inflight,
+            serde_json::to_string(&r.allowed_models).map_err(StoreError::from)?,
+            r.label,
+            r.created_at,
+            r.expires_at,
+        ],
+    )?;
+    Ok(())
 }
 
 const SELECT_KEY: &str = "SELECT key_id, tenant, daily_usd, rps, max_inflight, allowed_models,
@@ -1515,6 +1696,7 @@ impl SpendMeter {
             partial: AtomicBool::new(false),
             settled: AtomicBool::new(false),
             meter: Arc::clone(self),
+            shared: None,
         })
     }
 
@@ -1591,6 +1773,21 @@ pub struct Grant {
     partial: AtomicBool,
     settled: AtomicBool,
     meter: Arc<SpendMeter>,
+    /// Several replicas: the ledger is the shared store and `meter` is not used.
+    shared: Option<Held>,
+}
+
+/// A grant's side of the shared ledger (ADR 0025).
+#[derive(Debug)]
+struct Held {
+    cluster: Arc<crate::shared::Cluster>,
+    /// Names the reservation.
+    id: String,
+    max_inflight: u32,
+    /// The shared store said yes. Without it nothing may be sent.
+    admitted: AtomicBool,
+    /// What the receipts written so far cost. Reported when the grant is dropped.
+    charged: Mutex<f64>,
 }
 
 /// The ledger charged `surcharge` USD of floors above the receipt's `receipt`: the daily ledger
@@ -1656,6 +1853,40 @@ impl Grant {
         true
     }
 
+    /// [`Grant::reserve_floor`] against whichever ledger this grant spends from. `false`: refuse
+    /// with 402.
+    ///
+    /// # Errors
+    /// The shared store did not say yes or no: refuse, nothing may be sent.
+    pub async fn reserve(
+        &self,
+        by_model: HashMap<String, f64>,
+        inbound: Option<String>,
+    ) -> Result<bool, ProxyError> {
+        use crate::shared::Reserved;
+        let Some(h) = &self.shared else {
+            return Ok(self.reserve_floor(by_model, inbound));
+        };
+        let total: f64 = by_model.values().copied().map(billable).sum();
+        match self.floors.lock() {
+            Ok(mut f) => *f = Floors { by_model, inbound },
+            Err(_) => return Ok(false),
+        }
+        let limits = (self.key_cap, self.team_cap, h.max_inflight);
+        let reserve = h
+            .cluster
+            .reserve(&h.id, &self.key_id, &self.tenant, total, limits);
+        match reserve.await {
+            Ok(Reserved::Yes) => {
+                h.admitted.store(true, Ordering::Release);
+                Ok(true)
+            }
+            Ok(Reserved::Full) => Ok(false),
+            Ok(Reserved::Revoked) => Err(ProxyError::Unauthorized),
+            Err(e) => Err(unavailable(&e)),
+        }
+    }
+
     /// Record an upstream call to `model` (a ladder rung, or `None` for the observe call to the
     /// inbound model) just before it is sent. Its floor is charged unless the receipt proves its
     /// usage. A rung missing from the floors is charged the largest floor this request has.
@@ -1663,6 +1894,11 @@ impl Grant {
     /// price (finding F), or the grant's state is poisoned.
     #[must_use]
     pub fn dispatch(&self, model: Option<&str>) -> bool {
+        if let Some(h) = &self.shared
+            && !h.admitted.load(Ordering::Acquire)
+        {
+            return false;
+        }
         let Some(floor) = self.floor_of(model) else {
             return false;
         };
@@ -1741,6 +1977,11 @@ impl Grant {
             surcharged(&self.key_id, receipt, surcharge);
         }
         let cost = receipt + surcharge;
+        if let Some(h) = &self.shared {
+            self.settled.store(true, Ordering::Release);
+            *h.charged.lock().unwrap_or_else(PoisonError::into_inner) += cost;
+            return;
+        }
         let Ok(mut g) = self.meter.inner.lock() else {
             return;
         };
@@ -1765,6 +2006,14 @@ impl Drop for Grant {
         };
         if unproven > 0.0 {
             surcharged(&self.key_id, 0.0, unproven);
+        }
+        if let Some(h) = self.shared.take() {
+            let charged = h
+                .charged
+                .into_inner()
+                .unwrap_or_else(PoisonError::into_inner);
+            h.cluster.settle(h.id, &self.key_id, charged + unproven);
+            return;
         }
         let Ok(mut g) = self.meter.inner.lock() else {
             return;
@@ -1881,6 +2130,8 @@ pub struct VkState {
     verify_slots: Arc<tokio::sync::Semaphore>,
     meter: Arc<SpendMeter>,
     limiters: Mutex<HashMap<String, (u32, Arc<Limiter>)>>,
+    /// Several replicas: keys, spend, rates and in-flight counts live in the shared store.
+    shared: Option<Arc<crate::shared::Cluster>>,
 }
 
 impl std::fmt::Debug for VkState {
@@ -1899,24 +2150,8 @@ impl VkState {
     pub fn open(db_path: &str, now: Timestamp) -> Result<Self, VkError> {
         let store = VkStore::open(db_path)?;
         let meter = Arc::new(SpendMeter::default());
-        for (key_id, tenant, usd) in store.spend_since(&utc_day(now))? {
+        for (key_id, tenant, usd) in spent_today(&store, db_path, now)? {
             meter.seed(&key_id, &tenant, usd, now);
-        }
-        let spill = store::spill_path(Path::new(db_path));
-        let lines = match std::fs::read_to_string(&spill) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(VkError::Store(e.into())),
-        };
-        let today = crate::shadow::day_of(now);
-        for t in lines
-            .lines()
-            .filter_map(|l| serde_json::from_str::<Trace>(l).ok())
-            .filter(|t| crate::shadow::day_of(t.ts) == today)
-        {
-            if let Some(k) = &t.key_id {
-                meter.seed(k, &t.tenant_id, t.final_.total_cost_usd, now);
-            }
         }
         let mut stores = vec![Mutex::new(store)];
         for _ in 1..VERIFY_CONNECTIONS {
@@ -1928,6 +2163,7 @@ impl VkState {
             verify_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_VERIFICATIONS)),
             meter,
             limiters: Mutex::default(),
+            shared: None,
         })
     }
 
@@ -1948,6 +2184,96 @@ impl VkState {
             .await
             .ok()?
             .ok()
+    }
+
+    /// The store shared with the other replicas, when there is one.
+    #[must_use]
+    pub fn shared(&self) -> Option<&Arc<crate::shared::Cluster>> {
+        self.shared.as_ref()
+    }
+
+    /// [`VkState::verify`] and [`VkState::rate_ok`] against whichever store decides. Holds one
+    /// [`VkState::verify_slot`] while it asks.
+    ///
+    /// # Errors
+    /// What to answer instead: 401, 429, or 503 when the shared store does not answer.
+    pub(crate) async fn authenticate(
+        self: &Arc<Self>,
+        presented: String,
+        now: Timestamp,
+    ) -> Result<(KeyRecord, Option<f64>), ProxyError> {
+        // Finding 5: bounded concurrent verifications; the excess is 429 (retryable load shedding,
+        // the same answer for every key, so it says nothing about validity).
+        let Some(slot) = self.verify_slot().await else {
+            metrics::counter!("firstpass_vk_verify_shed_total").increment(1);
+            return Err(ProxyError::RateLimited);
+        };
+        let (key, team_cap, rate_ok) = if let Some(cluster) = &self.shared {
+            let found = cluster.verify(&presented).await;
+            drop(slot);
+            let Some((key, cap)) = found.map_err(|e| unavailable(&e))? else {
+                return Err(ProxyError::Unauthorized);
+            };
+            let rps = key.rps.filter(|n| *n > 0).unwrap_or(DEFAULT_RPS);
+            let ok = cluster.rate_ok(&key.key_id, rps).await;
+            (key, cap, ok.map_err(|e| unavailable(&e))?)
+        } else {
+            let state = Arc::clone(self);
+            let verified = tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                state.verify(&presented, now)
+            })
+            .await;
+            let (key, cap) = match verified {
+                Ok(Ok(Some(found))) => found,
+                Ok(Ok(None)) => return Err(ProxyError::Unauthorized),
+                Ok(Err(e)) => {
+                    tracing::warn!(error = %e, "virtual key verification failed; denying");
+                    return Err(ProxyError::Unauthorized);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "virtual key verification task failed; denying");
+                    return Err(ProxyError::Unauthorized);
+                }
+            };
+            let ok = self.rate_ok(&key);
+            (key, cap, ok)
+        };
+        if rate_ok {
+            Ok((key, team_cap))
+        } else {
+            Err(ProxyError::RateLimited)
+        }
+    }
+
+    /// Admit one request of `key`: [`SpendMeter::admit`], or with a shared store a grant that holds
+    /// nothing until [`Grant::reserve`], where both caps and the in-flight bound are checked.
+    #[must_use]
+    pub fn admit(&self, key: &KeyRecord, team_cap: Option<f64>, now: Timestamp) -> Option<Grant> {
+        let Some(cluster) = &self.shared else {
+            return self.meter.admit(key, team_cap, now);
+        };
+        Some(Grant {
+            key_id: key.key_id.clone(),
+            tenant: key.tenant.clone(),
+            allowed_models: key.allowed_models.clone(),
+            key_cap: key.daily_usd,
+            team_cap: team_cap?,
+            day: 0,
+            reserved: AtomicU64::new(0),
+            floors: Mutex::default(),
+            dispatched: Mutex::default(),
+            partial: AtomicBool::new(false),
+            settled: AtomicBool::new(false),
+            meter: Arc::clone(&self.meter),
+            shared: Some(Held {
+                cluster: Arc::clone(cluster),
+                id: uuid::Uuid::now_v7().simple().to_string(),
+                max_inflight: key.max_inflight,
+                admitted: AtomicBool::new(false),
+                charged: Mutex::new(0.0),
+            }),
+        })
     }
 
     /// Verify a presented key and read its team's cap. Blocking (SQLite): call it from
@@ -2005,6 +2331,35 @@ impl VkState {
         drop(m);
         lim.check().is_ok()
     }
+}
+
+/// The answer when the shared store gave none.
+fn unavailable(e: &crate::shared::SharedError) -> ProxyError {
+    metrics::counter!("firstpass_vk_store_unavailable_total").increment(1);
+    tracing::warn!(error = %e, "virtual key refused: the shared store gave no answer");
+    ProxyError::KeyStoreUnavailable
+}
+
+/// [`build`], then join the other replicas when `FIRSTPASS_REDIS_URL` is set (ADR 0025).
+///
+/// # Errors
+/// As [`build`], or when the shared store cannot be used.
+pub async fn build_shared(
+    config: &ProxyConfig,
+    env: impl Fn(&str) -> Option<String>,
+    now: Timestamp,
+) -> Result<Option<Arc<VkState>>, Box<dyn std::error::Error + Send + Sync>> {
+    let mut vk = build(config, env, now)?;
+    if let (Some(state), Some(url)) = (vk.as_mut().and_then(Arc::get_mut), &config.redis_url) {
+        let (ordinal, of) = config.replica.as_ref().map_or((0, 1), |r| {
+            let ordinal = firstpass_core::trace::split_replica_id(&r.id).map_or(0, |(_, n)| n);
+            (ordinal, r.of)
+        });
+        let joined =
+            crate::shared::Cluster::join(url.expose(), ordinal, of, &config.db_path).await?;
+        state.shared = Some(joined);
+    }
+    Ok(vk)
 }
 
 /// Build `AppState.vk` exactly as `run::serve` does: `None` with the flag off; otherwise the

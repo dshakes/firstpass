@@ -776,7 +776,7 @@ pub(crate) struct ObserveCall<'a> {
 /// worst-case cost over those models is recorded on the grant (and reserved, when the key has no
 /// spend history) — 402 if it does not fit. `features` is the same feature extraction the
 /// handler routes on.
-fn vk_check(
+async fn vk_check(
     state: &AppState,
     grant: Option<&crate::vk::Grant>,
     api: crate::vk::Api,
@@ -836,7 +836,7 @@ fn vk_check(
     )
     .map_err(|why| ProxyError::BadRequest(format!("{why}: not available with virtual keys")))?;
     let inbound_key = priced.filter(|p| floors.contains_key(p));
-    if grant.reserve_floor(floors, inbound_key) {
+    if grant.reserve(floors, inbound_key).await? {
         Ok(())
     } else {
         metrics::counter!("firstpass_vk_over_budget_total").increment(1);
@@ -2874,7 +2874,9 @@ async fn messages(
         body_model(&body).as_deref(),
         &body,
         || Some(extract_features(&headers, &body)),
-    ) {
+    )
+    .await
+    {
         return denied.into_response();
     }
     // Header-only here: an observe-only deployment does zero on-path parsing.
@@ -8041,7 +8043,9 @@ async fn chat_completions(
         body_model(&body).as_deref(),
         &body,
         || Some(extract_openai_features(&headers, &body)),
-    ) {
+    )
+    .await
+    {
         return denied.into_response();
     }
     let mut session_header = header_session(&headers, &state.config.prompt_salt);
@@ -8190,7 +8194,9 @@ async fn responses(
             let chat = Bytes::from(crate::responses::request_to_chat(&parsed).to_string());
             Some(extract_openai_features(&headers, &chat))
         },
-    ) {
+    )
+    .await
+    {
         return denied.into_response();
     }
     if let Some(refused) = crate::relay::background_refused(&state.config, &body) {
@@ -8824,7 +8830,9 @@ async fn gemini_generate_content(
             let chat = Bytes::from(crate::gemini::request_to_chat(&parsed, model).to_string());
             Some(extract_openai_features(&headers, &chat))
         },
-    ) {
+    )
+    .await
+    {
         return denied.into_response();
     }
 

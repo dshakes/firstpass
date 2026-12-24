@@ -1,0 +1,161 @@
+# ADR 0025 — Virtual keys and the MCP gateway on several replicas
+
+- **Status:** Accepted (2026-12-23). Virtual keys and the MCP gateway stay **experimental and off by
+  default** (ADR 0017, ADR 0018).
+- **Relates:** ADR 0017 (virtual keys), ADR 0018 (MCP gateway), ADR 0022 (one receipt chain per replica).
+
+## Context
+
+A virtual key spends the operator's money. ADR 0017 keeps keys, revocations, budgets, rates and
+in-flight counts in one process and its SQLite file. With two replicas that means a key revoked on one
+works on the other, and each allows the whole of every budget. The MCP gateway keeps its tool pins and
+sessions in memory, so a tool blocked by one replica is served by the other. Until now both refused to
+start with more than one replica.
+
+## Decision
+
+With more than one replica, both need a Redis that all replicas share, named by `FIRSTPASS_REDIS_URL`.
+Without it they still refuse to start. One replica without it works as before and needs nothing new.
+
+1. **Redis is the source of truth** for keys, revocations, team caps, spend, open reservations, rates,
+in-flight counts, tool pins and MCP sessions. No replica answers from a cache. 2. **Fail closed.** If
+Redis does not answer within one second, a virtual key gets `503` (`key_store_unavailable`) and an MCP
+call gets `503`. Nothing is forwarded. 3. **Shared counters, not leases.** A lease per replica needs no
+call per request, but strands budget on idle replicas, and a cap could not be spent to the end. One Lua
+script checks both caps and the in-flight bound and reserves the request's worst case, before any upstream
+call. The receipt's cost replaces it afterwards. Amounts are whole nano-dollars; a reservation rounds up,
+a cap down. 4. **Redis is not trusted to remember.** It may restart empty or from an old snapshot, or
+another server may take its address with a copy that lags. Every script compares the server's `run_id`
+with the one the state was confirmed under. If they differ, virtual keys are refused until **every**
+replica has written back its part: its own spend and open reservations from memory, and keys and
+revocations from its SQLite store, which each replica keeps as a copy. A revocation held by any of them
+wins, as does the lowest team cap. 5. **One process per replica identity.** The later one wins; the
+earlier one stops honouring keys. Otherwise a write-back of one would erase the other's spend. 6.
+**Receipts stay per replica** (ADR 0022). `firstpass key list` reads the total from Redis. `firstpass
+spend --by key` reads one store and says so. 7. **The division by N of ADR 0022 does not apply** to key
+and team caps. They are exact, so they are not divided. `[budget]` caps still are.
+
+### Flow of a request
+
+| Step | Where | Refusal |
+|---|---|---|
+| Look up the key; compare one hash in constant time; revoked, expired | Redis read, compared in the proxy | 401 |
+| Rate | Redis script | 429 |
+| Model allow-list | proxy | 403 |
+| Revoked again; in-flight bound; key cap; team cap; reserve | one Redis script | 401, 402 |
+| Upstream call | | |
+| Settle: replace the reservation with the receipt's cost | Redis script, in the background, repeated until acknowledged | |
+
+A reservation script carries a deadline and does nothing after it, so a request that gave up waiting is
+not reserved later. Settling twice changes nothing: the second finds no open reservation. A write-back
+carries a deadline too, and applies once per replica and run, so a late or repeated one cannot erase newer
+reservations. Processes are named by when they joined, so a late start of an earlier one cannot shut out
+its successor. Day and time are Redis's, so replicas with different clocks agree.
+
+### Bounds
+
+- **Revocation: the next request.** Once `firstpass key revoke` has returned, no replica admits the key.
+  Requests already reserved finish. Expiry is checked at the lookup, by Redis's clock.
+- **A revocation can be lost** if Redis loses its data before any replica has copied it (about a second),
+  or if there are two primaries (below). The command waits up to 4 seconds and says how many running replicas have it.
+- **Budget: no overshoot from running several replicas.** What ADR 0017 says of one process still holds:
+  the reservation is an estimate of the worst case, and a provider that bills more than it is charged in
+  full afterwards.
+- **A replica that is killed forfeits its open reservations.** Their cost is unknown, so the reservation
+  stays charged for the day. That is more than the call cost if it cost less, and less if the provider
+  billed more than the estimate.
+- **Fifteen seconds of silence give back slots, not money.** The in-flight slots of a silent replica are
+  released and its reservations stay open, marked as released. If it was only cut off, it takes the slots
+  back when it reports again, and each call is settled at its cost, also on the next day. Until then
+  a key can have more calls in flight than `--max-inflight`. After an outage of Redis every replica looks
+  silent, so one that was itself silent releases nobody's slots.
+- **Redis wiped while a replica is also lost:** that replica returns with what its receipts add up to.
+  Its open reservations, and any charge that never reached a receipt, are not counted.
+
+### Availability
+
+Redis becomes a hard dependency of virtual-key and MCP traffic. While it is down, all of that traffic is
+refused. With virtual keys on, the model routes accept nothing else, so that is **all model traffic**;
+receipts, feedback and the other tenant-key routes go on. After it restarts, keys are refused until all
+replicas have reported, so a replica that is away at that moment keeps them refused until it returns. The
+gauge `firstpass_shared_store_up` is 0 for that time and the log names the replicas that are missing; the
+[runbook](../runbooks/shared-redis.md) says what to do if one is gone for good. One replica away while
+Redis keeps running changes nothing. We chose this over a grace period: with one, a revoked key works for
+that long whenever Redis is cut off.
+
+### MCP gateway
+
+Tool lists, pins and blocks of a `(tenant, server)` pair are one versioned value in Redis. A replica
+reads it before a list or a call, applies the ADR 0018 rules unchanged, and writes back only if nobody
+else has; otherwise it starts over from the newer value. So the same tool gets the same answer on both.
+The value may take 1 MiB and 4,096 pins; beyond that the list is refused with an error that says so.
+Sessions are bound to a tenant by a hash of the session id. `max_streams_per_tenant` is divided by the
+number of replicas, rounded down, and the gateway refuses to start if that leaves none.
+
+Pins used to be cleared by restarting the proxy. With shared state they outlive a restart, so an operator
+accepts a changed tool with `firstpass mcp-repin <server_id>`.
+
+### What Redis holds
+
+| Key | Content |
+|---|---|
+| `fp:vk:keys` | key id; tenant, caps, limits, allow-list, label, dates; **SHA-256 of the secret** |
+| `fp:vk:revoked`, `fp:vk:teams` | key id and time; team and daily cap |
+| `fp:vk:use:<day>` | nano-dollars per key and team, and each replica's part |
+| `fp:vk:open:<n>`, `fp:vk:inflight`, `fp:vk:rate` | open reservations, slots, next request due |
+| `fp:vk:run`, `ready`, `owner`, `beat`, `ver` | replica bookkeeping |
+| `fp:mcp:*` | tool names, input schemas and definition hashes; SHA-256 of session ids and their tenant |
+
+Never: a key's secret, a provider or MCP credential, a prompt, an answer, or tool arguments. Whoever can
+**write** to this Redis can create keys and raise caps. It needs a password, a private network and a
+database number of its own.
+
+### The connection
+
+Use `rediss://`. The server's certificate is checked against the system's CA certificates, or those in the
+file `SSL_CERT_FILE` names; the check cannot be turned off. **Without TLS the password and all state cross
+the network in clear, and anyone on the path can take over virtual keys.** If Redis cannot do TLS, reach it
+over loopback through a TLS sidecar, or over an encrypted network. The proxy warns when a plain connection
+leaves the machine.
+
+TLS uses `tokio-rustls` and `rustls-native-certs`, which other dependencies already bring in. The TLS
+feature of the `redis` crate would add `rustls-pemfile`, which is unmaintained (RUSTSEC-2025-0134).
+
+A connection that times out, breaks or answers that its server is a replica (`READONLY`) is dropped, and
+the next call opens a new one to the same address. So a Redis that died without closing its connections, or
+was demoted, is left for the one that now answers there. Scripts that only read refuse a replica as well.
+
+### One Redis, and no unfenced failover
+
+`run_id` shows that a server is not the one the state was confirmed under. It cannot show that there are
+**two**. A primary that is cut off from the others but still reachable by a Firstpass replica, and not
+demoted, goes on admitting a key that was revoked on the new primary, and spends the same budget again.
+**Run one Redis. Use automatic failover only if the old primary is fenced: stopped, or made a replica,
+before the new one takes its address.** A failover fenced like that is handled as a restart (tested with
+local servers behind one address, not with a managed service or Sentinel).
+
+## Limits
+
+- One Redis, without unfenced failover (above).
+- Redis Cluster and Sentinel are not supported: scripts touch keys in several slots, and the address is
+  fixed. Client certificates are not supported.
+- `rediss://` is for `FIRSTPASS_REDIS_URL`. The `redis_url` of a challenger and of the caches takes
+  `redis://` only.
+- A Redis that may evict any key (`allkeys-*` with a memory limit) is refused at startup.
+- The binary needs the `redis-cache` feature. The container image has it; the release binaries do not.
+- Every virtual-key request costs three round trips to Redis.
+- The replicas that must report after Redis lost its state are those configured now. If one was scaled away
+  earlier that day, what it spent that day is forgotten then. So is what a replica spent that was lost
+  with its store and replaced, unless the snapshot has it.
+- Tool-call receipts do not name their replica, so an audit cannot tell that one replica's tool chain is
+  missing. Requests refused because Redis is away are counted and logged, not receipted.
+- Redis losing its data clears tool pins, as a restart does with one replica.
+
+## Rejected
+
+**Redis as a cache over SQLite with polling.** A revocation would take a poll interval, and nothing would
+hold the budget.
+
+**Postgres.** A new dependency, for state that is small and mostly counters.
+
+**Trusting Redis persistence.** `appendfsync everysec` loses up to a second, and nothing would report it.

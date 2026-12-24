@@ -2,6 +2,7 @@
 
 - **Status:** Accepted (2026-12-15); pass 1 implemented in #293 and #296. Pass 1 is **experimental and default-off**
   (`FIRSTPASS_MCP_GATEWAY=1`) pending external security review.
+- **Extended by:** ADR 0025, for more than one replica. What this ADR says of one process holds without it.
 - **Relates:** ADR 0004 §D2. Its note says a shared MCP surface "must gain the same per-connection
   auth as the HTTP plane"; this ADR does that. Also ADR 0004 §D3 (global chain, tenant-scoped reads),
   ADR 0017 (virtual keys authenticate here too).

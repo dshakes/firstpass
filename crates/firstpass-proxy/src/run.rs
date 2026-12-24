@@ -125,23 +125,31 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
     // Virtual keys (ADR 0017): validate the startup rules before touching the store or binding a
     // port, then re-seed today's spend. This runs BEFORE the trace writer starts draining the
     // spill file, so a spilled receipt is counted exactly once. `None` with the flag unset.
-    let vk = match crate::vk::build(&config, |k| std::env::var(k).ok(), jiff::Timestamp::now()) {
-        Ok(vk) => vk,
-        Err(err) => {
-            // `main` prints the Debug form of the returned error, which drops the message.
-            tracing::error!("{err}");
-            return Err(err as Box<dyn std::error::Error>);
-        }
-    };
-    if vk.is_some() {
-        tracing::warn!(
+    let vk =
+        match crate::vk::build_shared(&config, |k| std::env::var(k).ok(), jiff::Timestamp::now())
+            .await
+        {
+            Ok(vk) => vk,
+            Err(err) => {
+                // `main` prints the Debug form of the returned error, which drops the message.
+                tracing::error!("{err}");
+                return Err(err as Box<dyn std::error::Error>);
+            }
+        };
+    match &vk {
+        Some(vk) if vk.shared().is_some() => tracing::warn!(
+            "virtual keys are ON (experimental): keys, budgets and rate limits are shared through \
+             redis. Every key is refused while redis does not answer"
+        ),
+        Some(_) => tracing::warn!(
             "virtual keys are ON (experimental): budgets are per process; N replicas allow N x \
              each cap"
-        );
+        ),
+        None => {}
     }
     // MCP gateway (ADR 0018), default-off. First, so its startup refusals (open relay, bad
     // `auth_header`, missing credential, forbidden upstream address) fire before anything binds.
-    let mcp_gateway = crate::mcp_gateway::from_env(&config)?;
+    let mcp_gateway = crate::mcp_gateway::from_env(&config).await?;
     let (traces, spill, writer) = store::open_as(
         &config.db_path,
         config.receipts_mode,
@@ -338,6 +346,7 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
         vk,
     };
 
+    let shared = state.vk.as_ref().and_then(|vk| vk.shared().cloned());
     let otel_config = crate::otel::OtelConfig::from_lookup(|k| std::env::var(k).ok());
     let prompt_salt = state.config.prompt_salt.clone();
 
@@ -378,6 +387,9 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 
+    if let Some(shared) = shared {
+        shared.drain(std::time::Duration::from_secs(2)).await;
+    }
     if let Some(worker) = otel {
         worker.shutdown(std::time::Duration::from_secs(3)).await;
     }

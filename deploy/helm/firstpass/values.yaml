@@ -1,8 +1,9 @@
 # 1: a Deployment with one pod. Above 1: a StatefulSet. Each pod keeps its own receipt chain on its own
 # volume and enforces an equal share of every [budget] and shadow cap (ADR 0022). Read "More than one
 # replica" in the quickstart guide before raising it. In short:
-# - set FIRSTPASS_PROMPT_SALT in `existingSecret`; virtual keys, the MCP gateway and a challenger
-#   without redis_url stop the pods from starting
+# - set FIRSTPASS_PROMPT_SALT in `existingSecret`
+# - virtual keys and the MCP gateway need `redis` below; a challenger needs a redis_url of its own.
+#   Without them the pods do not start
 # - a caller whose requests all reach one pod is refused at cap/replicaCount
 # - an audit needs every pod's export, also of pods scaled away (their volumes are kept)
 # - do not autoscale or `kubectl scale`: the caps and the receipts both depend on this number
@@ -43,6 +44,21 @@ existingSecret: ""
 
 # Extra plain environment variables, e.g. OTEL_EXPORTER_OTLP_ENDPOINT or FIRSTPASS_MODE.
 env: []
+
+# The Redis that pods share for virtual keys and the MCP gateway (ADR 0025). Needed for those two with
+# replicaCount above 1, not used otherwise. While it is down, every virtual key and MCP call is refused.
+# Whoever can write to it can create keys and raise budgets: give it a password, a private network and
+# a database number of its own. Use rediss://: without TLS the password and all state cross the network in
+# clear, and anyone on the path can take over virtual keys. If Redis has no TLS, use loopback plus a TLS
+# sidecar, or an encrypted network. For a private CA, mount it and set SSL_CERT_FILE in env.
+# One Redis: no Cluster, and no automatic failover unless the old primary is fenced.
+# maxmemory-policy must not be allkeys-*.
+redis:
+  # rediss://host:6379/0, without a password. With one, use existingSecret.
+  url: ""
+  # Name of a Secret whose key below holds the whole URL.
+  existingSecret: ""
+  existingSecretKey: FIRSTPASS_REDIS_URL
 
 service:
   type: ClusterIP
