@@ -18,24 +18,22 @@ With more than one replica, both need a Redis that all replicas share, named by 
 Without it they still refuse to start. One replica without it works as before and needs nothing new.
 
 1. **Redis is the source of truth** for keys, revocations, team caps, spend, open reservations, rates,
-   in-flight counts, tool pins and MCP sessions. No replica answers from a cache.
-2. **Fail closed.** If Redis does not answer within one second, a virtual key gets `503`
-   (`key_store_unavailable`) and an MCP call gets `503`. Nothing is forwarded.
-3. **Shared counters, not leases.** A lease per replica needs no call per request, but strands budget
-   on idle replicas, and a cap could not be spent to the end. One Lua script checks both caps and the
-   in-flight bound and reserves the request's worst case, before any upstream call. The receipt's cost
-   replaces it afterwards. Amounts are whole nano-dollars; a reservation rounds up, a cap down.
-4. **Redis is not trusted to remember.** It may restart empty or from an old snapshot, or another server
-   may take its address with a copy that lags. Every script compares the server's `run_id` with the one the state was confirmed
-   under. If they differ, virtual keys are refused until **every** replica has written back its part: its
-   own spend and open reservations from memory, and keys and revocations from its SQLite store, which
-   each replica keeps as a copy. A revocation held by any of them wins, as does the lowest team cap.
-5. **One process per replica identity.** The later one wins; the earlier one stops honouring keys.
-   Otherwise a write-back of one would erase the other's spend.
-6. **Receipts stay per replica** (ADR 0022). `firstpass key list` reads the total from Redis.
-   `firstpass spend --by key` reads one store and says so.
-7. **The division by N of ADR 0022 does not apply** to key and team caps. They are exact, so they are not
-   divided. `[budget]` caps still are.
+in-flight counts, tool pins and MCP sessions. No replica answers from a cache. 2. **Fail closed.** If
+Redis does not answer within one second, a virtual key gets `503` (`key_store_unavailable`) and an MCP
+call gets `503`. Nothing is forwarded. 3. **Shared counters, not leases.** A lease per replica needs no
+call per request, but strands budget on idle replicas, and a cap could not be spent to the end. One Lua
+script checks both caps and the in-flight bound and reserves the request's worst case, before any upstream
+call. The receipt's cost replaces it afterwards. Amounts are whole nano-dollars; a reservation rounds up,
+a cap down. 4. **Redis is not trusted to remember.** It may restart empty or from an old snapshot, or
+another server may take its address with a copy that lags. Every script compares the server's `run_id`
+with the one the state was confirmed under. If they differ, virtual keys are refused until **every**
+replica has written back its part: its own spend and open reservations from memory, and keys and
+revocations from its SQLite store, which each replica keeps as a copy. A revocation held by any of them
+wins, as does the lowest team cap. 5. **One process per replica identity.** The later one wins; the
+earlier one stops honouring keys. Otherwise a write-back of one would erase the other's spend. 6.
+**Receipts stay per replica** (ADR 0022). `firstpass key list` reads the total from Redis. `firstpass
+spend --by key` reads one store and says so. 7. **The division by N of ADR 0022 does not apply** to key
+and team caps. They are exact, so they are not divided. `[budget]` caps still are.
 
 ### Flow of a request
 
@@ -49,17 +47,17 @@ Without it they still refuse to start. One replica without it works as before an
 | Settle: replace the reservation with the receipt's cost | Redis script, in the background, repeated until acknowledged | |
 
 A reservation script carries a deadline and does nothing after it, so a request that gave up waiting is
-not reserved later. Settling twice changes nothing: the second finds no open reservation. A write-back carries a deadline
-too, and applies once per replica and run, so a late or repeated one cannot erase newer reservations.
-Processes are named by when they joined, so a late start of an earlier one cannot shut out its successor. Day and time
-are Redis's, so replicas with different clocks agree.
+not reserved later. Settling twice changes nothing: the second finds no open reservation. A write-back
+carries a deadline too, and applies once per replica and run, so a late or repeated one cannot erase newer
+reservations. Processes are named by when they joined, so a late start of an earlier one cannot shut out
+its successor. Day and time are Redis's, so replicas with different clocks agree.
 
 ### Bounds
 
 - **Revocation: the next request.** Once `firstpass key revoke` has returned, no replica admits the key.
   Requests already reserved finish. Expiry is checked at the lookup, by Redis's clock.
-- **A revocation can be lost** only if Redis loses its data before any replica has copied it (about a
-  second). The command waits up to 4 seconds and says how many running replicas have it.
+- **A revocation can be lost** if Redis loses its data before any replica has copied it (about a second),
+  or if there are two primaries (below). The command waits up to 4 seconds and says how many running replicas have it.
 - **Budget: no overshoot from running several replicas.** What ADR 0017 says of one process still holds:
   the reservation is an estimate of the worst case, and a provider that bills more than it is charged in
   full afterwards.
@@ -78,11 +76,12 @@ are Redis's, so replicas with different clocks agree.
 
 Redis becomes a hard dependency of virtual-key and MCP traffic. While it is down, all of that traffic is
 refused. With virtual keys on, the model routes accept nothing else, so that is **all model traffic**;
-receipts, feedback and the other tenant-key routes go on. After it restarts, keys are
-refused until all replicas have reported, so a replica that is away at that moment keeps them refused
-until it returns. The gauge `firstpass_shared_store_up` is 0 for that time and the log names the replicas
-that are missing; the [runbook](../runbooks/shared-redis.md) says what to do if one is gone for good. One replica away while Redis keeps running changes nothing. We chose this over a grace
-period: with one, a revoked key works for that long whenever Redis is cut off.
+receipts, feedback and the other tenant-key routes go on. After it restarts, keys are refused until all
+replicas have reported, so a replica that is away at that moment keeps them refused until it returns. The
+gauge `firstpass_shared_store_up` is 0 for that time and the log names the replicas that are missing; the
+[runbook](../runbooks/shared-redis.md) says what to do if one is gone for good. One replica away while
+Redis keeps running changes nothing. We chose this over a grace period: with one, a revoked key works for
+that long whenever Redis is cut off.
 
 ### MCP gateway
 
