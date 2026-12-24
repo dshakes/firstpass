@@ -1831,7 +1831,11 @@ impl Grant {
     /// both caps (findings C, D). `false`: it does not fit, refuse with 402.
     #[must_use]
     pub fn reserve_floor(&self, by_model: HashMap<String, f64>, inbound: Option<String>) -> bool {
-        let total: f64 = by_model.values().copied().map(billable).sum();
+        let total: f64 = by_model.values().sum();
+        // A worst case that is no number is not $0: nothing can be reserved for it.
+        if !total.is_finite() {
+            return false;
+        }
         let Ok(mut g) = self.meter.inner.lock() else {
             return false;
         };
@@ -1867,7 +1871,7 @@ impl Grant {
         let Some(h) = &self.shared else {
             return Ok(self.reserve_floor(by_model, inbound));
         };
-        let total: f64 = by_model.values().copied().map(billable).sum();
+        let total: f64 = by_model.values().sum();
         match self.floors.lock() {
             Ok(mut f) => *f = Floors { by_model, inbound },
             Err(_) => return Ok(false),
@@ -2012,7 +2016,7 @@ impl Drop for Grant {
                 .charged
                 .into_inner()
                 .unwrap_or_else(PoisonError::into_inner);
-            h.cluster.settle(h.id, &self.key_id, charged + unproven);
+            h.cluster.settle(h.id, charged + unproven);
             return;
         }
         let Ok(mut g) = self.meter.inner.lock() else {
@@ -4778,6 +4782,26 @@ mod serving_tests {
         assert!(g.dispatch(None) && g.dispatch(Some("b/y")));
         drop(g);
         assert_eq!(m.key_usage(&rec.key_id), (0.75, 0.0, 0));
+    }
+
+    /// One replica, the case of ADR 0025's huge `max_tokens`: refused, and the ledger is as it was.
+    #[test]
+    fn a_worst_case_beyond_counting_is_refused_and_changes_nothing() {
+        let m = Arc::new(SpendMeter::default());
+        let now = Timestamp::now();
+        let rec = test_key_record(1.0);
+        m.seed(&rec.key_id, &rec.tenant, 0.9, now);
+        let prices = firstpass_core::cost::PriceTable::new().with_rates("a/x", 0.0, 1000.0, None);
+        let body = format!(r#"{{"max_tokens":{},"n":9}}"#, u64::MAX);
+        let huge = floors(&prices, ["a/x"].into_iter(), body.as_bytes(), 0).unwrap();
+        for worst in [huge["a/x"], f64::MAX, f64::INFINITY, f64::NAN] {
+            let g = m.admit(&rec, Some(5.0), now).unwrap();
+            assert!(!g.reserve_floor([("a/x".to_owned(), worst)].into(), None));
+            assert_eq!(m.key_usage(&rec.key_id), (0.9, 0.0, 1), "{worst}");
+            drop(g);
+            assert_eq!(m.key_usage(&rec.key_id), (0.9, 0.0, 0), "{worst}");
+            assert_eq!(m.team_usage(&rec.tenant), (0.9, 0.0), "{worst}");
+        }
     }
 
     fn test_key_record(daily: f64) -> KeyRecord {

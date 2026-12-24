@@ -1323,8 +1323,9 @@ async fn healthz() -> impl IntoResponse {
 /// Kubernetes (and any other orchestrator) should use this for `readinessProbe`, not `/healthz`.
 /// Returns `200 {"status":"ready"}` only when the config is loaded (implicit: the server started)
 /// and the trace store is reachable with a quick read. Returns `503 {"status":"not-ready"}` when
-/// the store query fails, or when every request slot has been held for too long without one being
-/// given back ([`crate::slots`]): a request sent here now would only queue.
+/// the store query fails, when every request slot has been held for too long without one being given
+/// back ([`crate::slots`]: a request sent here now would only queue), or when the store that replicas
+/// share for virtual keys cannot be used from here ([`crate::shared::Cluster::not_ready`]).
 ///
 /// The store check is a lightweight `SELECT 1` read-connection open, NOT a write — it must not
 /// race with the background writer. It runs in a `spawn_blocking` block so it never blocks the
@@ -1349,6 +1350,13 @@ async fn readyz(
         "trace store unreachable"
     } else if slots.stuck() {
         "every request slot is held and none is being given back"
+    } else if let Some(why) = state
+        .vk
+        .as_ref()
+        .and_then(|vk| vk.shared())
+        .and_then(|shared| shared.not_ready())
+    {
+        why
     } else {
         return (
             axum::http::StatusCode::OK,

@@ -5,9 +5,9 @@
 //! and a request's worst case is reserved there, by one script, before any upstream call. If Redis
 //! does not answer within [`CALL_TIMEOUT`], the request is refused.
 //!
-//! Redis is not trusted to keep what it was told. Every script compares the server's `run_id` with
-//! the one the state was last confirmed under. After a restart, failover or flush they differ, and
-//! virtual keys are refused until **every** replica has written back what it knows: its own spend
+//! Redis is not trusted to keep what it was told. Every script compares who the server is (`run_id`,
+//! which a restart changes, and `master_replid`, which a promotion changes) with who it was when the
+//! state was last confirmed. After a restart, failover or flush they differ, and virtual keys are refused until **every** replica has written back what it knows: its own spend
 //! (kept in memory, and in its receipts), its open reservations, and its copy of the keys and
 //! revocations (kept in its SQLite store).
 
@@ -31,6 +31,9 @@ pub const SYNC_EVERY: Duration = Duration::from_secs(1);
 /// A replica silent for this long no longer holds in-flight slots. What it had reserved stays
 /// charged.
 const SILENT_MS: u64 = 15_000;
+
+/// Finished requests reported to Redis in one call.
+const BATCH: usize = 200;
 
 /// Why the shared store could not answer. Every one of them is a refusal.
 #[derive(Debug, thiserror::Error)]
@@ -334,15 +337,24 @@ fn check_info(info: &str) -> Result<(), String> {
 
 // ---- money -------------------------------------------------------------------------------------
 
-/// Whole nano-dollars, rounded up: what is reserved or charged is never less than the amount. The
-/// tolerance keeps `0.1` from becoming one more than 100,000,000.
+/// The most one amount or counter can be, about $9 million: Lua counts in doubles, which are exact up
+/// to here. A request that could cost this much is refused, and a higher cap means this one.
+const MAX_NANO: i64 = (1 << 53) - 1;
+
+/// Whole nano-dollars, rounded up: what is reserved or charged is never less than the amount, and an
+/// amount that is no number is the most there is. The tolerance keeps `0.1` from becoming one more
+/// than 100,000,000.
 fn nano_up(usd: f64) -> i64 {
-    (crate::byok::billable(usd) * 1e9 - 1e-3).ceil().max(0.0) as i64
+    if !usd.is_finite() {
+        return MAX_NANO;
+    }
+    (usd * 1e9 - 1e-3).ceil().clamp(0.0, MAX_NANO as f64) as i64
 }
 
-/// A cap in whole nano-dollars, rounded down.
+/// A cap in whole nano-dollars, rounded down. One that is no number allows nothing.
 fn nano_down(usd: f64) -> i64 {
-    (crate::byok::billable(usd) * 1e9 + 1e-3).floor() as i64
+    let nano = (crate::byok::billable(usd) * 1e9 + 1e-3).floor();
+    nano.min(MAX_NANO as f64) as i64
 }
 
 // ---- scripts -----------------------------------------------------------------------------------
@@ -351,25 +363,32 @@ fn nano_down(usd: f64) -> i64 {
 // fp:vk:revoked   hash  key id -> when it was revoked. Only ever added to.
 // fp:vk:teams     hash  team -> daily cap in USD
 // fp:vk:use:<day> hash  "k:<key>" and "t:<team>" -> nano-USD spent and reserved by all replicas,
-//                       "<replica>|k:<key>" ... -> the part of it one replica wrote
+//                       "<replica>|k:<key>" ... -> the part of it one replica wrote;
+//                       "c:<key>" -> what the key's last finished request cost, on any replica
 // fp:vk:open:<r>  hash  reservation id -> "<day>|<nano>|<key>|<team>", replica r's open ones.
 //                       With a "-" in front, its in-flight slot was given back while r was silent.
 // fp:vk:inflight  hash  key id -> open reservations of all replicas
 // fp:vk:rate      hash  key id -> when its next request is due (microseconds)
-// fp:vk:run       the run_id every replica has confirmed the state under
-// fp:vk:ready, fp:vk:owner, fp:vk:beat   hashes by replica: run_id confirmed, "<run_id>|<process>",
+// fp:vk:run       the server (run_id and master_replid) every replica has confirmed the state under
+// fp:vk:ready, fp:vk:owner, fp:vk:beat   hashes by replica: server confirmed, "<server>|<process>",
 //                       last report. A process is named by when it joined, so names have an order.
-//                       An owner from another run_id is out of date and claims nothing.
+//                       An owner from another server is out of date and claims nothing.
 // fp:vk:ver       changes when keys, revocations or teams do
 
 /// Shared by every script below. The clock is Redis's, so replicas cannot disagree about the day. A
-/// server that was demoted refuses, also what only reads: its state is on the way to being old.
+/// server that was demoted refuses, also what only reads: its state is on the way to being old. So
+/// does one that was told to evict: from then on nothing in it can be relied on.
 const PRELUDE: &str = r"
-if not string.find(redis.call('INFO','replication'),'role:master',1,true) then
+local repl,mem=redis.call('INFO','replication'),redis.call('INFO','memory')
+if not string.find(repl,'role:master',1,true) then
   return redis.error_reply('READONLY this redis is a replica')
 end
-local U,OPEN='fp:vk:use:','fp:vk:open:'
+if string.find(mem,'maxmemory_policy:allkeys',1,true) and not string.find(mem,'maxmemory:0\r',1,true) then
+  return redis.error_reply('EVICTS maxmemory-policy lets this redis delete spend and keys. Set it to noeviction')
+end
+local U,OPEN,MAX='fp:vk:use:','fp:vk:open:',9007199254740991
 local run=string.match(redis.call('INFO','server'),'run_id:(%w+)')
+if run then run=run..(string.match(repl,'master_replid:(%w+)') or '') end
 local t=redis.call('TIME')
 local ms=t[1]*1000+math.floor(t[2]/1000)
 local day=math.floor(t[1]/86400)
@@ -380,12 +399,21 @@ local function who(o,i)
   if not w or string.sub(w,1,#run+1)~=run..'|' then return 'restoring' end
   if w~=run..'|'..i then return 'fenced' end
 end
-local function add(d,o,p,n)
-  if n~=0 then
-    redis.call('HINCRBY',U..s(d),p,s(n))
-    redis.call('HINCRBY',U..s(d),o..'|'..p,s(n))
-  end
+local function amount(v)
+  local n=tonumber(v)
+  if not n or n<0 or n>MAX or n~=math.floor(n) then error('amount out of range') end
+  return n
 end
+-- Never below 0, nor above MAX: a counter that got there stays there for the day. The total moves by
+-- what the replica's part moved, so it stays the sum of the parts.
+local function bump(h,f,n)
+  local was=tonumber(redis.call('HGET',h,f) or '0')
+  if was>=MAX then return 0 end
+  local now=math.max(0,math.min(MAX,was+n))
+  if now~=was then redis.call('HSET',h,f,s(now)) end
+  return now-was
+end
+local function add(d,o,p,n) bump(U..s(d),p,bump(U..s(d),o..'|'..p,n)) end
 local function charge(d,o,key,team,n) add(d,o,'k:'..key,n) add(d,o,'t:'..team,n) end
 local function slot(key,n)
   if redis.call('HINCRBY','fp:vk:inflight',key,n)<=0 then redis.call('HDEL','fp:vk:inflight',key) end
@@ -433,10 +461,11 @@ return {'ok'}
 ///
 /// A request that gave up waiting must not be reserved later, so one that arrives after its
 /// deadline does nothing, nor does one that a write-back has already counted. Revocation is read
-/// again: nothing is reserved after a revoke returned.
+/// again: nothing is reserved after a revoke returned. If the key's last request cost more than
+/// `nano`, that is reserved instead; the amount held is the last value of the answer.
 const RESERVE: &str = r"
 if not ready() then return {'restoring',s(ms),s(day)} end
-local o,id,n,key,team=ARGV[1],ARGV[4],tonumber(ARGV[5]),ARGV[6],ARGV[7]
+local o,id,n,key,team=ARGV[1],ARGV[4],amount(ARGV[5]),ARGV[6],ARGV[7]
 local w=who(o,ARGV[2])
 if w then return {w,s(ms),s(day)} end
 if ms>tonumber(ARGV[3]) or redis.call('HEXISTS',OPEN..o,id)==1 then return {'late',s(ms),s(day)} end
@@ -444,14 +473,15 @@ if redis.call('HEXISTS','fp:vk:revoked',key)==1 then return {'revoked',s(ms),s(d
 if tonumber(redis.call('HGET','fp:vk:inflight',key) or '0')>=tonumber(ARGV[10]) then
   return {'full',s(ms),s(day)}
 end
-for p,cap in pairs({['k:'..key]=tonumber(ARGV[8]),['t:'..team]=tonumber(ARGV[9])}) do
+n=math.max(n,tonumber(redis.call('HGET',U..s(day),'c:'..key) or '0'))
+for p,cap in pairs({['k:'..key]=amount(ARGV[8]),['t:'..team]=amount(ARGV[9])}) do
   local used=tonumber(redis.call('HGET',U..s(day),p) or '0')
   if used>=cap or used+n>cap then return {'full',s(ms),s(day)} end
 end
 charge(day,o,key,team,n)
 redis.call('HSET',OPEN..o,id,s(day)..'|'..s(n)..'|'..key..'|'..team)
 slot(key,1)
-return {'ok',s(ms),s(day)}
+return {'ok',s(ms),s(day),s(n)}
 ";
 
 /// `replica process` then `reservation cost` pairs. A reservation that is not open is skipped, so
@@ -461,13 +491,15 @@ local o=ARGV[1]
 if redis.call('HGET','fp:vk:ready',o)~=run then return {'restoring',s(ms),s(day)} end
 local w=who(o,ARGV[2])
 if w then return {w,s(ms),s(day)} end
+for i=4,#ARGV,2 do amount(ARGV[i]) end
 for i=3,#ARGV,2 do
   local v=redis.call('HGET',OPEN..o,ARGV[i])
   if v then
     local d,n,key,team,free=parse(v)
-    local cost=tonumber(ARGV[i+1])
+    local cost=amount(ARGV[i+1])
     redis.call('HDEL',OPEN..o,ARGV[i])
     if not free then slot(key,-1) end
+    if cost>0 then redis.call('HSET',U..s(day),'c:'..key,s(cost)) end
     if d==day then cost=cost-n end
     charge(day,o,key,team,cost)
   end
@@ -530,6 +562,9 @@ const PUBLISH: &str = r"
 if ms>tonumber(ARGV[6]) then return {'late',s(ms),s(day)} end
 local o,boot=ARGV[1],ARGV[4]=='boot'
 local p=cjson.decode(ARGV[5])
+for _,v in pairs(p.used) do amount(v) end
+for _,v in pairs(p.last) do amount(v) end
+for _,v in pairs(p.open) do local _,n=parse(v) amount(n) end
 if who(o,ARGV[2])=='fenced'
   and (not boot or string.sub(redis.call('HGET','fp:vk:owner',o),#run+2)>ARGV[2]) then
   return {'fenced',s(ms),s(day)}
@@ -553,9 +588,14 @@ if tonumber(p.day)==day then
   if boot then for f in pairs(lost) do p.used[f]=p.used[f] or '0' end end
   for f,v in pairs(p.used) do
     local new,old=tonumber(v),was[f] or 0
-    if boot then new=math.max(old,new+(lost[f] or 0)) end
+    if boot then new=math.max(old,math.min(MAX,new+(lost[f] or 0))) end
     add(day,o,f,new-old)
     was[f]=new
+  end
+  for k,v in pairs(p.last) do
+    if tonumber(v)>tonumber(redis.call('HGET',U..s(day),'c:'..k) or '0') then
+      redis.call('HSET',U..s(day),'c:'..k,v)
+    end
   end
 end
 for id,v in pairs(p.open) do
@@ -665,26 +705,52 @@ struct Open {
 #[derive(Debug, Default)]
 struct Local {
     day: i64,
-    /// `k:<key>` / `t:<team>` -> nano-USD of `day`, spent and reserved.
-    used: HashMap<String, i64>,
+    /// `k:<key>` / `t:<team>` -> nano-USD of `day` that finished requests cost. Only ever added to:
+    /// what is reserved is in `open`, so no end of a reservation can take away spend.
+    spent: HashMap<String, i64>,
     open: HashMap<String, Open>,
     /// Finished requests Redis has not acknowledged: reservation and cost.
     done: Vec<(String, i64)>,
-    last_cost: HashMap<String, f64>,
+    /// Key -> what its last finished request of `day` cost.
+    last_cost: HashMap<String, i64>,
     /// Redis's clock at a local instant.
     clock: Option<(u64, Instant)>,
+    /// Why no virtual key can be served, for `/readyz`.
+    not_ready: Option<&'static str>,
 }
 
 impl Local {
-    fn charge(&mut self, day: i64, key: &str, team: &str, nano: i64) {
+    fn roll(&mut self, day: i64) {
         if day > self.day {
             self.day = day;
-            self.used.clear();
+            self.spent.clear();
+            self.last_cost.clear();
         }
+    }
+
+    fn charge(&mut self, day: i64, key: &str, team: &str, nano: i64) {
+        self.roll(day);
         if day == self.day {
-            *self.used.entry(format!("k:{key}")).or_default() += nano;
-            *self.used.entry(format!("t:{team}")).or_default() += nano;
+            for part in [format!("k:{key}"), format!("t:{team}")] {
+                let n = self.spent.entry(part).or_default();
+                *n = n.saturating_add(nano);
+            }
         }
+    }
+
+    /// Spent and reserved of `day`, as Redis should have it.
+    fn used(&self) -> HashMap<String, i64> {
+        let mut used = self.spent.clone();
+        for o in self.open.values().filter(|o| o.day == self.day) {
+            for part in [format!("k:{}", o.key), format!("t:{}", o.team)] {
+                let n = used.entry(part).or_default();
+                *n = n.saturating_add(o.nano);
+            }
+        }
+        for n in used.values_mut() {
+            *n = (*n).clamp(0, MAX_NANO);
+        }
+        used
     }
 
     /// A [`CALL_TIMEOUT`] from now by Redis's clock. That was read before its answer came, so this is
@@ -698,8 +764,10 @@ impl Local {
     /// Redis applied (or will never apply) the end of a reservation on `day`.
     fn close(&mut self, id: &str, cost: i64, day: i64) {
         if let Some(o) = self.open.remove(id) {
-            let nano = if o.day == day { cost - o.nano } else { cost };
-            self.charge(day, &o.key, &o.team, nano);
+            self.charge(day, &o.key, &o.team, cost);
+            if cost > 0 {
+                self.last_cost.insert(o.key, cost);
+            }
         }
     }
 }
@@ -827,7 +895,7 @@ impl Cluster {
         Ok(out[0] == "ok")
     }
 
-    /// Hold `usd` (or what this key's last request here cost, if more) against the key's and the
+    /// Hold `usd` (or what this key's last request cost, if more) against the key's and the
     /// team's caps, in one step for all replicas. Whatever the answer, end it with
     /// [`Cluster::settle`].
     ///
@@ -841,24 +909,27 @@ impl Cluster {
         usd: f64,
         (key_cap, team_cap, max_inflight): (f64, f64, u32),
     ) -> Result<Reserved, SharedError> {
-        let (nano, deadline) = {
+        let nano = nano_up(usd);
+        let (key_cap, team_cap) = (nano_down(key_cap), nano_down(team_cap));
+        // Refused here, and also while Redis is away: what can never fit must not get into what this
+        // replica writes back.
+        if nano >= MAX_NANO || nano > key_cap.min(team_cap) {
+            return Ok(Reserved::Full);
+        }
+        let deadline = {
             let mut l = self.lock();
-            let usd = usd.max(l.last_cost.get(key).copied().unwrap_or(0.0));
-            let nano = nano_up(usd);
             let deadline = l.deadline()?;
             let give_up = Instant::now() + CALL_TIMEOUT + Duration::from_millis(20);
-            let day = l.day;
             // Counted before the call: a write-back in between must not miss it.
-            l.charge(day, key, team, nano);
             let open = Open {
-                day,
+                day: l.day,
                 nano,
                 key: key.to_owned(),
                 team: team.to_owned(),
                 not_before: Some(give_up),
             };
             l.open.insert(id.to_owned(), open);
-            (nano, deadline)
+            deadline
         };
         let out = self
             .call(
@@ -871,8 +942,8 @@ impl Cluster {
                     &nano.to_string(),
                     key,
                     team,
-                    &nano_down(key_cap).to_string(),
-                    &nano_down(team_cap).to_string(),
+                    &key_cap.to_string(),
+                    &team_cap.to_string(),
                     &max_inflight.to_string(),
                 ],
             )
@@ -887,15 +958,10 @@ impl Cluster {
         let out = out?;
         match out[0].as_str() {
             "ok" => {
-                let day = at(&out, 2)?;
-                if let Some(was) = l
-                    .open
-                    .get_mut(id)
-                    .map(|o| std::mem::replace(&mut o.day, day))
-                    && was != day
-                {
-                    l.charge(was, key, team, -nano);
-                    l.charge(day, key, team, nano);
+                let (day, nano) = (at(&out, 2)?, at(&out, 3)?);
+                l.roll(day);
+                if let Some(o) = l.open.get_mut(id) {
+                    (o.day, o.nano) = (day, nano);
                 }
                 Ok(Reserved::Yes)
             }
@@ -909,15 +975,15 @@ impl Cluster {
 
     /// The request holding reservation `id` is over and cost `usd`. Returns at once; Redis is told
     /// in the background, as often as it takes. Does nothing if `id` was never reserved.
-    pub(crate) fn settle(&self, id: String, key: &str, usd: f64) {
+    pub(crate) fn settle(&self, id: String, usd: f64) {
         let mut l = self.lock();
-        if !l.open.contains_key(&id) {
+        let cost = nano_up(usd);
+        let Some(open) = l.open.get_mut(&id) else {
             return;
-        }
-        if usd > 0.0 {
-            l.last_cost.insert(key.to_owned(), usd);
-        }
-        l.done.push((id, nano_up(usd)));
+        };
+        // Known now, so a write-back before Redis acknowledges it need not count the worst case.
+        open.nano = cost;
+        l.done.push((id, cost));
         drop(l);
         self.wake.notify_one();
     }
@@ -934,7 +1000,10 @@ impl Cluster {
 
     async fn keep_in_touch(self: Arc<Self>) {
         let mut copied = "0".to_owned();
-        let mut up = true;
+        // What was last logged as wrong, if something is.
+        let mut failing = String::new();
+        // Whether this process has seen the state confirmed by every replica.
+        let mut confirmed = false;
         // Replicas that keep every key refused because they have not confirmed the state.
         let mut waiting_for = String::new();
         let mut next = tokio::time::Instant::now();
@@ -971,21 +1040,31 @@ impl Cluster {
             if beat || result.is_err() {
                 next = tokio::time::Instant::now() + SYNC_EVERY;
             }
+            confirmed |= result.is_ok() && waiting_for.is_empty();
+            self.lock().not_ready = match &result {
+                Ok(()) if waiting_for.is_empty() => None,
+                // Before that it says ready: a rolling update replaces the replicas one by one and
+                // waits for each, so the ones it still waits for would never get to report.
+                Ok(()) => confirmed.then_some("the shared store waits for another replica"),
+                Err(SharedError::Fenced) => Some("another process took this replica's identity"),
+                Err(_) => Some("the shared store does not answer or is not restored"),
+            };
             match result {
                 Ok(()) => {
                     let serving = if waiting_for.is_empty() { 1.0 } else { 0.0 };
                     metrics::gauge!("firstpass_shared_store_up").set(serving);
-                    if !up {
+                    if !failing.is_empty() {
                         tracing::info!("shared store: in touch again");
                     }
-                    up = true;
+                    failing.clear();
                 }
                 Err(e) => {
                     metrics::gauge!("firstpass_shared_store_up").set(0.0);
-                    if up {
+                    let now = e.to_string();
+                    if now != failing {
                         tracing::error!(error = %e, "shared store: virtual keys are refused");
                     }
-                    up = false;
+                    failing = now;
                     if matches!(e, SharedError::Fenced) {
                         return;
                     }
@@ -996,34 +1075,45 @@ impl Cluster {
         }
     }
 
+    /// Why this replica can serve no virtual key, if so. A process whose identity was taken over
+    /// goes on answering that until it is stopped: were it to exit, whatever restarts it would have
+    /// it take the identity back, and the two would shut each other out in turn.
+    pub(crate) fn not_ready(&self) -> Option<&'static str> {
+        self.lock().not_ready
+    }
+
+    /// Tell Redis about at most [`BATCH`] finished requests. When there may be more it asks to be
+    /// called again, so that the report is not held up by requests that keep finishing.
     async fn tell_settled(&self) -> Result<(), SharedError> {
-        loop {
-            let batch: Vec<(String, i64)> = {
-                let l = self.lock();
-                let now = Instant::now();
-                let due = |id: &String| {
-                    let open = l.open.get(id);
-                    open.is_none_or(|o| o.not_before.is_none_or(|t| t <= now))
-                };
-                let due = l.done.iter().filter(|(id, _)| due(id));
-                due.take(200).cloned().collect()
+        let batch: Vec<(String, i64)> = {
+            let l = self.lock();
+            let now = Instant::now();
+            let due = |id: &String| {
+                let open = l.open.get(id);
+                open.is_none_or(|o| o.not_before.is_none_or(|t| t <= now))
             };
-            if batch.is_empty() {
-                return Ok(());
-            }
-            let costs: Vec<String> = batch.iter().map(|(_, c)| c.to_string()).collect();
-            let mut args: Vec<&str> = vec![&self.ordinal, &self.process];
-            for ((id, _), cost) in batch.iter().zip(&costs) {
-                args.extend([id.as_str(), cost.as_str()]);
-            }
-            let out = self.call(SETTLE, &args).await?;
-            let day = at(&out, 2)?;
-            let mut l = self.lock();
-            for (id, cost) in &batch {
-                l.close(id, *cost, day);
-            }
-            l.done.retain(|d| !batch.contains(d));
+            let due = l.done.iter().filter(|(id, _)| due(id));
+            due.take(BATCH).cloned().collect()
+        };
+        if batch.is_empty() {
+            return Ok(());
         }
+        let costs: Vec<String> = batch.iter().map(|(_, c)| c.to_string()).collect();
+        let mut args: Vec<&str> = vec![&self.ordinal, &self.process];
+        for ((id, _), cost) in batch.iter().zip(&costs) {
+            args.extend([id.as_str(), cost.as_str()]);
+        }
+        let out = self.call(SETTLE, &args).await?;
+        let day = at(&out, 2)?;
+        let mut l = self.lock();
+        for (id, cost) in &batch {
+            l.close(id, *cost, day);
+        }
+        l.done.retain(|d| !batch.contains(d));
+        if batch.len() == BATCH {
+            self.wake.notify_one();
+        }
+        Ok(())
     }
 
     async fn report(
@@ -1082,11 +1172,10 @@ impl Cluster {
         self.lock().clock = Some((ms, Instant::now()));
         let state = {
             let l = self.lock();
-            let used: HashMap<&str, String> = l
-                .used
-                .iter()
-                .map(|(p, n)| (p.as_str(), n.max(&0).to_string()))
-                .collect();
+            let text = |m: &HashMap<String, i64>| -> HashMap<String, String> {
+                m.iter().map(|(k, n)| (k.clone(), n.to_string())).collect()
+            };
+            let (used, last) = (text(&l.used()), text(&l.last_cost));
             let open: HashMap<&str, String> = l
                 .open
                 .iter()
@@ -1095,7 +1184,7 @@ impl Cluster {
                     (id.as_str(), v)
                 })
                 .collect();
-            serde_json::json!({ "day": l.day.to_string(), "used": used, "open": open,
+            serde_json::json!({ "day": l.day.to_string(), "used": used, "last": last, "open": open,
                 "keys": defs.keys, "revoked": defs.revoked, "teams": defs.teams })
             .to_string()
         };
@@ -1111,10 +1200,10 @@ impl Cluster {
         if boot {
             let mut l = self.lock();
             l.day = at(&out, 2)?;
-            l.used.clear();
+            l.spent.clear();
             for pair in out[3..].chunks_exact(2) {
                 let nano = pair[1].parse().map_err(|_| SharedError::Corrupt("spend"))?;
-                l.used.insert(pair[0].clone(), nano);
+                l.spent.insert(pair[0].clone(), nano);
             }
         }
         Ok(())
@@ -1290,8 +1379,14 @@ mod tests {
         assert_eq!(nano_up(1e-10), 1);
         assert_eq!(nano_down(0.7), 700_000_000);
         assert_eq!(nano_down(1.999_999_999_9), 1_999_999_999);
-        for bad in [f64::NAN, -1.0, 0.0, f64::INFINITY] {
-            assert_eq!((nano_up(bad), nano_down(bad)), (0, 0));
+        assert_eq!((nano_up(-1.0), nano_down(-1.0)), (0, 0));
+        assert_eq!((nano_up(0.0), nano_down(0.0)), (0, 0));
+        // More than can be counted: the most there is as a cost, and as a cap no more than that.
+        for huge in [9e6 + 1e4, 9e18, f64::MAX] {
+            assert_eq!((nano_up(huge), nano_down(huge)), (MAX_NANO, MAX_NANO));
+        }
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert_eq!((nano_up(bad), nano_down(bad)), (MAX_NANO, 0));
         }
     }
 
@@ -1309,6 +1404,32 @@ mod tests {
         assert!(check_info("maxmemory:0\r\n").is_err());
     }
 
+    /// However much is open, what is written back is never less than what was spent, and closing it
+    /// gives back nothing that was spent.
+    #[test]
+    fn open_reservations_cannot_wrap_or_take_away_spend() {
+        let mut l = Local::default();
+        l.charge(1, "k", "t", 7);
+        for id in ["a", "b"] {
+            let open = Open {
+                day: 1,
+                nano: i64::MAX,
+                key: "k".to_owned(),
+                team: "t".to_owned(),
+                not_before: None,
+            };
+            l.open.insert(id.to_owned(), open);
+        }
+        assert_eq!((l.used()["k:k"], l.used()["t:t"]), (MAX_NANO, MAX_NANO));
+        l.close("a", 0, 1);
+        l.close("b", 0, 1);
+        assert_eq!((l.used()["k:k"], l.used()["t:t"]), (7, 7));
+        for _ in 0..2 {
+            l.charge(1, "k", "t", i64::MAX);
+        }
+        assert_eq!(l.used()["k:k"], MAX_NANO);
+    }
+
     /// Midnight: a reservation of yesterday that ends today is charged to today in full.
     #[test]
     fn a_reservation_closed_after_midnight_charges_the_new_day() {
@@ -1323,12 +1444,13 @@ mod tests {
         };
         l.open.insert("a".to_owned(), open(1));
         l.close("a", 30, 2);
-        assert_eq!((l.day, l.used["k:k"], l.used["t:t"]), (2, 30, 30));
-        l.charge(2, "k", "t", 50);
+        assert_eq!((l.day, l.used()["k:k"], l.used()["t:t"]), (2, 30, 30));
+        assert_eq!(l.last_cost["k"], 30);
         l.open.insert("b".to_owned(), open(2));
+        assert_eq!(l.used()["k:k"], 80);
         l.close("b", 10, 2);
         l.close("b", 10, 2);
-        assert_eq!(l.used["k:k"], 40);
+        assert_eq!(l.used()["k:k"], 40);
     }
 
     /// What the process tests cannot time: a revocation between lookup and reservation, a call that
@@ -1381,9 +1503,33 @@ mod tests {
         let again: Vec<&str> = again.into_iter().chain(["9e9", "9e9", "9"]).collect();
         assert_eq!(call(&conn, RESERVE, &again).await.unwrap()[0], "late");
         assert!((spent().await - 0.8).abs() < 1e-9);
+        // More than either cap, and no number at all: refused here, and nothing is noted.
+        for usd in [1.01, 9e18, f64::INFINITY, f64::NAN] {
+            let huge = c.reserve("huge", id, "acme", usd, (1.0, 5.0, 9)).await;
+            assert_eq!(huge.unwrap(), Reserved::Full);
+            assert!(!c.lock().open.contains_key("huge"));
+        }
+        let most = c.reserve("huge", id, "acme", 9e9, (9e9, 9e9, 9)).await;
+        assert_eq!(most.unwrap(), Reserved::Full);
+        // Nor does Redis take an amount it cannot count.
+        for n in [
+            "-1",
+            "0.5",
+            "9007199254740993",
+            "9223372036854775807",
+            "nan",
+        ] {
+            let bad = [
+                "0", &c.process, &far, "bad", n, id, "acme", "9e9", "9e9", "9",
+            ];
+            assert!(call(&conn, RESERVE, &bad).await.is_err(), "{n}");
+            let bad = ["0", &c.process, "a", n];
+            assert!(call(&conn, SETTLE, &bad).await.is_err(), "{n}");
+        }
+        assert!((spent().await - 0.8).abs() < 1e-9);
         // Settled twice, charged once. `c` was refused, so nothing was sent for it.
         for (r, usd) in [("a", 0.1), ("a", 0.1), ("c", 0.0)] {
-            c.settle(r.to_owned(), id, usd);
+            c.settle(r.to_owned(), usd);
         }
         c.drain(CALL_TIMEOUT).await;
         assert!((spent().await - 0.5).abs() < 1e-9);
@@ -1391,15 +1537,25 @@ mod tests {
         // changes nothing.
         let publish = async |process: &str, mode: &str, used: &str, deadline: &str| {
             let state = serde_json::json!({ "day": c.lock().day.to_string(), "keys": {},
-                "used": { format!("k:{id}"): used }, "open": {}, "revoked": {}, "teams": {} });
+                "used": { format!("k:{id}"): used }, "last": {}, "open": {}, "revoked": {}, "teams": {} });
             let args = ["0", process, "1", mode, &state.to_string(), deadline];
             call(&conn, PUBLISH, &args).await.map(|out| out[0].clone())
         };
         let unready = "return {tostring(redis.call('HDEL','fp:vk:ready','0'))}";
+        let day = "local h='fp:vk:use:'..math.floor(redis.call('TIME')[1]/86400) ";
+        let last = async |then: &str| {
+            let script = format!(
+                "{day} local v=redis.call('HGET',h,'c:'..ARGV[1]) {then} return {{v or ''}}"
+            );
+            conn.eval(&script, &[id]).await.unwrap()[0].clone()
+        };
+        let forget = "redis.call('HDEL',h,'c:'..ARGV[1])";
+        assert_eq!(last(forget).await, "100000000");
         conn.eval(unready, &[]).await.unwrap();
         assert_eq!(publish(&c.process, "live", "0", "1").await.unwrap(), "late");
         c.restore().await.unwrap();
         assert!((spent().await - 0.5).abs() < 1e-9);
+        assert_eq!(last("").await, "100000000");
         publish(&c.process, "live", "0", &far).await.unwrap();
         assert!((spent().await - 0.5).abs() < 1e-9);
         // An earlier process whose start arrives late does not shut out this one.
@@ -1422,7 +1578,8 @@ mod tests {
 
         // Another replica finds this one silent. Its slot is free, its reservation is not, and the
         // cost is charged without giving the slot back a second time.
-        let state = r#"{"day":"0","keys":{},"used":{},"open":{},"revoked":{},"teams":{}}"#;
+        let state =
+            r#"{"day":"0","keys":{},"used":{},"last":{},"open":{},"revoked":{},"teams":{}}"#;
         let other = "9999999999999-x";
         let boot = ["1", other, "1", "boot", state, &far];
         call(&conn, PUBLISH, &boot).await.unwrap();
@@ -1455,10 +1612,51 @@ mod tests {
             "9",
         ];
         assert_eq!(call(&conn, RESERVE, &theirs).await.unwrap()[0], "ok");
-        c.settle("b".to_owned(), id, 0.6);
+        c.settle("b".to_owned(), 0.6);
         c.drain(CALL_TIMEOUT).await;
         assert!((spent().await - 0.8).abs() < 1e-9);
         assert_eq!(slots().await, "1");
+
+        // The other replica asks for less than the last request cost here: that is what it gets.
+        let mut less = theirs;
+        (less[3], less[4]) = ("y", "1");
+        assert_eq!(call(&conn, RESERVE, &less).await.unwrap()[3], "600000000");
+        assert!((spent().await - 1.4).abs() < 1e-9);
+        let end = ["1", other, "y", "0"];
+        call(&conn, SETTLE, &end).await.unwrap();
+        assert!((spent().await - 0.8).abs() < 1e-9);
+        // Nothing that ends takes a counter below zero.
+        last("redis.call('HSET',h,'k:'..ARGV[1],'5','1|k:'..ARGV[1],'5')").await;
+        call(&conn, SETTLE, &["1", other, "x", "0"]).await.unwrap();
+        assert!(spent().await.abs() < 1e-12);
+
+        // Requests that keep finishing do not hold up the report: one batch, then the caller is back.
+        let busy = Cluster {
+            conn: conn.clone(),
+            ordinal: "1".to_owned(),
+            of: 1,
+            process: other.to_owned(),
+            db_path: String::new(),
+            local: Mutex::default(),
+            wake: Notify::new(),
+        };
+        busy.lock().done = (0..=BATCH).map(|i| (i.to_string(), 0)).collect();
+        busy.tell_settled().await.unwrap();
+        assert_eq!(busy.lock().done.len(), 1);
+        busy.wake.notified().await;
+        busy.tell_settled().await.unwrap();
+        assert!(busy.lock().done.is_empty());
+        // Over, and Redis does not know it yet: a write-back has the cost, not the worst case.
+        let open = Open {
+            day: 0,
+            nano: 1_000,
+            key: "k".to_owned(),
+            team: "t".to_owned(),
+            not_before: None,
+        };
+        busy.lock().open.insert("z".to_owned(), open);
+        busy.settle("z".to_owned(), 5e-9);
+        assert_eq!(busy.lock().used()["k:k"], 5);
 
         assert!(c.verify(key.plaintext()).await.unwrap().is_some());
         admin.revoke(id, now).await.unwrap();

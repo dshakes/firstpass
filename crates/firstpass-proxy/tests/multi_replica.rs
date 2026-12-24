@@ -305,6 +305,17 @@ async fn the_whole_deployment_stays_under_one_cap_and_a_reload_does_not_lift_it(
     }
 }
 
+/// The most any principal has spent, as far as the store at `db` knows.
+fn stored_spend(db: &Path) -> f64 {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    conn.query_row(
+        "SELECT coalesce(max(spent), 0.0) FROM budget_day",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
 /// One proxy on its own: what a key has spent today still counts after a restart, a crash included.
 #[tokio::test(flavor = "multi_thread")]
 async fn todays_spend_still_counts_after_a_restart() {
@@ -315,8 +326,11 @@ async fn todays_spend_still_counts_after_a_restart() {
         let mut a = Replica::start_with(&dir, "one", &upstream, &[]).await;
         assert_eq!(a.send(5).await.0, 5);
         a.receipts(5).await;
-        if signal == "-KILL" {
-            tokio::time::sleep(Duration::from_millis(500)).await;
+        // A kill loses what the writer had not stored yet, so wait until it has.
+        let until = Instant::now() + Duration::from_secs(60);
+        while signal == "-KILL" && stored_spend(&a.db) < 0.5 - 1e-9 {
+            assert!(Instant::now() < until, "{}", a.logged());
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         a.stop(signal);
         assert!(!a.logged().contains("trace writer"), "{}", a.logged());
