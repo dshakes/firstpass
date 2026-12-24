@@ -79,7 +79,7 @@ Config surface (the parser is `deny_unknown_fields`, so a wrong key is a hard fa
   - `schema`: same tool-turn rule as `json-valid`. Use `tool-args-valid` to gate tool schemas.
   - `tool-args-valid`: validates every tool call's arguments against `input_schema` (Anthropic) / `parameters` (OpenAI); fails if a called tool was not declared in the request (hallucinated tool), if the request declares no tools but the response contains calls, or if any argument violates its schema; **passes** (not abstains) when there are no tool calls. Reserve Abstain for genuine transient errors — `on_abstain = "fail_closed"` converts Abstain to Fail, and high Abstain rates trigger GateHealth auto-disable.
 - **Every ladder rung must resolve to a price** — a `[[price]]` block, else the bundled catalog
-  (`crates/firstpass-core/data/model-catalog.json`, ADR 0023; never write a price there from memory,
+  (`crates/firstpass-core/data/model-catalog.json`, ADR 0024; never write a price there from memory,
   see `docs/runbooks/model-catalog.md`). There is no silent fallback:
   an unpriced rung would record `cost_usd: 0.0` in a tamper-evident receipt and leave `[budget]` caps un-trippable,
   so it is rejected at parse. A model you host yourself is free, but must declare `0.0` explicitly.

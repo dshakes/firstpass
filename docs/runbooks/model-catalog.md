@@ -1,7 +1,7 @@
 # Runbook: refreshing the model catalog
 
 The bundled prices are `crates/firstpass-core/data/model-catalog.json`: one entry per line, sorted by
-model ([ADR 0023](../adr/0023-model-catalog.md)). The proxy never fetches them. Refresh before a
+model ([ADR 0024](../adr/0024-model-catalog.md)). The proxy never fetches them. Refresh before a
 release, and at least every 90 days, when `firstpass doctor` starts to warn.
 
 ## OpenRouter entries

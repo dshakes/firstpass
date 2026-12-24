@@ -671,7 +671,7 @@ mod tests {
         assert!((a.unwrap() - 0.2).abs() < 1e-9);
     }
 
-    /// ADR 0023: an operator's price wins over the catalog's, for the bare model and for its
+    /// ADR 0024: an operator's price wins over the catalog's, for the bare model and for its
     /// suffixed rungs, and the source says which one it was.
     #[test]
     fn an_operator_price_wins_over_the_catalog_and_the_source_says_so() {

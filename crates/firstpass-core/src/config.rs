@@ -274,7 +274,7 @@ pub enum AuthScheme {
 /// wins — this is a default, not a lock.
 ///
 /// **Endpoints only.** Prices are in the bundled [`crate::catalog`], each with its source and date
-/// (ADR 0023), because they change without notice and a base URL does not. A model in neither the
+/// (ADR 0024), because they change without notice and a base URL does not. A model in neither the
 /// catalog nor a `[[price]]` block is refused by `Config::parse`, which names it and prints the
 /// block to paste.
 ///
@@ -4672,7 +4672,7 @@ discount = 0.98
         );
     }
 
-    /// ADR 0023: naming a catalog model is enough. The dollar amounts are worked by hand from the
+    /// ADR 0024: naming a catalog model is enough. The dollar amounts are worked by hand from the
     /// vendors' pages (each entry's `source`), read 2026-12-23.
     #[test]
     fn a_catalog_model_needs_no_price_block_and_bills_the_published_rate() {

@@ -26,7 +26,7 @@
   and caps apply as before.
 
 ### Added
-- **A bundled model catalog (ADR 0023).** 463 models can be named in a ladder with no `[[price]]` block:
+- **A bundled model catalog (ADR 0024).** 463 models can be named in a ladder with no `[[price]]` block:
   127 at 9 vendors and 336 through OpenRouter. Each has its list price, the page it was read from and the
   date. A `[[price]]` block wins over it, and a model in neither is still refused.
 - `firstpass models [--provider NAME] [--json]` and `firstpass models check <provider/model>`.

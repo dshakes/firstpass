@@ -1,4 +1,4 @@
-//! `firstpass models`, and the startup and `doctor` warnings about catalog prices (ADR 0023).
+//! `firstpass models`, and the startup and `doctor` warnings about catalog prices (ADR 0024).
 //!
 //! `firstpass-core` has no clock, so "how old" is decided here.
 

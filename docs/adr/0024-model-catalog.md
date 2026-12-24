@@ -1,4 +1,4 @@
-# ADR 0023 — A bundled, dated model catalog
+# ADR 0024 — A bundled, dated model catalog
 
 - **Status:** Proposed (2026-12-23).
 - **Relates:** SPEC §8.4 (config), §9.1 (receipts), ADR 0017 (virtual keys).

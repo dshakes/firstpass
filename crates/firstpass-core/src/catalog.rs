@@ -1,4 +1,4 @@
-//! The bundled model catalog (ADR 0023): vendors' published prices and limits, as a dated snapshot.
+//! The bundled model catalog (ADR 0024): vendors' published prices and limits, as a dated snapshot.
 //!
 //! The data is `data/model-catalog.json`, compiled in. Every entry names the page it was read from
 //! and the date it was read. An operator's `[[price]]` block always wins over it, and a model in

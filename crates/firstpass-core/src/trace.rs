@@ -329,7 +329,7 @@ pub struct Trace {
     /// otherwise, so earlier receipts re-derive the same hash.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cost_estimated: bool,
-    /// Where the price of each model on this receipt came from (ADR 0023): `operator` for a
+    /// Where the price of each model on this receipt came from (ADR 0024): `operator` for a
     /// `[[price]]` block, `catalog:<date>` for the bundled catalog's entry of that date. In enforce
     /// mode, one entry per ladder rung, so the baseline's model is covered too; a passthrough
     /// receipt names the model it was billed as. An attempt whose model is missing here had no price,

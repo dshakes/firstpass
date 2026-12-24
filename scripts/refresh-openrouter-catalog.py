@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate the `openrouter/...` entries of the bundled model catalog (ADR 0023).
+"""Regenerate the `openrouter/...` entries of the bundled model catalog (ADR 0024).
 
     scripts/refresh-openrouter-catalog.py                       # fetch, dated today (UTC)
     scripts/refresh-openrouter-catalog.py --input models.json --as-of 2026-12-23

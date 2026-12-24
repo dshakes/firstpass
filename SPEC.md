@@ -812,7 +812,7 @@ attempt recorded, unless the request sends `x-firstpass-latency` (`<int>s|m|h|d`
 only the Anthropic provider has a batch path.
 
 A rung's price is the operator's `[[price]]` block, else the bundled catalog's entry (list price, source
-page and date, compiled in, never fetched), else the config is refused at parse (ADR 0023). `doctor` and
+page and date, compiled in, never fetched), else the config is refused at parse (ADR 0024). `doctor` and
 startup warn about a catalog price read more than 90 days ago.
 
 A `[[price]]` block may set `context_window` (tokens, input plus output; default the catalog's). A rung
@@ -1101,7 +1101,7 @@ All are optional and omitted when absent, so older receipts re-derive the same h
 | `skipped_rungs[]` | `{rung, model, reason}` for rungs not called: the request could not fit, could not be translated for the rung, or its provider had no credential; on a `translation_rejected` or `native_shape_unsupported` relay also rungs called and refused, `rejected_<status>` |
 | `client_gone` | `true` when the client hung up before its response was complete (§8.4) |
 | `cost_estimated` | `true` when `total_cost_usd` holds an estimate, because a call's usage was never read to its end |
-| `price_sources` | `{model: "operator" \| "catalog:<date>"}`: where each price came from (ADR 0023). Every ladder rung in enforce mode, the billed model on passthrough; a model with no price is absent |
+| `price_sources` | `{model: "operator" \| "catalog:<date>"}`: where each price came from (ADR 0024). Every ladder rung in enforce mode, the billed model on passthrough; a model with no price is absent |
 | `session_pin` | `{rule, pinned_before, pinned_after, switch}` (§8.4) |
 | `replica` | `{id, of}`: the replica that wrote the receipt, and how many were configured (§9.5) |
 | `stream_window` | `{hold_chars, released_chars, outcome, reason, first_release_ms, cost_estimated}` (§7.1a): the answer was streamed while being checked. `released_chars` left before the verdict |
