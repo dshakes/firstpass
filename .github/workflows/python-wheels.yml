@@ -14,6 +14,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish to PyPI (to finish a release whose tag run failed)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -61,18 +66,20 @@ jobs:
         with:
           working-directory: crates/firstpass-proxy
           command: sdist
-          args: --out dist
+          # Outside the crate: maturin 1.17 packs its own half-written archive when the output
+          # directory is inside the tree it is packaging, and fills the disk.
+          args: --out ${{ runner.temp }}/sdist
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-sdist
-          path: crates/firstpass-proxy/dist/*.tar.gz
+          path: ${{ runner.temp }}/sdist/*.tar.gz
 
   publish:
     name: publish to PyPI
     needs: [wheels, sdist]
     runs-on: ubuntu-latest
     # Trusted publishing; opt-in via repo variable once the PyPI publisher exists.
-    if: ${{ startsWith(github.ref, 'refs/tags/') && vars.PUBLISH_TO_PYPI == 'true' }}
+    if: ${{ (startsWith(github.ref, 'refs/tags/') || inputs.publish) && vars.PUBLISH_TO_PYPI == 'true' }}
     environment:
       name: pypi
       url: https://pypi.org/p/firstpass
