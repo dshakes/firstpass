@@ -80,7 +80,11 @@
   asked for an absurd `max_tokens` and whose client left before the answer was receipted at that many
   output tokens: $92 trillion for `u64::MAX` on a $5 model. So was an enforced one on a model whose
   context window is not known. The estimate now counts no more output than the largest window of any
-  model in the bundled catalog. Caps are unchanged: under a cap such a request was, and is, refused.
+  model in the bundled catalog for each answer, and no more than 128 answers. Caps are unchanged: under a
+  cap such a request was, and is, refused, and a receipt is what the cap held.
+- **`deploy/helm/tests/kind-team.sh`** runs two pods, virtual keys and a Redis on a kind cluster: a budget
+  over both pods, a revocation, Redis replaced by an empty one, a pod replaced. Run once, on a local
+  kind cluster with a Redis that has a password and no TLS; not on a managed Redis.
 
 ### Security
 These were found by review in the shared store above and **existed only on unreleased `main`**. No release,
@@ -98,12 +102,10 @@ v0.12.0 included, has that code. If you run several replicas from a `main` build
   released its in-flight slots.
 - **A Redis that was left behind by a failover and never demoted was believed again** by a replica whose
   address led back to it: with two local servers, that replica was served 15 more $0.10 calls on a key with
-  $0.50 left. The state now has a generation that each replica remembers, also on disk; a server with an
+  $0.50 left, and replicas that went there one after the other spent a $2 cap twice. A write-back now counts
+  only in a round that exists on one server, and a replica commits to it on disk first; a server with an
   earlier one is refused until every replica has written back. A pod with an empty store cannot tell: keep
   `persistence` on, and still fence the old primary.
-- **`deploy/helm/tests/kind-team.sh`** runs two pods, virtual keys and a Redis on a kind cluster: a budget
-  over both pods, a revocation, Redis replaced by an empty one, a pod replaced. Run once, on a local
-  kind cluster with a Redis that has a password and no TLS; not on a managed Redis.
 
 ## [0.12.0] - 2026-12-23
 

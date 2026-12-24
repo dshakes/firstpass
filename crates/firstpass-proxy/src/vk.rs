@@ -1546,37 +1546,56 @@ pub fn floors<'a>(
     body: &[u8],
     images: u64,
 ) -> Result<HashMap<String, f64>, String> {
-    floors_up_to(prices, models, body, images, u64::MAX)
+    Ok(floors_at(prices, models, body, images, output_cap(body)?))
 }
 
-/// What a receipt says one call to `model` may have cost when its usage was never read and no cap
-/// held it: its [`floors`] entry, with the output no more than any model in the bundled catalog can
-/// hold. A cap never uses this: there a request that asks for more than fits is refused, not cut
-/// down. `None` for a model with no price or a body [`floors`] cannot read.
-// ponytail: one bound for every model, the largest window in the catalog. Per model if a receipt
-// for a call nobody saw the end of ever needs to be closer.
-pub(crate) fn unread_cost(
-    prices: &firstpass_core::cost::PriceTable,
-    model: &str,
-    body: &[u8],
-) -> Option<f64> {
-    let largest = firstpass_core::catalog::entries()
+/// Answers one request is taken to ask for at most, on a receipt that no cap stands behind.
+// ponytail: an assumption, not a vendor's limit. It bounds an estimate nobody is charged by.
+const MOST_ANSWERS: u64 = 128;
+
+/// The output a receipt counts for a call whose usage was never read and that **no cap holds**:
+/// [`output_cap`], with no answer longer than the largest window of any model in the bundled catalog
+/// and no more than [`MOST_ANSWERS`] answers. A cap never uses this: there a request that asks for
+/// more than fits is refused, not cut down, and is charged what it reserved.
+///
+/// # Errors
+/// As [`floors`].
+// ponytail: one bound for every model. Per model if such a receipt ever needs to be closer.
+pub(crate) fn unread_output(body: &[u8]) -> Result<u64, String> {
+    let longest = firstpass_core::catalog::entries()
         .iter()
         .filter_map(|e| e.context_window.max(e.max_output))
         .max()
         .unwrap_or(u64::MAX);
-    let floors = floors_up_to(prices, std::iter::once(model), body, 0, largest).ok()?;
+    output_cap_within(body, longest, MOST_ANSWERS)
+}
+
+/// What a receipt says one call to `model` may have cost when its usage was never read: its
+/// [`floors`] entry, or with `capped` false (no cap holds the call) that entry at [`unread_output`].
+/// `None` for a model with no price or a body [`floors`] cannot read.
+pub(crate) fn unread_cost(
+    prices: &firstpass_core::cost::PriceTable,
+    model: &str,
+    body: &[u8],
+    capped: bool,
+) -> Option<f64> {
+    let out = if capped {
+        output_cap(body)
+    } else {
+        unread_output(body)
+    };
+    let floors = floors_at(prices, std::iter::once(model), body, 0, out.ok()?);
     floors.get(model).copied()
 }
 
-fn floors_up_to<'a>(
+/// [`floors`] for a request that may be billed `out` output tokens.
+fn floors_at<'a>(
     prices: &firstpass_core::cost::PriceTable,
     models: impl Iterator<Item = &'a str>,
     body: &[u8],
     images: u64,
-    most_output: u64,
-) -> Result<HashMap<String, f64>, String> {
-    let out = output_cap(body)?.min(most_output);
+    out: u64,
+) -> HashMap<String, f64> {
     // body.len() is bytes, but long_context_threshold is in tokens.  Bytes over-count tokens
     // (UTF-8 text tokenises at well under one token per byte), so the estimate is conservative:
     // the long-context tier activates earlier than it would on real token counts.  That is the
@@ -1592,7 +1611,7 @@ fn floors_up_to<'a>(
     // Use cost_with_cache (zero cache traffic) so the long-context tier is applied when
     // body bytes already exceed the threshold. A floor estimated at the base rate would
     // understate the worst case and allow a cap to be passed.
-    Ok(models
+    models
         .filter_map(|m| {
             prices.get(m).map(|p| {
                 (
@@ -1605,7 +1624,7 @@ fn floors_up_to<'a>(
                 )
             })
         })
-        .collect())
+        .collect()
 }
 
 /// The most output tokens `body` lets a vendor bill, over every answer it asks for (see [`floors`]).
@@ -1614,6 +1633,11 @@ fn floors_up_to<'a>(
 /// # Errors
 /// As [`floors`].
 pub(crate) fn output_cap(body: &[u8]) -> Result<u64, String> {
+    output_cap_within(body, u64::MAX, u64::MAX)
+}
+
+/// [`output_cap`] with no answer longer than `longest` tokens and no more than `most` answers.
+fn output_cap_within(body: &[u8], longest: u64, most: u64) -> Result<u64, String> {
     #[derive(serde::Deserialize)]
     struct Caps {
         max_tokens: Option<u64>,
@@ -1665,7 +1689,8 @@ pub(crate) fn output_cap(body: &[u8]) -> Result<u64, String> {
         c.n.max(gemini_cfg.and_then(|g| g.candidate_count))
             .unwrap_or(1)
             .max(1);
-    Ok(out.saturating_add(gemini_thinking).saturating_mul(answers))
+    let each = out.saturating_add(gemini_thinking).min(longest);
+    Ok(each.saturating_mul(answers.min(most)))
 }
 
 /// Per-key and per-team spend for the current UTC day, plus per-key in-flight counts (D4).
@@ -2132,6 +2157,11 @@ impl Meter {
         }
     }
 
+    /// Whether a cap holds this request: a virtual key's, or a `[budget]` one.
+    pub(crate) fn capped(&self) -> bool {
+        matches!(self, Meter::Vk(_) | Meter::Capped(..))
+    }
+
     /// The virtual-key grant, if this request has one.
     pub(crate) fn vk(&self) -> Option<&Arc<Grant>> {
         match self {
@@ -2360,10 +2390,11 @@ impl VkState {
     /// Hold `grant`'s worst case ([`Grant::reserve`]) against the team's cap as it is now, not as
     /// it was when the key was looked up: the body was read in between, and a cap lowered meanwhile
     /// binds this request. The shared store reads the cap itself, in the script that reserves.
-    /// `false`: refuse with 402. A cap that cannot be read allows nothing.
+    /// `false`: refuse with 402. Reads the store as [`VkState::authenticate`] does: under a
+    /// [`VkState::verify_slot`], and a cap that cannot be read refuses the request.
     ///
     /// # Errors
-    /// As [`Grant::reserve`].
+    /// As [`Grant::reserve`]; 429 when no slot is free, 401 when the store cannot be read.
     pub(crate) async fn reserve(
         self: &Arc<Self>,
         grant: &Grant,
@@ -2373,16 +2404,20 @@ impl VkState {
         if self.shared.is_some() {
             return grant.reserve(by_model, inbound).await;
         }
-        let (state, tenant) = (Arc::clone(self), grant.tenant.clone());
-        let read = move || state.store()?.team_budget(&tenant);
-        let cap = match tokio::task::spawn_blocking(read).await {
-            Ok(Ok(cap)) => cap.unwrap_or(0.0),
-            _ => {
-                tracing::warn!("a team's cap could not be read; refusing its request");
-                0.0
-            }
+        let Some(slot) = self.verify_slot().await else {
+            metrics::counter!("firstpass_vk_verify_shed_total").increment(1);
+            return Err(ProxyError::RateLimited);
         };
-        Ok(grant.reserve_floor_under(by_model, inbound, cap))
+        let (state, tenant) = (Arc::clone(self), grant.tenant.clone());
+        let read = move || {
+            let _slot = slot;
+            state.store()?.team_budget(&tenant)
+        };
+        let Ok(Ok(cap)) = tokio::task::spawn_blocking(read).await else {
+            tracing::warn!("a team's cap could not be read; denying its request");
+            return Err(ProxyError::Unauthorized);
+        };
+        Ok(grant.reserve_floor_under(by_model, inbound, cap.unwrap_or(0.0)))
     }
 
     /// Verify a presented key and read its team's cap. Blocking (SQLite): call it from

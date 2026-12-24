@@ -374,18 +374,21 @@ fn nano_down(usd: f64) -> i64 {
 // fp:vk:ready, fp:vk:owner, fp:vk:beat   hashes by replica: server confirmed, "<server>|<process>",
 //                       last report. A process is named by when it joined, so names have an order.
 //                       An owner from another server is out of date and claims nothing.
-// fp:vk:gen       how many times the state was confirmed by every replica, on any server: one more
-//                 each time. A replica remembers the highest it has seen.
+// fp:vk:gen       the highest generation any caller has brought here. A replica remembers the highest it
+//                 has committed to.
+// fp:vk:round     "<server>|<generation>": the round of write-backs that is open or confirmed here. A
+//                 generation is made by one replica for one write-back, so no two servers have the
+//                 same round. fp:vk:ready names the round each replica has written back in.
 // fp:vk:ver       changes when keys, revocations or teams do
 
 /// Shared by every script below. The clock is Redis's, so replicas cannot disagree about the day. A
 /// server that was demoted refuses, also what only reads: its state is on the way to being old. So
 /// does one that was told to evict: from then on nothing in it can be relied on.
 ///
-/// `SEEN` is set in front of it ([`call_as`]): the latest confirmed state the caller has seen. A
-/// server that holds an earlier one was left behind: another took its place, the replicas confirmed
-/// their state there, and this one was never demoted. Its state is unconfirmed from then on, as
-/// after a restart, until every replica has written back its part here.
+/// `SEEN` is set in front of it ([`call_as`]): the generation the caller has committed to. A server
+/// that holds an earlier one was left behind: another took its place, the caller wrote its state
+/// back there, and this one was never demoted. Its state is unconfirmed from then on, and nobody's
+/// earlier write-back counts, until every replica has written back in a new round here.
 const PRELUDE: &str = r"
 local repl,mem=redis.call('INFO','replication'),redis.call('INFO','memory')
 if not string.find(repl,'role:master',1,true) then
@@ -402,12 +405,17 @@ local ms=t[1]*1000+math.floor(t[2]/1000)
 local day=math.floor(t[1]/86400)
 local function s(n) return string.format('%.0f',n) end
 local gen=tonumber(redis.call('GET','fp:vk:gen') or '0')
+if not gen or gen~=gen or gen<0 or gen>MAX or gen~=math.floor(gen) then gen=0 end
 if gen<SEEN then
   gen=SEEN
   redis.call('SET','fp:vk:gen',s(gen))
-  redis.call('DEL','fp:vk:run','fp:vk:ready')
+  redis.call('DEL','fp:vk:run','fp:vk:ready','fp:vk:owner','fp:vk:round')
 end
+-- The round, if it was opened on this server as it is now.
+local tok=redis.call('GET','fp:vk:round')
+if not (run and tok and string.sub(tok,1,#run+1)==run..'|') then tok=nil end
 local function ready() return run and redis.call('GET','fp:vk:run')==run end
+local function wrote(o) return tok~=nil and redis.call('HGET','fp:vk:ready',o)==tok end
 local function who(o,i)
   local w=redis.call('HGET','fp:vk:owner',o)
   if not w or string.sub(w,1,#run+1)~=run..'|' then return 'restoring' end
@@ -505,7 +513,7 @@ return {'ok',s(ms),s(day),s(n)}
 /// a repeat changes nothing.
 const SETTLE: &str = r"
 local o=ARGV[1]
-if redis.call('HGET','fp:vk:ready',o)~=run then return {'restoring',s(ms),s(day)} end
+if not wrote(o) then return {'restoring',s(ms),s(day)} end
 local w=who(o,ARGV[2])
 if w then return {w,s(ms),s(day)} end
 for i=4,#ARGV,2 do amount(ARGV[i]) end
@@ -525,7 +533,7 @@ return {'ok',s(ms),s(day)}
 ";
 
 /// `replica process silent-ms version-copied replicas`: report, and take back the slots of silent
-/// replicas. Answers with the replicas that have not confirmed the state, and the generation.
+/// replicas. Answers with the replicas that have not confirmed the state.
 ///
 /// Only slots are taken back. The reservations stay open, so that a replica that was cut off and not
 /// killed can still settle them at what they cost. It takes its slots again when it reports. After an
@@ -534,7 +542,7 @@ const BEAT: &str = r"
 local o,silent=ARGV[1],tonumber(ARGV[3])
 local w=who(o,ARGV[2])
 if w then return {w,s(ms),s(day)} end
-if redis.call('HGET','fp:vk:ready',o)~=run then return {'restoring',s(ms),s(day)} end
+if not wrote(o) then return {'restoring',s(ms),s(day)} end
 local function age(v) return ms-tonumber(string.match(v,'^(%d+)|')) end
 local last=redis.call('HGET','fp:vk:beat',o)
 redis.call('HSET','fp:vk:beat',o,s(ms)..'|'..ARGV[4])
@@ -558,14 +566,20 @@ for i=2,4 do redis.call('DEL',U..s(day-i)) end
 local missing={}
 if not ready() then
   for i=0,tonumber(ARGV[5])-1 do
-    if redis.call('HGET','fp:vk:ready',s(i))~=run then missing[#missing+1]=s(i) end
+    if not wrote(s(i)) then missing[#missing+1]=s(i) end
   end
 end
 return {'ok',s(ms),s(day),redis.call('GET','fp:vk:ver') or '0',ready() and '1' or '0',
-  table.concat(missing,', '),s(gen)}
+  table.concat(missing,', ')}
 ";
 
-/// `replica process replicas boot|live state deadline-ms`: write back what this replica knows.
+/// `replica process replicas boot|live state deadline-ms join|open`: write back what this replica
+/// knows.
+///
+/// A write-back counts in one round. `join` counts in the round that is open here, if `SEEN` is its
+/// generation; `open` starts a round at `SEEN`, if nobody has brought a later generation and no round
+/// is open. Otherwise the answer is `behind`, the open round's generation (or none) and the latest
+/// generation, and nothing was written.
 ///
 /// `live` replaces what Redis says this replica spent; it knows better. `boot` (a new process) keeps
 /// the larger of what Redis says and what the receipts say plus the old process's open reservations,
@@ -586,7 +600,15 @@ if who(o,ARGV[2])=='fenced'
   and (not boot or string.sub(redis.call('HGET','fp:vk:owner',o),#run+2)>ARGV[2]) then
   return {'fenced',s(ms),s(day)}
 end
-if not boot and redis.call('HGET','fp:vk:ready',o)==run then return {'ok',s(ms),s(day)} end
+if not boot and wrote(o) then return {'ok',s(ms),s(day)} end
+if not tok then
+  if ARGV[7]~='open' or SEEN<gen then return {'behind',s(ms),s(day),'',s(gen)} end
+  tok=run..'|'..s(gen)
+  redis.call('SET','fp:vk:round',tok)
+  redis.call('DEL','fp:vk:run','fp:vk:ready')
+elseif string.sub(tok,#run+2)~=s(SEEN) then
+  return {'behind',s(ms),s(day),string.sub(tok,#run+2),s(gen)}
+end
 redis.call('HSET','fp:vk:owner',o,run..'|'..ARGV[2])
 local lost={}
 for _,v in ipairs(redis.call('HVALS',OPEN..o)) do
@@ -628,15 +650,12 @@ if not ready() then
     if not now or tonumber(v)<tonumber(now) then redis.call('HSET','fp:vk:teams',te,v) end
   end
 end
-redis.call('HSET','fp:vk:ready',o,run)
+redis.call('HSET','fp:vk:ready',o,tok)
 local everyone=true
 for i=0,tonumber(ARGV[3])-1 do
-  if redis.call('HGET','fp:vk:ready',s(i))~=run then everyone=false end
+  if not wrote(s(i)) then everyone=false end
 end
-if everyone and redis.call('GET','fp:vk:run')~=run then
-  redis.call('SET','fp:vk:run',run)
-  redis.call('SET','fp:vk:gen',s(gen+1))
-end
+if everyone then redis.call('SET','fp:vk:run',run) end
 redis.call('INCR','fp:vk:ver')
 redis.call('HSET','fp:vk:beat',o,s(ms)..'|0')
 local out={'ok',s(ms),s(day)}
@@ -721,6 +740,18 @@ fn at<T: std::str::FromStr>(out: &[String], i: usize) -> Result<T, SharedError> 
 }
 
 // ---- one replica's side ------------------------------------------------------------------------
+
+/// Replicas a generation can tell apart.
+const MOST_REPLICAS: u64 = 1024;
+
+/// The next generation after `above` that only replica `ordinal` makes: no two replicas open a
+/// round with the same one. `None` when the numbers Lua can count have run out.
+fn next_generation(ordinal: u64, above: u64) -> Option<u64> {
+    let next = (above / MOST_REPLICAS + 1)
+        .checked_mul(MOST_REPLICAS)?
+        .checked_add(ordinal)?;
+    (ordinal < MOST_REPLICAS && next < MAX_NANO as u64).then_some(next)
+}
 
 #[derive(Debug)]
 struct Open {
@@ -841,6 +872,11 @@ impl Cluster {
         of: u32,
         db_path: &str,
     ) -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
+        if u64::from(ordinal) >= MOST_REPLICAS {
+            let what =
+                format!("replica {ordinal}: at most {MOST_REPLICAS} replicas can share a store");
+            return Err(SharedError::Connect(what).into());
+        }
         let conn = Conn::open(url).await?;
         // Today is Redis's day, not this machine's.
         let ms: i64 = at(&call(&conn, BEATS, &[]).await?, 0)?;
@@ -1163,14 +1199,19 @@ impl Cluster {
             self.call(BEAT, &args).await
         };
         let out = beat(copied).await?;
-        self.saw(at(&out, 6)?).await;
         *waiting_for = out.get(5).cloned().unwrap_or_default();
         let confirmed = out.get(4).map(String::as_str) == Some("1");
         // A copy taken before every replica has reported could lack a revocation one of them has.
         if !confirmed || out.get(3) == Some(copied) {
             return Ok(());
         }
-        let (version, defs) = read_all(&self.conn).await.map(|a| (a.version, a.defs))?;
+        // As this replica, so that a server it has left behind is not copied from; and only what
+        // is still confirmed, should the server behind the address have changed since the report.
+        let all = read_all(&self.conn, self.seen.load(Ordering::Acquire)).await?;
+        if !all.confirmed {
+            return Ok(());
+        }
+        let (version, defs) = (all.version, all.defs);
         let path = self.db_path.clone();
         let wrote = tokio::task::spawn_blocking(move || VkStore::open(&path)?.mirror(&defs)).await;
         match wrote {
@@ -1186,12 +1227,12 @@ impl Cluster {
         }
     }
 
-    /// Remember the generation of the state, here and in this replica's store: a server that holds
-    /// an earlier one is not believed again, by this process or the next.
-    // ponytail: learned with the report, so up to SYNC_EVERY after the state was confirmed. Every
-    // script could answer with it if that second ever matters.
+    /// Commit to `generation`, here and in this replica's store, before writing back in its round:
+    /// a server that holds an earlier one is not believed again, by this process or the next.
     async fn saw(&self, generation: u64) {
-        if self.seen.fetch_max(generation, Ordering::AcqRel) >= generation {
+        if generation >= MAX_NANO as u64
+            || self.seen.fetch_max(generation, Ordering::AcqRel) >= generation
+        {
             return;
         }
         let path = self.db_path.clone();
@@ -1221,7 +1262,61 @@ impl Cluster {
         self.publish(false, defs).await
     }
 
+    /// Write back in the round that is open on this server, or open one. Either way this replica
+    /// has committed to the round's generation before its write-back counts there.
     async fn publish(&self, boot: bool, defs: Defs) -> Result<(), SharedError> {
+        let ordinal: u64 = self.ordinal.parse().unwrap_or(u64::MAX);
+        let mut how = "join";
+        // Another replica may open a later round in between; each of those is one more turn.
+        for _ in 0..8 {
+            let out = self.write_back(boot, &defs, how).await?;
+            match out[0].as_str() {
+                "ok" => {
+                    if boot {
+                        let mut l = self.lock();
+                        l.day = at(&out, 2)?;
+                        l.spent.clear();
+                        for pair in out[3..].chunks_exact(2) {
+                            let nano =
+                                pair[1].parse().map_err(|_| SharedError::Corrupt("spend"))?;
+                            l.spent.insert(pair[0].clone(), nano);
+                        }
+                    }
+                    return Ok(());
+                }
+                "behind" => {
+                    let latest: u64 = at(&out, 4)?;
+                    let generation = match out.get(3).and_then(|round| round.parse().ok()) {
+                        Some(round) => {
+                            how = "join";
+                            round
+                        }
+                        None => {
+                            how = "open";
+                            let above = latest.max(self.seen.load(Ordering::Acquire));
+                            next_generation(ordinal, above)
+                                .ok_or(SharedError::Corrupt("generation"))?
+                        }
+                    };
+                    if generation >= MAX_NANO as u64 {
+                        return Err(SharedError::Corrupt("generation"));
+                    }
+                    self.saw(generation).await;
+                }
+                _ => break,
+            }
+        }
+        Err(SharedError::Unreachable(
+            "the answer came too late".to_owned(),
+        ))
+    }
+
+    async fn write_back(
+        &self,
+        boot: bool,
+        defs: &Defs,
+        how: &str,
+    ) -> Result<Vec<String>, SharedError> {
         // The clock for the deadline: this may be another server than the last one heard from.
         let ms = at(&call(&self.conn, BEATS, &[]).await?, 0)?;
         self.lock().clock = Some((ms, Instant::now()));
@@ -1245,23 +1340,16 @@ impl Cluster {
         };
         let mode = if boot { "boot" } else { "live" };
         let (of, deadline) = (self.of.to_string(), self.lock().deadline()?.to_string());
-        let args = [&*self.ordinal, &self.process, &of, mode, &state, &deadline];
-        let out = self.call(PUBLISH, &args).await?;
-        if out[0] != "ok" {
-            return Err(SharedError::Unreachable(
-                "the answer came too late".to_owned(),
-            ));
-        }
-        if boot {
-            let mut l = self.lock();
-            l.day = at(&out, 2)?;
-            l.spent.clear();
-            for pair in out[3..].chunks_exact(2) {
-                let nano = pair[1].parse().map_err(|_| SharedError::Corrupt("spend"))?;
-                l.spent.insert(pair[0].clone(), nano);
-            }
-        }
-        Ok(())
+        let args = [
+            &*self.ordinal,
+            &self.process,
+            &of,
+            mode,
+            &state,
+            &deadline,
+            how,
+        ];
+        self.call(PUBLISH, &args).await
     }
 }
 
@@ -1272,14 +1360,14 @@ struct All {
     confirmed: bool,
 }
 
-async fn read_all(conn: &Conn) -> Result<All, SharedError> {
+async fn read_all(conn: &Conn, seen: u64) -> Result<All, SharedError> {
     #[derive(serde::Deserialize)]
     struct Body {
         #[serde(flatten)]
         defs: Defs,
         used: HashMap<String, String>,
     }
-    let out = call(conn, READ_ALL, &[]).await?;
+    let out = call_as(conn, seen, READ_ALL, &[]).await?;
     let body = out.get(5).ok_or(SharedError::Corrupt("answer"))?;
     let body: Body = serde_json::from_str(body).map_err(|_| SharedError::Corrupt("keys"))?;
     let used = body.used.into_iter();
@@ -1407,7 +1495,7 @@ impl Admin {
         &self,
         team: Option<&str>,
     ) -> Result<(Vec<KeyRecord>, Vec<(String, f64)>, bool), VkError> {
-        let all = read_all(&self.0).await?;
+        let all = read_all(&self.0, 0).await?;
         let mut keys = all.defs.records()?;
         keys.retain(|k| team.is_none_or(|t| t == k.tenant));
         Ok((keys, all.used, all.confirmed))
@@ -1608,8 +1696,18 @@ mod tests {
         let publish = async |process: &str, mode: &str, used: &str, deadline: &str| {
             let state = serde_json::json!({ "day": c.lock().day.to_string(), "keys": {},
                 "used": { format!("k:{id}"): used }, "last": {}, "open": {}, "revoked": {}, "teams": {} });
-            let args = ["0", process, "1", mode, &state.to_string(), deadline];
-            call(&conn, PUBLISH, &args).await.map(|out| out[0].clone())
+            let args = [
+                "0",
+                process,
+                "1",
+                mode,
+                &state.to_string(),
+                deadline,
+                "join",
+            ];
+            let seen = c.seen.load(Ordering::Acquire);
+            let out = call_as(&conn, seen, PUBLISH, &args).await;
+            out.map(|out| out[0].clone())
         };
         let unready = "return {tostring(redis.call('HDEL','fp:vk:ready','0'))}";
         let day = "local h='fp:vk:use:'..math.floor(redis.call('TIME')[1]/86400) ";
@@ -1651,8 +1749,9 @@ mod tests {
         let state =
             r#"{"day":"0","keys":{},"used":{},"last":{},"open":{},"revoked":{},"teams":{}}"#;
         let other = "9999999999999-x";
-        let boot = ["1", other, "1", "boot", state, &far];
-        call(&conn, PUBLISH, &boot).await.unwrap();
+        let boot = ["1", other, "1", "boot", state, &far, "join"];
+        let seen = c.seen.load(Ordering::Acquire);
+        assert_eq!(call_as(&conn, seen, PUBLISH, &boot).await.unwrap()[0], "ok");
         let beat = ["1", other, "15000", "0", "1"];
         call(&conn, BEAT, &beat).await.unwrap();
         let silence = async |replicas: &str| {
@@ -1729,26 +1828,65 @@ mod tests {
         busy.settle("z".to_owned(), 5e-9);
         assert_eq!(busy.lock().used()["k:k"], 5);
 
-        // A replica that has seen a later confirmed state than this server holds: the server was
-        // left behind. It is unconfirmed until its replicas have written back their part, which
-        // makes a later generation yet, and that is kept in the replica's store.
+        // A caller that has committed to a later generation than this server holds: the server was
+        // left behind. Nobody's write-back counts any more, and none does until it is made in a
+        // round: one that the replica opens at a generation only it makes, or one it finds open
+        // and has committed to first.
         let report = async || c.report(&mut String::new(), &mut String::new()).await;
         report().await.unwrap();
         let seen = c.seen.load(Ordering::Acquire);
-        assert!(seen >= 1 && call_as(&conn, seen, LOOKUP, &[id]).await.is_ok());
-        let ahead = call_as(&conn, seen + 4, LOOKUP, &[id]).await;
-        assert!(matches!(ahead, Err(SharedError::Restoring)));
+        assert!(seen >= MOST_REPLICAS && call_as(&conn, seen, LOOKUP, &[id]).await.is_ok());
+        let ahead = seen + 5 * MOST_REPLICAS + 7;
+        let left = call_as(&conn, ahead, LOOKUP, &[id]).await;
+        assert!(matches!(left, Err(SharedError::Restoring)));
         assert!(matches!(
             call(&conn, LOOKUP, &[id]).await,
             Err(SharedError::Restoring)
         ));
+        let state =
+            r#"{"day":"0","keys":{},"used":{},"last":{},"open":{},"revoked":{},"teams":{}}"#;
+        let write = async |seen: u64, how: &str| {
+            let args = ["0", &c.process, "1", "live", state, &far, how];
+            call_as(&conn, seen, PUBLISH, &args).await.unwrap()
+        };
+        // No round to join, and none to open below what was brought here or at a round's number
+        // that is not the caller's own commitment.
+        assert_eq!(
+            write(seen, "join").await[3..],
+            [String::new(), ahead.to_string()]
+        );
+        assert_eq!(write(seen, "open").await[0], "behind");
         c.restore().await.unwrap();
         report().await.unwrap();
-        assert_eq!(c.seen.load(Ordering::Acquire), seen + 5);
+        let round = c.seen.load(Ordering::Acquire);
+        assert_eq!(round, next_generation(0, ahead).unwrap());
         let kept = VkStore::open(db.to_str().unwrap()).unwrap();
-        assert_eq!(kept.seen_generation().unwrap(), seen + 5);
+        assert_eq!(kept.seen_generation().unwrap(), round);
         kept.saw_generation(1).unwrap();
-        assert_eq!(kept.seen_generation().unwrap(), seen + 5);
+        assert_eq!(kept.seen_generation().unwrap(), round);
+        // In an open round, only a caller that has committed to it counts.
+        assert_eq!(write(round, "join").await[0], "ok");
+        let unready = "return {tostring(redis.call('HDEL','fp:vk:ready','0'))}";
+        conn.eval(unready, &[]).await.unwrap();
+        let late = write(seen, "join").await;
+        assert_eq!((late[0].as_str(), &late[3]), ("behind", &round.to_string()));
+        assert_eq!(write(round, "open").await[0], "ok");
+        // A generation that is no number is none, so this server is behind every caller: nothing in
+        // it is believed until it is written back.
+        for bad in ["x", "inf", "nan", "-7", "2.5", "9007199254740992"] {
+            let set = "redis.call('SET','fp:vk:gen',ARGV[1]) return {'ok'}";
+            conn.eval(set, &[bad]).await.unwrap();
+            let seen = c.seen.load(Ordering::Acquire);
+            let found = call_as(&conn, seen, LOOKUP, &[id]).await;
+            assert!(matches!(found, Err(SharedError::Restoring)), "{bad}");
+            c.restore().await.unwrap();
+            let seen = c.seen.load(Ordering::Acquire);
+            assert!(call_as(&conn, seen, LOOKUP, &[id]).await.is_ok(), "{bad}");
+        }
+        assert_eq!(next_generation(3, 5), Some(MOST_REPLICAS + 3));
+        assert_eq!(next_generation(0, MOST_REPLICAS), Some(2 * MOST_REPLICAS));
+        assert_eq!(next_generation(MOST_REPLICAS, 0), None);
+        assert_eq!(next_generation(1, MAX_NANO as u64), None);
 
         assert!(c.verify(key.plaintext()).await.unwrap().is_some());
         admin.revoke(id, now).await.unwrap();

@@ -1712,3 +1712,71 @@ async fn an_absurd_output_cap_does_not_make_an_absurd_receipt() {
         assert!(cost > 0.0 && cost < 1e3, "{case}: receipt says ${cost}");
     }
 }
+
+/// Under a cap the receipt of a call nobody saw the end of is what the cap held, every answer the
+/// request asked for: were it cut down, the day's budget would admit calls a vendor may bill for.
+#[tokio::test]
+async fn a_capped_call_is_receipted_at_what_was_held_however_much_it_asked_for() {
+    let price = "[[price]]\nmodel = \"openai/big\"\ninput_per_mtok = 0.0\noutput_per_mtok = 10.0\n";
+    // More answers than a receipt without a cap would count.
+    let body = json!({"model": "big", "n": 200, "max_tokens": 128_000, "stream": true,
+        "messages": [{"role": "user", "content": "hi"}]})
+    .to_string();
+    let worst = 200.0 * 128_000.0 * 10.0 / 1e6;
+    let cap = worst * 2.2;
+    let (url, calls) = vendor(move |_| async move {
+        let (tx, rx) = mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(1);
+        tx.send(Ok(Chat.first_event().into())).await.unwrap();
+        std::mem::forget(tx);
+        sse(Body::from_stream(Chunks(rx)))
+    })
+    .await;
+    let budget = format!("{price}[budget]\nper_day_usd = {cap}\n");
+    let (state, mut rx) = app_state(&url, &[HAIKU], &budget);
+    let addr = serve(&state, 4).await;
+    let headers = "x-firstpass-mode: observe\r\nauthorization: Bearer caller\r\n";
+    for sent in 1..=4 {
+        let mut client = send(addr, CHAT, headers, &body).await;
+        let mut buf = [0; 4096];
+        let _ = client.read(&mut buf).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(client);
+        if sent <= 2 {
+            let t = receipt(&mut rx).await;
+            assert!((t.final_.total_cost_usd - worst).abs() < 1e-9, "{sent}");
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "the cap is for two");
+}
+
+/// So does a relayed stream that had begun: with no cap, its receipt is bounded too.
+#[tokio::test]
+async fn an_absurd_output_cap_does_not_make_an_absurd_receipt_of_a_stream_that_began() {
+    let (url, _calls) = vendor(move |_| async move {
+        let (tx, rx) = mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(1);
+        tx.send(Ok(Messages.first_event().into())).await.unwrap();
+        std::mem::forget(tx);
+        sse(Body::from_stream(Chunks(rx)))
+    })
+    .await;
+    let (state, mut rx) = app_state(&url, &[HAIKU], "");
+    let addr = serve(&state, 1).await;
+    let headers = "x-firstpass-mode: observe\r\nx-api-key: caller\r\n";
+    let mut asked = serde_json::from_str::<Value>(&Messages.body(true, u64::MAX, "hi")).unwrap();
+    asked["n"] = json!(u64::MAX);
+    let mut client = send(addr, MESSAGES, headers, &asked.to_string()).await;
+    let mut got = String::new();
+    while !got.contains("message_start") {
+        let mut buf = [0; 4096];
+        let n = client.read(&mut buf).await.unwrap();
+        assert!(n > 0);
+        got.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+    drop(client);
+    let t = receipt(&mut rx).await;
+    let cost = t.final_.total_cost_usd;
+    assert!(
+        t.cost_estimated && cost > 0.0 && cost < 1e5,
+        "receipt says ${cost}"
+    );
+}

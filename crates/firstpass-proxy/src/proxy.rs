@@ -5812,7 +5812,15 @@ fn stream_trace_callback(
         }
         let estimate = (unknown && on_receipt).then(|| {
             let model = body_model(&req_body).or_else(|| model_hint.clone());
-            unfinished_cost(&config, provider, model.as_deref(), &req_body, &usage)
+            let capped = key.capped();
+            unfinished_cost(
+                &config,
+                provider,
+                model.as_deref(),
+                &req_body,
+                &usage,
+                capped,
+            )
         });
         let gone = reason == SseEndReason::Dropped && !usage.completed;
         let mut trace = if !upstream_success {
@@ -6259,7 +6267,7 @@ impl Answer {
                 return 0.0;
             }
             let model = body_model(body).or_else(|| model_hint.map(str::to_owned));
-            worst_case(config, provider, model.as_deref(), body)
+            worst_case(config, provider, model.as_deref(), body, key.capped())
         };
         let mut trace = match self {
             Self::Free => build_error_trace(config, body, latency_ms, session, provider, api),
@@ -6331,13 +6339,19 @@ fn reports_usage(trace: &Trace) -> bool {
     trace.attempts.iter().any(used)
 }
 
-/// The most one relayed call can have cost ([`crate::vk::unread_cost`]); 0 for a model with no
-/// price.
-fn worst_case(config: &ProxyConfig, provider: &str, model: Option<&str>, body: &[u8]) -> f64 {
+/// The most one relayed call can have cost ([`crate::vk::unread_cost`]: as the caps hold it when
+/// one does, `capped`); 0 for a model with no price.
+fn worst_case(
+    config: &ProxyConfig,
+    provider: &str,
+    model: Option<&str>,
+    body: &[u8],
+    capped: bool,
+) -> f64 {
     let Some(rung) = model.map(|m| rung_of(provider, m)) else {
         return 0.0;
     };
-    crate::vk::unread_cost(&config.prices, &rung, body).unwrap_or(0.0)
+    crate::vk::unread_cost(&config.prices, &rung, body, capped).unwrap_or(0.0)
 }
 
 /// The most a stream that broke off can have cost: the input the vendor reported (it does so at the
@@ -6348,12 +6362,18 @@ fn unfinished_cost(
     model: Option<&str>,
     body: &[u8],
     usage: &SseUsage,
+    capped: bool,
 ) -> f64 {
     let known = usage.in_tokens + usage.cache_read_tokens + usage.cache_write_tokens > 0;
-    let cap = crate::vk::output_cap(body).ok().filter(|_| known);
+    let cap = if capped {
+        crate::vk::output_cap(body)
+    } else {
+        crate::vk::unread_output(body)
+    };
+    let cap = cap.ok().filter(|_| known);
     let served = usage.model.as_deref().or(model);
     let (Some(cap), Some(served)) = (cap, served) else {
-        return worst_case(config, provider, model, body);
+        return worst_case(config, provider, model, body, capped);
     };
     let billed = firstpass_core::TokenUse {
         input: usage.in_tokens,
@@ -18179,7 +18199,7 @@ mod tests {
     async fn byok_daily_budget_blocks_with_402_per_key() {
         use axum::http::StatusCode;
         let defaults = ProxyConfig::from_lookup(|_| None).unwrap();
-        let worst = worst_case(&defaults, "anthropic", Some(BUDGET_HAIKU), BYOK_REQ);
+        let worst = worst_case(&defaults, "anthropic", Some(BUDGET_HAIKU), BYOK_REQ, true);
         assert!(worst > 0.0);
         let (state, mut rx) = byok_state(worst, std::time::Duration::ZERO).await;
         let anon = || {
