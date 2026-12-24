@@ -94,6 +94,7 @@ No metric carries a tenant, session or prompt.
 | `firstpass_byok_over_budget_total` | counter | | Requests refused because their worst case did not fit the caller's daily cap. |
 | `firstpass_vk_over_budget_total` | counter | | Requests refused because a virtual key was over its cap. |
 | `firstpass_vk_verify_shed_total` | counter | | Requests answered 429 because too many key checks were running. |
+| `firstpass_vk_store_unavailable_total` | counter | | Virtual-key requests answered 503 because the shared Redis gave no answer. |
 | `firstpass_vk_floor_surcharge_usd_total` | gauge | | USD charged to virtual keys above their receipts, for calls with unknown usage. |
 | `firstpass_switch_penalty_estimated_usd_total` | gauge | | Estimated prompt-cache cost of switching models mid-session. |
 | `firstpass_switch_penalty_billed_usd_total` | gauge | | The same, from billed tokens where known. |
@@ -105,6 +106,7 @@ No metric carries a tenant, session or prompt.
 | `firstpass_request_slots` | gauge | | `FIRSTPASS_MAX_CONCURRENCY`. Probes and `/metrics` take none. |
 | `firstpass_request_slots_in_use` | gauge | | Requests holding a slot. When it stays equal to the limit, others are queueing. |
 | `firstpass_detached_calls` | gauge | | Requests still running after their client left. Each ends within `FIRSTPASS_DISCONNECT_GRACE_SECS`. |
+| `firstpass_shared_store_up` | gauge | | Several replicas with virtual keys: 1 while this one is in touch with the shared Redis. At 0 every virtual key is refused. |
 
 ## Upstream
 
@@ -138,6 +140,7 @@ No metric carries a tenant, session or prompt.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
+| `firstpass_mcp_store_unavailable_total` | counter | | MCP requests answered 503 because the shared Redis gave no answer. |
 | `firstpass_mcp_receipts_healthy` | gauge | | 1 while tool receipts can be written. At 0 tool calls are refused until a restart. |
 | `firstpass_mcp_receipt_append_failures_total` | counter | | Tool receipts that could not be written. |
 | `firstpass_mcp_tool_changed_total` | counter | | Tools whose definition changed since first seen. |

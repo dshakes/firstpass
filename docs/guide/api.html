@@ -242,6 +242,7 @@ curl http://localhost:8080/healthz           # 200 when up</code></pre></div>
   <div class="row"><div class="k">firstpass_mcp_server_requests_dropped_total</div><div class="v">Server-to-client requests dropped from a relayed stream.</div></div>
   <div class="row"><div class="k">firstpass_mcp_sse_events_dropped_total</div><div class="v">SSE events dropped by the relay.</div></div>
   <div class="row"><div class="k">firstpass_mcp_receipt_append_failures_total</div><div class="v">Tool receipts that failed to append. After one, every later <code>tools/call</code> is <code>audit_backlog</code> until restart.</div></div>
+  <div class="row"><div class="k">firstpass_mcp_store_unavailable_total</div><div class="v">Requests answered <code>503</code> (<code>-32015</code>) because the shared Redis gave no answer (several replicas). They are not forwarded and not receipted.</div></div>
   <div class="row"><div class="k">firstpass_mcp_receipts_healthy</div><div class="v">Gauge: <code>1</code> while the tool-receipt writer is healthy, <code>0</code> after an append failure.</div></div>
 </div>
 <p>Every <code>tools/call</code> that is forwarded or denied by policy gets a receipt in a second hash chain. A call refused for capacity (the 429 and 503 rows above) is not forwarded and not receipted; see <a href="receipts.html#tool-receipts">Receipts</a>. Arguments are stored as a hash and a size only.</p>
@@ -319,9 +320,10 @@ output_per_mtok = 0.0</code></pre></div>
 <div class="defs">
   <div class="row"><div class="k">firstpass_vk_over_budget_total</div><div class="v">Requests refused with <code>402</code> because of a virtual key's or team's budget or in-flight bound.</div></div>
   <div class="row"><div class="k">firstpass_vk_verify_shed_total</div><div class="v">Requests answered <code>429</code> because the 64 verification slots stayed busy for 50 ms.</div></div>
+  <div class="row"><div class="k">firstpass_vk_store_unavailable_total</div><div class="v">Requests answered <code>503</code> because the shared Redis gave no answer (several replicas).</div></div>
   <div class="row"><div class="k">firstpass_vk_floor_surcharge_usd_total</div><div class="v">Gauge, USD, no labels: how far the daily ledger exceeds the receipts because of floor surcharges. Reconciles ledger and receipts (<a href="receipts.html#key-id">details</a>).</div></div>
 </div>
-<div class="note warn"><span class="nt">Limits</span> Budgets are per process, so virtual keys need one replica: with <code>FIRSTPASS_REPLICAS</code> above 1 the proxy does not start. A restart forgets floor surcharges and in-flight reservations, and a process abort loses dispatched-but-unreceipted calls. Failed key lookups have no rate limit beyond the verification queue. Shadow, probe and paired-challenger evaluations are skipped for virtual-key requests. See <a href="configuration.html#virtual-keys">Configuration</a> for the full list.</div>
+<div class="note warn"><span class="nt">Limits</span> Several replicas need a <a href="configuration.html#shared-store">shared Redis</a>, without which budgets are per process. Then a restart forgets floor surcharges and in-flight reservations, and a process abort loses dispatched-but-unreceipted calls. Failed key lookups have no rate limit beyond the verification queue. Shadow, probe and paired-challenger evaluations are skipped for virtual-key requests. See <a href="configuration.html#virtual-keys">Configuration</a> for the full list.</div>
 <div class="recap">Virtual keys are an experimental, default-off, strict mode: refuse what is not reviewed, cap what is. The 402 is the budget, the 400 is the compatibility cost.</div>
 
 <h2 id="mcp">MCP server tools<a class="anchor" href="#mcp" aria-label="Link to this section">#</a></h2>

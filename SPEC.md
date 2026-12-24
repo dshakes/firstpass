@@ -300,8 +300,8 @@ the metrics are in `docs/guide/api.html#mcp-gateway`.
 
 **Limits.** HTTP transport only (no stdio upstreams). One shared operator credential per upstream,
 so no per-user OAuth. Tool results are not scanned. Argument validation covers a subset of JSON
-Schema and marks partial validation on the receipt. Session bindings, tool pins and caches are
-per-process, so the gateway does not start with more than one replica (§9.5). A tool that silently drops out of
+Schema and marks partial validation on the receipt. Session bindings, tool pins and lists are kept in
+the process, or with `FIRSTPASS_REDIS_URL` in a Redis the replicas share (§9.5). A tool that silently drops out of
 later listings stays callable under its last admitted definition until a list-changed notification
 or re-listing. SSE streams have an idle timeout only. `firstpass verify --file` does not cover tool
 receipts.
@@ -405,7 +405,7 @@ see the schema in section 9.1. It is not added to the `/v1/receipts` projection.
 `FIRSTPASS_TENANT_KEYS` tenant id starting with `vk_`; no store team sharing a name with a
 `FIRSTPASS_TENANT_KEYS` tenant; every `[[provider]]` with `auth = api_key` sets `api_key_env` or `api_key_envs`; every
 rung of every route resolves to a present credential. At boot, today's spend is re-seeded from
-receipts. A warning states that budgets are per process.
+receipts. A warning states whether budgets are per process or shared (§9.5).
 
 **CLI.** `firstpass key team-budget <tenant> <usd>`; `firstpass key create --tenant T --daily-usd X
 [--rps N] [--max-inflight N] [--models a,b*] [--expires 30d|12h] [--label S]`;
@@ -416,8 +416,9 @@ to the file named by `FIRSTPASS_DB` is the authorisation.
 Responses receipts are priced from the final `response.completed` / `response.incomplete` usage.
 
 **Known limits.**
-- Budgets are per process, so virtual keys do not start with more than one replica (§9.5).
-- A restart re-seeds from receipts and forgets floor surcharges and in-flight reservations.
+- Budgets are per process; several replicas need `FIRSTPASS_REDIS_URL`, and then they are exact over all
+  of them (§9.5).
+- Without it a restart re-seeds from receipts and forgets floor surcharges and in-flight reservations.
 - A process abort (release builds abort on panic) and shutdown lose dispatched-but-unreceipted calls.
 - Input-tier pricing above 200k prompt tokens is priced flat. The 32,768-token default output cap can
   be exceeded by models whose default is higher. Gemini dynamic thinking with no `thinkingConfig` is
@@ -1167,10 +1168,20 @@ mixed one exits 1. There is no order across chains.
 
 With `FIRSTPASS_REPLICAS` = N above 1, each replica enforces 1/N of `per_session_usd`, `per_day_usd` and
 a shadow's `max_usd_per_day`, and runs the e-process at `delta`/N, at startup and on every config reload.
-`per_request_usd` is not divided. The proxy refuses to start with virtual keys, the MCP gateway, a
-challenger without `redis_url`, or the default prompt salt. `/v1/receipts`, `/v1/spend`,
+`per_request_usd` is not divided. The proxy refuses to start with virtual keys or the MCP gateway without
+`FIRSTPASS_REDIS_URL`, a challenger without `redis_url`, or the default prompt salt. `/v1/receipts`, `/v1/spend`,
 `/v1/experiments` and `/v1/capabilities` carry `replica: {id, of}`, and feedback on a receipt another
 replica wrote is a 404 that says so.
+
+**Shared state (ADR 0023).** With `FIRSTPASS_REDIS_URL` set, Redis is the source of truth for virtual
+keys, revocations, team caps, spend, open reservations, rates, in-flight counts, MCP tool pins and MCP
+sessions; no replica caches an answer. Key and team caps are not divided by N. One script checks both
+caps and reserves the worst case before the upstream call; the cost replaces it afterwards. A revoked key
+is refused from the next request on every replica. Redis not answering within 1 s means 503
+`key_store_unavailable`, and after it restarts every virtual key is refused until all replicas have
+written back their spend, reservations, keys and revocations. A replica killed with calls open leaves
+their reservations charged. Redis holds SHA-256 hashes of key secrets and session ids, tool names,
+schemas and hashes, and amounts; no secret, prompt, answer or tool argument.
 
 ### 9.6 Certificate statement and gate false accepts
 

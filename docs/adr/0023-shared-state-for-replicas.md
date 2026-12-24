@@ -70,7 +70,8 @@ are Redis's, so replicas with different clocks agree.
 ### Availability
 
 Redis becomes a hard dependency of virtual-key and MCP traffic. While it is down, all of that traffic is
-refused; tenant keys and the caller's own provider keys are unaffected. After it restarts, keys are
+refused. With virtual keys on, the model routes accept nothing else, so that is **all model traffic**;
+receipts, feedback and the other tenant-key routes go on. After it restarts, keys are
 refused until all replicas have reported, so a replica that is away at that moment keeps them refused
 until it returns. One replica away while Redis keeps running changes nothing. We chose this over a grace
 period: with one, a revoked key works for that long whenever Redis is cut off.
@@ -109,6 +110,11 @@ database number of its own.
 - A Redis that may evict any key (`allkeys-*` with a memory limit) is refused at startup.
 - The binary needs the `redis-cache` feature. The container image has it; the release binaries do not.
 - Every virtual-key request costs three round trips to Redis.
+- The replicas that must report after Redis lost its state are those configured now. If one was scaled away
+  earlier that day, what it spent that day is forgotten then.
+- Tool-call receipts do not name their replica, so an audit cannot tell that one replica's tool chain is
+  missing. Requests refused because Redis is away are counted and logged, not receipted.
+- Redis losing its data clears tool pins, as a restart does with one replica.
 
 ## Rejected
 
