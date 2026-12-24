@@ -98,6 +98,16 @@ for with in 'redis://:secret@r:6379' 'redis://r:6379?user=u&pass=secret'; do
   refused 'in env holds a credential' "${two[@]}" --set 'env[0].name=FIRSTPASS_REDIS_URL' \
     --set "env[0].value=$with"
 done
+# Not ready is not dead: Redis waits for a replica that is not ready, so it must not be restarted.
+many=$(helm template fp "$chart" "${two[@]}" "${flag[@]}" --set "$url")
+grep -A3 'livenessProbe:' <<<"$many" | grep -qF 'path: /healthz' || fail "liveness is not /healthz"
+grep -A3 'readinessProbe:' <<<"$many" | grep -qF 'path: /readyz' || fail "readiness is not /readyz"
+! grep -qF 'kind: NetworkPolicy' <<<"$many" || fail "a NetworkPolicy nobody asked for"
+many=$(helm template fp "$chart" "${two[@]}" --set "$url,redis.networkPolicy.podLabels.app=redis" \
+  --show-only templates/networkpolicy.yaml)
+has '      app: redis'
+has '              app.kubernetes.io/instance: fp'
+has '          port: 6379'
 refused 'not both' "${two[@]}" --set "$url,redis.existingSecret=x"
 refused 'in env and by redis' "${two[@]}" --set "$url" --set 'env[0].name=FIRSTPASS_REDIS_URL' \
   --set 'env[0].value=redis://r'

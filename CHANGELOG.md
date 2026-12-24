@@ -63,9 +63,29 @@
     checked against the system's CA certificates or `SSL_CERT_FILE`.
   - Run one Redis, with no automatic failover unless the old primary is fenced. New runbook:
     `docs/runbooks/shared-redis.md`.
+  - With virtual keys, `/readyz` answers 503 while the shared store cannot be used, and for good on a process
+    whose identity another one took. While Redis is down no pod is ready, so the Service has no address.
+  - Optional Helm `redis.networkPolicy`: only the proxy's pods may connect to a Redis in the same namespace.
+    Off by default. The runbook has a Redis user limited to `fp:*` and the commands used, and the steps after
+    someone else could write to that Redis: clearing it is not enough.
   - Tested with local processes and Redis servers, not on a cluster.
 - Metrics `firstpass_shared_store_up`, `firstpass_vk_store_unavailable_total` and
   `firstpass_mcp_store_unavailable_total`.
+
+### Security
+These were found by review in the shared store above and **existed only on unreleased `main`**. No release,
+v0.12.0 included, has that code. If you run several replicas from a `main` build with virtual keys, update.
+- **A key holder could remove their key's and team's daily cap.** A request with a huge `max_tokens`, finished
+  while Redis was away or restoring, made the replica write back a wrong spend. After that every request was
+  admitted. Such a request is now refused before it is counted, amounts are bounded, and spend is kept apart
+  from reservations, so no end of a request can lower it.
+- A key revoked on another server worked again when a Redis that had been demoted became primary once more. It
+  is now treated like a restart (`master_replid`).
+- A Redis set to `allkeys-*` eviction while it ran was still used. Every script now refuses it.
+- What a key's last request cost, which the next one reserves at least, was known only to the replica that
+  served it. It is now shared.
+- A steady stream of finished requests could hold up a replica's report, so that others took it for silent and
+  released its in-flight slots.
 
 ## [0.12.0] - 2026-12-23
 

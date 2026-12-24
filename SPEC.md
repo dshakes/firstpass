@@ -1178,8 +1178,13 @@ keys, revocations, team caps, spend, open reservations, rates, in-flight counts,
 sessions; no replica caches an answer. Key and team caps are not divided by N. One script checks both
 caps and reserves the worst case before the upstream call; the cost replaces it afterwards. A revoked key
 is refused from the next request on every replica. Redis not answering within 1 s means 503
-`key_store_unavailable`, and after it restarts every virtual key is refused until all replicas have
-written back their spend, reservations, keys and revocations. A connection that times out or whose server
+`key_store_unavailable` (a request makes up to three calls), and after it restarts or is promoted (its `run_id` or
+`master_replid` changes) every virtual key is refused until all replicas have
+written back their spend, reservations, keys and revocations. One amount is at most 2^53 − 1 nano-dollars; a
+request whose worst case exceeds that or a cap is refused without asking Redis. A Redis with an `allkeys-*`
+policy and a memory limit is refused by every script. `/readyz` is 503 while the store is unusable or this
+replica's identity was taken; a process that has not yet seen it confirmed and only waits for other replicas
+is ready, so that a rolling update can go on. A connection that times out or whose server
 is a replica is replaced. There must be one primary: no automatic failover unless the old one is fenced. A
 replica killed with calls open leaves their reservations charged; one that was only silent settles them at
 their cost, and its in-flight slots are free after 15 s of silence. Redis holds SHA-256 hashes of key secrets and session ids, tool names,
