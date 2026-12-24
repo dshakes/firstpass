@@ -184,7 +184,7 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
     }
 
     // A rung with no known window is only found too small from the provider's error, a round trip
-    // later. Informational: there are no built-in windows, so a warning would fire everywhere.
+    // later. Informational: the vendor may not publish one.
     if let Some(routing) = config.routing.as_ref() {
         let prices = routing.price_table();
         let unknown: std::collections::BTreeSet<&str> = routing
@@ -293,6 +293,12 @@ pub fn doctor(config: &ProxyConfig, env: impl Fn(&str) -> Option<String>) -> Doc
     }
 
     if let Some(routing) = config.routing.as_ref() {
+        for (model, why) in crate::models::concerns(routing, crate::sunset::today()) {
+            checks.push(
+                Check::new(format!("price:{model}"), CheckStatus::Warn, why)
+                    .with_fix(format!("firstpass models check {model}")),
+            );
+        }
         for s in crate::sunset::sunsets(routing, crate::sunset::today()) {
             let status = if s.due(routing.sunset_horizon_days) {
                 CheckStatus::Warn
@@ -2078,6 +2084,26 @@ mod tests {
     }
 
     #[test]
+    fn doctor_warns_about_a_noted_catalog_price_until_the_operator_sets_one() {
+        const M: &str = "openai/gpt-5.3-codex";
+        let note = firstpass_core::catalog::get(M).unwrap().note.clone();
+        let route = format!(
+            "[[route]]\nmatch = {{}}\nmode = \"enforce\"\nladder = [\"{M}\"]\n\
+             gates = [\"non-empty\"]\n"
+        );
+        let r = mcp_doctor(&route, &[], &[]);
+        let c = named(&r, "price:openai/gpt-5.3-codex").unwrap();
+        assert_eq!(c.status, CheckStatus::Warn);
+        assert!(c.detail.contains(&note.unwrap()), "{}", c.detail);
+        assert!(named(&r, "context-window").is_none(), "the catalog has it");
+
+        let own = format!(
+            "[[price]]\nmodel = \"{M}\"\ninput_per_mtok = 1.0\noutput_per_mtok = 1.0\n{route}"
+        );
+        assert!(named(&mcp_doctor(&own, &[], &[]), "price:openai/gpt-5.3-codex").is_none());
+    }
+
+    #[test]
     fn doctor_without_mcp_config_adds_no_mcp_lines() {
         let r = mcp_doctor("", &[], &[]);
         assert!(
@@ -2323,6 +2349,7 @@ mod tests {
             stream_window: None,
             client_gone: false,
             cost_estimated: false,
+            price_sources: Default::default(),
             audit: None,
         };
         let t0 = mk(GENESIS_HASH, "s0");
@@ -2683,6 +2710,7 @@ mod tests {
             stream_window: None,
             client_gone: false,
             cost_estimated: false,
+            price_sources: Default::default(),
             audit: None,
         }
     }
@@ -2859,6 +2887,7 @@ mod tests {
             stream_window: None,
             client_gone: false,
             cost_estimated: false,
+            price_sources: Default::default(),
             audit: None,
         };
 
@@ -2983,6 +3012,7 @@ mod tests {
             stream_window: None,
             client_gone: false,
             cost_estimated: false,
+            price_sources: Default::default(),
             audit: None,
         };
         let ex = explain_trace(&t);

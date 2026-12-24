@@ -2,7 +2,30 @@
 
 ## [Unreleased]
 
+### Upgrading
+- **Auditors upgrade before the proxy does.** Nearly every new receipt has `price_sources`. An older
+  `firstpass verify` drops fields it does not know before hashing, so it reports the chain as tampered.
+- **Some costs change,** because these built-in prices did not match the vendor's page on 2026-12-23:
+  `openai/gpt-5.5` output is $30, not $15, per million tokens, and prompts over 272,000 tokens bill at
+  $10 / $45; `openai/gpt-4.1-mini` cached input is 0.25x the input rate, not 0.1x; `google/gemini-2.5-pro`
+  is retired and Google bills it as `gemini-3.8-flash`. Spend caps count the new amounts.
+- **Known wrong, not corrected yet:** `anthropic/claude-sonnet-5` ($3 / $15; the page lists $2 / $10) and
+  `anthropic/claude-opus-4-8` ($15 / $75; the page lists $5 / $25). Their receipts overstate cost, and
+  savings against opus are overstated. Set `[[price]]` for them. ADR 0023 says why they are held.
+- **A rung can now be skipped as too small without `context_window` being set:** the catalog has the
+  window. If no rung fits, the caller gets the vendor-style "prompt is too long" error without a call
+  being made. A `[[price]]` `context_window` overrides the catalog's.
+- **With virtual keys, a model that was refused for having no price may now be served.** Key model lists
+  and caps apply as before.
+
 ### Added
+- **A bundled model catalog (ADR 0023).** 463 models can be named in a ladder with no `[[price]]` block:
+  127 at 9 vendors and 336 through OpenRouter. Each has its list price, the page it was read from and the
+  date. A `[[price]]` block wins over it, and a model in neither is still refused.
+- `firstpass models [--provider NAME] [--json]` and `firstpass models check <provider/model>`.
+- `price_sources` on receipts: whether each price was the operator's or the catalog's, and of what date.
+- `firstpass doctor` and startup warn about a catalog price that is over 90 days old or has a known
+  problem.
 - **`firstpass calibrate` warns when answers began above rung 0** (`ltt` and `conformal`). A rung reached by
   climbing answers harder requests than one started at, so the threshold holds only for the start-rung mix
   it was learned on. Recalibrate after changing the bandit, the prior, promotion, pinning or max mode.

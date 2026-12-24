@@ -3678,7 +3678,7 @@ mod serving_tests {
         for (uri, body, i, o) in [
             ("/v1/chat/completions", CHAT_STREAM, 0.15, 0.6),
             ("/v1/responses", RESP_STREAM, 0.15, 0.6),
-            (GEM_STREAM_URI, GEM_STREAM, 1.25, 10.0),
+            (GEM_STREAM_URI, GEM_STREAM, 1.5, 7.5),
         ] {
             let (spent, t) = stream_spend(uri, body, true, false).await;
             let floor = (body.len() as f64 * i + 100.0 * o) / 1e6;
@@ -3699,7 +3699,7 @@ mod serving_tests {
         for (uri, body, i, o) in [
             ("/v1/chat/completions", CHAT_STREAM, 0.15, 0.6),
             ("/v1/responses", RESP_STREAM, 0.15, 0.6),
-            (GEM_STREAM_URI, GEM_STREAM, 1.25, 10.0),
+            (GEM_STREAM_URI, GEM_STREAM, 1.5, 7.5),
         ] {
             let (spent, t) = stream_spend(uri, body, false, true).await;
             let floor = (body.len() as f64 * i + 100.0 * o) / 1e6;

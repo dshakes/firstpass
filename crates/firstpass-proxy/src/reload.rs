@@ -192,6 +192,7 @@ impl Reloader {
         // After the swap: a refused reload must not announce the config it rejected.
         if let Some(routing) = applied.routing.as_ref() {
             crate::sunset::announce(previous.routing.as_ref(), routing);
+            crate::models::announce(routing);
         }
         Ok(reset)
     }

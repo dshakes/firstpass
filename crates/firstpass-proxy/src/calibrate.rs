@@ -493,6 +493,7 @@ mod tests {
             stream_window: None,
             client_gone: false,
             cost_estimated: false,
+            price_sources: Default::default(),
             audit: None,
         };
         trace.recompute_savings();

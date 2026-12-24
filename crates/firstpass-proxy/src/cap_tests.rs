@@ -1233,7 +1233,12 @@ async fn a_large_body_refused_part_way_is_free() {
         }
     });
     let big = Messages.body(false, 9, &"a".repeat(12 << 20));
-    let (state, mut rx) = app_state(&url, &[HAIKU], "[budget]\nper_day_usd = 1000.0\n");
+    // A window the body fits: with the catalog's, the pre-flight check would never send it.
+    let extra = format!(
+        "[budget]\nper_day_usd = 1000.0\n[[price]]\nmodel = \"{HAIKU}\"\ninput_per_mtok = 1.0\n\
+         output_per_mtok = 5.0\ncontext_window = 10000000\n"
+    );
+    let (state, mut rx) = app_state(&url, &[HAIKU], &extra);
     for mode in ["observe", "balanced"] {
         // Which of the two happens is a race that only macOS loses: on Linux the 401 arrives.
         let macos = cfg!(target_os = "macos");

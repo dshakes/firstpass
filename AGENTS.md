@@ -21,6 +21,7 @@ crates/
     src/features.rs            §9.2 feature vector, deterministic + versioned (FEATURE_VERSION)
     src/hashchain.rs           tamper-evident chain over canonical JSON (re-derivable by an auditor)
     src/config.rs              §8.4 routing/ladder/gate/budget config + route matching
+    src/catalog.rs             bundled model catalog (data/model-catalog.json): list prices, limits, source, date
     src/cost.rs                model price table + counterfactual baseline math
     src/error.rs               typed errors (thiserror)
   firstpass-bench/             (M0) the proof harness — pre-registered benchmark, baselines,
@@ -77,7 +78,9 @@ Config surface (the parser is `deny_unknown_fields`, so a wrong key is a hard fa
   - `json-valid`: fails when text is not valid JSON; **passes** (not abstains) on a tool turn — the response has a tool call and the request declared tools. Any text alongside the call is preamble ("I'll check that"), not the JSON answer, so it is not parsed. The JSON contract applies to the final answer turn; tool arguments are `tool-args-valid`'s job. Pair `json-valid` with `tool-args-valid` on agent routes.
   - `schema`: same tool-turn rule as `json-valid`. Use `tool-args-valid` to gate tool schemas.
   - `tool-args-valid`: validates every tool call's arguments against `input_schema` (Anthropic) / `parameters` (OpenAI); fails if a called tool was not declared in the request (hallucinated tool), if the request declares no tools but the response contains calls, or if any argument violates its schema; **passes** (not abstains) when there are no tool calls. Reserve Abstain for genuine transient errors — `on_abstain = "fail_closed"` converts Abstain to Fail, and high Abstain rates trigger GateHealth auto-disable.
-- **Every ladder rung must resolve to a price** — built-in or a `[[price]]` block. There is no silent fallback:
+- **Every ladder rung must resolve to a price** — a `[[price]]` block, else the bundled catalog
+  (`crates/firstpass-core/data/model-catalog.json`, ADR 0023; never write a price there from memory,
+  see `docs/runbooks/model-catalog.md`). There is no silent fallback:
   an unpriced rung would record `cost_usd: 0.0` in a tamper-evident receipt and leave `[budget]` caps un-trippable,
   so it is rejected at parse. A model you host yourself is free, but must declare `0.0` explicitly.
 - **A rung can pin effort and tier: `provider/model[@low|@medium|@high][@batch]`** (e.g.

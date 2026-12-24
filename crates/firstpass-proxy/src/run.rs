@@ -195,6 +195,7 @@ pub async fn serve(config: ProxyConfig) -> Result<(), Box<dyn std::error::Error>
     let gate_health = build_gate_health(&config);
     if let Some(routing) = config.routing.as_ref() {
         crate::sunset::announce(None, routing);
+        crate::models::announce(routing);
     }
     let adaptive = build_adaptive(&config);
     let tenant_rate_limiter = crate::proxy::build_tenant_rate_limiter(&config);

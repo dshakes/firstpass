@@ -37,6 +37,8 @@ START:
     firstpass provider list | add <preset> | test <name-or-url>
                                   plug in a local or other host: print its config block, and
                                   check that the host answers
+    firstpass models [--provider NAME] | check <provider/model> [--json]
+                                  models with a known price, and where each price came from
     firstpass offboard            undo: strip the rc line, stop the proxy, print the unset
     firstpass doctor              validate config, provider key, and gate binaries
     firstpass upgrade             upgrade in place, or print the install command
@@ -133,6 +135,7 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
              Refuses if no proxy is listening on FIRSTPASS_BIND.",
         ),
         "provider" => Some(firstpass_proxy::provider_cli::USAGE),
+        "models" => Some(firstpass_proxy::models::USAGE),
         "kiosk" => Some(
             "firstpass kiosk\n\
              \n\
@@ -274,6 +277,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "launch" => firstpass_proxy::launch::run(&args[2..]).await,
         "provider" => cmd_provider(&args[2..]).await,
+        "models" => cmd_models(&args[2..]),
         "upgrade" => cmd_upgrade(),
         "onboard" => cmd_onboard(args.iter().any(|a| a == "--apply")).await,
         "offboard" => cmd_offboard(),
@@ -355,6 +359,33 @@ fn cmd_key(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+/// `firstpass models …`: what has a price, and where it came from.
+fn cmd_models(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    // A config that does not load is often the reason someone is looking a model up.
+    let prices = ProxyConfig::from_env().map_or_else(
+        |e| {
+            eprintln!("config not loaded, showing the bundled catalog alone: {e}\n");
+            firstpass_core::PriceTable::defaults()
+        },
+        |c| c.prices,
+    );
+    print_output(&firstpass_proxy::models::run(
+        args,
+        &prices,
+        firstpass_proxy::sunset::today(),
+    ));
+    Ok(())
+}
+
+/// Print what a subcommand answered, and exit with its code when that is not 0.
+fn print_output(out: &firstpass_proxy::provider_cli::Output) {
+    print!("{}", out.stdout);
+    eprint!("{}", out.stderr);
+    if out.code != 0 {
+        std::process::exit(out.code);
+    }
+}
+
 /// `firstpass provider …`: exit codes are [`firstpass_proxy::provider_cli::Output::code`].
 async fn cmd_provider(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let load = || {
@@ -362,12 +393,7 @@ async fn cmd_provider(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
             .map(|c| c.routing)
             .map_err(|e| e.to_string())
     };
-    let out = firstpass_proxy::provider_cli::run(args, load).await;
-    print!("{}", out.stdout);
-    eprint!("{}", out.stderr);
-    if out.code != 0 {
-        std::process::exit(out.code);
-    }
+    print_output(&firstpass_proxy::provider_cli::run(args, load).await);
     Ok(())
 }
 
@@ -1859,6 +1885,7 @@ mod tests {
             "doctor",
             "up",
             "launch",
+            "models",
             "kiosk",
             "handshake",
             "demo",
@@ -1898,6 +1925,7 @@ mod tests {
             "doctor",
             "up",
             "launch",
+            "models",
             "kiosk",
             "handshake",
             "demo",

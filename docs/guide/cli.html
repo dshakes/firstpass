@@ -87,6 +87,8 @@ cargo install --git https://github.com/dshakes/firstpass</code></pre></div>
     <tr><td><code>firstpass offboard</code></td><td>Reverses onboarding cleanly — removes the proxy from the path.</td></tr>
     <tr><td><code>firstpass up</code></td><td>Start the proxy.</td></tr>
     <tr><td><code>firstpass doctor</code></td><td>Diagnose config, keys, connectivity, and sandbox readiness.</td></tr>
+    <tr><td><code>firstpass models [--provider NAME] [--json]</code></td><td>Every model with a known price: rates, context window, and whether the price is yours or the <a href="providers.html#catalog">catalog</a>'s, with its date. Fetches nothing.</td></tr>
+    <tr><td><code>firstpass models check &lt;provider/model&gt; [--json]</code></td><td>One model or rung, with the page its price was read from. Exit 0 if it has a price, 1 if not, 2 on a usage error.</td></tr>
     <tr><td><code>firstpass provider list [--json]</code></td><td>The presets <code>add</code> can print and the providers that need no block.</td></tr>
     <tr><td><code>firstpass provider add &lt;preset&gt; [--id ID] [--base-url URL] [--model NAME] [--key-env VAR]</code></td><td>Print the <code>[[provider]]</code> and <code>[[price]]</code> blocks for a <a href="providers.html#presets">local server</a> or <a href="providers.html#azure">Azure OpenAI</a>. Writes nothing. <code>--key-env</code> takes the name of a variable, never a key.</td></tr>
     <tr><td><code>firstpass provider test &lt;name-or-url&gt; [--json]</code></td><td>Ask a host for its model list. A provider of the loaded config is sent its own key; a preset name or a URL is sent none. Exit 0 if it answered, 1 if not, 2 on a usage error.</td></tr>

@@ -20,6 +20,7 @@
 //! - [`metrics`] — Prometheus recorder install + `GET /metrics`.
 //! - [`otel`] — opt-in OTLP/HTTP trace export of finished receipts.
 //! - [`cli`] — `firstpass doctor` / `trace` logic (validate a setup, read the store).
+//! - [`models`] — `firstpass models` and the stale-price warnings.
 //! - [`mcp`] — minimal MCP stdio server so an agent can read its traces and submit feedback.
 //! - [`tenant_auth`] — experimental multi-tenant API-key auth (ADR 0004 §D1, default-off).
 //! - [`run`] — shared server bootstrap for the `firstpass` and `firstpass-proxy` binaries.
@@ -57,6 +58,7 @@ mod loss;
 pub mod mcp;
 pub mod mcp_gateway;
 pub mod metrics;
+pub mod models;
 pub(crate) mod note;
 pub mod onboard;
 pub mod ope;

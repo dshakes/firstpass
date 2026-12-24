@@ -5,9 +5,10 @@
 //! **counterfactual baseline** — what always calling the top rung would have cost. Their
 //! difference is the savings Firstpass proves.
 
+use crate::catalog::{self, CatalogEntry};
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Published price of a model, in USD per 1,000,000 tokens.
 ///
@@ -24,7 +25,7 @@ pub struct ModelPrice {
     /// USD per 1M output (completion) tokens, for requests at or below the long-context threshold.
     pub output_per_mtok: f64,
     /// Fraction of the input rate billed for prompt-cache reads. Provider-specific (Anthropic
-    /// 0.1, Gemini 2.5 0.25); defaults to [`CACHE_READ_MULTIPLIER`].
+    /// 0.025 to 0.1, `gpt-4.1-mini` 0.25); defaults to [`CACHE_READ_MULTIPLIER`].
     #[serde(default = "default_cache_read_multiplier")]
     pub cache_read_multiplier: f64,
     /// Fraction of the input rate billed for prompt-cache writes. Provider-specific (Anthropic
@@ -166,71 +167,90 @@ pub fn split_rung(rung: &str) -> (&str, Option<&'static str>, bool) {
     (rest, None, batch)
 }
 
-/// A lookup from `provider/model` to [`ModelPrice`].
-///
-/// ponytail: the embedded [`PriceTable::defaults`] are a calibration knob, not gospel —
-/// list prices drift and enterprise contracts differ. In prod, load overrides from config
-/// via [`PriceTable::with_override`]; the defaults just make the common case work out of the box.
+/// Where a model's price came from. Its `Display` is what a receipt records
+/// ([`crate::Trace::price_sources`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PriceSource {
+    /// An operator's `[[price]]` block, or any other explicit override.
+    Operator,
+    /// The bundled catalog.
+    Catalog(&'static CatalogEntry),
+}
+
+impl std::fmt::Display for PriceSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Operator => f.write_str("operator"),
+            Self::Catalog(e) => write!(f, "catalog:{}", e.as_of),
+        }
+    }
+}
+
+/// A lookup from `provider/model` to [`ModelPrice`]: overrides first, then (for
+/// [`PriceTable::defaults`]) the bundled [`catalog`], then nothing. A caller must treat "nothing"
+/// as unknown, never as free.
 #[derive(Debug, Clone, Default)]
 pub struct PriceTable {
     prices: HashMap<String, ModelPrice>,
     /// Context window (input plus output tokens) per model, from `[[price]] context_window`.
-    /// No built-in entries: an absent model means "unknown", which is never acted on.
     windows: HashMap<String, u64>,
+    /// Whether models without an override are looked up in the bundled catalog.
+    catalog: bool,
 }
 
 impl PriceTable {
-    /// An empty table.
+    /// An empty table: overrides only, no catalog.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Built-in prices for the common frontier models (USD / 1M tokens, approximate list
-    /// prices — a starting point to be overridden per deployment).
+    /// The bundled catalog, with no overrides yet.
     #[must_use]
     pub fn defaults() -> Self {
-        let mut prices = HashMap::new();
-        let mut put = |k: &str, i: f64, o: f64| {
-            prices.insert(
-                k.to_owned(),
-                ModelPrice {
-                    input_per_mtok: i,
-                    output_per_mtok: o,
-                    cache_read_multiplier: CACHE_READ_MULTIPLIER,
-                    cache_write_multiplier: CACHE_WRITE_MULTIPLIER,
-                    cache_write_1h_multiplier: CACHE_WRITE_1H_MULTIPLIER,
-                    long_context_threshold: None,
-                    long_context_input_per_mtok: None,
-                    long_context_output_per_mtok: None,
-                },
-            );
-        };
-        // Anthropic
-        put("anthropic/claude-haiku-4-5", 1.0, 5.0);
-        put("anthropic/claude-sonnet-5", 3.0, 15.0);
-        put("anthropic/claude-opus-4-8", 15.0, 75.0);
-        // OpenAI
-        put("openai/gpt-4.1-mini", 0.4, 1.6);
-        put("openai/gpt-5.5", 5.0, 15.0);
-        // Google. `gemini-3.1-flash`/`-pro` were priced here but never existed on the API —
-        // `generateContent` 404s them — so the shipped Google ladder failed on its first call.
-        // These two are GA per Google's model + pricing docs.
-        // ponytail: Google prices Pro in tiers (>200k-token prompts cost more) and this table
-        // is flat; these are the ≤200k rates. Pin your own with `[[price]]` if you run long
-        // prompts on Pro.
-        put("google/gemini-3.5-flash-lite", 0.3, 2.5);
-        put("google/gemini-3.6-flash", 1.5, 7.5);
-        put("google/gemini-2.5-pro", 1.25, 10.0);
-        // Gemini 2.5 family bills cached input at 25% of input (not Anthropic's 10%).
-        // UNVERIFIED against Google's live pricing page.
-        if let Some(p) = prices.get_mut("google/gemini-2.5-pro") {
-            p.cache_read_multiplier = 0.25;
-        }
         Self {
-            prices,
-            windows: HashMap::new(),
+            catalog: true,
+            ..Self::default()
         }
+    }
+
+    fn catalog_entry(&self, model: &str) -> Option<&'static CatalogEntry> {
+        self.catalog.then(|| catalog::get(model)).flatten()
+    }
+
+    /// The price of exactly `model`, no rung suffix understood.
+    fn exact(&self, model: &str) -> Option<(ModelPrice, PriceSource)> {
+        if let Some(p) = self.prices.get(model) {
+            return Some((*p, PriceSource::Operator));
+        }
+        let e = self.catalog_entry(model)?;
+        Some((e.price(), PriceSource::Catalog(e)))
+    }
+
+    /// Where [`PriceTable::get`] takes this model's price from, or `None` when it has none.
+    #[must_use]
+    pub fn source(&self, model: &str) -> Option<PriceSource> {
+        self.exact(model)
+            .or_else(|| self.exact(split_rung(model).0))
+            .map(|(_, source)| source)
+    }
+
+    /// The source of each of these models' prices, as a receipt records it. A model with no price
+    /// is left out.
+    #[must_use]
+    pub fn sources<'a>(
+        &self,
+        models: impl IntoIterator<Item = &'a str>,
+    ) -> BTreeMap<String, String> {
+        models
+            .into_iter()
+            .filter_map(|m| Some((m.to_owned(), self.source(m)?.to_string())))
+            .collect()
+    }
+
+    /// Models with an override, in no particular order.
+    pub fn overridden(&self) -> impl Iterator<Item = &str> {
+        self.prices.keys().map(String::as_str)
     }
 
     /// Record `model`'s context window; `None` leaves it as it was.
@@ -246,10 +266,12 @@ impl PriceTable {
     /// or `None` when unknown.
     #[must_use]
     pub fn context_window(&self, model: &str) -> Option<u64> {
+        let base = split_rung(model).0;
         self.windows
             .get(model)
-            .or_else(|| self.windows.get(split_rung(model).0))
+            .or_else(|| self.windows.get(base))
             .copied()
+            .or_else(|| self.catalog_entry(base)?.context_window)
     }
 
     /// Insert or replace a model's price, returning `self` for chaining.
@@ -260,7 +282,7 @@ impl PriceTable {
     }
 
     /// Override a model's rates; `cache_read_multiplier: None` keeps the existing entry's
-    /// multiplier (so re-pricing `google/gemini-2.5-pro` stays 0.25x), else the default.
+    /// multiplier (so re-pricing `openai/gpt-4.1-mini` stays 0.25x), else the default.
     #[must_use]
     pub fn with_rates(
         self,
@@ -322,7 +344,7 @@ impl PriceTable {
         input_per_mtok: Option<f64>,
         output_per_mtok: Option<f64>,
     ) -> Self {
-        if let Some(mut p) = self.prices.get(model).copied() {
+        if let Some((mut p, _)) = self.exact(model) {
             p.long_context_threshold = threshold;
             p.long_context_input_per_mtok = input_per_mtok;
             p.long_context_output_per_mtok = output_per_mtok;
@@ -337,14 +359,14 @@ impl PriceTable {
     /// [`BATCH_MULTIPLIER`] on the batch tier.
     #[must_use]
     pub fn get(&self, model: &str) -> Option<ModelPrice> {
-        if let Some(p) = self.prices.get(model) {
-            return Some(*p);
+        if let Some((p, _)) = self.exact(model) {
+            return Some(p);
         }
         let (base, effort, batch) = split_rung(model);
         if effort.is_none() && !batch {
             return None;
         }
-        let p = self.prices.get(base)?;
+        let (p, _) = self.exact(base)?;
         let m = if batch { BATCH_MULTIPLIER } else { 1.0 };
         // Batch multiplier scales base rates; long-context rates (if any) also scale with it.
         Some(ModelPrice {
@@ -630,15 +652,15 @@ mod tests {
     #[test]
     fn cache_read_multiplier_is_per_model() {
         let t = super::PriceTable::defaults();
-        // 1M cached tokens: Gemini 2.5 Pro at 0.25 x $1.25, Sonnet at 0.1 x $3.
+        // 1M cached tokens: GPT-4.1 mini at 0.25 x $0.40, Sonnet at 0.1 x $3.
         let g = t.cost_usd_with_cache(
-            "google/gemini-2.5-pro",
+            "openai/gpt-4.1-mini",
             super::TokenUse {
                 cache_read: 1_000_000,
                 ..Default::default()
             },
         );
-        assert!((g.unwrap() - 0.3125).abs() < 1e-9);
+        assert!((g.unwrap() - 0.10).abs() < 1e-9);
         let a = t.cost_usd_with_cache(
             "anthropic/claude-sonnet-5",
             super::TokenUse {
@@ -649,16 +671,44 @@ mod tests {
         assert!((a.unwrap() - 0.3).abs() < 1e-9);
     }
 
+    /// ADR 0023: an operator's price wins over the catalog's, for the bare model and for its
+    /// suffixed rungs, and the source says which one it was.
+    #[test]
+    fn an_operator_price_wins_over_the_catalog_and_the_source_says_so() {
+        const M: &str = "openai/gpt-4.1-mini";
+        let plain = super::PriceTable::defaults();
+        assert_eq!(plain.get(M).unwrap().input_per_mtok, 0.4);
+        assert!(
+            plain
+                .source(M)
+                .unwrap()
+                .to_string()
+                .starts_with("catalog:20")
+        );
+        let own = plain.with_rates(M, 9.0, 11.0, None);
+        for rung in [M, "openai/gpt-4.1-mini@low"] {
+            assert_eq!(own.get(rung).unwrap().input_per_mtok, 9.0, "{rung}");
+            assert_eq!(
+                own.source(rung),
+                Some(super::PriceSource::Operator),
+                "{rung}"
+            );
+        }
+        assert_eq!(own.context_window(M), Some(1_047_576), "the window is kept");
+        assert!(own.get("openai/no-such-model").is_none());
+        assert!(own.source("openai/no-such-model").is_none());
+        // A table built empty stays empty: no catalog behind it.
+        assert!(super::PriceTable::new().get(M).is_none());
+    }
+
     #[test]
     fn with_rates_keeps_or_overrides_multiplier() {
         let t = super::PriceTable::defaults();
-        // Re-pricing without the field keeps the built-in 0.25; unknown model gets 0.1.
-        let kept = t
-            .clone()
-            .with_rates("google/gemini-2.5-pro", 2.0, 10.0, None);
+        // Re-pricing without the field keeps the catalog's 0.25; unknown model gets 0.1.
+        let kept = t.clone().with_rates("openai/gpt-4.1-mini", 2.0, 10.0, None);
         assert!(
             (kept
-                .get("google/gemini-2.5-pro")
+                .get("openai/gpt-4.1-mini")
                 .unwrap()
                 .cache_read_multiplier
                 - 0.25)

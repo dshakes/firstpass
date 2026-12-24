@@ -181,7 +181,7 @@ Session budgets and breakers key on headers the client sends. They stop accident
 
 What has been run against which client: [compatibility matrix](docs/benchmarks/agent-compat.md) (observe mode, fake upstream).
 
-**Providers.** Built in: `anthropic`, `openai`, `groq`, `deepseek`, `together`, `fireworks`, `mistral`, `openrouter`, `xai`, `cerebras`. Gemini, AWS Bedrock, Google Vertex, Azure and local servers (Ollama, LM Studio, vLLM, llama.cpp) need a `[[provider]]` block: `firstpass provider add ollama` prints one, and `firstpass provider test` checks it ([example config](firstpass.example.toml)). Every rung needs a price; models without a built-in one need a `[[price]]` block. The Anthropic path was live-verified in earlier work; the other adapters are tested against local mocks only. Nothing unreleased has been run against a live provider.
+**Providers.** Built in: `anthropic`, `openai`, `groq`, `deepseek`, `together`, `fireworks`, `mistral`, `openrouter`, `xai`, `cerebras`. Gemini, AWS Bedrock, Google Vertex, Azure and local servers (Ollama, LM Studio, vLLM, llama.cpp) need a `[[provider]]` block: `firstpass provider add ollama` prints one, and `firstpass provider test` checks it ([example config](firstpass.example.toml)). Every rung needs a price. The bundled catalog has list prices for 463 models (127 at 9 vendors, 336 through OpenRouter), each with its source page and the date it was read; `firstpass models` lists them. It is a dated snapshot: a `[[price]]` block overrides it, and a model it does not have needs one. The Anthropic path was live-verified in earlier work; the other adapters are tested against local mocks only. Nothing unreleased has been run against a live provider.
 
 ## Evidence
 
