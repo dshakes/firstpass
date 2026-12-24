@@ -1,7 +1,9 @@
 # Shared Redis runbook
 
 For several replicas with virtual keys or the MCP gateway ([ADR 0025](../adr/0025-shared-state-for-replicas.md)).
-`firstpass_shared_store_up` is 0 while virtual keys are refused. The log says which of two cases it is.
+`firstpass_shared_store_up` is 0 while virtual keys are refused. The log says which of two cases it is. The
+replicas are then not ready (`/readyz` is 503), so a Service sends nothing to them. Leave them running: they
+recover by themselves, and Redis needs them to report.
 
 ## "every virtual key is refused until these replicas have restored their part"
 
@@ -26,8 +28,45 @@ saved by all replicas.
 
 ## "shared store: virtual keys are refused"
 
-The line ends with the error. Redis gives no answer, or answers that it is a replica. Bring it back at the same address. The proxies
-reconnect by themselves; restarting them is not needed.
+The line ends with the error. Redis gives no answer, or answers that it is a replica. Bring it back at the
+same address. The proxies reconnect by themselves; restarting them is not needed. If the error says to
+set `noeviction`, set `maxmemory-policy` to that.
+
+If it says that another process registered as this replica, two processes have one `FIRSTPASS_REPLICA_ID`, or
+two deployments share one Redis database. The earlier one stays not ready until you stop it. Do not restart
+it as it is: it would shut out the other.
 
 If you move to another server by hand, stop the old one or make it a replica (`REPLICAOF`) before the
-new one takes the address. Two primaries admit a key that was revoked on only one of them.
+new one takes the address. Two primaries admit a key that was revoked on only one of them. The same goes for
+moving back: restart the old one first, or make it a replica of the new one. A server that never stopped being
+a primary is believed, with what it knew when you left it.
+
+Keys made about a second before Redis lost its data can be gone. Check `firstpass key list`.
+
+## The Redis user
+
+Give Firstpass a user of its own, limited to its keys and to the commands it sends. Put a long random
+password in place of `PASSWORD`, and the same one in `FIRSTPASS_REDIS_URL` (`rediss://firstpass:...@host:6379/0`).
+
+```
+ACL SETUSER firstpass reset on >PASSWORD ~fp:* -@all +eval +info +time +select +get +set +del +incr +hget +hset +hsetnx +hincrby +hdel +hexists +hgetall +hkeys +hvals +zadd +zcard +zpopmin +zremrangebyscore +pexpire
+```
+
+Keep it across a restart (`ACL SAVE`, or the same line as `user firstpass ...` in the configuration). `INFO` is
+needed: every script reads `run_id`, `master_replid`, the role and `maxmemory_policy` from it. The user limits what
+a leaked URL can do to the rest of that Redis. It does not limit what it can do to virtual keys.
+
+## Someone else could write to this Redis
+
+Deleting what they wrote from Redis is not enough. Every replica copies keys and team caps into its own SQLite
+store within a second or so, and writes them back after Redis loses its data. So a forged key comes back.
+
+1. Change the password, and find out how they got in.
+2. `firstpass key list`, and `firstpass key revoke` for every key you did not create. A revocation is copied
+   too, and wins over any copy without one. Run it until it says that all running replicas have saved it.
+   Revoke your own old keys again as well: someone may have removed their revocation.
+3. A key can also have been altered (its caps, expiry, model list or secret hash). If you cannot rule it out,
+   revoke them all and create new ones.
+4. Set every team's cap again with `firstpass key team-budget`. Today's spend may have been lowered: until
+   00:00 UTC, count on up to the whole cap being spent once more.
+5. With the MCP gateway, run `firstpass mcp-repin <server_id>` and look at the tools that are listed next.

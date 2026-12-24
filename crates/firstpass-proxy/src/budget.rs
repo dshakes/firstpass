@@ -742,6 +742,48 @@ mod tests {
         assert_eq!(fits(1.75, "lost"), Err(BudgetCap::PerDayUsd));
     }
 
+    /// ADR 0025's huge `max_tokens`, and a cap that cannot be read: refused by the session cap and by
+    /// the day cap, and neither forgets what was spent.
+    #[test]
+    fn a_worst_case_beyond_counting_is_refused_and_changes_nothing() {
+        let (sessions, days) = (Arc::<SessionMeter>::default(), Arc::<ByokMeter>::default());
+        let prices = PriceTable::new().with_rates("a/x", 0.0, 1000.0, None);
+        let models = ["a/x".to_owned()];
+        let hold = |session: Option<f64>, day: Option<f64>, body: &str| {
+            let budget = Budget {
+                per_session_usd: session,
+                per_day_usd: day,
+                ..Budget::default()
+            };
+            let request = HoldRequest {
+                tenant: "t",
+                session: Some("s"),
+                day_key: Some("k".to_owned()),
+                models: &models,
+                body: body.as_bytes(),
+            };
+            Hold::new(&budget, &sessions, &days, &prices, request).unwrap()
+        };
+        let one = r#"{"max_tokens":1000}"#;
+        let spent = hold(Some(1.5), Some(1.5), one);
+        assert_eq!(spent.reserve("a/x", 0.0), Ok(()));
+        spent.settle_usd(1.0);
+        let most = format!(r#"{{"max_tokens":{},"n":9}}"#, u64::MAX);
+        for huge in [&*most, r#"{"max_tokens":-1}"#] {
+            for (session, day, cap) in [
+                (Some(1.5), None, BudgetCap::PerSessionUsd),
+                (None, Some(1.5), BudgetCap::PerDayUsd),
+            ] {
+                for body in [huge, one] {
+                    let h = hold(session, day, body);
+                    assert_eq!(h.reserve("a/x", 0.0), Err(cap), "{body}");
+                }
+                let half = hold(session, day, r#"{"max_tokens":500}"#);
+                assert_eq!(half.reserve("a/x", 0.0), Ok(()), "{huge}");
+            }
+        }
+    }
+
     #[test]
     fn reservations_bind_concurrent_requests_and_a_dropped_hold_stays_spent() {
         let sessions = Arc::new(SessionMeter::default());

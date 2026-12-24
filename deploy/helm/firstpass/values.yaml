@@ -59,6 +59,13 @@ redis:
   # Name of a Secret whose key below holds the whole URL.
   existingSecret: ""
   existingSecretKey: FIRSTPASS_REDIS_URL
+  # For a Redis in this namespace: a NetworkPolicy that lets only the proxy's pods connect to it. It then
+  # refuses everyone else, also a metrics exporter or a replica of that Redis. Needs a network plugin that
+  # enforces NetworkPolicy. Without labels there is none.
+  networkPolicy:
+    # Labels of the Redis pods, e.g. {app: redis}.
+    podLabels: {}
+    port: 6379
 
 service:
   type: ClusterIP

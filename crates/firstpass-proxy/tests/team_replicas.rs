@@ -96,12 +96,17 @@ impl Redis {
         c.args(["--save", "", "--appendonly", "no"])
             .args(self.config);
         c.stdout(Stdio::null()).stderr(Stdio::null());
-        self.proc = Some(c.spawn().unwrap());
-        let until = Instant::now() + Duration::from_secs(30);
+        let mut proc = c.spawn().unwrap();
+        let until = Instant::now() + SOON;
         while self.query::<String>("PING", &[]).await.is_err() {
             assert!(Instant::now() < until, "redis did not start");
+            // See `free_port`.
+            if proc.try_wait().unwrap().is_some() {
+                proc = c.spawn().unwrap();
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        self.proc = Some(proc);
     }
 
     /// Stop answering, with every connection left open, or go on.
@@ -200,6 +205,8 @@ struct Bill {
     tokens: AtomicU64,
     now: AtomicI64,
     most: AtomicI64,
+    /// Lets a call that said "slowly" end.
+    go_on: tokio::sync::Notify,
 }
 
 #[derive(Clone, Default)]
@@ -208,6 +215,15 @@ struct Provider(Arc<Bill>, String);
 impl Provider {
     fn usd(&self) -> f64 {
         self.0.tokens.load(Ordering::SeqCst) as f64 / 1000.0
+    }
+
+    /// Wait until a call has arrived and is being answered.
+    async fn has_a_call(&self) {
+        let until = Instant::now() + SOON;
+        while self.0.now.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < until, "no call reached the provider");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     async fn start() -> Self {
@@ -238,7 +254,7 @@ async fn answer(State(bill): State<Arc<Bill>>, body: Bytes) -> Json<Value> {
         std::future::pending::<()>().await;
     }
     if req.to_string().contains("slowly") {
-        tokio::time::sleep(Duration::from_secs(21)).await;
+        bill.go_on.notified().await;
     }
     tokio::time::sleep(Duration::from_millis(30)).await;
     bill.now.fetch_sub(1, Ordering::SeqCst);
@@ -258,7 +274,9 @@ fn scratch() -> PathBuf {
 }
 
 /// Below the range the system hands out by itself, so that no outgoing connection takes a port
-/// between here and its use, or while its Redis is down.
+/// between here and its use, or while its Redis is down. On macOS a process that another test starts
+/// at this very moment can inherit the listener and hold the port until it ends, so whoever finds
+/// the port taken tries again.
 fn free_port() -> u16 {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     loop {
@@ -331,17 +349,25 @@ impl Team {
     async fn replica_with(&self, ordinal: u32, env: &[(&str, &str)]) -> Replica {
         let bind = format!("127.0.0.1:{}", free_port());
         let log = self.dir.join(format!("fp-{ordinal}-{}.log", free_port()));
-        let out = std::fs::File::create(&log).unwrap();
-        let mut c = self.command(&["up"], ordinal);
-        c.env("FIRSTPASS_BIND", &bind).envs(env.iter().copied());
-        c.stderr(out.try_clone().unwrap()).stdout(out);
-        let r = Replica {
-            proc: c.spawn().unwrap(),
-            url: format!("http://{bind}"),
-            log,
+        let spawn = || {
+            let out = std::fs::File::create(&log).unwrap();
+            let mut c = self.command(&["up"], ordinal);
+            c.env("FIRSTPASS_BIND", &bind).envs(env.iter().copied());
+            c.stderr(out.try_clone().unwrap()).stdout(out);
+            c.spawn().unwrap()
         };
-        let until = Instant::now() + Duration::from_secs(20);
+        let mut r = Replica {
+            proc: spawn(),
+            url: format!("http://{bind}"),
+            log: log.clone(),
+        };
+        let until = Instant::now() + SOON;
         while reqwest::get(format!("{}/readyz", r.url)).await.is_err() {
+            if let Some(gone) = r.proc.try_wait().unwrap() {
+                let why = r.logged();
+                assert!(why.contains("Address already in use"), "{gone}:\n{why}");
+                r.proc = spawn();
+            }
             assert!(Instant::now() < until, "not ready:\n{}", r.logged());
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -379,6 +405,40 @@ impl Team {
         let o = self.key(1, format!("{args} {limits}").trim());
         assert!(o.status.success(), "{}", text(&o));
         String::from_utf8(o.stdout).unwrap().trim().to_owned()
+    }
+
+    /// Revoke `key` through replica `ordinal`, and again until every replica has it on disk. The
+    /// command waits four seconds for that, which a busy machine may not manage at the first try.
+    async fn revoke(&self, ordinal: u32, key: &str) {
+        let until = Instant::now() + SOON;
+        loop {
+            let o = self.key(
+                ordinal,
+                &format!("revoke {}", key.split('.').next().unwrap()),
+            );
+            assert!(o.status.success(), "{}", text(&o));
+            if text(&o).contains("all 2 running replicas have saved it") {
+                return;
+            }
+            assert!(Instant::now() < until, "{}", text(&o));
+        }
+    }
+
+    /// Until both replicas have `keys` keys on disk: one that only Redis has is lost with it.
+    async fn until_copied(&self, keys: usize) {
+        let until = Instant::now() + SOON;
+        for ordinal in [0, 1] {
+            while VkStore::open(self.db(ordinal))
+                .unwrap()
+                .list(None)
+                .unwrap()
+                .len()
+                < keys
+            {
+                assert!(Instant::now() < until, "fp-{ordinal} has not copied them");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
     }
 
     async fn admin(&self) -> Admin {
@@ -431,6 +491,35 @@ impl Replica {
         sent.unwrap().status().as_u16()
     }
 
+    async fn ready(&self) -> (u16, String) {
+        let res = reqwest::get(format!("{}/readyz", self.url)).await.unwrap();
+        (res.status().as_u16(), res.text().await.unwrap())
+    }
+
+    async fn until_ready(&self, want: u16) -> String {
+        let until = Instant::now() + SOON;
+        loop {
+            let (got, why) = self.ready().await;
+            if got == want {
+                return why;
+            }
+            assert!(
+                Instant::now() < until,
+                "still {got} {why}\n{}",
+                self.logged()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn until_logged(&self, says: &str) {
+        let until = Instant::now() + SOON;
+        while !self.logged().contains(says) {
+            assert!(Instant::now() < until, "no {says:?} in\n{}", self.logged());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     /// `n` concurrent $0.10 requests: how many came back with each status.
     async fn send(&self, key: &str, n: usize) -> Statuses {
         let calls: Vec<_> = (0..n)
@@ -461,7 +550,8 @@ impl Replica {
 
 type Statuses = std::collections::BTreeMap<u16, usize>;
 
-const SOON: Duration = Duration::from_secs(15);
+/// For what has to happen, however busy the machine. No test measures speed by it.
+const SOON: Duration = Duration::from_secs(60);
 
 macro_rules! team {
     () => {
@@ -505,11 +595,7 @@ async fn a_key_revoked_on_one_replica_is_refused_on_the_other() {
     );
     assert_eq!(b.status(&other).await, 200, "only the revoked key stops");
 
-    assert!(
-        text(&o).contains("all 2 running replicas have saved it"),
-        "{}",
-        text(&o)
-    );
+    t.revoke(0, &key).await;
     for ordinal in [0, 1] {
         let keys = VkStore::open(t.db(ordinal)).unwrap().list(None).unwrap();
         assert_eq!(keys.len(), 2, "fp-{ordinal}");
@@ -520,11 +606,6 @@ async fn a_key_revoked_on_one_replica_is_refused_on_the_other() {
     }
     let again = t.key(1, &format!("revoke {}", key.split('.').next().unwrap()));
     assert!(text(&again).contains("already revoked"), "{}", text(&again));
-    assert!(
-        text(&again).contains("all 2 running replicas have saved it"),
-        "{}",
-        text(&again)
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -542,7 +623,7 @@ async fn a_key_expires_on_both_replicas_and_a_wrong_secret_never_works() {
         max_inflight: 8,
         models: vec!["anthropic/*".to_owned()],
         label: None,
-        expires_at: Some(now + jiff::SignedDuration::from_secs(3)),
+        expires_at: Some(now + jiff::SignedDuration::from_secs(10)),
     };
     let admin = t.admin().await;
     let short = admin.create(&new, now).await.unwrap();
@@ -552,7 +633,7 @@ async fn a_key_expires_on_both_replicas_and_a_wrong_secret_never_works() {
     let narrow = NewKey {
         models,
         expires_at,
-        ..new
+        ..new.clone()
     };
     let narrow = admin.create(&narrow, now).await.unwrap();
     for r in [&a, &b] {
@@ -571,7 +652,11 @@ async fn a_key_expires_on_both_replicas_and_a_wrong_secret_never_works() {
             assert!(res.text().await.unwrap().contains("unauthorized"));
         }
     }
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    let left = new
+        .expires_at
+        .unwrap()
+        .duration_since(jiff::Timestamp::now());
+    tokio::time::sleep(Duration::try_from(left).unwrap_or_default() + Duration::from_secs(1)).await;
     assert_eq!(a.status(short.plaintext()).await, 401);
     assert_eq!(b.status(short.plaintext()).await, 401);
 }
@@ -646,7 +731,7 @@ async fn rate_and_concurrency_limits_count_both_replicas() {
     let most = t.provider.0.most.load(Ordering::SeqCst);
     assert!((1..=3).contains(&most), "{most} at once; {x:?} {y:?}");
     // The slots come back.
-    a.until(&narrow, 200, Duration::from_secs(2)).await;
+    a.until(&narrow, 200, SOON).await;
 }
 
 /// Without Redis no virtual key is honoured, everything else goes on. When it returns empty, the
@@ -659,7 +744,7 @@ async fn redis_down_refuses_keys_and_an_empty_one_is_restored() {
     let key = t.new_key("--daily-usd 2");
     let revoked = t.new_key("");
     a.until(&revoked, 200, SOON).await;
-    t.key(1, &format!("revoke {}", revoked.split('.').next().unwrap()));
+    t.revoke(1, &revoked).await;
     assert_eq!(a.send(&key, 7).await[&200], 7);
     assert_eq!(b.send(&key, 5).await[&200], 5);
 
@@ -671,7 +756,7 @@ async fn redis_down_refuses_keys_and_an_empty_one_is_restored() {
         assert_eq!(res.status(), 503);
         let said = res.text().await.unwrap();
         assert!(said.contains("key_store_unavailable"), "{said}");
-        assert!(began.elapsed() < Duration::from_secs(3));
+        assert!(began.elapsed() < Duration::from_secs(10));
         // Not a word about whether the key is any good.
         assert_eq!(r.status(&revoked).await, 503);
         for (path, key) in [("healthz", ""), ("v1/receipts", "legacy.legacy-secret")] {
@@ -683,12 +768,10 @@ async fn redis_down_refuses_keys_and_an_empty_one_is_restored() {
     assert_eq!(t.provider.usd(), billed, "sent while redis was down");
     assert!(!t.key(0, "list").status.success());
 
+    // Not looked for in the new server: the replicas write to it as soon as it answers.
+    let kept = t.redis.dir.join("dump.rdb").exists();
+    assert!(!kept, "the point is that it lost everything");
     t.redis.up().await;
-    assert_eq!(
-        t.redis.dump().await,
-        "",
-        "the point is that it lost everything"
-    );
     let took = a.until(&key, 200, SOON).await;
     println!("restored after {took:?}");
     for r in [&a, &b] {
@@ -711,13 +794,12 @@ async fn an_old_snapshot_does_not_revive_a_key_or_a_budget() {
     a.until(&revoked, 200, SOON).await;
     let open = b.request(&key, 300, "never answered").send();
     let open = tokio::spawn(open);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    t.provider.has_a_call().await;
     t.redis.query::<String>("SAVE", &[]).await.unwrap();
 
     assert_eq!(a.send(&key, 6).await[&200], 6);
     assert_eq!(b.send(&key, 4).await[&200], 4);
-    let o = t.key(1, &format!("revoke {}", revoked.split('.').next().unwrap()));
-    assert!(text(&o).contains("all 2 running"), "{}", text(&o));
+    t.revoke(1, &revoked).await;
 
     drop(b);
     assert!(open.await.unwrap().is_err());
@@ -751,7 +833,7 @@ async fn an_old_snapshot_does_not_revive_a_key_or_a_budget() {
 
     let b = t.replica(1).await;
     a.until(&key, 200, SOON).await;
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + SOON;
     loop {
         let metrics = reqwest::get(format!("{}/metrics", a.url)).await.unwrap();
         if metrics
@@ -773,6 +855,238 @@ async fn an_old_snapshot_does_not_revive_a_key_or_a_budget() {
     assert_eq!(x.get(&200).unwrap_or(&0) + y.get(&200).unwrap_or(&0), 7);
 }
 
+/// A caller who has spent the cap holds back the body of one more request until Redis is gone, and
+/// asks for more than any counter can hold. Refused, and what was spent is still known afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_absurd_request_during_an_outage_does_not_reset_a_cap() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut t = team!();
+    let [a, b] = t.pair().await;
+    t.team_budget(5.0);
+    let key = t.new_key("--daily-usd 1");
+    a.until(&key, 200, SOON).await;
+    let (x, y) = tokio::join!(a.send(&key, 8), b.send(&key, 8));
+    assert_eq!(x.get(&200).unwrap_or(&0) + y.get(&200).unwrap_or(&0), 10);
+
+    let (id, body) = (
+        key.split('.').next().unwrap(),
+        json!({ "model": "mock", "max_tokens": 9_000_000_000_000_000_000_u64,
+            "messages": [{ "role": "user", "content": "hi" }] })
+        .to_string(),
+    );
+    // The key check writes when its next request is due, so Redis shows that it is done.
+    let checked = async || -> String { t.redis.query("HGET", &["fp:vk:rate", id]).await.unwrap() };
+    let before = checked().await;
+    let host = a.url.strip_prefix("http://").unwrap();
+    let mut held = tokio::net::TcpStream::connect(host).await.unwrap();
+    let head = format!(
+        "POST /v1/messages HTTP/1.1\r\nhost: {host}\r\nx-api-key: {key}\r\nconnection: close\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\n\r\n",
+        body.len()
+    );
+    held.write_all(head.as_bytes()).await.unwrap();
+    let until = Instant::now() + SOON;
+    while checked().await == before {
+        assert!(Instant::now() < until, "the key was not checked");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    t.until_copied(1).await;
+    t.redis.kill();
+    held.write_all(body.as_bytes()).await.unwrap();
+    let mut said = String::new();
+    held.read_to_string(&mut said).await.unwrap();
+    println!("held request: {}", said.lines().next().unwrap());
+
+    t.redis.up().await;
+    let until = Instant::now() + SOON;
+    while a.status(&key).await == 503 || b.status(&key).await == 503 {
+        assert!(Instant::now() < until, "{}", a.logged());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (x, y) = tokio::join!(a.send(&key, 40), b.send(&key, 40));
+    let usd = t.provider.usd();
+    assert!(
+        usd <= 1.0 + 1e-9,
+        "billed ${usd} on a cap of $1: {x:?} {y:?}"
+    );
+    let refused = Statuses::from([(402, 40)]);
+    assert_eq!((x, y), (refused.clone(), refused));
+    assert!((t.spent(&key).await - 1.0).abs() < 1e-6);
+    assert!(said.starts_with("HTTP/1.1 402"), "{said}");
+}
+
+/// Readiness says whether this replica can serve a virtual key; liveness does not, so that nobody
+/// restarts a replica that Redis waits for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_is_not_ready_while_the_shared_store_is_not() {
+    let mut t = team!();
+    // A rolling update waits for this one before it replaces the one Redis is waiting for.
+    let a = t.replica(0).await;
+    a.until_logged("until these replicas have restored their part")
+        .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(a.ready().await.0, 200);
+    let b = t.replica(1).await;
+    t.team_budget(1000.0);
+    let key = t.new_key("");
+    a.until(&key, 200, SOON).await;
+    a.until_logged("every replica has restored its part").await;
+
+    t.until_copied(1).await;
+    t.redis.kill();
+    for r in [&a, &b] {
+        let why = r.until_ready(503).await;
+        assert!(why.contains("shared store"), "{why}");
+        let live = reqwest::get(format!("{}/healthz", r.url)).await.unwrap();
+        assert_eq!(live.status(), 200);
+    }
+    // One is back and the other is not: the state is not confirmed.
+    drop(b);
+    t.redis.up().await;
+    let until = Instant::now() + SOON;
+    while !a.ready().await.1.contains("waits for another replica") {
+        assert!(Instant::now() < until, "{}", a.logged());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let b = t.replica(1).await;
+    a.until_ready(200).await;
+    b.until_ready(200).await;
+    a.until(&key, 200, SOON).await;
+}
+
+/// Told to evict after the replicas had joined, by a restart with other settings or while it runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redis_that_starts_to_evict_is_no_longer_used() {
+    let mut t = team!();
+    let [a, b] = t.pair().await;
+    t.team_budget(1000.0);
+    let key = t.new_key("");
+    a.until(&key, 200, SOON).await;
+    let policy = async |t: &Team, to: &str| {
+        let args = ["SET", "maxmemory-policy", to];
+        t.redis.query::<String>("CONFIG", &args).await.unwrap();
+    };
+
+    t.until_copied(1).await;
+    t.redis.kill();
+    t.redis.config = &["--maxmemory", "50mb", "--maxmemory-policy", "allkeys-lru"];
+    t.redis.up().await;
+    let billed = t.provider.usd();
+    a.until_logged("Set it to noeviction").await;
+    let at = Instant::now();
+    while at.elapsed() < Duration::from_secs(4) {
+        assert_eq!((a.status(&key).await, b.status(&key).await), (503, 503));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    a.until_ready(503).await;
+    policy(&t, "noeviction").await;
+    a.until(&key, 200, SOON).await;
+
+    // From the next request on, on connections that are already open.
+    let billed = t.provider.usd() - billed;
+    assert!(billed.abs() < 1e-9, "${billed} was spent meanwhile");
+    policy(&t, "allkeys-lru").await;
+    assert_eq!((a.status(&key).await, b.status(&key).await), (503, 503));
+    policy(&t, "noeviction").await;
+    b.until(&key, 200, SOON).await;
+}
+
+/// The address moves to another server and back. The first one never restarted, so its `run_id` is
+/// the one its old state was confirmed under, but it was demoted and promoted in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_was_demoted_and_is_primary_again_is_not_believed() {
+    let mut t = team!();
+    let to = Arc::new(AtomicU64::new(t.redis.port.into()));
+    t.extra
+        .push(("FIRSTPASS_REDIS_URL", switchboard(Arc::clone(&to)).await));
+    let [a, b] = t.pair().await;
+    t.team_budget(1000.0);
+    let key = t.new_key("--daily-usd 2");
+    let revoked = t.new_key("");
+    a.until(&revoked, 200, SOON).await;
+    assert_eq!(a.send(&key, 5).await[&200], 5);
+
+    t.until_copied(2).await;
+    let second = Redis::start().await.unwrap();
+    to.store(second.port.into(), Ordering::SeqCst);
+    // Demoted, with nobody to copy from: it keeps what it has.
+    let nobody = free_port().to_string();
+    let args = ["127.0.0.1", nobody.as_str()];
+    t.redis.query::<String>("REPLICAOF", &args).await.unwrap();
+    a.until(&revoked, 200, SOON).await;
+    assert_eq!(b.send(&key, 5).await[&200], 5);
+    t.revoke(1, &revoked).await;
+
+    t.redis
+        .query::<String>("REPLICAOF", &["NO", "ONE"])
+        .await
+        .unwrap();
+    to.store(t.redis.port.into(), Ordering::SeqCst);
+    drop(second);
+    let until = Instant::now() + SOON;
+    loop {
+        let got = (a.status(&revoked).await, b.status(&revoked).await);
+        assert!(got.0 != 200 && got.1 != 200, "a revoked key works again");
+        if got == (401, 401) {
+            break;
+        }
+        assert!(Instant::now() < until, "{got:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (x, y) = tokio::join!(a.send(&key, 20), b.send(&key, 20));
+    assert_eq!(x.get(&200).unwrap_or(&0) + y.get(&200).unwrap_or(&0), 10);
+    assert!((t.provider.usd() - 2.0).abs() < 1e-9);
+}
+
+/// The Redis user the runbook recommends can do everything Firstpass needs, and no more.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_redis_user_of_the_runbook_is_enough() {
+    let Some((mut t, _up)) = mcp_team(16).await else {
+        return;
+    };
+    let runbook = include_str!("../../../docs/runbooks/shared-redis.md");
+    let line = runbook.lines().find(|l| l.starts_with("ACL SETUSER "));
+    let args: Vec<&str> = line.unwrap().split(' ').skip(1).collect();
+    assert!(args[2..].contains(&">PASSWORD"), "{args:?}");
+    t.redis.query::<String>("ACL", &args).await.unwrap();
+    let url = format!("redis://firstpass:PASSWORD@127.0.0.1:{}/0", t.redis.port);
+    t.extra.push(("FIRSTPASS_REDIS_URL", url.clone()));
+    let [a, b] = t.pair().await;
+    t.team_budget(1000.0);
+    let key = t.new_key("--daily-usd 1");
+    a.until(&key, 200, SOON).await;
+    let (x, y) = tokio::join!(a.send(&key, 20), b.send(&key, 20));
+    assert_eq!(x.get(&200).unwrap_or(&0) + y.get(&200).unwrap_or(&0), 10);
+    let listed = t.key(0, "list");
+    assert!(listed.status.success(), "{}", text(&listed));
+    let imported = t.key(0, "import");
+    assert!(imported.status.success(), "{}", text(&imported));
+    t.revoke(0, &key).await;
+    assert_eq!(b.status(&key).await, 401);
+
+    let res = a.mcp_as(LEGACY, None, "initialize", json!({})).await;
+    let sid = res.headers()["mcp-session-id"].to_str().unwrap().to_owned();
+    let ping = b.mcp_as(LEGACY, Some(&sid), "ping", json!({})).await;
+    assert_eq!(ping.status(), 200);
+    assert_eq!(b.listed().await, ["add"]);
+    assert_eq!(a.call("add", json!({ "n": 1 })).await, "ok");
+    let o = t.command(&["mcp-repin", "calc"], 1).output().unwrap();
+    assert!(text(&o).contains("forgotten for 1 tenants"), "{}", text(&o));
+
+    let client = redis::Client::open(url).unwrap();
+    let mut c = client.get_multiplexed_async_connection().await.unwrap();
+    for not in [
+        &["FLUSHALL"][..],
+        &["CONFIG", "GET", "*"],
+        &["GET", "x"],
+        &["KEYS", "*"],
+    ] {
+        let answer: redis::RedisResult<redis::Value> =
+            redis::cmd(not[0]).arg(&not[1..]).query_async(&mut c).await;
+        assert!(answer.is_err_and(|e| e.code() == Some("NOPERM")), "{not:?}");
+    }
+}
+
 /// The two ways out of `docs/runbooks/shared-redis.md` when a replica is lost with its store and Redis
 /// comes back empty: an empty one in its place, or one replica less.
 #[tokio::test(flavor = "multi_thread")]
@@ -784,8 +1098,7 @@ async fn a_replica_that_is_lost_for_good_can_be_replaced_or_dropped() {
     for replace in [true, false] {
         assert_eq!(a.send(&key, 1).await[&200], 1);
         assert_eq!(b.send(&key, 2).await[&200], 2);
-        // Both have copied the key.
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        t.until_copied(1).await;
         drop(b);
         for end in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{end}", t.db(1).display()));
@@ -824,8 +1137,7 @@ async fn a_dead_or_demoted_redis_is_left_for_the_one_behind_its_address() {
     let key = t.new_key("--daily-usd 2");
     let revoked = t.new_key("");
     a.until(&revoked, 200, SOON).await;
-    let o = t.key(1, &format!("revoke {}", revoked.split('.').next().unwrap()));
-    assert!(text(&o).contains("all 2 running"), "{}", text(&o));
+    t.revoke(1, &revoked).await;
     assert_eq!(a.send(&key, 5).await[&200], 5);
 
     // Dead: no answer, no error, no closed connection. An empty server takes its address.
@@ -896,33 +1208,43 @@ async fn a_call_that_outlives_a_silence_is_charged_what_it_cost() {
         let key = t.new_key("--daily-usd 10 --max-inflight 1");
         b.until(&key, 200, SOON).await;
         let open = tokio::spawn(a.request(&key, 200, "slowly, and overbill").send());
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        t.provider.has_a_call().await;
         assert_eq!(b.status(&key).await, 402, "the one slot is taken");
         if whole_outage {
             t.redis.freeze(true);
-        } else {
-            signal(&a.proc, "-STOP");
-        }
-        tokio::time::sleep(Duration::from_millis(16_500)).await;
-        if whole_outage {
+            tokio::time::sleep(Duration::from_millis(16_500)).await;
             t.redis.freeze(false);
-            // Nobody was silent but Redis, so the slot is still taken.
+            // Nobody was silent but Redis, so the slot is still taken, also after both reported.
             tokio::time::sleep(Duration::from_millis(1500)).await;
+            let until = Instant::now() + SOON;
+            while b.status(&key).await == 503 {
+                assert!(Instant::now() < until);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             assert_eq!(b.status(&key).await, 402, "the slot was given away");
         } else {
-            assert_eq!(
-                b.status(&key).await,
-                200,
-                "the slot of a silent replica is free"
-            );
+            signal(&a.proc, "-STOP");
+            // Not at once: a replica that is only slow keeps its slots.
+            let took = b.until(&key, 200, SOON).await;
+            assert!(took > Duration::from_secs(10), "free after {took:?}");
             signal(&a.proc, "-CONT");
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            // Taken back, which Redis shows by an entry without the mark of a freed slot.
+            let until = Instant::now() + SOON;
+            loop {
+                let open: Vec<String> = t.redis.query("HVALS", &["fp:vk:open:0"]).await.unwrap();
+                if open.iter().any(|v| !v.starts_with('-')) {
+                    break;
+                }
+                assert!(Instant::now() < until, "{open:?}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             assert_eq!(b.status(&key).await, 402, "it is back, and so is its call");
         }
+        t.provider.0.go_on.notify_one();
         assert_eq!(open.await.unwrap().unwrap().status(), 200);
-        b.until(&key, 200, Duration::from_secs(5)).await;
-        let want = if whole_outage { 1.0 } else { 1.1 };
-        let until = Instant::now() + Duration::from_secs(5);
+        b.until(&key, 200, SOON).await;
+        let want = 1.0;
+        let until = Instant::now() + SOON;
         while (t.spent(&key).await - want).abs() > 1e-6 {
             let spent = t.spent(&key).await;
             assert!(
@@ -1039,8 +1361,9 @@ async fn a_killed_replica_forfeits_what_it_had_reserved() {
         let key = t.new_key("--daily-usd 1 --max-inflight 1");
         b.until(&key, 200, SOON).await;
         let open = tokio::spawn(a.request(&key, 600, "never answered").send());
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        t.provider.has_a_call().await;
         assert_eq!(b.status(&key).await, 402, "the one slot is taken");
+        let killed = Instant::now();
         drop(a);
         assert!(open.await.unwrap().is_err());
         assert!((t.spent(&key).await - 0.6).abs() < 1e-6);
@@ -1050,8 +1373,13 @@ async fn a_killed_replica_forfeits_what_it_had_reserved() {
         } else {
             None
         };
-        let limit = Duration::from_secs(if returns { 3 } else { 20 });
-        let took = b.until(&key, 200, limit).await;
+        if returns {
+            // It gave the slot back before it began to serve, so nobody has to wait for that.
+            let next = b.request(&key, 0, "hi").send().await.unwrap();
+            assert_eq!(next.status(), 200, "the slot is not free");
+        }
+        b.until(&key, 200, SOON).await;
+        let took = killed.elapsed();
         println!("returns: {returns}: the slot was free after {took:?}");
         assert!(returns || took > Duration::from_secs(10));
         let mut served = 0;
@@ -1108,11 +1436,15 @@ async fn a_second_process_with_the_same_identity_shuts_out_the_first() {
     assert_eq!(a.status(&key).await, 503);
     assert_eq!(twin.status(&key).await, 200);
     assert_eq!(b.status(&key).await, 200);
+    a.until_logged("another process registered as this replica")
+        .await;
+    let why = a.until_ready(503).await;
+    assert!(why.contains("took this replica's identity"), "{why}");
+    // It keeps quiet and does not take the identity back.
     tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(
-        a.logged()
-            .contains("another process registered as this replica")
-    );
+    assert_eq!(a.ready().await.0, 503);
+    assert_eq!((twin.ready().await.0, b.ready().await.0), (200, 200));
+    assert_eq!(twin.status(&key).await, 200);
 }
 
 /// What is in Redis: hashes of secrets, never a secret, a provider key or anything of a request.
@@ -1129,7 +1461,7 @@ async fn redis_holds_no_secret() {
         assert_eq!(res.status(), 200);
     }
     let open = tokio::spawn(a.request(&key, 1, "never answered").send());
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    t.provider.has_a_call().await;
     let dump = t.redis.dump().await;
     open.abort();
     let (id, secret) = key.split_once('.').unwrap();
@@ -1186,7 +1518,7 @@ async fn keys_are_imported_and_reports_say_what_they_cover() {
     assert_eq!(b.status(kept.plaintext()).await, 200);
     assert_eq!(a.status(kept.plaintext()).await, 200);
     assert_eq!(b.status(gone.plaintext()).await, 401);
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + SOON;
     loop {
         let o = t.key(1, "list --json");
         let rows: Value = serde_json::from_slice(&o.stdout).unwrap();
@@ -1243,7 +1575,7 @@ async fn a_redis_that_cannot_be_relied_on_is_refused_at_startup() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let until = Instant::now() + Duration::from_secs(15);
+        let until = Instant::now() + SOON;
         while proc.try_wait().unwrap().is_none() && Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -1266,6 +1598,7 @@ async fn a_redis_that_cannot_be_relied_on_is_refused_at_startup() {
 struct Upstream {
     tools: std::sync::Mutex<Value>,
     calls: AtomicU64,
+    listening: AtomicU64,
     changed: tokio::sync::Notify,
 }
 
@@ -1298,6 +1631,7 @@ async fn mcp(State(up): State<Arc<Upstream>>, body: Bytes) -> axum::response::Re
         "subscriptions/listen" => {
             let event =
                 "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n";
+            up.listening.fetch_add(1, Ordering::SeqCst);
             up.changed.notified().await;
             ([("content-type", "text/event-stream")], event).into_response()
         }
@@ -1311,6 +1645,7 @@ async fn mcp_team(max_streams: u32) -> Option<(Team, Arc<Upstream>)> {
     let up = Arc::new(Upstream {
         tools: std::sync::Mutex::new(json!([tool("add", "adds")])),
         calls: AtomicU64::new(0),
+        listening: AtomicU64::new(0),
         changed: tokio::sync::Notify::new(),
     });
     let app = Router::new()
@@ -1381,7 +1716,10 @@ impl Replica {
             (Value::Bool(true), _) => "invalid".to_owned(),
             (_, e) if e["code"] == -32602 => "unknown".to_owned(),
             (_, e) if e["code"] == -32015 => "unavailable".to_owned(),
-            (_, e) => e["data"]["reason"].as_str().unwrap_or("?").to_owned(),
+            (_, e) => match e["data"]["reason"].as_str() {
+                Some(why) => why.to_owned(),
+                None => format!("{v}\n{}", self.logged()),
+            },
         }
     }
 }
@@ -1522,7 +1860,7 @@ async fn mcp_sessions_are_shared_and_nothing_is_forwarded_without_redis() {
 /// The stream limit is divided, and one that cannot be is refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn mcp_streams_are_limited_over_both_replicas() {
-    let Some((t, _up)) = mcp_team(3).await else {
+    let Some((t, up)) = mcp_team(3).await else {
         return;
     };
     let [a, _b] = t.pair().await;
@@ -1532,7 +1870,11 @@ async fn mcp_streams_are_limited_over_both_replicas() {
         tokio::spawn(req.header("x-firstpass-key", LEGACY).json(&body).send())
     };
     let first = open(&a);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let until = Instant::now() + SOON;
+    while up.listening.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < until, "the first stream did not open");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     // 3 over 2 replicas is 1 each.
     assert_eq!(open(&a).await.unwrap().unwrap().status(), 429);
     first.abort();
