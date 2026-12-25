@@ -2,9 +2,9 @@
 
 # Firstpass
 
-### Stop paying top-model prices for work a cheaper model gets right.
+### Find out which model your work actually needs. With proof.
 
-**Try the cheap model. Check its answer. Pay for the big one only when the check fails.**
+**Measure what your agents cost. Test a cheaper model on your own traffic. Route to it only where it holds up.**
 
 <a href="https://github.com/dshakes/firstpass/actions/workflows/ci.yml"><img src="https://github.com/dshakes/firstpass/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 <a href="https://github.com/dshakes/firstpass/releases"><img src="https://img.shields.io/github/v/release/dshakes/firstpass?color=19E3B1&label=release" alt="release"></a>
@@ -21,13 +21,15 @@
 
 ## Why
 
-Your agent sends every request to the biggest model because you cannot tell in advance which ones need it. Many do not.
+You send everything to the biggest model because you cannot tell in advance which requests need it. Picking from the prompt does not fix that: the answer does not exist yet. Firstpass works from the answers.
 
-- **A router that picks from the prompt is guessing.** The answer does not exist yet.
-- **Firstpass waits for the answer and checks it.** The cheap model goes first. Your tests, a schema, a judge or a built-in check run on what it actually wrote. Only a failure moves the request up to the next model.
-- **Every decision leaves a receipt** you can verify yourself: which model answered, what checked it, what it cost, and what always using the top model would have cost.
+1. **Measure.** In **observe** mode it forwards every request unchanged and writes a receipt: which model answered and what it cost, by session and by agent. Nothing about your traffic changes.
+2. **Test.** Name a cheaper model as a challenger. It is tried on your real traffic and graded by your own checks, and a statistical test ends in *certified* or *halted*. A halted challenger is stopped automatically. Adopting a certified one is a config change you make.
+3. **Route.** Where it pays, turn on **enforce**: the cheap model answers first, your tests, a schema or a judge check what it actually wrote, and only a failure moves the request up to the next model.
 
-It is one open-source proxy, written in Rust, that sits in front of the agent you already use. It starts in **observe** mode, which forwards requests unchanged and only records. Leaving is unsetting one environment variable.
+**It also tells you when the answer is no.** Two live runs on the same 500 coding tasks: a haiku-to-opus ladder cost 46% less than opus alone, and a haiku-to-sonnet ladder cost the same as sonnet alone and solved fewer. Both are below, with the files.
+
+It is one open-source proxy, written in Rust, in front of the agent you already use. Every decision leaves a receipt you can verify yourself. Leaving is unsetting one environment variable.
 
 ## What we measured
 
