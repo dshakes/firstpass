@@ -109,11 +109,15 @@ v0.12.0 included, has that code. If you run several replicas from a `main` build
   earlier one is refused until every replica has written back. Still fence the old primary.
 - **A pod with an empty store believed whichever Redis it reached.** It now asks every replica to write
   back again, so a server the others have left serves nothing. Each start of such a pod refuses virtual
-  keys for about a second: keep `persistence` on.
+  keys for up to about a second, and until every replica is up if one is down then: keep `persistence` on.
 - **A replica stayed on an old primary that still answered** after the address had moved, and served keys
   revoked on the new one. It dials its address again every 3 seconds and follows it.
-- **A replica told a smaller `FIRSTPASS_REPLICAS` during a rollout** could confirm the state without one
-  the others still counted. The largest number in the round counts.
+- **`firstpass key revoke` said "refused everywhere" on a Redis that every replica had left**, and exited
+  0 while the key was served. It exits 1 unless every replica that reports to that Redis has saved the
+  revocation, which includes the case that none is running.
+- A replica told a smaller `FIRSTPASS_REPLICAS` during a rollout no longer confirms the state without one
+  that has written back with a larger number. One that has not written yet is still not waited for: do
+  not restart Redis while changing the number of replicas.
 - Run against a local Redis Sentinel failover with the old primary left running: $2.00 billed on a $2 key.
   Not run on a managed Redis.
 

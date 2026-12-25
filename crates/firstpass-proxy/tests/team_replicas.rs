@@ -847,7 +847,7 @@ async fn an_old_snapshot_does_not_revive_a_key_or_a_budget() {
     let id = revoked.split('.').next().unwrap();
     let o = t.key(0, &format!("revoke {id}"));
     assert!(
-        !o.status.success() && text(&o).contains("NOT in force"),
+        !o.status.success() && text(&o).contains("NOT known to be in force"),
         "{}",
         text(&o)
     );
@@ -1496,10 +1496,73 @@ async fn replicas_follow_the_address_away_from_a_server_that_still_answers() {
     if out.status.success() {
         assert_eq!(a.status(&key).await, 401, "{}", text(&out));
     } else {
-        assert!(text(&out).contains("NOT in force"), "{}", text(&out));
+        assert!(
+            text(&out).contains("NOT known to be in force"),
+            "{}",
+            text(&out)
+        );
     }
     a.until(&key, 401, SOON).await;
     b.until(&key, 401, SOON).await;
+}
+
+/// A server that every replica has left goes on calling its state confirmed. A revocation that
+/// reaches only that server is not reported as in force: nobody who serves has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revocation_on_a_server_everyone_left_is_not_reported_as_in_force() {
+    let Some(mut t) = Team::new().await else {
+        return;
+    };
+    let second = Redis::start().await.unwrap();
+    let to = Arc::new(AtomicU64::new(t.redis.port.into()));
+    t.extra
+        .push(("FIRSTPASS_REDIS_URL", switchboard(Arc::clone(&to)).await));
+    let [a, b] = t.pair().await;
+    t.team_budget(1000.0);
+    let key = t.new_key("");
+    a.until(&key, 200, SOON).await;
+    b.until(&key, 200, SOON).await;
+    t.until_copied(1).await;
+    to.store(second.port.into(), Ordering::SeqCst);
+    a.until_logged("leads to another redis").await;
+    b.until_logged("leads to another redis").await;
+    a.until(&key, 200, SOON).await;
+    b.until(&key, 200, SOON).await;
+    let left = Admin::open(&t.redis.url()).await.unwrap();
+    let id = key.split('.').next().unwrap();
+    let (_, note, in_force) = left.revoke(id, jiff::Timestamp::now()).await.unwrap();
+    assert!(!in_force, "{note:?}");
+    assert_eq!(a.status(&key).await, 200, "nobody who serves has it");
+}
+
+/// The address leads to something that accepts and never answers, while the server the replicas
+/// are on is well. Dialing it holds up nothing: calls that finish are settled as before, so a key
+/// with room for a few calls at a time is not refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_that_hangs_holds_up_no_settlement() {
+    let Some(mut t) = Team::new().await else {
+        return;
+    };
+    let to = Arc::new(AtomicU64::new(t.redis.port.into()));
+    t.extra
+        .push(("FIRSTPASS_REDIS_URL", switchboard(Arc::clone(&to)).await));
+    let [a, b] = t.pair().await;
+    t.team_budget(1000.0);
+    let key = t.new_key("--daily-usd 0.5");
+    a.until(&key, 200, SOON).await;
+    b.until(&key, 200, SOON).await;
+    assert_eq!(a.send(&key, 1).await[&200], 1);
+    let hung = Redis::start().await.unwrap();
+    hung.freeze(true);
+    to.store(hung.port.into(), Ordering::SeqCst);
+    let until = Instant::now() + 3 * firstpass_proxy::shared::FOLLOW_EVERY;
+    // Calls that cost nothing, one at a time: each holds $0.10, the last cost, until it is settled.
+    while Instant::now() < until {
+        let free = a.request(&key, 0, "hi").send().await.unwrap();
+        assert_eq!(free.status(), 200);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    hung.freeze(false);
 }
 
 /// A replica that lost its volume starts where its address leads, which is the server the others

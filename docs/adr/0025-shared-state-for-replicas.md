@@ -190,16 +190,20 @@ Three more rules close what the round alone left open:
 - **A process that remembers no generation believes no round it finds.** A lost volume, a first start and
   `persistence` off all look the same: the store holds no generation. Such a process asks for a round of
   its own (`fresh`), above every generation the server has seen. On the server the others are on, they
-  join it within a report or two, and until then every virtual key is refused there: about a second,
-  each time such a process starts. On a server the others have left, they never come, and it serves
-  nothing. A generation the store could not take is written again on every report.
+  join it within a report or two, and until then every virtual key is refused there: up to about a
+  second, each time such a process starts. **If another replica is down at that moment, every key is
+  refused on all of them until it is back**, as after a Redis that lost its data: measured with three
+  replicas, one stopped and one restarted with an empty store, the third answered 503 for as long as
+  the stopped one stayed away. With `persistence` on that takes a lost volume and a second fault; with
+  it off, any restart while another pod is down. On a server the others have left, they never come,
+  and it serves nothing. A generation the store could not take is written again on every report.
 - **A replica follows its address.** Every 3 seconds it dials the address again. If another primary
   answers there than the one it is connected to, it leaves its connection, although that server still
   answers. So after a failover that moved the address, every replica is on the new server within seconds,
   and a revocation made there holds. A copy behind the address is not followed.
-- **Every replica counts.** The state is confirmed by as many replicas as the largest
-  `FIRSTPASS_REPLICAS` any of them wrote back with in the round. While that number is being changed, the
-  replicas that already count fewer do not confirm it without the ones the others still count.
+- **The largest count that was written counts.** The state is confirmed by as many replicas as the
+  largest `FIRSTPASS_REPLICAS` among those that have written back in the round. This helps only once a
+  replica that counts more has written: see below.
 
 Run against Redis Sentinel on one machine: a primary and its copy, the primary frozen, the copy promoted
 by Sentinel, the address moved, the old primary woken up as a second primary. $2.00 was billed on a $2
@@ -211,6 +215,15 @@ What this does not cover:
   it serves from the server it is on. Nothing is spent twice, because the new server is not confirmed
   without it, but a key revoked through the new server in that time still works. `firstpass key revoke`
   fails and says so when the server it reached is not confirmed.
+- **A replica that counts more than the others and has not written back.** While `FIRSTPASS_REPLICAS`
+  is being raised, the replicas still told the smaller number confirm the state among themselves if
+  Redis loses its data, and what the new one spent is missing until it writes back: measured, $1.80
+  billed on a $1 key. Redis came back empty, so nothing there could know of the third. Do not change the
+  number of replicas and restart Redis at the same time.
+- **A revocation is reported as in force only by replicas that report to the server it reached.**
+  `firstpass key revoke` exits 1 when that server is not confirmed, when no replica reports to it, and
+  when not all that report have saved it within 4 seconds. A server that everyone left still calls
+  itself confirmed, and said "refused everywhere" before.
 - **An address that leads to two primaries in turn** (a load balancer over both) has the replicas change
   sides and refuse keys. One address, one primary.
 - **A call that was already reserved** on the old server ends there. Its replica carries the reservation

@@ -44,18 +44,23 @@ ready, waiting for the others, while the others serve, is talking to a different
 address.
 
 A replica dials its address again every 3 seconds and leaves a server that is no longer behind it, even one
-that still answers. Until all have, `firstpass key revoke` exits 1 with "NOT in force everywhere": run it
+that still answers. Until all have, `firstpass key revoke` exits 1 with "NOT known to be in force": run it
 again after a few seconds. If it keeps saying so, a replica's address still leads to the old server, or a
 replica is down: every key is refused on the new server until it is back.
 
 A pod that starts with an empty store (a lost volume, or `persistence` off) remembers no generation, so it
-believes nothing it finds and asks every replica to write back again. Every virtual key is refused for about
-a second each time such a pod starts. With `persistence` on that happens once per lost volume. On a Redis
+believes nothing it finds and asks every replica to write back again. Every virtual key is refused for up to
+about a second each time such a pod starts, and **until every replica is up if one is down at that moment**.
+With `persistence` on that takes a lost volume; with it off, every restart does it. On a Redis
 with replicas, set `min-replicas-to-write 1`: a primary that has lost its replicas then refuses writes by
 itself.
 
-While you change `FIRSTPASS_REPLICAS`, the state is confirmed by as many replicas as the largest number
-still in use. If Redis loses its data during the change, keys are refused until the rollout is through.
+Do not restart Redis while you change `FIRSTPASS_REPLICAS`. If it loses its data then, the replicas still
+told the smaller number confirm the state without the new one, and what the new one spent today is missing
+until it writes back.
+
+`firstpass key revoke` exits 1 unless every replica that reports to the Redis it reached has saved the
+revocation. With no replica running that is expected: the revocation is in Redis and holds when they start.
 
 Keys made about a second before Redis lost its data can be gone. Check `firstpass key list`.
 

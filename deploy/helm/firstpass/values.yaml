@@ -54,7 +54,7 @@ env: []
 # One Redis: no Cluster. On failover, fence the old primary (stop it, demote it, or set
 # min-replicas-to-write 1). A replica follows the address to the new primary within seconds and refuses
 # the old one. A pod that starts with an empty store has every replica write back again, and virtual
-# keys are refused for about a second each time: keep persistence on.
+# keys are refused for about a second each time (until all pods are up, if one is down): keep persistence on.
 # maxmemory-policy must not be allkeys-*.
 redis:
   # rediss://host:6379/0, without a password. With one, use existingSecret.

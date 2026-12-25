@@ -625,8 +625,8 @@ return {'ok',s(ms),s(day),redis.call('GET','fp:vk:ver') or '0',ready() and '1' o
 /// comes back with a later generation, which ends the round that was open.
 ///
 /// The state is confirmed when every replica has written back in the round, of as many as the
-/// largest number any of them was told: during a change of `FIRSTPASS_REPLICAS` the ones that
-/// still count more wait for the ones the others no longer count.
+/// largest number that any of those that wrote in it was told. A replica that counts more and has
+/// not written yet is not known here: Redis may have lost everything.
 ///
 /// `live` replaces what Redis says this replica spent; it knows better. `boot` (a new process) keeps
 /// the larger of what Redis says and what the receipts say plus the old process's open reservations,
@@ -639,6 +639,8 @@ return {'ok',s(ms),s(day),redis.call('GET','fp:vk:ver') or '0',ready() and '1' o
 const PUBLISH: &str = r"
 if ms>tonumber(ARGV[6]) then return {'late',s(ms),s(day)} end
 local o,boot=ARGV[1],ARGV[4]=='boot'
+local of=amount(ARGV[3])
+if of<1 or of>1024 then error('replicas out of range') end
 local p=cjson.decode(ARGV[5])
 for _,v in pairs(p.used) do amount(v) end
 for _,v in pairs(p.last) do amount(v) end
@@ -700,7 +702,7 @@ if not ready() then
     if not now or tonumber(v)<tonumber(now) then redis.call('HSET','fp:vk:teams',te,v) end
   end
 end
-redis.call('HSET','fp:vk:ready',o,tok,'of:'..o,s(amount(ARGV[3])))
+redis.call('HSET','fp:vk:ready',o,tok,'of:'..o,s(of))
 local everyone,most=true,0
 for f,v in pairs(all('fp:vk:ready')) do
   local w=string.match(f,'^of:(%d+)$')
@@ -965,6 +967,7 @@ impl Cluster {
         }
         this.publish(true, defs).await?;
         tokio::spawn(Arc::clone(&this).keep_in_touch());
+        tokio::spawn(Arc::clone(&this).follow_the_address());
         Ok(this)
     }
 
@@ -1129,6 +1132,20 @@ impl Cluster {
         }
     }
 
+    /// On its own, so that an address that takes its time holds up no report and no settlement.
+    async fn follow_the_address(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(FOLLOW_EVERY).await;
+            if self.conn.follow().await {
+                tracing::warn!(
+                    "shared store: the address leads to another redis now; leaving the one this \
+                     replica was connected to"
+                );
+                self.wake.notify_one();
+            }
+        }
+    }
+
     async fn keep_in_touch(self: Arc<Self>) {
         let mut copied = "0".to_owned();
         // What was last logged as wrong, if something is.
@@ -1138,7 +1155,6 @@ impl Cluster {
         // Replicas that keep every key refused because they have not confirmed the state.
         let mut waiting_for = String::new();
         let mut next = tokio::time::Instant::now();
-        let mut follow = next + FOLLOW_EVERY;
         loop {
             tokio::select! {
                 () = self.wake.notified() => {}
@@ -1147,15 +1163,6 @@ impl Cluster {
             let beat = tokio::time::Instant::now() >= next;
             if beat {
                 self.saw(0).await;
-            }
-            if beat && tokio::time::Instant::now() >= follow {
-                follow = tokio::time::Instant::now() + FOLLOW_EVERY;
-                if self.conn.follow().await {
-                    tracing::warn!(
-                        "shared store: the address leads to another redis now; leaving the one \
-                         this replica was connected to"
-                    );
-                }
             }
             let mut result = self.tell_settled().await;
             let was = waiting_for.clone();
@@ -1536,24 +1543,29 @@ impl Admin {
         let until = Instant::now() + REVOKE_WAIT;
         loop {
             let (saved, live, confirmed) = self.copied(version).await?;
-            if (confirmed && live > 0 && saved == live) || Instant::now() > until {
+            let in_force = confirmed && live > 0 && saved == live;
+            if in_force || Instant::now() > until {
+                // A server that every replica has left still calls its state confirmed. So only
+                // replicas that report here, and have the revocation, say that it holds.
                 let note = match (confirmed, saved, live) {
-                    (false, ..) => "NOT in force everywhere: this redis has the revocation, but \
+                    (false, ..) => "NOT known to be in force: this redis has the revocation, but \
                                     not every replica has written back to it. Until all have, it \
                                     refuses every key; a replica that is still connected to \
                                     another redis serves this one. Start the missing replica, \
                                     or stop the other redis, then run this again"
                         .to_owned(),
-                    (_, _, 0) => {
-                        "no replica is running, so only redis has the revocation".to_owned()
-                    }
+                    (_, _, 0) => "NOT known to be in force: this redis has the revocation, but \
+                                  no replica reports to it. Either none is running, or they are \
+                                  connected to another redis and still serve the key"
+                        .to_owned(),
                     (_, s, l) if s == l => format!("all {l} running replicas have saved it"),
                     (_, s, l) => format!(
-                        "refused everywhere, but only {s} of {l} running replicas have saved it: \
-                         if redis loses its data now, revoke it again"
+                        "NOT known to be in force: only {s} of {l} replicas that reported to \
+                         this redis have saved it. They are slow, or have moved to another redis \
+                         and still serve the key. Run this again"
                     ),
                 };
-                return Ok((revoked, Some(note), confirmed));
+                return Ok((revoked, Some(note), in_force));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
