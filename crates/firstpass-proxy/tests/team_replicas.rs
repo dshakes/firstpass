@@ -829,7 +829,11 @@ async fn an_old_snapshot_does_not_revive_a_key_or_a_budget() {
     );
     let id = revoked.split('.').next().unwrap();
     let o = t.key(0, &format!("revoke {id}"));
-    assert!(text(&o).contains("not confirmed yet"), "{}", text(&o));
+    assert!(
+        !o.status.success() && text(&o).contains("NOT in force"),
+        "{}",
+        text(&o)
+    );
 
     let b = t.replica(1).await;
     a.until(&key, 200, SOON).await;
@@ -1195,6 +1199,287 @@ async fn a_dead_or_demoted_redis_is_left_for_the_one_behind_its_address() {
     assert_eq!(x.get(&200).unwrap_or(&0) + y.get(&200).unwrap_or(&0), 10);
     assert!((t.provider.usd() - 2.0).abs() < 1e-9);
     t.redis.freeze(false);
+}
+
+/// Two servers that both take themselves for the primary: the replicas moved to a second one and
+/// confirmed their state there, and the first was never stopped, demoted or told. A replica whose
+/// address leads back to the first is not served from its old books. Nor is a process that starts
+/// in that replica's place and has only ever talked to the first: what the old one had seen is on
+/// its disk.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redis_that_was_left_behind_is_not_believed_again() {
+    for restarted in [false, true] {
+        let t = team!();
+        let second = Redis::start().await.unwrap();
+        let ways = [(); 2].map(|()| Arc::new(AtomicU64::new(t.redis.port.into())));
+        let urls = [
+            switchboard(Arc::clone(&ways[0])).await,
+            switchboard(Arc::clone(&ways[1])).await,
+        ];
+        let on = [0, 1].map(|i| [("FIRSTPASS_REDIS_URL", urls[i].as_str())]);
+        let (a, mut b) = tokio::join!(t.replica_with(0, &on[0]), t.replica_with(1, &on[1]));
+        t.team_budget(1000.0);
+        let key = t.new_key("--daily-usd 2");
+        a.until(&key, 200, SOON).await;
+        assert_eq!(a.send(&key, 5).await[&200], 5);
+        t.until_copied(1).await;
+
+        // Every open connection to it is closed; the server goes on as before.
+        let hang_up = async |r: &Redis| {
+            r.query::<i64>("CLIENT", &["KILL", "TYPE", "normal"])
+                .await
+                .unwrap();
+        };
+        for way in &ways {
+            way.store(second.port.into(), Ordering::SeqCst);
+        }
+        hang_up(&t.redis).await;
+        a.until(&key, 200, SOON).await;
+        b.until(&key, 200, SOON).await;
+        assert_eq!(b.send(&key, 10).await[&200], 10);
+        // Until both have reported once more, and so know the state was confirmed there.
+        tokio::time::sleep(3 * firstpass_proxy::shared::SYNC_EVERY).await;
+
+        // One address leads back to the first server, whose books say $0.50 of the $1.50 spent.
+        ways[1].store(t.redis.port.into(), Ordering::SeqCst);
+        if restarted {
+            drop(b);
+            b = t.replica_with(1, &on[1]).await;
+        } else {
+            hang_up(&second).await;
+        }
+        a.until(&key, 200, SOON).await;
+        let (x, y) = tokio::join!(a.send(&key, 20), b.send(&key, 20));
+        assert_eq!(
+            y.get(&200),
+            None,
+            "restarted={restarted}: served by a redis that was left behind"
+        );
+        assert_eq!(x[&200], 5, "restarted={restarted}");
+        assert!(
+            (t.provider.usd() - 2.0).abs() < 1e-9,
+            "restarted={restarted}"
+        );
+    }
+}
+
+/// Two replicas, each with an address of its own that can be led to either of two servers which both
+/// take themselves for the primary.
+struct TwoServers {
+    t: Team,
+    second: Redis,
+    ways: [Arc<AtomicU64>; 2],
+    key: String,
+}
+
+impl TwoServers {
+    /// Both replicas on the first server, and a key with $2 a day that both have on disk.
+    async fn new() -> Option<(Self, Replica, Replica)> {
+        let t = Team::new().await?;
+        let second = Redis::start().await?;
+        let ways = [(); 2].map(|()| Arc::new(AtomicU64::new(t.redis.port.into())));
+        let urls = [
+            switchboard(Arc::clone(&ways[0])).await,
+            switchboard(Arc::clone(&ways[1])).await,
+        ];
+        let on = [0, 1].map(|i| [("FIRSTPASS_REDIS_URL", urls[i].as_str())]);
+        // One after the other, so that it is replica 0 that opens the first round.
+        let a = t.replica_with(0, &on[0]).await;
+        let b = t.replica_with(1, &on[1]).await;
+        t.team_budget(1000.0);
+        let key = t.new_key("--daily-usd 2");
+        a.until(&key, 200, SOON).await;
+        t.until_copied(1).await;
+        let two = Self {
+            t,
+            second,
+            ways,
+            key,
+        };
+        Some((two, a, b))
+    }
+
+    fn server(&self, second: bool) -> &Redis {
+        if second { &self.second } else { &self.t.redis }
+    }
+
+    /// Lead replica `i`'s address to one server and close its connections to the other, which goes
+    /// on as before.
+    async fn lead(&self, i: usize, second: bool) {
+        let port = self.server(second).port;
+        self.ways[i].store(port.into(), Ordering::SeqCst);
+        let left = self.server(!second);
+        left.query::<i64>("CLIENT", &["KILL", "TYPE", "normal"])
+            .await
+            .unwrap();
+    }
+
+    /// Until replica `i` has written back on that server.
+    async fn until_written(&self, i: usize, second: bool) {
+        let until = Instant::now() + SOON;
+        let wrote = async || {
+            let field = [i.to_string()];
+            let args = ["fp:vk:ready", field[0].as_str()];
+            let got: Option<String> = self.server(second).query("HGET", &args).await.unwrap();
+            got.is_some()
+        };
+        while !wrote().await {
+            assert!(Instant::now() < until, "fp-{i} has not written back");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// The replicas visit a server that was left behind one after the other, never together: each
+/// writes back there, and between the visits one of them spends on the other server. The first
+/// visitor's write-back must not count when the second arrives, or the server is confirmed with books
+/// that miss what was spent since, and the cap is spent twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn replicas_that_visit_a_server_by_turns_do_not_confirm_it() {
+    let Some((two, a, b)) = TwoServers::new().await else {
+        return;
+    };
+    let key = &two.key;
+    two.lead(0, true).await;
+    two.lead(1, true).await;
+    a.until(key, 200, SOON).await;
+    b.until(key, 200, SOON).await;
+    // One visits the first server, writes back, and leaves again.
+    two.lead(1, false).await;
+    two.until_written(1, false).await;
+    two.lead(1, true).await;
+    b.until(key, 200, SOON).await;
+    assert_eq!(b.send(key, 30).await[&200], 20);
+    // Now the other goes there, alone.
+    two.lead(0, false).await;
+    tokio::time::sleep(5 * firstpass_proxy::shared::SYNC_EVERY).await;
+    assert_eq!(a.send(key, 30).await.get(&200), None);
+    assert!((two.t.provider.usd() - 2.0).abs() < 1e-9);
+}
+
+/// The same the other way round: one replica touches the new server and returns to the old one, and
+/// long after that the other moves to the new one. The new server was never confirmed by both at
+/// once, and is not now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_is_not_confirmed_by_replicas_that_were_never_there_together() {
+    let Some((two, a, b)) = TwoServers::new().await else {
+        return;
+    };
+    let key = &two.key;
+    two.lead(0, true).await;
+    two.until_written(0, true).await;
+    two.lead(0, false).await;
+    a.until(key, 200, SOON).await;
+    assert_eq!(a.send(key, 30).await[&200], 20);
+    // Longer than a replica may be silent before the others take it for gone.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    two.lead(1, true).await;
+    tokio::time::sleep(5 * firstpass_proxy::shared::SYNC_EVERY).await;
+    assert_eq!(b.send(key, 30).await.get(&200), None);
+    assert!((two.t.provider.usd() - 2.0).abs() < 1e-9);
+}
+
+/// A replica is replaced by a new process while both are on the second server, and then both return
+/// to the first, which still names the old process as that replica. It is not shut out for that:
+/// what the first server knew about who is who went with the rest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_replaced_elsewhere_is_not_shut_out_of_the_server_it_returns_to() {
+    let Some((two, a, b)) = TwoServers::new().await else {
+        return;
+    };
+    let key = &two.key;
+    two.lead(0, true).await;
+    two.lead(1, true).await;
+    a.until(key, 200, SOON).await;
+    b.until(key, 200, SOON).await;
+    let port = two.ways[1].load(Ordering::SeqCst);
+    drop(b);
+    // The new process reaches Redis by an address of its own; the old one's switchboard stays.
+    let way = Arc::new(AtomicU64::new(port));
+    let url = switchboard(Arc::clone(&way)).await;
+    let b = two
+        .t
+        .replica_with(1, &[("FIRSTPASS_REDIS_URL", &url)])
+        .await;
+    b.until(key, 200, SOON).await;
+    way.store(two.t.redis.port.into(), Ordering::SeqCst);
+    two.lead(0, false).await;
+    a.until(key, 200, SOON).await;
+    b.until(key, 200, SOON).await;
+    let (x, y) = tokio::join!(a.send(key, 20), b.send(key, 20));
+    assert_eq!(x.get(&200).unwrap_or(&0) + y.get(&200).unwrap_or(&0), 20);
+    assert!((two.t.provider.usd() - 2.0).abs() < 1e-9);
+}
+
+/// A replica is lost with its volume and starts again with an empty store, on a second, empty
+/// server: it must not open a round there with the number it opened on the first. If it did, the
+/// replica that kept its store would join that round, and later take the first server, which holds
+/// the same number, for current.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_that_lost_its_store_does_not_make_a_generation_twice() {
+    let Some((two, a, b)) = TwoServers::new().await else {
+        return;
+    };
+    let (t, key) = (&two.t, &two.key);
+    let other = t.new_key("");
+    a.until(&other, 200, SOON).await;
+    t.until_copied(2).await;
+    let port = two.second.port;
+    drop(a);
+    for end in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{end}", t.db(0).display()));
+    }
+    let way = Arc::new(AtomicU64::new(port.into()));
+    let url = switchboard(Arc::clone(&way)).await;
+    let a = t.replica_with(0, &[("FIRSTPASS_REDIS_URL", &url)]).await;
+    two.lead(1, true).await;
+    a.until(key, 200, SOON).await;
+    b.until(key, 200, SOON).await;
+    assert_eq!(a.send(key, 30).await[&200], 20);
+    let id = other.split('.').next().unwrap();
+    let admin = Admin::open(&two.second.url()).await.unwrap();
+    admin.revoke(id, jiff::Timestamp::now()).await.unwrap();
+    b.until(&other, 401, SOON).await;
+    // The one that kept its store goes back to the first server, alone.
+    two.lead(1, false).await;
+    tokio::time::sleep(5 * firstpass_proxy::shared::SYNC_EVERY).await;
+    assert_ne!(b.status(&other).await, 200, "a revoked key");
+    assert_eq!(b.send(key, 30).await.get(&200), None);
+    assert!((t.provider.usd() - 2.0).abs() < 1e-9);
+}
+
+/// The address moves to a promoted copy while the first server stays up and the replicas stay
+/// connected to it. A revocation reaches only the copy, and the command says so and fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revocation_the_replicas_have_not_seen_is_not_reported_as_done() {
+    let Some(mut t) = Team::new().await else {
+        return;
+    };
+    let second = Redis::start().await.unwrap();
+    let to = Arc::new(AtomicU64::new(t.redis.port.into()));
+    t.extra
+        .push(("FIRSTPASS_REDIS_URL", switchboard(Arc::clone(&to)).await));
+    let [a, b] = t.pair().await;
+    t.team_budget(1000.0);
+    let key = t.new_key("");
+    a.until(&key, 200, SOON).await;
+    b.until(&key, 200, SOON).await;
+    let first = t.redis.port.to_string();
+    let copy = async |args: &[&str]| second.query::<String>("REPLICAOF", args).await.unwrap();
+    copy(&["127.0.0.1", &first]).await;
+    let synced = async || {
+        let info = second.query::<String>("INFO", &["replication"]).await;
+        info.unwrap().contains("link_status:up")
+    };
+    while !synced().await {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    copy(&["NO", "ONE"]).await;
+    to.store(second.port.into(), Ordering::SeqCst);
+    let out = t.key(0, &format!("revoke {}", key.split('.').next().unwrap()));
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("NOT in force"), "{}", text(&out));
+    assert_eq!(a.status(&key).await, 200, "they are still on the first");
 }
 
 /// Cut off for more than 15 seconds and not killed: a replica alone, or both because Redis was away.

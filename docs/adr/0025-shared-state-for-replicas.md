@@ -146,22 +146,68 @@ A connection that times out, breaks or answers that its server is a replica (`RE
 the next call opens a new one to the same address. So a Redis that died without closing its connections, or
 was demoted, is left for the one that now answers there. Scripts that only read refuse a replica as well.
 
-### One Redis, and no unfenced failover
+### Two primaries: a server that was left behind
 
 `run_id` and `master_replid` show that a server is not the one the state was confirmed under, or that it was
-demoted and promoted since. They cannot show that there are **two**. A primary that is cut off from the
-others but still reachable by a Firstpass replica, and not demoted, goes on admitting a key that was revoked on the new primary, and spends the same budget again.
-**Run one Redis. Use automatic failover only if the old primary is fenced: stopped, or made a replica,
-before the new one takes its address.** A failover fenced like that is handled as a restart (tested with
-local servers behind one address, not with a managed service or Sentinel).
+demoted and promoted since. They cannot show that there are **two**: a primary that is cut off from the
+others but still reachable by a Firstpass replica, and never demoted, looks exactly as it did.
 
-The same goes for the way back. If the address returns to the old primary, what it holds is checked again only
-if it was stopped or demoted in the meantime. If it was a primary all along, nothing in it has changed, it is
-believed, and a key revoked on the other server works again.
+So a write-back counts only in a **round**, and a round has a generation that exists on one server only.
+
+- A replica that finds no round open on the server it reaches opens one. Its generation is the next
+  number above every generation the replica or the server has seen, and above the server's clock in
+  milliseconds, of those only this replica makes (`1024 * n + ordinal`). No two replicas open a round
+  with the same number, and a number is sent to one server once: the clock keeps that true for a replica
+  that lost its store and counts from nothing again.
+- A replica that finds a round open joins it.
+- Either way the replica first commits to the generation, in memory and in its own store, and sends it
+  with every script from then on. Only then does its write-back count.
+- A server that holds an earlier generation than its caller was left behind. From that call on its state
+  is unconfirmed, no earlier write-back counts there, and it no longer knows which process is which
+  replica. Virtual keys are refused there until **every** replica has written back in a new round.
+- The round is named by the server as it is now (`run_id`, `master_replid`), so one copied to a Redis
+  replica, or kept over a restart, is no round.
+
+Two servers can therefore not both be confirmed by replicas that still believe both. If one is confirmed
+at a later generation, every replica has committed to it, and the first call any of them makes to the
+other server ends that server's round.
+
+Measured with two local servers and two replicas, each case as a test that fails without its part of this:
+
+- a replica whose address led back to the old primary was served 15 more $0.10 calls on a key with $0.50
+  left; it is now refused, and so is a new process in its place;
+- two replicas that visited the old primary one after the other, never together, confirmed it with the
+  first one's books: $4 billed on a $2 key, and a key revoked on the other server answered 200. Now the
+  first visitor's write-back does not count when the second arrives;
+- a replica that was replaced by a new process on the new server, and then returned to the old one with
+  the others, was shut out there for good. It is served;
+- a replica that lost its volume opened, on an empty second server, a round with the number it had used
+  on the first. The replica that kept its store then took both servers for current: a revoked key
+  answered 200 and $4.10 was billed on a $2 key. The number is now above the clock, and it is refused.
+
+What this does not cover:
+
+- **A process with no memory of the later round.** A pod that starts with an empty store (`persistence`
+  off) and whose address leads to the old primary believes it. Keep the replicas' stores on persistent
+  volumes. The same holds if the store could not be written: the replica logs that.
+- **Replicas that never all reach the new server.** Then the new server is never confirmed and serves no
+  key, and the old one goes on alone. Nothing is spent twice, but a key revoked through the new server is
+  not revoked on the old one. A replica does not leave a healthy server because its address now leads
+  elsewhere. `firstpass key revoke` fails and says so when the server it reached is not confirmed.
+- **A call that was already reserved** on the old server ends there. Its replica carries the reservation
+  and the cost to wherever it writes back next.
+- **MCP tool lists, pins and sessions** have no generation: a server that was left behind answers with the
+  ones it had.
+- **Whoever can write to Redis** can set `fp:vk:gen`. A value that is no whole number counts as none. A
+  very high one is believed and remembered by the replicas: see the runbook.
+
+**Still: run one Redis, or fence the old primary on failover** (stop it, make it a replica, or set
+`min-replicas-to-write 1` so that a primary without a replica refuses writes). Tested with local servers
+behind one address, not with a managed service or Sentinel.
 
 ## Limits
 
-- One Redis, without unfenced failover (above).
+- Two primaries are noticed only by a replica that remembers the later round (above).
 - Redis Cluster and Sentinel are not supported: scripts touch keys in several slots, and the address is
   fixed. Client certificates are not supported.
 - `rediss://` is for `FIRSTPASS_REDIS_URL`. The `redis_url` of a challenger and of the caches takes

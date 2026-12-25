@@ -738,8 +738,7 @@ fn abandoned_cost(ctx: &EnforceCtx<'_>, model: &str) -> f64 {
     let model = billable(ctx, model);
     let own = ctx.hold.map(|h| h.estimate(model)).or_else(|| {
         let body = serde_json::to_vec(&ctx.base_request.raw).ok()?;
-        let floors = crate::vk::floors(ctx.prices, std::iter::once(model), &body, 0).ok()?;
-        floors.get(model).copied()
+        crate::vk::unread_cost(ctx.prices, model, &body, false)
     });
     own.unwrap_or(0.0).max(floor)
 }

@@ -784,9 +784,9 @@ async fn vk_check(
     body: &[u8],
     features: impl FnOnce() -> Option<Features>,
 ) -> Result<(), ProxyError> {
-    if state.vk.is_none() {
+    let Some(vk) = &state.vk else {
         return Ok(());
-    }
+    };
     let Some(grant) = grant else {
         return Err(ProxyError::Unauthorized);
     };
@@ -836,7 +836,7 @@ async fn vk_check(
     )
     .map_err(|why| ProxyError::BadRequest(format!("{why}: not available with virtual keys")))?;
     let inbound_key = priced.filter(|p| floors.contains_key(p));
-    if grant.reserve(floors, inbound_key).await? {
+    if vk.reserve(grant, floors, inbound_key).await? {
         Ok(())
     } else {
         metrics::counter!("firstpass_vk_over_budget_total").increment(1);
@@ -3711,7 +3711,8 @@ async fn handle_enforce(
         vk.clone(),
     );
     if is_stream_request(body) {
-        let (window, client) = open_window(state, body, route, Dialect::Anthropic).unzip();
+        let (window, client) =
+            open_window(state, body, route, Dialect::Anthropic, vk.is_some()).unzip();
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<Value, ProxyError>>();
         let (state_c, headers_c, body_c, route_c) =
             (state.clone(), headers.clone(), body.clone(), route.clone());
@@ -5104,6 +5105,7 @@ fn open_window(
     body: &Bytes,
     route: &Route,
     dialect: Dialect,
+    vk: bool,
 ) -> Option<(Window, window::ClientBody)> {
     let hold = route.window_chars()?;
     // `Config::parse` rejects a blocking gate here. This is the boundary it protects, so check.
@@ -5111,10 +5113,21 @@ fn open_window(
     // Without a readable output cap there is no worst case to record for a cut stream.
     let ladders = route.challenger.iter().map(|c| &c.ladder);
     let models = std::iter::once(&route.ladder).chain(ladders).flatten();
-    let worst = crate::vk::floors(&state.config.prices, models.map(String::as_str), body, 0);
+    let prices = &state.config.prices;
+    let budget = state.config.routing.as_ref().map(|r| &r.budget);
+    let capped =
+        vk || budget.is_some_and(|b| b.per_session_usd.is_some() || b.per_day_usd.is_some());
+    let worst = crate::vk::floors(prices, models.map(String::as_str), body, 0);
     let worst = worst
         .ok()
-        .filter(|_| !blocking && window::eligible(dialect, body));
+        .filter(|_| !blocking && window::eligible(dialect, body))
+        .map(|mut worst| {
+            // No cap holds the call: the receipt is bounded, as on every other path.
+            for (model, usd) in worst.iter_mut().filter(|_| !capped) {
+                *usd = crate::vk::unread_cost(prices, model, body, false).unwrap_or(*usd);
+            }
+            worst
+        });
     let Some(worst) = worst else {
         metrics::counter!("firstpass_stream_window_total", "outcome" => "buffered").increment(1);
         return None;
@@ -5812,7 +5825,15 @@ fn stream_trace_callback(
         }
         let estimate = (unknown && on_receipt).then(|| {
             let model = body_model(&req_body).or_else(|| model_hint.clone());
-            unfinished_cost(&config, provider, model.as_deref(), &req_body, &usage)
+            let capped = key.capped();
+            unfinished_cost(
+                &config,
+                provider,
+                model.as_deref(),
+                &req_body,
+                &usage,
+                capped,
+            )
         });
         let gone = reason == SseEndReason::Dropped && !usage.completed;
         let mut trace = if !upstream_success {
@@ -6259,7 +6280,7 @@ impl Answer {
                 return 0.0;
             }
             let model = body_model(body).or_else(|| model_hint.map(str::to_owned));
-            worst_case(config, provider, model.as_deref(), body)
+            worst_case(config, provider, model.as_deref(), body, key.capped())
         };
         let mut trace = match self {
             Self::Free => build_error_trace(config, body, latency_ms, session, provider, api),
@@ -6331,16 +6352,19 @@ fn reports_usage(trace: &Trace) -> bool {
     trace.attempts.iter().any(used)
 }
 
-/// The most one relayed call can cost, as the caps hold it ([`crate::vk::floors`]); 0 for a model
-/// with no price.
-fn worst_case(config: &ProxyConfig, provider: &str, model: Option<&str>, body: &[u8]) -> f64 {
+/// The most one relayed call can have cost ([`crate::vk::unread_cost`]: as the caps hold it when
+/// one does, `capped`); 0 for a model with no price.
+fn worst_case(
+    config: &ProxyConfig,
+    provider: &str,
+    model: Option<&str>,
+    body: &[u8],
+    capped: bool,
+) -> f64 {
     let Some(rung) = model.map(|m| rung_of(provider, m)) else {
         return 0.0;
     };
-    crate::vk::floors(&config.prices, std::iter::once(rung.as_str()), body, 0)
-        .ok()
-        .and_then(|f| f.get(&rung).copied())
-        .unwrap_or(0.0)
+    crate::vk::unread_cost(&config.prices, &rung, body, capped).unwrap_or(0.0)
 }
 
 /// The most a stream that broke off can have cost: the input the vendor reported (it does so at the
@@ -6351,12 +6375,18 @@ fn unfinished_cost(
     model: Option<&str>,
     body: &[u8],
     usage: &SseUsage,
+    capped: bool,
 ) -> f64 {
     let known = usage.in_tokens + usage.cache_read_tokens + usage.cache_write_tokens > 0;
-    let cap = crate::vk::output_cap(body).ok().filter(|_| known);
+    let cap = if capped {
+        crate::vk::output_cap(body)
+    } else {
+        crate::vk::unread_output(body)
+    };
+    let cap = cap.ok().filter(|_| known);
     let served = usage.model.as_deref().or(model);
     let (Some(cap), Some(served)) = (cap, served) else {
-        return worst_case(config, provider, model, body);
+        return worst_case(config, provider, model, body, capped);
     };
     let billed = firstpass_core::TokenUse {
         input: usage.in_tokens,
@@ -7760,7 +7790,8 @@ async fn handle_enforce_openai(
 ) -> Response {
     if is_stream_request(body) {
         let include_usage = stream_options_include_usage(body);
-        let (window, client) = open_window(state, body, route, Dialect::Openai).unzip();
+        let (window, client) =
+            open_window(state, body, route, Dialect::Openai, vk.is_some()).unzip();
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<Value, ProxyError>>();
         let (state_c, headers_c, body_c, route_c) =
             (state.clone(), headers.clone(), body.clone(), route.clone());
@@ -18182,7 +18213,7 @@ mod tests {
     async fn byok_daily_budget_blocks_with_402_per_key() {
         use axum::http::StatusCode;
         let defaults = ProxyConfig::from_lookup(|_| None).unwrap();
-        let worst = worst_case(&defaults, "anthropic", Some(BUDGET_HAIKU), BYOK_REQ);
+        let worst = worst_case(&defaults, "anthropic", Some(BUDGET_HAIKU), BYOK_REQ, true);
         assert!(worst > 0.0);
         let (state, mut rx) = byok_state(worst, std::time::Duration::ZERO).await;
         let anon = || {

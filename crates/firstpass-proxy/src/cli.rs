@@ -1582,6 +1582,9 @@ pub enum KeyCliError {
     /// No such key.
     #[error("no such key {0}")]
     NotFound(String),
+    /// The shared store took the revocation, but not every replica is on that store.
+    #[error("{0}")]
+    NotInForce(String),
 }
 
 fn usage<T>(msg: impl Into<String>) -> Result<T, KeyCliError> {
@@ -1722,9 +1725,9 @@ impl<'a> KeyHome<'a> {
         self,
         id: &str,
         now: jiff::Timestamp,
-    ) -> Result<(crate::vk::Revoked, Option<String>), crate::vk::VkError> {
+    ) -> Result<(crate::vk::Revoked, Option<String>, bool), crate::vk::VkError> {
         match self {
-            Self::Local(db) => Ok((crate::vk::VkStore::open(db)?.revoke(id, now)?, None)),
+            Self::Local(db) => Ok((crate::vk::VkStore::open(db)?.revoke(id, now)?, None, true)),
             Self::Shared { url, .. } => Self::admin(url).await?.revoke(id, now).await,
         }
     }
@@ -1840,7 +1843,10 @@ pub async fn key_run(
             let [id] = pos[..] else {
                 return usage("revoke takes <key_id>");
             };
-            let (revoked, note) = home.revoke(id, now).await?;
+            let (revoked, note, in_force) = home.revoke(id, now).await?;
+            if !in_force {
+                return Err(KeyCliError::NotInForce(note.unwrap_or_default()));
+            }
             let msg = match revoked {
                 Revoked::Now => format!("revoked {id}\n"),
                 Revoked::Already => format!("{id} was already revoked\n"),

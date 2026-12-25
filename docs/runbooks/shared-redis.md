@@ -37,9 +37,20 @@ two deployments share one Redis database. The earlier one stays not ready until 
 it as it is: it would shut out the other.
 
 If you move to another server by hand, stop the old one or make it a replica (`REPLICAOF`) before the
-new one takes the address. Two primaries admit a key that was revoked on only one of them. The same goes for
-moving back: restart the old one first, or make it a replica of the new one. A server that never stopped being
-a primary is believed, with what it knew when you left it.
+new one takes the address, and do the same before moving back. If you do not, a replica that has written
+back on the new server no longer believes the old one: it logs that redis "was left behind" and refuses every
+virtual key there until **all** replicas have written their part back to it. So a replica that stays not
+ready, waiting for the others, while the others serve, is talking to a different Redis than they are: fix its
+address.
+
+A replica stays on a server that still answers, even after the address moved. `firstpass key revoke` then
+reaches the new server only: it exits 1 with "NOT in force everywhere" and the key is still served. Stop the
+old server or run `CLIENT KILL TYPE normal` on it, wait until `/readyz` answers 200, and revoke again. The
+same message with all replicas on one Redis means one of them is down: every key is refused until it is back.
+
+That memory is in each replica's store. A pod that starts with an empty store believes whichever server it
+reaches, so keep `persistence` on. On a Redis with replicas, set `min-replicas-to-write 1`: a primary that
+has lost its replicas then refuses writes by itself.
 
 Keys made about a second before Redis lost its data can be gone. Check `firstpass key list`.
 
@@ -70,3 +81,8 @@ store within a second or so, and writes them back after Redis loses its data. So
 4. Set every team's cap again with `firstpass key team-budget`. Today's spend may have been lowered: until
    00:00 UTC, count on up to the whole cap being spent once more.
 5. With the MCP gateway, run `firstpass mcp-repin <server_id>` and look at the tools that are listed next.
+6. `GET fp:vk:gen` should be a few thousand times the number of failovers and restarts you have had. If it is
+   near 9007199254740991, it was set: the replicas have remembered it, and once the numbers run out they
+   refuse every virtual key with "unreadable value in redis: generation". Stop all replicas, run
+   `DELETE FROM shared_store_seen` on each replica's store (`sqlite3 $FIRSTPASS_DB`), `DEL fp:vk:gen
+   fp:vk:round` in Redis, and start them again.
