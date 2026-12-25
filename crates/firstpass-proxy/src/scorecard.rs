@@ -307,13 +307,13 @@ impl Scorecard {
             row(
                 "spend",
                 format!(
-                    "${:.4}, always-top would be about ${:.4} ({:+.1}%)",
+                    "${:.4}, always-top estimated at ${:.4} ({:+.1}%)",
                     s.spent_usd,
                     s.baseline_usd,
                     -100.0 * s.savings_pct
                 ),
             );
-            row("served by cheapest rung", self.cheapest_rung.text());
+            row("served by bottom rung", self.cheapest_rung.text());
             row("needed escalation", self.escalated.text());
         }
         let unknown = self.savings.cost_not_recorded;
@@ -363,6 +363,13 @@ impl Scorecard {
                 s.breaker_refused, s.breaker_warned, s.budget_refused, s.budget_stopped_early
             ),
         );
+        if self.enforced > 0 && self.savings.baseline_usd > 0.0 {
+            o.push_str(
+                "\nThe always-top figure is an estimate: the tokens that were served, at the top \
+                 model's price. The top model may write shorter or longer answers. To measure it, \
+                 send a share of traffic to the top model alone.\n",
+            );
+        }
         if self.enforced > 0 && self.served_failure == ServedFailure::Unmeasured {
             o.push_str(
                 "\nTo measure wrong answers, post outcomes to /v1/feedback. A gate pass is not a \
@@ -459,9 +466,13 @@ fn verdict(
     };
     // No baseline means there was nothing to compare with, which is not a saving.
     if s.savings_usd <= 0.0 || s.baseline_usd <= 0.0 {
-        let cost = if s.baseline_usd > 0.0 {
+        let cost = if s.baseline_usd > 0.0 && s.savings_pct > -0.005 {
+            "Not saving: routing cost about what always calling the top model is estimated to."
+                .to_owned()
+        } else if s.baseline_usd > 0.0 {
             format!(
-                "Not saving: routing cost {:.0}% more than always calling the top model.",
+                "Not saving: routing cost {:.0}% more than the estimate for always calling the \
+                 top model.",
                 -100.0 * s.savings_pct
             )
         } else {
@@ -476,7 +487,7 @@ fn verdict(
             Verdict::SavingQualityMeasured
         },
         format!(
-            "Saving about {:.0}% against always calling the top model. {quality}",
+            "Saving about {:.0}% against an estimate of always calling the top model. {quality}",
             100.0 * s.savings_pct
         ),
     )
@@ -532,6 +543,29 @@ mod tests {
             receipt("b", 0, 0.1, 1.0),
             receipt("c", 1, 1.1, 1.0),
         ]
+    }
+
+    #[test]
+    fn the_saving_is_called_an_estimate_wherever_it_is_printed() {
+        let c = card(mixed());
+        assert!(
+            c.summary
+                .contains("against an estimate of always calling the top model")
+        );
+        let text = c.render();
+        assert!(text.contains("always-top estimated at $3.0000"));
+        assert!(text.contains("The always-top figure is an estimate"));
+        assert!(text.contains("served by bottom rung"));
+        // One rung: what was spent is the estimate, which is neither a saving nor "-0% more".
+        let one = card(vec![receipt("a", 0, 1.0, 1.0), receipt("b", 0, 1.0, 1.0)]);
+        assert_eq!(one.verdict, Verdict::NotSaving);
+        assert!(
+            one.summary
+                .starts_with("Not saving: routing cost about what")
+        );
+        assert!(!one.summary.contains("-0%"));
+        let more = card(vec![receipt("a", 1, 1.5, 1.0)]);
+        assert!(more.summary.contains("50% more than the estimate"));
     }
 
     #[test]

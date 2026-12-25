@@ -128,10 +128,10 @@
 <h2 id="yours">Measure your own traffic<a class="anchor" href="#yours" aria-label="Link to this section">#</a></h2>
 <div class="tldr"><code>firstpass scorecard</code> reads your receipts and answers two things: is it saving money, and are the answers right. Without posted outcomes it says the second is unmeasured. It never treats a gate pass as proof.</div>
 <div class="codeblock"><div class="cb-head"><span>synthetic receipts, to show the format</span></div><pre><code>$ firstpass scorecard --since 7d
-Saving about 64% against always calling the top model. At most 24.9% of gate-passed answers are wrong (95% confidence, random audit).
+Saving about 64% against an estimate of always calling the top model. At most 24.9% of gate-passed answers are wrong (95% confidence, random audit).
   requests                 400 (400 routed)
-  spend                    $1.7106, always-top would be about $4.7200 (-63.8%)
-  served by cheapest rung  83.2% (333 of 400)
+  spend                    $1.7106, always-top estimated at $4.7200 (-63.8%)
+  served by bottom rung    83.2% (333 of 400)
   needed escalation        16.8% (67 of 400)
   gate tests               400 pass, 67 fail, 0 abstain
   wrong answers served     5.0% [0.1, 24.9] (1 of 20 audited sessions, drawn at random)

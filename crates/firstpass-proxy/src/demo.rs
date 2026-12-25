@@ -83,7 +83,7 @@ pub async fn run() -> Result<(), Fail> {
     println!("  ─────────────────────────────────────────────────");
     println!("  total     ${:.4}", f.total_cost_usd);
     println!(
-        "  baseline  ${:.4}   (always top-tier)",
+        "  baseline  ${:.4}   (always top-tier, estimated)",
         f.counterfactual_baseline_usd
     );
     let pct = if f.counterfactual_baseline_usd > 0.0 {
@@ -92,7 +92,7 @@ pub async fn run() -> Result<(), Fail> {
         0.0
     };
     println!(
-        "  \x1b[32mSAVED     ${:.4}   ({pct:.0}% cheaper at proven quality)\x1b[0m",
+        "  \x1b[32mSAVED     ${:.4}   ({pct:.0}% below that estimate; the gate passed)\x1b[0m",
         f.savings_usd
     );
     println!("  trace_id  {}", trace.trace_id);
