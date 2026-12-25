@@ -1,0 +1,104 @@
+# Live paired run: Firstpass ladder against always-sonnet, graded on tests the model never saw
+# date: 2026-12-25 · binary: release build of main at 444a959 (the v0.13.0 proxy code)
+# provider: Anthropic, live API · two runs per arm · total spend about $2.97
+# tasks: the same 500 MBPP tasks as mbpp-live-500-v0.13.0.txt (seed 20261225)
+# prompt: the task text and the FIRST of its three asserts (FP_SHOWN_TESTS=1)
+# gate: that one assert, in a no-network container (scripts/live-paired/gate_mbpp.py)
+# outcome: the two held-out asserts plus any challenge asserts, run on the served answer
+#          (scripts/live-paired/grade_hidden.py), then posted to /v1/feedback as `hidden-tests`
+# arms: ladder = haiku-4-5 -> sonnet-5 with the gate; sonnet = sonnet-5 alone, same gate, nothing to escalate to
+# per-task outcomes: mbpp-live-paired-hidden-v0.13.0.jsonl
+#
+# Result: on this workload the ladder did not beat always-sonnet. It was 4.8 points less successful
+# and cost about the same. The receipts' own always-top estimate said the ladder saved 27-31%.
+#
+# Limits: one dataset, one model pair, one vendor, one day. The gate is a single visible assert,
+# which is weak: 48-50 of the answers it passed on haiku were wrong on the held-out asserts.
+
+## per run
+run       held-out pass     spend  $/success  receipts baseline  first pass  escalated  out tokens/call
+ladder1    429/500  85.8%    0.7749    0.00181             1.0551         436         64              217
+ladder2    430/500  86.0%    0.7275    0.00169             1.0478         444         56              212
+sonnet1    451/500  90.2%    0.7447    0.00165             0.7447         479         21              129
+sonnet2    456/500  91.2%    0.7229    0.00159             0.7229         483         17              124
+
+## served answers by how they were served, and whether they passed the held-out asserts
+ladder1    48  claude-haiku-4-5   first_pass           fail
+ladder1   388  claude-haiku-4-5   first_pass           pass
+ladder1    13  claude-sonnet-5    best_attempt         fail
+ladder1     1  claude-sonnet-5    best_attempt         pass
+ladder1    10  claude-sonnet-5    escalated_gate_fail  fail
+ladder1    40  claude-sonnet-5    escalated_gate_fail  pass
+ladder2    50  claude-haiku-4-5   first_pass           fail
+ladder2   394  claude-haiku-4-5   first_pass           pass
+ladder2    11  claude-sonnet-5    best_attempt         fail
+ladder2     1  claude-sonnet-5    best_attempt         pass
+ladder2     9  claude-sonnet-5    escalated_gate_fail  fail
+ladder2    35  claude-sonnet-5    escalated_gate_fail  pass
+sonnet1    21  claude-sonnet-5    best_attempt         fail
+sonnet1    28  claude-sonnet-5    first_pass           fail
+sonnet1   451  claude-sonnet-5    first_pass           pass
+sonnet2    17  claude-sonnet-5    best_attempt         fail
+sonnet2    27  claude-sonnet-5    first_pass           fail
+sonnet2   456  claude-sonnet-5    first_pass           pass
+
+## the receipts' always-top estimate against the measured always-sonnet spend
+run 1: ladder spent $0.7749; receipts say always-top would be $1.0551 (saving 26.6%); always-sonnet actually cost $0.7447 (+41.7% off; real difference +4.1%)
+run 2: ladder spent $0.7275; receipts say always-top would be $1.0478 (saving 30.6%); always-sonnet actually cost $0.7229 (+44.9% off; real difference +0.6%)
+The estimate prices the served call's tokens at the top model's rate. Haiku wrote about 200 output
+tokens per answer here and sonnet about 127, so the estimate is too high.
+
+## ladder against always-sonnet, both runs of each arm averaged per task, paired bootstrap over tasks (5000 resamples, seed 7)
+held-out success, ladder minus sonnet        -0.0480   95% CI [-0.0720, -0.0250]
+spend, ladder / sonnet - 1                   +0.0237   95% CI [-0.0586, +0.1100]
+cost per success, ladder / sonnet - 1        +0.0809   95% CI [-0.0071, +0.1769]
+
+## firstpass scorecard, ladder1 (after the outcomes were posted)
+Saving about 27% against always calling the top model. 58 of the 486 answers with an outcome were wrong; that sample is not random, so it does not speak for the rest.
+  window                   all receipts
+  requests                 500 (500 routed)
+  spend                    $0.7749, always-top would be about $1.0551 (-26.6%)
+  served by cheapest rung  87.2% (436 of 500)
+  needed escalation        12.8% (64 of 500)
+  gate tests               485 pass, 78 fail, 1 abstain
+  wrong answers served     11.9% [9.2, 15.2] (58 of 486 answers with an outcome, not a random sample)
+  prompt cache reads       0.0% of input tokens
+  time this proxy adds     p50 1 ms, p95 2 ms
+  stops                    breaker 0 refused, 0 warned; budget 0 refused, 0 stopped early
+OK: 500 receipts, hash chain intact from genesis
+
+## firstpass scorecard, sonnet1 (after the outcomes were posted)
+Not saving: routing cost -0% more than always calling the top model. 28 of the 479 answers with an outcome were wrong; that sample is not random, so it does not speak for the rest.
+  window                   all receipts
+  requests                 500 (500 routed)
+  spend                    $0.7447, always-top would be about $0.7447 (-0.0%)
+  served by cheapest rung  100.0% (500 of 500)
+  needed escalation        0.0% (0 of 500)
+  gate tests               479 pass, 21 fail, 0 abstain
+  wrong answers served     5.8% [3.9, 8.3] (28 of 479 answers with an outcome, not a random sample)
+  prompt cache reads       0.0% of input tokens
+  time this proxy adds     p50 1 ms, p95 1 ms
+  stops                    breaker 0 refused, 0 warned; budget 0 refused, 0 stopped early
+OK: 500 receipts, hash chain intact from genesis
+
+## firstpass.toml (ladder arm; the sonnet arm has ladder = ["anthropic/claude-sonnet-5"])
+[[route]]
+match  = {}
+mode   = "enforce"
+ladder = ["anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-5"]
+gates  = ["tests"]
+deferred_gates = ["hidden-tests"]
+
+[[gate]]
+id  = "tests"
+cmd = ["python3", "scripts/live-paired/gate_mbpp.py"]
+
+[budget]
+per_day_usd  = 1.6
+on_exhausted = "error"
+
+## reproduce
+# FP_BASE=http://127.0.0.1:8080 FP_CAP_USD=1.5 FP_MAX_TOKENS=2048 FP_SHOWN_TESTS=1 FP_SAVE_TEXT=1 \
+#   python3 scripts/live-paired/drive.py tasks.jsonl out.jsonl
+# firstpass trace --limit 2000 > trace.jsonl
+# python3 scripts/live-paired/grade_hidden.py tasks.jsonl out.jsonl 1 graded.jsonl http://127.0.0.1:8080 trace.jsonl
