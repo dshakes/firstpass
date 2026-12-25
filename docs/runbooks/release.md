@@ -99,6 +99,11 @@ the CI run will hit the same error.
 
 ## 2. Bump the version
 
+Also change the version where it is written by hand: the `firstpass-core` dependency line in `Cargo.toml`,
+`appVersion` in `deploy/helm/firstpass/Chart.yaml`, the README's "This README describes" line, and **three**
+places in `docs/index.html` (the header badge, the hero badge and the footer; the header badge stayed at
+v0.10.0 through three releases).
+
 Bump `version` in `[workspace.package]` in the root [`Cargo.toml`](../../Cargo.toml)
 (every crate under `crates/*` inherits it via `version.workspace = true`).
 Commit that as a normal PR-reviewed change, merged to `main` like any other:

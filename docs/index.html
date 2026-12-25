@@ -15,7 +15,7 @@
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="topnav"><div class="bar">
-  <a class="brand" href="index.html"><svg class="fp-mark" width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7.5" fill="#19E3B1"/><path class="st" d="M6.5 25.2H14.4V17.2H22.2V9.2H26.4" fill="none" stroke="#041410" stroke-width="2.5" stroke-opacity=".38" stroke-linecap="round" stroke-linejoin="round"/><path class="lit" d="M6.5 25.2H14.4" stroke="#041410" stroke-width="4.6" stroke-linecap="round"/></svg>Firstpass <span class="ver">v0.10.0</span></a>
+  <a class="brand" href="index.html"><svg class="fp-mark" width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7.5" fill="#19E3B1"/><path class="st" d="M6.5 25.2H14.4V17.2H22.2V9.2H26.4" fill="none" stroke="#041410" stroke-width="2.5" stroke-opacity=".38" stroke-linecap="round" stroke-linejoin="round"/><path class="lit" d="M6.5 25.2H14.4" stroke="#041410" stroke-width="4.6" stroke-linecap="round"/></svg>Firstpass <span class="ver">v0.13.0</span></a>
   <nav class="navlinks" aria-label="Primary"><a href="#how">How it works</a><a href="#proof">Proof</a><a href="guide/index.html">Docs</a><a href="guide/benchmarks.html">Benchmarks</a></nav>
   <span class="nav-sp"></span>
   <div class="nav-right">
@@ -362,6 +362,10 @@
     <h2 id="h-install">Running in a minute. Gone with one command.</h2>
     <p class="lede">It starts in <b>observe mode</b>: it watches your traffic and writes receipts, and changes nothing until you turn on enforcement.</p>
   </div>
+  <figure style="margin:0 0 2rem">
+    <img src="assets/diagrams/demo.svg" width="860" height="466" style="max-width:100%;height:auto;display:block;margin:0 auto" loading="lazy" alt="Terminal output of firstpass demo. The cheap model fails the gate at $0.0023. The next model passes at $0.0046 and is served. Total $0.0069 against $0.0115 for always using the top tier. The receipt's hash chain verifies, and still verifies after a later outcome is reported.">
+    <figcaption class="fine" style="text-align:center;margin:.75rem auto 0;max-width:none">The real output of <code>firstpass demo</code>: the real proxy and receipt, a local mock model, illustrative prices. No API key needed.</figcaption>
+  </figure>
   <div class="start">
     <div>
       <h3>1 · Install</h3>
