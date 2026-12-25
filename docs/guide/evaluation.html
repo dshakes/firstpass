@@ -144,7 +144,13 @@ Saving about 64% against an estimate of always calling the top model. At most 24
   <li>Check those answers and post each result to <code>/v1/feedback</code>.</li>
   <li>Run the scorecard again. More labels narrow the interval: 20 is enough to see the row, not to rely on it.</li>
 </ol>
-<p>Saving is an estimate: always-top never ran, so its cost is worked out from the recorded tokens.</p>
+<p>Saving is an estimate: always-top never ran, so its cost is worked out from the recorded tokens. In two live runs it was 42% to 61% too high. To measure it, add the top model alone as a <a href="experiments.html">paired challenger</a>:</p>
+<pre><code class="language-toml">[route.challenger]
+ladder          = ["anthropic/claude-opus-4-8"]   # the route's top rung, alone
+mode            = "paired"
+sample_rate     = 0.05
+max_usd_per_day = 5.0</code></pre>
+<p>It answers that share of the same requests off the hot path. The headline then reads "Saving 50% per request against the top model, measured on 22 requests it also answered", and a row <code>always-top, measured</code> gives both costs per request. The measurement is not windowed, so a <code>--since</code> scorecard keeps the estimate.</p>
 
 <h2 id="json">The JSON<a class="anchor" href="#json" aria-label="Link to this section">#</a></h2>
 <p><code>--json</code> prints one object with <code>schema_version</code> 1. Fields may be added; a change to an existing one raises the version.</p>

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+- **`firstpass scorecard` measures the saving when it can.** Add the route's top rung alone as a paired
+  challenger and the headline and a new `always-top, measured` row use what the top model actually cost
+  on the sampled requests (`measured_top` in `--json`). Checked live on 40 requests: the estimate said
+  71% saved, the measurement 50%.
+
 ### Changed
 - **A saving is now called an estimate wherever it is printed** (`scorecard`, `savings`, `demo`, `kiosk`).
   The always-top figure prices the served tokens at the top model's rate. In a paired live run it was 42%
