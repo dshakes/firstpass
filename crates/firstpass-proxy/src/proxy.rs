@@ -3711,7 +3711,8 @@ async fn handle_enforce(
         vk.clone(),
     );
     if is_stream_request(body) {
-        let (window, client) = open_window(state, body, route, Dialect::Anthropic).unzip();
+        let (window, client) =
+            open_window(state, body, route, Dialect::Anthropic, vk.is_some()).unzip();
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<Value, ProxyError>>();
         let (state_c, headers_c, body_c, route_c) =
             (state.clone(), headers.clone(), body.clone(), route.clone());
@@ -5104,6 +5105,7 @@ fn open_window(
     body: &Bytes,
     route: &Route,
     dialect: Dialect,
+    vk: bool,
 ) -> Option<(Window, window::ClientBody)> {
     let hold = route.window_chars()?;
     // `Config::parse` rejects a blocking gate here. This is the boundary it protects, so check.
@@ -5111,10 +5113,21 @@ fn open_window(
     // Without a readable output cap there is no worst case to record for a cut stream.
     let ladders = route.challenger.iter().map(|c| &c.ladder);
     let models = std::iter::once(&route.ladder).chain(ladders).flatten();
-    let worst = crate::vk::floors(&state.config.prices, models.map(String::as_str), body, 0);
+    let prices = &state.config.prices;
+    let budget = state.config.routing.as_ref().map(|r| &r.budget);
+    let capped =
+        vk || budget.is_some_and(|b| b.per_session_usd.is_some() || b.per_day_usd.is_some());
+    let worst = crate::vk::floors(prices, models.map(String::as_str), body, 0);
     let worst = worst
         .ok()
-        .filter(|_| !blocking && window::eligible(dialect, body));
+        .filter(|_| !blocking && window::eligible(dialect, body))
+        .map(|mut worst| {
+            // No cap holds the call: the receipt is bounded, as on every other path.
+            for (model, usd) in worst.iter_mut().filter(|_| !capped) {
+                *usd = crate::vk::unread_cost(prices, model, body, false).unwrap_or(*usd);
+            }
+            worst
+        });
     let Some(worst) = worst else {
         metrics::counter!("firstpass_stream_window_total", "outcome" => "buffered").increment(1);
         return None;
@@ -7777,7 +7790,8 @@ async fn handle_enforce_openai(
 ) -> Response {
     if is_stream_request(body) {
         let include_usage = stream_options_include_usage(body);
-        let (window, client) = open_window(state, body, route, Dialect::Openai).unzip();
+        let (window, client) =
+            open_window(state, body, route, Dialect::Openai, vk.is_some()).unzip();
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<Value, ProxyError>>();
         let (state_c, headers_c, body_c, route_c) =
             (state.clone(), headers.clone(), body.clone(), route.clone());

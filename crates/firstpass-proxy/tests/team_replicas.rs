@@ -829,7 +829,11 @@ async fn an_old_snapshot_does_not_revive_a_key_or_a_budget() {
     );
     let id = revoked.split('.').next().unwrap();
     let o = t.key(0, &format!("revoke {id}"));
-    assert!(text(&o).contains("not confirmed yet"), "{}", text(&o));
+    assert!(
+        !o.status.success() && text(&o).contains("NOT in force"),
+        "{}",
+        text(&o)
+    );
 
     let b = t.replica(1).await;
     a.until(&key, 200, SOON).await;
@@ -1279,7 +1283,9 @@ impl TwoServers {
             switchboard(Arc::clone(&ways[1])).await,
         ];
         let on = [0, 1].map(|i| [("FIRSTPASS_REDIS_URL", urls[i].as_str())]);
-        let (a, b) = tokio::join!(t.replica_with(0, &on[0]), t.replica_with(1, &on[1]));
+        // One after the other, so that it is replica 0 that opens the first round.
+        let a = t.replica_with(0, &on[0]).await;
+        let b = t.replica_with(1, &on[1]).await;
         t.team_budget(1000.0);
         let key = t.new_key("--daily-usd 2");
         a.until(&key, 200, SOON).await;
@@ -1403,6 +1409,77 @@ async fn a_replica_replaced_elsewhere_is_not_shut_out_of_the_server_it_returns_t
     let (x, y) = tokio::join!(a.send(key, 20), b.send(key, 20));
     assert_eq!(x.get(&200).unwrap_or(&0) + y.get(&200).unwrap_or(&0), 20);
     assert!((two.t.provider.usd() - 2.0).abs() < 1e-9);
+}
+
+/// A replica is lost with its volume and starts again with an empty store, on a second, empty
+/// server: it must not open a round there with the number it opened on the first. If it did, the
+/// replica that kept its store would join that round, and later take the first server, which holds
+/// the same number, for current.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_that_lost_its_store_does_not_make_a_generation_twice() {
+    let Some((two, a, b)) = TwoServers::new().await else {
+        return;
+    };
+    let (t, key) = (&two.t, &two.key);
+    let other = t.new_key("");
+    a.until(&other, 200, SOON).await;
+    t.until_copied(2).await;
+    let port = two.second.port;
+    drop(a);
+    for end in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{end}", t.db(0).display()));
+    }
+    let way = Arc::new(AtomicU64::new(port.into()));
+    let url = switchboard(Arc::clone(&way)).await;
+    let a = t.replica_with(0, &[("FIRSTPASS_REDIS_URL", &url)]).await;
+    two.lead(1, true).await;
+    a.until(key, 200, SOON).await;
+    b.until(key, 200, SOON).await;
+    assert_eq!(a.send(key, 30).await[&200], 20);
+    let id = other.split('.').next().unwrap();
+    let admin = Admin::open(&two.second.url()).await.unwrap();
+    admin.revoke(id, jiff::Timestamp::now()).await.unwrap();
+    b.until(&other, 401, SOON).await;
+    // The one that kept its store goes back to the first server, alone.
+    two.lead(1, false).await;
+    tokio::time::sleep(5 * firstpass_proxy::shared::SYNC_EVERY).await;
+    assert_ne!(b.status(&other).await, 200, "a revoked key");
+    assert_eq!(b.send(key, 30).await.get(&200), None);
+    assert!((t.provider.usd() - 2.0).abs() < 1e-9);
+}
+
+/// The address moves to a promoted copy while the first server stays up and the replicas stay
+/// connected to it. A revocation reaches only the copy, and the command says so and fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revocation_the_replicas_have_not_seen_is_not_reported_as_done() {
+    let Some(mut t) = Team::new().await else {
+        return;
+    };
+    let second = Redis::start().await.unwrap();
+    let to = Arc::new(AtomicU64::new(t.redis.port.into()));
+    t.extra
+        .push(("FIRSTPASS_REDIS_URL", switchboard(Arc::clone(&to)).await));
+    let [a, b] = t.pair().await;
+    t.team_budget(1000.0);
+    let key = t.new_key("");
+    a.until(&key, 200, SOON).await;
+    b.until(&key, 200, SOON).await;
+    let first = t.redis.port.to_string();
+    let copy = async |args: &[&str]| second.query::<String>("REPLICAOF", args).await.unwrap();
+    copy(&["127.0.0.1", &first]).await;
+    let synced = async || {
+        let info = second.query::<String>("INFO", &["replication"]).await;
+        info.unwrap().contains("link_status:up")
+    };
+    while !synced().await {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    copy(&["NO", "ONE"]).await;
+    to.store(second.port.into(), Ordering::SeqCst);
+    let out = t.key(0, &format!("revoke {}", key.split('.').next().unwrap()));
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("NOT in force"), "{}", text(&out));
+    assert_eq!(a.status(&key).await, 200, "they are still on the first");
 }
 
 /// Cut off for more than 15 seconds and not killed: a replica alone, or both because Redis was away.

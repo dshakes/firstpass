@@ -155,9 +155,10 @@ others but still reachable by a Firstpass replica, and never demoted, looks exac
 So a write-back counts only in a **round**, and a round has a generation that exists on one server only.
 
 - A replica that finds no round open on the server it reaches opens one. Its generation is the next
-  number above every generation the replica or the server has seen, of those only this replica makes
-  (`1024 * n + ordinal`). No two replicas open a round with the same number, and a number is sent to one
-  server once.
+  number above every generation the replica or the server has seen, and above the server's clock in
+  milliseconds, of those only this replica makes (`1024 * n + ordinal`). No two replicas open a round
+  with the same number, and a number is sent to one server once: the clock keeps that true for a replica
+  that lost its store and counts from nothing again.
 - A replica that finds a round open joins it.
 - Either way the replica first commits to the generation, in memory and in its own store, and sends it
   with every script from then on. Only then does its write-back count.
@@ -179,7 +180,10 @@ Measured with two local servers and two replicas, each case as a test that fails
   first one's books: $4 billed on a $2 key, and a key revoked on the other server answered 200. Now the
   first visitor's write-back does not count when the second arrives;
 - a replica that was replaced by a new process on the new server, and then returned to the old one with
-  the others, was shut out there for good. It is served.
+  the others, was shut out there for good. It is served;
+- a replica that lost its volume opened, on an empty second server, a round with the number it had used
+  on the first. The replica that kept its store then took both servers for current: a revoked key
+  answered 200 and $4.10 was billed on a $2 key. The number is now above the clock, and it is refused.
 
 What this does not cover:
 
@@ -188,7 +192,8 @@ What this does not cover:
   volumes. The same holds if the store could not be written: the replica logs that.
 - **Replicas that never all reach the new server.** Then the new server is never confirmed and serves no
   key, and the old one goes on alone. Nothing is spent twice, but a key revoked through the new server is
-  not revoked on the old one.
+  not revoked on the old one. A replica does not leave a healthy server because its address now leads
+  elsewhere. `firstpass key revoke` fails and says so when the server it reached is not confirmed.
 - **A call that was already reserved** on the old server ends there. Its replica carries the reservation
   and the cost to wherever it writes back next.
 - **MCP tool lists, pins and sessions** have no generation: a server that was left behind answers with the

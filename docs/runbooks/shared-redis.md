@@ -43,6 +43,11 @@ virtual key there until **all** replicas have written their part back to it. So 
 ready, waiting for the others, while the others serve, is talking to a different Redis than they are: fix its
 address.
 
+A replica stays on a server that still answers, even after the address moved. `firstpass key revoke` then
+reaches the new server only: it exits 1 with "NOT in force everywhere" and the key is still served. Stop the
+old server or run `CLIENT KILL TYPE normal` on it, wait until `/readyz` answers 200, and revoke again. The
+same message with all replicas on one Redis means one of them is down: every key is refused until it is back.
+
 That memory is in each replica's store. A pod that starts with an empty store believes whichever server it
 reaches, so keep `persistence` on. On a Redis with replicas, set `min-replicas-to-write 1`: a primary that
 has lost its replicas then refuses writes by itself.

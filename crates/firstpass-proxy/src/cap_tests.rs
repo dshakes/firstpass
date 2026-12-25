@@ -1780,3 +1780,45 @@ async fn an_absurd_output_cap_does_not_make_an_absurd_receipt_of_a_stream_that_b
         "receipt says ${cost}"
     );
 }
+
+/// And an enforced stream that goes through a window (ADR 0021), cut off by its client.
+#[tokio::test]
+async fn an_absurd_output_cap_does_not_make_an_absurd_receipt_of_a_window() {
+    let (url, _calls) = vendor(move |_| async move {
+        let (tx, rx) = mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(8);
+        let words = "words words words words words words";
+        for event in [
+            json!({"type": "message_start", "message": {"id": "m", "type": "message",
+                "role": "assistant", "model": "claude-haiku-4-5", "content": [],
+                "usage": {"input_tokens": 10, "output_tokens": 1}}}),
+            json!({"type": "content_block_start", "index": 0,
+                "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "text_delta", "text": words}}),
+        ] {
+            tx.send(Ok(format!("data: {event}\n\n").into()))
+                .await
+                .unwrap();
+        }
+        std::mem::forget(tx);
+        sse(Body::from_stream(Chunks(rx)))
+    })
+    .await;
+    let (mut state, mut rx) = app_state(&url, &[HAIKU], "");
+    let window = "stream = \"window\"\nstream_window_chars = 20\n";
+    state.config = Arc::new(enforced(&url, &[HAIKU], "\"non-empty\"", window));
+    let addr = serve(&state, 1).await;
+    let mut asked = serde_json::from_str::<Value>(&Messages.body(true, 1000, "hi")).unwrap();
+    asked["thinking"] = json!({"type": "enabled", "budget_tokens": u64::MAX});
+    let mut client = send(addr, MESSAGES, "x-api-key: caller\r\n", &asked.to_string()).await;
+    let mut buf = [0; 4096];
+    assert!(client.read(&mut buf).await.unwrap() > 0);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(client);
+    let t = receipt(&mut rx).await;
+    let cost = t.final_.total_cost_usd;
+    assert!(
+        t.cost_estimated && cost > 0.0 && cost < 1e5,
+        "receipt says ${cost}"
+    );
+}

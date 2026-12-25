@@ -82,6 +82,8 @@
   context window is not known. The estimate now counts no more output than the largest window of any
   model in the bundled catalog for each answer, and no more than 128 answers. Caps are unchanged: under a
   cap such a request was, and is, refused, and a receipt is what the cap held.
+- **`firstpass key revoke` exits 1 when the Redis it reached is not confirmed by every replica**, and says
+  the key may still be served. It printed "revoked" and exited 0.
 - **`deploy/helm/tests/kind-team.sh`** runs two pods, virtual keys and a Redis on a kind cluster: a budget
   over both pods, a revocation, Redis replaced by an empty one, a pod replaced. Run once, on a local
   kind cluster with a Redis that has a password and no TLS; not on a managed Redis.

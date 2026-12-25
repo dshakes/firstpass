@@ -745,7 +745,9 @@ fn at<T: std::str::FromStr>(out: &[String], i: usize) -> Result<T, SharedError> 
 const MOST_REPLICAS: u64 = 1024;
 
 /// The next generation after `above` that only replica `ordinal` makes: no two replicas open a
-/// round with the same one. `None` when the numbers Lua can count have run out.
+/// round with the same one. The caller keeps `above` over the server's clock in milliseconds times
+/// [`MOST_REPLICAS`] (enough until the year 2248), so one replica does not make a number twice
+/// even with its store gone. `None` when the numbers Lua can count have run out.
 fn next_generation(ordinal: u64, above: u64) -> Option<u64> {
     let next = (above / MOST_REPLICAS + 1)
         .checked_mul(MOST_REPLICAS)?
@@ -1293,7 +1295,12 @@ impl Cluster {
                         }
                         None => {
                             how = "open";
-                            let above = latest.max(self.seen.load(Ordering::Acquire));
+                            // Above the server's clock too: a replica that lost its store
+                            // must not make a number it has made before, on another server.
+                            let ms: u64 = at(&out, 1)?;
+                            let above = latest
+                                .max(self.seen.load(Ordering::Acquire))
+                                .max(ms.saturating_mul(MOST_REPLICAS));
                             next_generation(ordinal, above)
                                 .ok_or(SharedError::Corrupt("generation"))?
                         }
@@ -1434,7 +1441,7 @@ impl Admin {
         &self,
         key_id: &str,
         now: Timestamp,
-    ) -> Result<(Revoked, Option<String>), VkError> {
+    ) -> Result<(Revoked, Option<String>, bool), VkError> {
         if !crate::vk::is_valid_key_id(key_id) {
             return Err(VkError::InvalidKeyId(key_id.to_owned()));
         }
@@ -1442,7 +1449,7 @@ impl Admin {
         let revoked = match out[0].as_str() {
             "now" => Revoked::Now,
             "already" => Revoked::Already,
-            _ => return Ok((Revoked::NotFound, None)),
+            _ => return Ok((Revoked::NotFound, None, true)),
         };
         let version: u64 = at(&out, 1)?;
         let until = Instant::now() + REVOKE_WAIT;
@@ -1450,9 +1457,11 @@ impl Admin {
             let (saved, live, confirmed) = self.copied(version).await?;
             if (confirmed && live > 0 && saved == live) || Instant::now() > until {
                 let note = match (confirmed, saved, live) {
-                    (false, ..) => "not confirmed yet: redis is waiting for every replica to \
-                                    restore its part, and until then refuses every key. Run this \
-                                    again once `key list` shows no warning"
+                    (false, ..) => "NOT in force everywhere: this redis has the revocation, but \
+                                    not every replica has written back to it. Until all have, it \
+                                    refuses every key; a replica that is still connected to \
+                                    another redis serves this one. Start the missing replica, \
+                                    or stop the other redis, then run this again"
                         .to_owned(),
                     (_, _, 0) => {
                         "no replica is running, so only redis has the revocation".to_owned()
@@ -1463,7 +1472,7 @@ impl Admin {
                          if redis loses its data now, revoke it again"
                     ),
                 };
-                return Ok((revoked, Some(note)));
+                return Ok((revoked, Some(note), confirmed));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -1859,7 +1868,7 @@ mod tests {
         c.restore().await.unwrap();
         report().await.unwrap();
         let round = c.seen.load(Ordering::Acquire);
-        assert_eq!(round, next_generation(0, ahead).unwrap());
+        assert!(round > ahead && round % MOST_REPLICAS == 0, "{round}");
         let kept = VkStore::open(db.to_str().unwrap()).unwrap();
         assert_eq!(kept.seen_generation().unwrap(), round);
         kept.saw_generation(1).unwrap();
