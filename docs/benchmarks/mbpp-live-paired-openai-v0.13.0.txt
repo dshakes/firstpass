@@ -1,0 +1,72 @@
+# Live paired run: a gpt-5.4-nano -> gpt-5.5 ladder against gpt-5.5 alone, graded on a test the model never saw
+# date: 2026-12-25 · binary: release build of main at 31ccde6 (the v0.13.0 proxy code plus the scorecard wording of #322)
+# requests arrive in the Anthropic Messages dialect; the proxy translates them for the rung's vendor
+# provider: OpenAI, live API · two runs per arm, four runs · total spend $9.41
+# tasks: the same 500 MBPP tasks as mbpp-live-paired-opus-v0.13.0.txt (seed 20261225)
+# prompt: the task text and the first two of its three asserts (FP_SHOWN_TESTS=2)
+# gate: those two asserts, in a no-network container (scripts/live-paired/gate_mbpp.py)
+# outcome: the held-out third assert plus any challenge asserts, run on the served answer
+#          (scripts/live-paired/grade_hidden.py), then posted to /v1/feedback as `hidden-tests`
+# arms: oladder = openai/gpt-5.4-nano -> openai/gpt-5.5 ($0.20/$1.25 and $5/$30 per million tokens); otop = gpt-5.5 alone, same gate
+# per-task outcomes: mbpp-live-paired-openai-v0.13.0.jsonl
+#
+# Result: the ladder cost 57% less than gpt-5.5 alone (95% CI 51% to 64%) and solved 1.4 points fewer
+# (CI -2.9 to 0.0, not significant).
+#
+# Limits: one dataset of short coding tasks, one day. The held-out check is one assert per task.
+# The receipts' always-top estimate was too LOW here (23-25% below the measured gpt-5.5 spend), so
+# the printed saving of 42-46% understates the measured 57-58%. On Anthropic it was too high.
+
+## per run
+run        held-out pass     spend  $/success  receipts baseline  first pass  escalated  out tokens/call  truncated
+oladder1    469/500  93.8%    1.4637    0.00312             2.5194         388        112              149          3
+oladder2    471/500  94.2%    1.3551    0.00288             2.4851         383        117              145          1
+otop1       478/500  95.6%    3.3679    0.00705             3.3679         490         10              208          6
+otop2       476/500  95.2%    3.2234    0.00677             3.2234         490         10              198          4
+
+## served answers by how they were served, and whether they passed the held-out assert
+oladder1    22  gpt-5.4-nano             first_pass           fail
+oladder1   366  gpt-5.4-nano             first_pass           pass
+oladder1     5  gpt-5.5                  best_attempt         fail
+oladder1     4  gpt-5.5                  escalated_gate_fail  fail
+oladder1   101  gpt-5.5                  escalated_gate_fail  pass
+oladder1     2  gpt-5.5                  escalated_provider_error pass
+oladder2    22  gpt-5.4-nano             first_pass           fail
+oladder2   361  gpt-5.4-nano             first_pass           pass
+oladder2     4  gpt-5.5                  best_attempt         fail
+oladder2     1  gpt-5.5                  best_attempt         pass
+oladder2     3  gpt-5.5                  escalated_gate_fail  fail
+oladder2   105  gpt-5.5                  escalated_gate_fail  pass
+oladder2     4  gpt-5.5                  escalated_provider_error pass
+otop1       10  gpt-5.5                  best_attempt         fail
+otop1       12  gpt-5.5                  first_pass           fail
+otop1      478  gpt-5.5                  first_pass           pass
+otop2        8  gpt-5.5                  best_attempt         fail
+otop2        2  gpt-5.5                  best_attempt         pass
+otop2       16  gpt-5.5                  first_pass           fail
+otop2      474  gpt-5.5                  first_pass           pass
+
+## the receipts' always-top estimate against the measured always-top spend
+run 1: ladder spent $1.4637; receipts estimate always-top at $2.5194 (saving 41.9%); the top model alone actually cost $3.3679 (estimate -25.2% off; real difference -56.5%)
+run 2: ladder spent $1.3551; receipts estimate always-top at $2.4851 (saving 45.5%); the top model alone actually cost $3.2234 (estimate -22.9% off; real difference -58.0%)
+
+## ladder against the top model alone, 500 tasks, runs averaged per task, paired bootstrap over tasks (5000 resamples, seed 7)
+held-out success, ladder minus top       -0.0140   95% CI [-0.0290, +0.0000]
+spend, ladder / top - 1                  -0.5723   95% CI [-0.6358, -0.5075]
+cost per success, ladder / top - 1       -0.5660   95% CI [-0.6282, -0.5014]
+
+## firstpass.toml (ladder arm; the top-model arm has only the last rung)
+[[route]]
+match  = {}
+mode   = "enforce"
+ladder = ["openai/gpt-5.4-nano", "openai/gpt-5.5"]
+gates  = ["tests"]
+deferred_gates = ["hidden-tests"]
+
+[[gate]]
+id  = "tests"
+cmd = ["python3", "scripts/live-paired/gate_mbpp.py"]
+
+[budget]
+per_day_usd  = 4.0
+on_exhausted = "error"
