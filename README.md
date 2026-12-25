@@ -13,9 +13,9 @@
 
 [Website](https://dshakes.github.io/firstpass/) · [Guide](https://dshakes.github.io/firstpass/guide/) · [Quickstart](#quickstart) · [How it works](#how-it-works) · [Proof](#evidence) · [Limits](#limits)
 
-<img src="assets/demo.svg" alt="Terminal output of firstpass demo. The cheap model fails the gate at $0.0023. The next model passes at $0.0046 and is served. Total $0.0069 against $0.0115 for always using the top tier. The receipt's hash chain verifies, and still verifies after a later outcome is reported." width="860">
+<img src="assets/live-run.svg" alt="Output of firstpass scorecard after 500 live requests: spend $0.9538 against about $1.2249 for always calling the top model, 22.1% less. 429 of 500 served by the cheapest model, 71 escalated. Gate: 484 pass, 87 fail. Wrong answers served: unmeasured. The proxy adds 1 ms at the median. firstpass verify: 500 receipts, hash chain intact." width="900">
 
-<sub>The real output of <code>firstpass demo</code>: the real proxy and receipt, a local mock model, illustrative prices. No API key needed.</sub>
+<sub>Real output, 2026-12-25: 500 MBPP coding tasks through Firstpass v0.13.0 to live Anthropic models, the task's tests as the gate. Always-sonnet's pass rate on these tasks was not measured. <a href="docs/benchmarks/mbpp-live-500-v0.13.0.txt">Run details and limits</a>.</sub>
 
 </div>
 
@@ -31,11 +31,11 @@ It is one open-source proxy, written in Rust, that sits in front of the agent yo
 
 ## What we measured
 
-| **71%** lower cost | **7.7%** served failures | **83%** served by the cheap model |
+| **22%** less spend, live | **71%** lower cost | **7.7%** served failures |
 |---|---|---|
-| Choosing one model for the whole workload from measured results, on 500 SWE-bench Verified agent runs: 374 solved against 384 for always-opus, a difference that is not significant. Replay of public runs. [Numbers](docs/benchmarks/agentic-real-runs.md) | Against a target of at most 10% at 95% confidence, on 974 MBPP coding tasks. One live run, measured on the tasks that set the threshold. [Artifact](docs/benchmarks/mbpp-live-base.txt) | 813 of those 974 tasks never reached the bigger model. Same run. [Artifact](docs/benchmarks/mbpp-live-base.txt) |
+| 500 MBPP tasks sent to live models through a haiku-to-sonnet ladder: $0.95 against $1.22 for sending every request to sonnet. 429 were served by haiku; 484 of the 500 served answers passed the task's tests. One run. [Run](docs/benchmarks/mbpp-live-500-v0.13.0.txt) | Choosing one model for the whole workload from measured results, on 500 SWE-bench Verified agent runs: 374 solved against 384 for always-opus, a difference that is not significant. Replay of public runs. [Numbers](docs/benchmarks/agentic-real-runs.md) | Against a target of at most 10% at 95% confidence, on 974 MBPP coding tasks. 83% of tasks never reached the bigger model. One live run, measured on the tasks that set the threshold. [Artifact](docs/benchmarks/mbpp-live-base.txt) |
 
-We publish what went against us too. On agent runs, escalating request by request did **not** beat always using the top model, and on MBPP gating cost 11% more per success than always-sonnet. Both are in [Evidence](#evidence), with every number linked to a committed file.
+We publish what went against us too. On agent runs, escalating request by request did **not** beat always using the top model, and in a replay of all 974 MBPP tasks gating cost 11% more per success than always-sonnet (the live run above did not measure always-sonnet's success, so it does not overturn that). Both are in [Evidence](#evidence), with every number linked to a committed file.
 
 ## Quickstart
 
@@ -53,6 +53,10 @@ firstpass launch claude        # or: codex, gemini, aider. Your agent now runs t
 firstpass spend                # what each session, agent and model cost
 firstpass offboard             # undo: removes the shell line, stops the proxy
 ```
+
+<img src="assets/demo.svg" alt="Terminal output of firstpass demo. The cheap model fails the gate at $0.0023. The next model passes at $0.0046 and is served. Total $0.0069 against $0.0115 for always using the top tier. The receipt's hash chain verifies, and still verifies after a later outcome is reported." width="860">
+
+<sub>What <code>firstpass demo</code> prints: the real proxy and receipt, a local mock model, illustrative prices.</sub>
 
 Turn on routing with a `firstpass.toml`:
 
@@ -208,6 +212,7 @@ Each number links to a committed artifact. Each belongs to one dataset and ladde
 | 974 MBPP coding tasks, haiku to opus: gating added **+15.2 points** of success over always-cheap (95% CI 12.9 to 17.5) and made no task worse than always-cheap. It cost **20% less** per success than always-opus and was **2.3 points less** successful ([artifact](docs/benchmarks/mbpp-policy-974-opus.txt)). On this workload opus is no better than sonnet, and with sonnet on top gating cost **11% more** per success than always-sonnet ([artifact](docs/benchmarks/mbpp-policy-974.txt)). The artifacts print 57% less and 12% less, from prices that were too high ([correction](docs/benchmarks/README.md#corrections)). The gate's asserts are also in the prompt. | Live calls |
 | Same tasks, target of at most 10% served failure at 95% confidence: served failure **7.7%**, about 83% (813 of 974) served by the cheap model, gate false-accept rate 14.7%. The exact-binomial `ltt` method (the default) certifies that threshold; the older `conformal` method does not. Measured on the set used to calibrate, not held out ([artifact](docs/benchmarks/mbpp-live-base.txt), [correction](docs/benchmarks/README.md#corrections)). | Live calls, one run |
 | 500 SWE-bench Verified agent runs per model: **no per-request cascade beat always using the top model.** Choosing one model for the whole workload solved 374 against 384 (difference not significant, though non-inferiority within 1 point was not shown) at **71% lower cost** ([numbers](docs/benchmarks/agentic-real-runs.md)). | Replay of public runs |
+| 500 MBPP tasks, haiku to sonnet, live on v0.13.0 (2026-12-25): spend **22.1% lower** than the receipts' always-sonnet counterfactual ($0.9538 against $1.2249); **85.8%** served by haiku, 14.2% escalated; 484 of 500 served answers passed the task's tests, 16 failed on both models and were served as the best attempt. Always-sonnet's pass rate was not measured, so this is not a cost-per-success comparison ([artifact](docs/benchmarks/mbpp-live-500-v0.13.0.txt), [per task](docs/benchmarks/mbpp-live-500-v0.13.0.jsonl)). | Live calls, one run |
 | Certified selection: MBPP **halted** the cheaper model (84.6% against 95.4%); APPS (290 problems) stayed **undecided**. The run also exposed three Firstpass bugs, since fixed ([write-up](docs/benchmarks/live-certified-selection.md)). | Live calls |
 
 Your numbers will differ. Receipts record the always-top counterfactual, so measure your own with `firstpass scorecard`. To rerun the offline evaluations: `cargo run --release -p firstpass-bench -- --suite` ([Evaluation](https://dshakes.github.io/firstpass/guide/evaluation.html)).
@@ -237,7 +242,7 @@ It is not a hosted service or a prompt-based classifier.
 - The v0.12.0 release itself: a downloaded binary matches its checksum, and `gh attestation verify` passes for it and for the container image. The SBOM is attached to the release.
 
 **Not verified:**
-- What v0.13.0 adds, against a hosted provider. That includes shared Redis state for several replicas, which has been run against a local Redis 8, Redis 7 and Valkey 8 containers, a local Sentinel failover and a kind cluster, and not against a managed Redis or a cloud cluster. Its known limits are in [ADR 0025](docs/adr/0025-shared-state-for-replicas.md).
+- What v0.13.0 adds, against a hosted provider, other than the enforce ladder with a command gate (500 requests to Anthropic, 2026-12-25). That includes shared Redis state for several replicas, which has been run against a local Redis 8, Redis 7 and Valkey 8 containers, a local Sentinel failover and a kind cluster, and not against a managed Redis or a cloud cluster. Its known limits are in [ADR 0025](docs/adr/0025-shared-state-for-replicas.md).
 - The other built-in hosts (Groq, DeepSeek, Together, Fireworks, Mistral, OpenRouter, xAI, Cerebras), Azure, Bedrock and Vertex against their live endpoints. Of the local runtimes only Ollama has been run.
 - The Helm chart beyond a local kind cluster. Three replicas have been installed there, with a pod deleted, a scale-down to two, and all three chains exported and verified (`deploy/helm/tests/kind-replicas.sh`). No cloud cluster, load balancer or storage class has been tried.
 - Session-pinning savings on live traffic.

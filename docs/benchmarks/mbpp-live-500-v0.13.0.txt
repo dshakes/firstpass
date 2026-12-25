@@ -1,0 +1,62 @@
+# Live run: 500 MBPP tasks through Firstpass, haiku -> sonnet, the task's tests as the gate
+# date: 2026-12-25 · binary: release build of main at 7d0ad44 (the v0.13.0 code; later commits are docs only)
+# provider: Anthropic, live API · one run, not repeated · total spend $0.95
+# tasks: the first 500 of mbpp.jsonl (974 rows, google-research/mbpp) after random.Random(20261225).shuffle
+# gate: scripts/live-paired/gate_mbpp.py, the task's asserts in a container with no network
+# driver: scripts/live-paired/drive.py, FP_MAX_TOKENS=2048, 4 requests at a time, client asks for claude-sonnet-5
+# per-task outcomes: mbpp-live-500-v0.13.0.jsonl
+#
+# What this does not show:
+# - How often always-sonnet passes these tasks. Only its cost is known (the receipts' counterfactual),
+#   so cost per success against always-sonnet cannot be computed from this run.
+# - Correctness beyond the task's own asserts, which are also in the prompt (the standard MBPP setup).
+# - 16 requests failed the gate on both models and were served as the best attempt (the default;
+#   `[guard] block_on_fail` refuses instead). 6 answers were cut off by the token limit.
+
+## firstpass.toml
+[[route]]
+match  = {}
+mode   = "enforce"
+ladder = ["anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-5"]
+gates  = ["tests"]
+
+[[gate]]
+id  = "tests"
+cmd = ["python3", "scripts/live-paired/gate_mbpp.py"]
+
+[budget]
+per_day_usd  = 1.0
+on_exhausted = "error"
+
+## served model and reason, from the response headers
+429  anthropic/claude-haiku-4-5  first_pass
+ 55  anthropic/claude-sonnet-5   escalated_gate_fail
+ 16  anthropic/claude-sonnet-5   best_attempt
+client-side latency: p50 1568 ms, p95 10410 ms (includes the model and the gate container)
+
+## firstpass scorecard
+Saving about 22% against always calling the top model. Whether the answers were right is unmeasured.
+  window                   all receipts
+  requests                 500 (500 routed)
+  spend                    $0.9538, always-top would be about $1.2249 (-22.1%)
+  served by cheapest rung  85.8% (429 of 500)
+  needed escalation        14.2% (71 of 500)
+  gate tests               484 pass, 87 fail, 0 abstain
+  wrong answers served     unmeasured (no outcomes posted)
+  prompt cache reads       0.0% of input tokens
+  time this proxy adds     p50 1 ms, p95 2 ms
+  stops                    breaker 0 refused, 0 warned; budget 0 refused, 0 stopped early
+
+To measure wrong answers, post outcomes to /v1/feedback. A gate pass is not a measurement.
+
+## firstpass savings
+traces: 500 (500 enforce)
+spent:    $0.9538  (gates $0.0000)
+baseline: $1.2249  (always top rung)
+savings:  $0.2711  (22.1%)
+
+## firstpass verify
+OK: 500 receipts, hash chain intact from genesis
+
+## GET /v1/receipts summary at the end of the run
+{"requests": 500, "spent_usd": 0.9537800000000002, "baseline_usd": 1.224904, "saved_usd": 0.2711239999999998, "first_pass": 429, "escalated": 71, "gates": {"pass": 484, "fail": 87, "abstain": 0}, "truncated": 6, "cost_not_recorded": 0}
