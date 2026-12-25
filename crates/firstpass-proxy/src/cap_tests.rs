@@ -366,11 +366,9 @@ async fn a_failed_call_is_charged_only_if_it_may_have_been_billed() {
             let _ = socket.read(&mut [0; 1 << 16]).await;
         }
     });
-    // A port nothing listens on.
-    let closed = {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        format!("http://{}", l.local_addr().unwrap())
-    };
+    // A port nothing listens on. Not one that was bound and freed: the vendors started below can
+    // be given that port again, and then it answers (seen in CI as a 500 here).
+    let closed = "http://127.0.0.1:1".to_owned();
     for (api, stream) in every_call() {
         let big = api.big(stream);
         let worst = worst_of(api, &big);
