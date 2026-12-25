@@ -58,7 +58,7 @@ its successor. Day and time are Redis's, so replicas with different clocks agree
 - **Revocation: the next request.** Once `firstpass key revoke` has returned, no replica admits the key.
   Requests already reserved finish. Expiry is checked at the lookup, by Redis's clock.
 - **A revocation, or a new key, can be lost** if Redis loses its data before any replica has copied it (about
-  a second), or if there are two primaries (below). `key revoke` waits up to 4 seconds and says how many
+  a second), or if there are two primaries (below). `key revoke` waits up to 8 seconds and says how many
   running replicas have it.
 - **Budget: no overshoot from running several replicas.** What ADR 0017 says of one process still holds:
   the reservation is an estimate of the worst case, and a provider that bills more than it is charged in
@@ -189,21 +189,33 @@ Three more rules close what the round alone left open:
 
 - **A process that remembers no generation believes no round it finds.** A lost volume, a first start and
   `persistence` off all look the same: the store holds no generation. Such a process asks for a round of
-  its own (`fresh`), above every generation the server has seen. On the server the others are on, they
-  join it within a report or two, and until then every virtual key is refused there: up to about a
-  second, each time such a process starts. **If another replica is down at that moment, every key is
-  refused on all of them until it is back**, as after a Redis that lost its data: measured with three
-  replicas, one stopped and one restarted with an empty store, the third answered 503 for as long as
-  the stopped one stayed away. With `persistence` on that takes a lost volume and a second fault; with
-  it off, any restart while another pod is down. On a server the others have left, they never come,
-  and it serves nothing. A generation the store could not take is written again on every report.
+  its own (`fresh`), above every generation the server has seen and above its clock. On the server the
+  others are on, they join it within a report or two, and until then every virtual key is refused there:
+  up to about a second, each time such a process starts. **If another replica is down at that moment,
+  every key is refused on all of them until it is back**, as after a Redis that lost its data. With
+  `persistence` on that takes a lost volume and a second fault; with it off, any restart while another
+  pod is down. On a server the others have left, they never come, and it serves nothing. A generation
+  the store could not take is written again on every report.
+
+  Letting such a process join a round in which it sees another replica report was built and withdrawn.
+  It kept the others serving, but the process's lost predecessor may have written back on another
+  server, and a replica that later moved there completed that server's round: $3.60 was billed on a $2
+  key and a revoked key answered 200. Only a later generation, which every replica commits to before the
+  state is confirmed, rules that out.
 - **A replica follows its address.** Every 3 seconds it dials the address again. If another primary
   answers there than the one it is connected to, it leaves its connection, although that server still
   answers. So after a failover that moved the address, every replica is on the new server within seconds,
   and a revocation made there holds. A copy behind the address is not followed.
-- **The largest count that was written counts.** The state is confirmed by as many replicas as the
-  largest `FIRSTPASS_REPLICAS` among those that have written back in the round. This helps only once a
-  replica that counts more has written: see below.
+- **Every replica that was heard of counts, for a while.** The state is confirmed by as many replicas
+  as the largest number that one in the round counts. A replica counts its own `FIRSTPASS_REPLICAS`, or
+  the larger number that another one was told. It hears that number for as long as that one's last
+  report is under 15 seconds old, and keeps it 15 seconds more: up to about 30 seconds after the last
+  report, not counting time the server was away. While the number is being raised, the replicas still
+  told the smaller one therefore wait, after Redis lost its data, for the new one they heard of:
+  without this, $1.80 was billed on a $1 key. While it is being lowered, they wait that long for the one
+  that is gone and then go on (measured: refused for 15.8 seconds when Redis lost its data 1 or 5
+  seconds after the replica stopped, 10.8 seconds at 20, 1.8 seconds at 32; without the limit, for
+  ever).
 
 Run against Redis Sentinel on one machine: a primary and its copy, the primary frozen, the copy promoted
 by Sentinel, the address moved, the old primary woken up as a second primary. $2.00 was billed on a $2
@@ -212,17 +224,26 @@ key and a key revoked after the failover was refused by both replicas.
 What this does not cover:
 
 - **Until a replica has followed its address** (up to 3 seconds, longer if the address cannot be dialed),
-  it serves from the server it is on. Nothing is spent twice, because the new server is not confirmed
-  without it, but a key revoked through the new server in that time still works. `firstpass key revoke`
-  fails and says so when the server it reached is not confirmed.
-- **A replica that counts more than the others and has not written back.** While `FIRSTPASS_REPLICAS`
-  is being raised, the replicas still told the smaller number confirm the state among themselves if
-  Redis loses its data, and what the new one spent is missing until it writes back: measured, $1.80
-  billed on a $1 key. Redis came back empty, so nothing there could know of the third. Do not change the
-  number of replicas and restart Redis at the same time.
+  it serves from the server it is on. Where every replica was told the same `FIRSTPASS_REPLICAS`,
+  nothing is spent twice, because the new server is not confirmed without it, and a revocation holds
+  from the moment `firstpass key revoke` exits 0: it waits up to 8 seconds for every replica to arrive
+  and save it, and exits 1 if not all have.
+- **Two primaries while `FIRSTPASS_REPLICAS` differs between replicas.** Replicas told the smaller
+  number that move to a new server forget, after the time above, a replica told the larger number that
+  stayed on the old one. The new server is then confirmed without it and both serve. Measured: $4.00
+  billed on a $2 key, and `key revoke` exited 0 while the replica on the old server answered 200. Do not
+  change `FIRSTPASS_REPLICAS` during a failover, and finish the rollout before the next one.
+- **A new replica that the others have not heard of, or not for 15 seconds.** While
+  `FIRSTPASS_REPLICAS` is being raised, a replica told the larger number that has not yet written back,
+  or that was silent for longer than the time above before Redis lost its data, or stays silent longer
+  than that after it, is not waited for by the ones still
+  told the smaller number. What it spent today is missing until it writes back.
+- **Clocks.** A new generation is above the clock of the server it is made on. A server whose clock is
+  far ahead of the others' makes generations that a later round elsewhere does not exceed, and is then
+  not seen as left behind. Keep the Redis servers' clocks synchronized.
 - **A revocation is reported as in force only by replicas that report to the server it reached.**
   `firstpass key revoke` exits 1 when that server is not confirmed, when no replica reports to it, and
-  when not all that report have saved it within 4 seconds. A server that everyone left still calls
+  when not all that report have saved it within 8 seconds. A server that everyone left still calls
   itself confirmed, and said "refused everywhere" before.
 - **An address that leads to two primaries in turn** (a load balancer over both) has the replicas change
   sides and refuse keys. One address, one primary.

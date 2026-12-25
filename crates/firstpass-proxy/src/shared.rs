@@ -463,6 +463,12 @@ local function who(o,i)
   if not w or string.sub(w,1,#run+1)~=run..'|' then return 'restoring' end
   if w~=run..'|'..i then return 'fenced' end
 end
+-- A number of replicas someone wrote here: none if it is no such number.
+local function count(v)
+  local n=tonumber(v)
+  if not n or n~=n or n<1 then return 0 end
+  return math.min(math.floor(n),1024)
+end
 local function amount(v)
   local n=tonumber(v)
   if not n or n<0 or n>MAX or n~=math.floor(n) then error('amount out of range') end
@@ -605,14 +611,31 @@ elseif age(last)<=silent then
   end
 end
 for i=2,4 do redis.call('DEL',U..s(day-i)) end
+-- How many replicas this one counts now, and how many it was told. `most`: the largest number that
+-- one in this round counts, which is how many confirm the state. `told`: the largest that one which
+-- still reports here was told.
+redis.call('HSET','fp:vk:ready','of:'..o,s(count(ARGV[5])),'own:'..o,s(count(ARGV[6])))
+local most,told=0,0
+for f,v in pairs(all('fp:vk:ready')) do
+  local w=string.match(f,'^of:(%d+)$')
+  if w and wrote(w) then most=math.max(most,count(v)) end
+  w=string.match(f,'^own:(%d+)$')
+  local b=w and wrote(w) and redis.call('HGET','fp:vk:beat',w)
+  if b and age(b)<=silent then told=math.max(told,count(v)) end
+end
 local missing={}
 if not ready() then
-  for i=0,tonumber(ARGV[5])-1 do
+  for i=0,most-1 do
     if not wrote(s(i)) then missing[#missing+1]=s(i) end
+  end
+  -- A replica that counted more when it wrote back counts fewer now: that can complete the round.
+  if most>0 and #missing==0 then
+    redis.call('SET','fp:vk:run',run)
+    redis.call('INCR','fp:vk:ver')
   end
 end
 return {'ok',s(ms),s(day),redis.call('GET','fp:vk:ver') or '0',ready() and '1' or '0',
-  table.concat(missing,', ')}
+  table.concat(missing,', '),s(told)}
 ";
 
 /// `replica process replicas boot|live state deadline-ms join|open|fresh`: write back what this
@@ -622,11 +645,14 @@ return {'ok',s(ms),s(day),redis.call('GET','fp:vk:ver') or '0',ready() and '1' o
 /// generation; `open` starts a round at `SEEN`, if nobody has brought a later generation and no round
 /// is open. Otherwise the answer is `behind`, the open round's generation (or none) and the latest
 /// generation, and nothing was written. `fresh` is always answered so, with no round: its caller
-/// comes back with a later generation, which ends the round that was open.
+/// comes back with a later generation, which ends the round that was open. (Letting it join a round
+/// in which it sees another replica report was tried and let two servers serve at once: the others
+/// have to commit to a later generation than any its lost predecessor wrote back with elsewhere.)
 ///
 /// The state is confirmed when every replica has written back in the round, of as many as the
-/// largest number that any of those that wrote in it was told. A replica that counts more and has
-/// not written yet is not known here: Redis may have lost everything.
+/// largest number that any of those that wrote in it counts (`replicas`; the number it was told
+/// itself is the eighth argument). A replica that counts more and has not written yet is not
+/// known here: Redis may have lost everything. So each replica counts what it has heard of.
 ///
 /// `live` replaces what Redis says this replica spent; it knows better. `boot` (a new process) keeps
 /// the larger of what Redis says and what the receipts say plus the old process's open reservations,
@@ -640,7 +666,8 @@ const PUBLISH: &str = r"
 if ms>tonumber(ARGV[6]) then return {'late',s(ms),s(day)} end
 local o,boot=ARGV[1],ARGV[4]=='boot'
 local of=amount(ARGV[3])
-if of<1 or of>1024 then error('replicas out of range') end
+local own=ARGV[8] and amount(ARGV[8]) or of
+if of<1 or of>1024 or own<1 or own>1024 then error('replicas out of range') end
 local p=cjson.decode(ARGV[5])
 for _,v in pairs(p.used) do amount(v) end
 for _,v in pairs(p.last) do amount(v) end
@@ -702,11 +729,11 @@ if not ready() then
     if not now or tonumber(v)<tonumber(now) then redis.call('HSET','fp:vk:teams',te,v) end
   end
 end
-redis.call('HSET','fp:vk:ready',o,tok,'of:'..o,s(of))
+redis.call('HSET','fp:vk:ready',o,tok,'of:'..o,s(of),'own:'..o,s(own))
 local everyone,most=true,0
 for f,v in pairs(all('fp:vk:ready')) do
   local w=string.match(f,'^of:(%d+)$')
-  if w and wrote(w) then most=math.max(most,tonumber(v)) end
+  if w and wrote(w) then most=math.max(most,count(v)) end
 end
 for i=0,most-1 do
   if not wrote(s(i)) then everyone=false end
@@ -837,6 +864,9 @@ struct Local {
     clock: Option<(u64, Instant)>,
     /// Why no virtual key can be served, for `/readyz`.
     not_ready: Option<&'static str>,
+    /// A larger number of replicas than this one was told, and when one that was told it last
+    /// reported.
+    heard: Option<(u64, Instant)>,
 }
 
 impl Local {
@@ -915,6 +945,14 @@ pub struct Cluster {
     local: Mutex<Local>,
     /// The latest generation of the state this replica has seen confirmed, also kept in its store.
     seen: AtomicU64,
+    /// How many replicas there are, as far as this one knows: `of`, or the larger number that
+    /// another replica was told, for [`SILENT_MS`] after that one last reported. While
+    /// `FIRSTPASS_REPLICAS` is being raised, the ones still told the smaller number then wait that
+    /// long for the new one after Redis lost its data. While it is being lowered they wait that
+    /// long for one that is gone, and no longer.
+    // ponytail: in memory and for 15 seconds. Persist it if a new replica's first minutes ever
+    // matter more than that.
+    counted: AtomicU64,
     /// What of `seen` the store holds: less after a write that failed, which is tried again.
     saved: AtomicU64,
     wake: Notify,
@@ -956,6 +994,7 @@ impl Cluster {
             db_path: db_path.to_owned(),
             local: Mutex::default(),
             seen: AtomicU64::new(seen),
+            counted: AtomicU64::new(of.into()),
             saved: AtomicU64::new(seen),
             wake: Notify::new(),
         });
@@ -1171,6 +1210,10 @@ impl Cluster {
             }
             if matches!(result, Err(SharedError::Restoring)) {
                 copied = "0".to_owned();
+                // The 15 seconds count from here: while the server was away nobody could report.
+                if let Some(heard) = &mut self.lock().heard {
+                    heard.1 = Instant::now();
+                }
                 result = self.restore().await;
                 if result.is_ok() {
                     result = self.report(&mut copied, &mut waiting_for).await;
@@ -1272,12 +1315,32 @@ impl Cluster {
         copied: &mut String,
         waiting_for: &mut String,
     ) -> Result<(), SharedError> {
-        let (silent, of) = (SILENT_MS.to_string(), self.of.to_string());
+        let silent = SILENT_MS.to_string();
+        let own = self.of.to_string();
         let beat = async |copied: &str| {
-            let args = [&*self.ordinal, &self.process, &silent, copied, &of];
+            let counted = self.counted.load(Ordering::Acquire).to_string();
+            let args = [
+                &*self.ordinal,
+                &self.process,
+                &silent,
+                copied,
+                &counted,
+                &own,
+            ];
             self.call(BEAT, &args).await
         };
         let out = beat(copied).await?;
+        let told: u64 = out.get(6).and_then(|n| n.parse().ok()).unwrap_or(0);
+        let counted = {
+            let mut l = self.lock();
+            if told > u64::from(self.of) {
+                l.heard = Some((told.min(MOST_REPLICAS), Instant::now()));
+            }
+            let lasts = Duration::from_millis(SILENT_MS);
+            l.heard = l.heard.filter(|(_, at)| at.elapsed() <= lasts);
+            l.heard.map_or(self.of.into(), |(n, _)| n)
+        };
+        self.counted.store(counted, Ordering::Release);
         *waiting_for = out.get(5).cloned().unwrap_or_default();
         let confirmed = out.get(4).map(String::as_str) == Some("1");
         // A copy taken before every replica has reported could lack a revocation one of them has.
@@ -1434,7 +1497,11 @@ impl Cluster {
             .to_string()
         };
         let mode = if boot { "boot" } else { "live" };
-        let (of, deadline) = (self.of.to_string(), self.lock().deadline()?.to_string());
+        let (of, own) = (
+            self.counted.load(Ordering::Acquire).to_string(),
+            self.of.to_string(),
+        );
+        let deadline = self.lock().deadline()?.to_string();
         let args = [
             &*self.ordinal,
             &self.process,
@@ -1443,6 +1510,7 @@ impl Cluster {
             &state,
             &deadline,
             how,
+            &own,
         ];
         self.call(PUBLISH, &args).await
     }
@@ -1483,8 +1551,9 @@ async fn read_all(conn: &Conn, seen: u64) -> Result<All, SharedError> {
 #[derive(Debug)]
 pub struct Admin(Conn);
 
-/// How long `key revoke` waits for the replicas to copy the revocation.
-const REVOKE_WAIT: Duration = Duration::from_secs(4);
+/// How long `key revoke` waits for the replicas to copy the revocation: long enough for every one
+/// of them to follow its address to this server first.
+const REVOKE_WAIT: Duration = Duration::from_secs(8);
 
 impl Admin {
     /// Connect to the store at `url`.
@@ -1910,6 +1979,7 @@ mod tests {
             db_path: String::new(),
             local: Mutex::default(),
             seen: AtomicU64::new(0),
+            counted: AtomicU64::new(1),
             saved: AtomicU64::new(0),
             wake: Notify::new(),
         };
@@ -2009,9 +2079,20 @@ mod tests {
             call_as(&conn, next, PUBLISH, &args).await.unwrap()[0].clone()
         };
         let confirmed = async || call_as(&conn, next, LOOKUP, &[id]).await.is_ok();
-        assert_eq!(told("0", "3").await, "ok");
-        assert_eq!(told("1", "2").await, "ok");
+        assert_eq!(told("1", "3").await, "ok");
+        assert_eq!(told("0", "2").await, "ok");
         assert!(!confirmed().await, "without replica 2");
+        // This replica hears of the larger number when it reports, and counts it for a while.
+        report().await.unwrap();
+        assert_eq!(c.counted.load(Ordering::Acquire), 3);
+        assert!(!confirmed().await, "without replica 2");
+        // A number that is none, written by hand, counts as none and stops nothing.
+        for bad in ["x", "0", "-3", "1e9", "nan"] {
+            let set =
+                "redis.call('HSET','fp:vk:ready','of:7',ARGV[1],'own:7',ARGV[1]) return {'ok'}";
+            conn.eval(set, &[bad]).await.unwrap();
+            report().await.unwrap();
+        }
         assert_eq!(told("2", "3").await, "ok");
         assert!(confirmed().await);
         let forget = "redis.call('HDEL','fp:vk:beat','1','2') return {'ok'}";

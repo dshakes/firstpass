@@ -115,9 +115,14 @@ v0.12.0 included, has that code. If you run several replicas from a `main` build
 - **`firstpass key revoke` said "refused everywhere" on a Redis that every replica had left**, and exited
   0 while the key was served. It exits 1 unless every replica that reports to that Redis has saved the
   revocation, which includes the case that none is running.
-- A replica told a smaller `FIRSTPASS_REPLICAS` during a rollout no longer confirms the state without one
-  that has written back with a larger number. One that has not written yet is still not waited for: do
-  not restart Redis while changing the number of replicas.
+- **A replica told a smaller `FIRSTPASS_REPLICAS` during a rollout confirmed the state without the new
+  one** after Redis lost its data: $1.80 billed on a $1 key. Each replica now counts the largest number
+  another one was told, for up to about 30 seconds after that one last reported. Still open: a new
+  replica silent for longer than that, and two primaries while the number differs between replicas
+  (ADR 0025).
+- `firstpass key revoke` waits up to 8 seconds, so that replicas which have yet to follow their address
+  are counted. Once it exits 0 the key is refused everywhere, if every replica was told the same
+  `FIRSTPASS_REPLICAS`.
 - Run against a local Redis Sentinel failover with the old primary left running: $2.00 billed on a $2 key.
   Not run on a managed Redis.
 
