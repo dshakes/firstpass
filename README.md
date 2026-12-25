@@ -2,6 +2,8 @@
 
 # Firstpass
 
+### Stop paying top-model prices for work a cheaper model gets right.
+
 **Try the cheap model. Check its answer. Pay for the big one only when the check fails.**
 
 <a href="https://github.com/dshakes/firstpass/actions/workflows/ci.yml"><img src="https://github.com/dshakes/firstpass/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
@@ -11,13 +13,29 @@
 
 [Website](https://dshakes.github.io/firstpass/) · [Guide](https://dshakes.github.io/firstpass/guide/) · [Quickstart](#quickstart) · [How it works](#how-it-works) · [Proof](#evidence) · [Limits](#limits)
 
-<img src="assets/hero.svg" alt="A request goes to the cheapest model. A gate checks the real output. A pass is served; a fail escalates one rung and is checked again. Every decision writes a hash-chained receipt." width="900">
+<img src="assets/demo.svg" alt="Terminal output of firstpass demo. The cheap model fails the gate at $0.0023. The next model passes at $0.0046 and is served. Total $0.0069 against $0.0115 for always using the top tier. The receipt's hash chain verifies, and still verifies after a later outcome is reported." width="860">
+
+<sub>The real output of <code>firstpass demo</code>: the real proxy and receipt, a local mock model, illustrative prices. No API key needed.</sub>
 
 </div>
 
-Firstpass is an open-source LLM proxy, written in Rust, for teams running coding agents and other LLM workloads where an answer can be checked. Point your agent at it. In enforce mode each request starts on the cheapest model in your **ladder** (an ordered list of models). A **gate** (your tests, a JSON schema, an LLM judge, a built-in check) inspects the real output. Pass, and it is served. Fail, and the request moves up one **rung** (ladder step). Every decision leaves a **receipt** you can verify yourself.
+## Why
 
-It starts in **observe** mode, which forwards requests unchanged and only records. Leaving is unsetting one environment variable.
+Your agent sends every request to the biggest model because you cannot tell in advance which ones need it. Many do not.
+
+- **A router that picks from the prompt is guessing.** The answer does not exist yet.
+- **Firstpass waits for the answer and checks it.** The cheap model goes first. Your tests, a schema, a judge or a built-in check run on what it actually wrote. Only a failure moves the request up to the next model.
+- **Every decision leaves a receipt** you can verify yourself: which model answered, what checked it, what it cost, and what always using the top model would have cost.
+
+It is one open-source proxy, written in Rust, that sits in front of the agent you already use. It starts in **observe** mode, which forwards requests unchanged and only records. Leaving is unsetting one environment variable.
+
+## What we measured
+
+| **71%** lower cost | **7.7%** served failures | **83%** served by the cheap model |
+|---|---|---|
+| Choosing one model for the whole workload from measured results, on 500 SWE-bench Verified agent runs: 374 solved against 384 for always-opus, a difference that is not significant. Replay of public runs. [Numbers](docs/benchmarks/agentic-real-runs.md) | Against a target of at most 10% at 95% confidence, on 974 MBPP coding tasks. One live run, measured on the tasks that set the threshold. [Artifact](docs/benchmarks/mbpp-live-base.txt) | 813 of those 974 tasks never reached the bigger model. Same run. [Artifact](docs/benchmarks/mbpp-live-base.txt) |
+
+We publish what went against us too. On agent runs, escalating request by request did **not** beat always using the top model, and on MBPP gating cost 11% more per success than always-sonnet. Both are in [Evidence](#evidence), with every number linked to a committed file.
 
 ## Quickstart
 
@@ -89,15 +107,11 @@ gh attestation verify oci://ghcr.io/dshakes/firstpass:vX.Y.Z --repo dshakes/firs
 
 A pass shows that a GitHub Actions workflow in this repository produced those bytes; it says nothing about whether the code is free of defects. The installer one-liner above does not run this check. PyPI wheels and crates.io packages are not covered by these attestations. Each release also carries a CycloneDX SBOM (`firstpass-proxy.cdx.xml`), and the image carries BuildKit SBOM and provenance records: `docker buildx imagetools inspect ghcr.io/dshakes/firstpass:vX.Y.Z --format '{{ json .SBOM }}'`.
 
-## The problem
-
-- **Agent bills are dominated by the big model**, although many requests do not need it. You cannot tell which ones in advance.
-- **A router that picks from the prompt is guessing**, because the answer does not exist yet.
-- **Afterwards there is often no proof** of which model answered, whether anything checked it, or what it cost.
-
-Firstpass answers by checking the output, not predicting from the prompt. Verify-before-serve, task routing and live model switching also exist in other routers, and the cascade itself is published prior art. [Related work](docs/related-work.md) says what is borrowed. What Firstpass adds is evidence you can check: a stated bound on served failures, receipts you can re-verify, and a test of a cheaper model on your own traffic.
-
 ## How it works
+
+<img src="assets/hero.svg" alt="A request goes to the cheapest model. A gate checks the real output. A pass is served; a fail escalates one rung and is checked again. Every decision writes a hash-chained receipt." width="900">
+
+In enforce mode each request starts on the cheapest model in your **ladder** (an ordered list of models). A **gate** (your tests, a JSON schema, an LLM judge, a built-in check) inspects the real output. Pass, and it is served. Fail, and the request moves up one **rung** (ladder step). The full path of one request:
 
 <img src="assets/request-path.svg" alt="The enforce request path: classify and breaker check, route, session pin, budget hold, rung call, gates, escalate, serve, receipt, feedback, calibrate." width="900">
 
@@ -107,6 +121,8 @@ Firstpass answers by checking the output, not predicting from the prompt. Verify
 4. **Record.** A hash-chained receipt. Outcomes you learn later go to `POST /v1/feedback` without altering it.
 
 If every rung fails its gates, the best attempt can still be served. A gate listed under `[guard] block_on_fail` is never bypassed this way: the request ends in an error instead.
+
+**What is new here and what is not.** Verify-before-serve, task routing and live model switching also exist in other routers, and the cascade itself is published prior art. [Related work](docs/related-work.md) says what is borrowed. What Firstpass adds is evidence you can check: a stated bound on served failures, receipts you can re-verify, and a test of a cheaper model on your own traffic.
 
 ### A receipt
 
