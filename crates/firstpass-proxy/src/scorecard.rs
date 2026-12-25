@@ -367,7 +367,8 @@ impl Scorecard {
             o.push_str(
                 "\nThe always-top figure is an estimate: the tokens that were served, at the top \
                  model's price. The top model may write shorter or longer answers. To measure it, \
-                 send a share of traffic to the top model alone.\n",
+                 put the top model on the route and this ladder under [route.challenger] with \
+                 mode = \"paired\": both then answer the same requests and `firstpass experiment` shows what each cost per request.\n",
             );
         }
         if self.enforced > 0 && self.served_failure == ServedFailure::Unmeasured {
@@ -555,6 +556,7 @@ mod tests {
         let text = c.render();
         assert!(text.contains("always-top estimated at $3.0000"));
         assert!(text.contains("The always-top figure is an estimate"));
+        assert!(text.contains("mode = \"paired\""));
         assert!(text.contains("served by bottom rung"));
         // One rung: what was spent is the estimate, which is neither a saving nor "-0% more".
         let one = card(vec![receipt("a", 0, 1.0, 1.0), receipt("b", 0, 1.0, 1.0)]);
