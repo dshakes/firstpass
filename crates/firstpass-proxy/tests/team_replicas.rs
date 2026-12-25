@@ -109,6 +109,23 @@ impl Redis {
         self.proc = Some(proc);
     }
 
+    /// Become a copy of `of`, and wait until it is one.
+    async fn copy_of(&self, of: &Redis) {
+        let port = of.port.to_string();
+        let set: String = self
+            .query("REPLICAOF", &["127.0.0.1", &port])
+            .await
+            .unwrap();
+        assert_eq!(set, "OK");
+        let synced = async || {
+            let info = self.query::<String>("INFO", &["replication"]).await;
+            info.unwrap().contains("master_link_status:up")
+        };
+        while !synced().await {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     /// Stop answering, with every connection left open, or go on.
     fn freeze(&self, frozen: bool) {
         if self.image.is_some() {
@@ -1099,6 +1116,8 @@ async fn a_replica_that_is_lost_for_good_can_be_replaced_or_dropped() {
     let [mut a, mut b] = t.pair().await;
     t.team_budget(1000.0);
     let key = t.new_key("--daily-usd 1");
+    a.until(&key, 200, SOON).await;
+    b.until(&key, 200, SOON).await;
     for replace in [true, false] {
         assert_eq!(a.send(&key, 1).await[&200], 1);
         assert_eq!(b.send(&key, 2).await[&200], 2);
@@ -1448,10 +1467,12 @@ async fn a_replica_that_lost_its_store_does_not_make_a_generation_twice() {
     assert!((t.provider.usd() - 2.0).abs() < 1e-9);
 }
 
-/// The address moves to a promoted copy while the first server stays up and the replicas stay
-/// connected to it. A revocation reaches only the copy, and the command says so and fails.
+/// The address moves to a promoted copy while the first server stays up and goes on answering the
+/// replicas, which have no reason to leave it. They dial the address again every few seconds, find
+/// another primary behind it, and move: a key revoked through the address is refused by both, with
+/// nobody stopping the old server.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_revocation_the_replicas_have_not_seen_is_not_reported_as_done() {
+async fn replicas_follow_the_address_away_from_a_server_that_still_answers() {
     let Some(mut t) = Team::new().await else {
         return;
     };
@@ -1464,22 +1485,126 @@ async fn a_revocation_the_replicas_have_not_seen_is_not_reported_as_done() {
     let key = t.new_key("");
     a.until(&key, 200, SOON).await;
     b.until(&key, 200, SOON).await;
-    let first = t.redis.port.to_string();
-    let copy = async |args: &[&str]| second.query::<String>("REPLICAOF", args).await.unwrap();
-    copy(&["127.0.0.1", &first]).await;
-    let synced = async || {
-        let info = second.query::<String>("INFO", &["replication"]).await;
-        info.unwrap().contains("link_status:up")
-    };
-    while !synced().await {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    copy(&["NO", "ONE"]).await;
+    second.copy_of(&t.redis).await;
+    second
+        .query::<String>("REPLICAOF", &["NO", "ONE"])
+        .await
+        .unwrap();
     to.store(second.port.into(), Ordering::SeqCst);
     let out = t.key(0, &format!("revoke {}", key.split('.').next().unwrap()));
-    assert!(!out.status.success(), "{}", text(&out));
-    assert!(text(&out).contains("NOT in force"), "{}", text(&out));
-    assert_eq!(a.status(&key).await, 200, "they are still on the first");
+    // Said at once or not, depending on whether they had moved yet; never wrongly.
+    if out.status.success() {
+        assert_eq!(a.status(&key).await, 401, "{}", text(&out));
+    } else {
+        assert!(text(&out).contains("NOT in force"), "{}", text(&out));
+    }
+    a.until(&key, 401, SOON).await;
+    b.until(&key, 401, SOON).await;
+}
+
+/// A replica that lost its volume starts where its address leads, which is the server the others
+/// have left. It remembers no generation, so it cannot tell. It believes nothing it finds: it asks
+/// for a round of its own, and the others never come to write back in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_with_an_empty_store_does_not_believe_a_server_the_others_left() {
+    let Some((two, a, b)) = TwoServers::new().await else {
+        return;
+    };
+    let (t, key) = (&two.t, &two.key);
+    two.lead(0, true).await;
+    two.lead(1, true).await;
+    a.until(key, 200, SOON).await;
+    b.until(key, 200, SOON).await;
+    drop(a);
+    for end in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{end}", t.db(0).display()));
+    }
+    let way = Arc::new(AtomicU64::new(t.redis.port.into()));
+    let url = switchboard(Arc::clone(&way)).await;
+    let a = t.replica_with(0, &[("FIRSTPASS_REDIS_URL", &url)]).await;
+    tokio::time::sleep(5 * firstpass_proxy::shared::SYNC_EVERY).await;
+    assert_eq!(a.send(key, 5).await.get(&200), None);
+    assert_eq!(b.status(key).await, 200, "the others are not disturbed");
+}
+
+/// A real failover: Redis Sentinel watches a primary and its copy. The primary hangs, Sentinel
+/// promotes the copy, the address is moved to it (what a virtual IP or a Service does), and the old
+/// primary wakes up still taking itself for the primary. One budget, spent once; a key revoked after
+/// the failover is refused by both replicas.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sentinel_failover_spends_a_budget_once() {
+    let Some(mut t) = Team::new().await else {
+        return;
+    };
+    if t.redis.image.is_some() {
+        eprintln!("SKIPPED: sentinel needs redis-server on PATH");
+        return;
+    }
+    let second = Redis::start().await.unwrap();
+    second.copy_of(&t.redis).await;
+    let mut sentinel = Redis {
+        port: free_port(),
+        dir: scratch(),
+        image: None,
+        proc: None,
+        config: &[],
+    };
+    let conf = sentinel.dir.join("sentinel.conf");
+    let lines = format!(
+        "port {}\nbind 127.0.0.1\nsentinel monitor fp 127.0.0.1 {} 1\n\
+         sentinel down-after-milliseconds fp 1000\nsentinel failover-timeout fp 5000\n",
+        sentinel.port, t.redis.port
+    );
+    std::fs::write(&conf, lines).unwrap();
+    let mut c = Command::new("redis-server");
+    c.arg(&conf).arg("--sentinel");
+    c.stdout(Stdio::null()).stderr(Stdio::null());
+    sentinel.proc = Some(c.spawn().unwrap());
+    let primary = async || {
+        let args = ["get-master-addr-by-name", "fp"];
+        let at: redis::RedisResult<Vec<String>> = sentinel.query("SENTINEL", &args).await;
+        at.ok().and_then(|at| at.get(1)?.parse::<u16>().ok())
+    };
+    let until = Instant::now() + SOON;
+    while primary().await != Some(t.redis.port) {
+        assert!(Instant::now() < until, "sentinel did not start");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let to = Arc::new(AtomicU64::new(t.redis.port.into()));
+    t.extra
+        .push(("FIRSTPASS_REDIS_URL", switchboard(Arc::clone(&to)).await));
+    let [a, b] = t.pair().await;
+    t.team_budget(1000.0);
+    let key = t.new_key("--daily-usd 2");
+    let other = t.new_key("");
+    a.until(&key, 200, SOON).await;
+    b.until(&other, 200, SOON).await;
+    assert_eq!(a.send(&key, 9).await[&200], 9);
+
+    t.redis.freeze(true);
+    let until = Instant::now() + Duration::from_secs(60);
+    while primary().await != Some(second.port) {
+        assert!(Instant::now() < until, "sentinel did not fail over");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    to.store(second.port.into(), Ordering::SeqCst);
+    t.redis.freeze(false);
+
+    a.until(&other, 200, SOON).await;
+    b.until(&other, 200, SOON).await;
+    let id = other.split('.').next().unwrap();
+    let revoked = async || t.key(0, &format!("revoke {id}")).status.success();
+    let until = Instant::now() + SOON;
+    while !revoked().await {
+        assert!(Instant::now() < until, "the revocation is never in force");
+    }
+    assert_eq!(a.status(&other).await, 401);
+    assert_eq!(b.status(&other).await, 401);
+    // $0.90 was spent before the failover: eleven more calls and no twelfth, on either replica.
+    let (x, y) = tokio::join!(a.send(&key, 30), b.send(&key, 30));
+    assert_eq!(x.get(&200).unwrap_or(&0) + y.get(&200).unwrap_or(&0), 11);
+    assert!((t.provider.usd() - 2.0).abs() < 1e-9);
 }
 
 /// Cut off for more than 15 seconds and not killed: a replica alone, or both because Redis was away.
@@ -1719,8 +1844,9 @@ async fn a_second_process_with_the_same_identity_shuts_out_the_first() {
         .replica_with(0, &[("FIRSTPASS_DB", twin.to_str().unwrap())])
         .await;
     assert_eq!(a.status(&key).await, 503);
-    assert_eq!(twin.status(&key).await, 200);
-    assert_eq!(b.status(&key).await, 200);
+    // The twin's store is empty, so it asked for a round of its own: a moment until both are in it.
+    twin.until(&key, 200, SOON).await;
+    b.until(&key, 200, SOON).await;
     a.until_logged("another process registered as this replica")
         .await;
     let why = a.until_ready(503).await;

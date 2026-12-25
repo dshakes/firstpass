@@ -29,6 +29,11 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(1);
 /// How often a replica reports to Redis and copies key changes into its own store.
 pub const SYNC_EVERY: Duration = Duration::from_secs(1);
 
+/// How often a replica dials its address again, to see whether it leads to another server now.
+// ponytail: one connection every few seconds for each replica. A Sentinel client would be told
+// instead of asking; use one if a failover has to be followed sooner than this.
+pub const FOLLOW_EVERY: Duration = Duration::from_secs(3);
+
 /// A replica silent for this long no longer holds in-flight slots. What it had reserved stays
 /// charged.
 const SILENT_MS: u64 = 15_000;
@@ -94,6 +99,10 @@ impl Conn {
     pub(crate) async fn eval(&self, _: &str, _: &[&str]) -> Result<Vec<String>, SharedError> {
         match self.0 {}
     }
+
+    pub(crate) async fn follow(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(feature = "redis-cache")]
@@ -130,6 +139,13 @@ impl Conn {
         args: &[&str],
     ) -> Result<Vec<String>, SharedError> {
         self.0.eval(script, args).await
+    }
+
+    /// Dial the address again. When another primary answers there than the one this connection
+    /// leads to, leave this one: a failover moved the address, and a server that was left behind
+    /// may go on answering for as long as it likes. `true` when it was left.
+    pub(crate) async fn follow(&self) -> bool {
+        self.0.follow().await
     }
 }
 
@@ -256,6 +272,32 @@ mod link {
             {
                 *slot = None;
             }
+        }
+
+        pub(super) async fn follow(&self) -> bool {
+            let Some(mut old) = self.slot().clone() else {
+                return false;
+            };
+            // Who answers, and whether it takes writes: a copy behind the address is not followed.
+            let who = "local r=redis.call('INFO','replication') \
+                return {string.match(redis.call('INFO','server'),'run_id:(%w+)') or '', \
+                string.find(r,'role:master',1,true) and '1' or '0'}";
+            let ask = async {
+                let mut new = self.connect().await.ok()?;
+                let there = query(&mut new, who, &[]).await;
+                new.task.abort();
+                Some((there.ok()?, query(&mut old, who, &[]).await.ok()?))
+            };
+            let Ok(Some((there, here))) = tokio::time::timeout(CALL_TIMEOUT, ask).await else {
+                return false;
+            };
+            let moved = there.first() != here.first()
+                && there.first().is_some_and(|id| !id.is_empty())
+                && there.get(1).map(String::as_str) == Some("1");
+            if moved {
+                self.discard(&old);
+            }
+            moved
         }
 
         pub(super) async fn eval(
@@ -573,13 +615,18 @@ return {'ok',s(ms),s(day),redis.call('GET','fp:vk:ver') or '0',ready() and '1' o
   table.concat(missing,', ')}
 ";
 
-/// `replica process replicas boot|live state deadline-ms join|open`: write back what this replica
-/// knows.
+/// `replica process replicas boot|live state deadline-ms join|open|fresh`: write back what this
+/// replica knows.
 ///
 /// A write-back counts in one round. `join` counts in the round that is open here, if `SEEN` is its
 /// generation; `open` starts a round at `SEEN`, if nobody has brought a later generation and no round
 /// is open. Otherwise the answer is `behind`, the open round's generation (or none) and the latest
-/// generation, and nothing was written.
+/// generation, and nothing was written. `fresh` is always answered so, with no round: its caller
+/// comes back with a later generation, which ends the round that was open.
+///
+/// The state is confirmed when every replica has written back in the round, of as many as the
+/// largest number any of them was told: during a change of `FIRSTPASS_REPLICAS` the ones that
+/// still count more wait for the ones the others no longer count.
 ///
 /// `live` replaces what Redis says this replica spent; it knows better. `boot` (a new process) keeps
 /// the larger of what Redis says and what the receipts say plus the old process's open reservations,
@@ -600,6 +647,9 @@ if who(o,ARGV[2])=='fenced'
   and (not boot or string.sub(redis.call('HGET','fp:vk:owner',o),#run+2)>ARGV[2]) then
   return {'fenced',s(ms),s(day)}
 end
+-- A process that remembers no generation cannot tell whether this server was left behind: it
+-- asks for a round of its own, which every replica has to come and write back in.
+if ARGV[7]=='fresh' then return {'behind',s(ms),s(day),'',s(gen)} end
 if not boot and wrote(o) then return {'ok',s(ms),s(day)} end
 if not tok then
   if ARGV[7]~='open' or SEEN<gen then return {'behind',s(ms),s(day),'',s(gen)} end
@@ -650,9 +700,13 @@ if not ready() then
     if not now or tonumber(v)<tonumber(now) then redis.call('HSET','fp:vk:teams',te,v) end
   end
 end
-redis.call('HSET','fp:vk:ready',o,tok)
-local everyone=true
-for i=0,tonumber(ARGV[3])-1 do
+redis.call('HSET','fp:vk:ready',o,tok,'of:'..o,s(amount(ARGV[3])))
+local everyone,most=true,0
+for f,v in pairs(all('fp:vk:ready')) do
+  local w=string.match(f,'^of:(%d+)$')
+  if w and wrote(w) then most=math.max(most,tonumber(v)) end
+end
+for i=0,most-1 do
   if not wrote(s(i)) then everyone=false end
 end
 if everyone then redis.call('SET','fp:vk:run',run) end
@@ -859,6 +913,8 @@ pub struct Cluster {
     local: Mutex<Local>,
     /// The latest generation of the state this replica has seen confirmed, also kept in its store.
     seen: AtomicU64,
+    /// What of `seen` the store holds: less after a write that failed, which is tried again.
+    saved: AtomicU64,
     wake: Notify,
 }
 
@@ -898,6 +954,7 @@ impl Cluster {
             db_path: db_path.to_owned(),
             local: Mutex::default(),
             seen: AtomicU64::new(seen),
+            saved: AtomicU64::new(seen),
             wake: Notify::new(),
         });
         {
@@ -1081,12 +1138,25 @@ impl Cluster {
         // Replicas that keep every key refused because they have not confirmed the state.
         let mut waiting_for = String::new();
         let mut next = tokio::time::Instant::now();
+        let mut follow = next + FOLLOW_EVERY;
         loop {
             tokio::select! {
                 () = self.wake.notified() => {}
                 () = tokio::time::sleep_until(next) => {}
             }
             let beat = tokio::time::Instant::now() >= next;
+            if beat {
+                self.saw(0).await;
+            }
+            if beat && tokio::time::Instant::now() >= follow {
+                follow = tokio::time::Instant::now() + FOLLOW_EVERY;
+                if self.conn.follow().await {
+                    tracing::warn!(
+                        "shared store: the address leads to another redis now; leaving the one \
+                         this replica was connected to"
+                    );
+                }
+            }
             let mut result = self.tell_settled().await;
             let was = waiting_for.clone();
             if beat && result.is_ok() {
@@ -1231,15 +1301,23 @@ impl Cluster {
 
     /// Commit to `generation`, here and in this replica's store, before writing back in its round:
     /// a server that holds an earlier one is not believed again, by this process or the next.
+    ///
+    /// A write to the store that failed is tried again on every report (`saw(0)`). Until it
+    /// succeeds a new process in this one's place remembers an earlier generation or none; with
+    /// none it asks for a round of its own, and believes nothing it finds.
     async fn saw(&self, generation: u64) {
-        if generation >= MAX_NANO as u64
-            || self.seen.fetch_max(generation, Ordering::AcqRel) >= generation
-        {
+        if generation < MAX_NANO as u64 {
+            self.seen.fetch_max(generation, Ordering::AcqRel);
+        }
+        let seen = self.seen.load(Ordering::Acquire);
+        if self.saved.load(Ordering::Acquire) >= seen {
             return;
         }
         let path = self.db_path.clone();
-        let save = move || VkStore::open(&path)?.saw_generation(generation);
-        if !matches!(tokio::task::spawn_blocking(save).await, Ok(Ok(()))) {
+        let save = move || VkStore::open(&path)?.saw_generation(seen);
+        if matches!(tokio::task::spawn_blocking(save).await, Ok(Ok(()))) {
+            self.saved.fetch_max(seen, Ordering::AcqRel);
+        } else {
             tracing::error!(
                 "could not note the shared store's generation in this replica's store: after a \
                  restart it may believe a redis that was left behind"
@@ -1268,7 +1346,10 @@ impl Cluster {
     /// has committed to the round's generation before its write-back counts there.
     async fn publish(&self, boot: bool, defs: Defs) -> Result<(), SharedError> {
         let ordinal: u64 = self.ordinal.parse().unwrap_or(u64::MAX);
-        let mut how = "join";
+        // A new process whose store remembers no generation (a lost volume, a first start, or
+        // `persistence` off) believes no round it finds: the server may have been left behind.
+        let fresh = boot && self.seen.load(Ordering::Acquire) == 0;
+        let mut how = if fresh { "fresh" } else { "join" };
         // Another replica may open a later round in between; each of those is one more turn.
         for _ in 0..8 {
             let out = self.write_back(boot, &defs, how).await?;
@@ -1817,6 +1898,7 @@ mod tests {
             db_path: String::new(),
             local: Mutex::default(),
             seen: AtomicU64::new(0),
+            saved: AtomicU64::new(0),
             wake: Notify::new(),
         };
         busy.lock().done = (0..=BATCH).map(|i| (i.to_string(), 0)).collect();
@@ -1892,6 +1974,36 @@ mod tests {
             let seen = c.seen.load(Ordering::Acquire);
             assert!(call_as(&conn, seen, LOOKUP, &[id]).await.is_ok(), "{bad}");
         }
+        // `fresh`, from a process that remembers nothing, counts in no round it finds.
+        let seen = c.seen.load(Ordering::Acquire);
+        let fresh = write(seen, "fresh").await;
+        assert_eq!((fresh[0].as_str(), fresh[3].as_str()), ("behind", ""));
+        // A generation the store could not take is written there on the next report.
+        let next = next_generation(0, seen).unwrap();
+        // (As after a failed write: committed to in memory, not in the store.)
+        c.seen.store(next, Ordering::Release);
+        assert_eq!(kept.seen_generation().unwrap(), seen);
+        c.saw(0).await;
+        assert_eq!(kept.seen_generation().unwrap(), next);
+        // While `FIRSTPASS_REPLICAS` changes, the replicas were told different numbers: the state
+        // is confirmed by as many as the largest of them, not by the first that counts fewer.
+        let told = async |o: &str, of: &str| {
+            let process = if o == "0" {
+                c.process.clone()
+            } else {
+                format!("p{o}")
+            };
+            let args = [o, &process, of, "live", state, &far, "open"];
+            call_as(&conn, next, PUBLISH, &args).await.unwrap()[0].clone()
+        };
+        let confirmed = async || call_as(&conn, next, LOOKUP, &[id]).await.is_ok();
+        assert_eq!(told("0", "3").await, "ok");
+        assert_eq!(told("1", "2").await, "ok");
+        assert!(!confirmed().await, "without replica 2");
+        assert_eq!(told("2", "3").await, "ok");
+        assert!(confirmed().await);
+        let forget = "redis.call('HDEL','fp:vk:beat','1','2') return {'ok'}";
+        conn.eval(forget, &[]).await.unwrap();
         assert_eq!(next_generation(3, 5), Some(MOST_REPLICAS + 3));
         assert_eq!(next_generation(0, MOST_REPLICAS), Some(2 * MOST_REPLICAS));
         assert_eq!(next_generation(MOST_REPLICAS, 0), None);

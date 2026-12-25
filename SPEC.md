@@ -1189,7 +1189,7 @@ request whose worst case exceeds that or a cap is refused without asking Redis. 
 policy and a memory limit is refused by every script. `/readyz` is 503 while the store is unusable or this
 replica's identity was taken; a process that has not yet seen it confirmed and only waits for other replicas
 is ready, so that a rolling update can go on. A connection that times out or whose server
-is a replica is replaced. A write-back counts only in a round whose generation exists on one server, and a replica commits to that generation in its own store first; a server that holds an earlier generation than its caller was left behind by a failover and is unconfirmed until every replica has written back in a new round. A process with an empty store cannot tell, so the old primary should still be fenced. A
+is a replica is replaced. A write-back counts only in a round whose generation exists on one server, and a replica commits to that generation in its own store first; a server that holds an earlier generation than its caller was left behind by a failover and is unconfirmed until every replica has written back in a new round. A process whose store holds no generation believes no round it finds and opens one of its own; a replica dials its address again every 3 seconds and leaves a server that is no longer behind it. The old primary should still be fenced. A
 replica killed with calls open leaves their reservations charged; one that was only silent settles them at
 their cost, and its in-flight slots are free after 15 s of silence. Redis holds SHA-256 hashes of key secrets and session ids, tool names,
 schemas and hashes, and amounts; no secret, prompt, answer or tool argument.

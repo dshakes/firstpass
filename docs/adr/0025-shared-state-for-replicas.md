@@ -185,15 +185,34 @@ Measured with two local servers and two replicas, each case as a test that fails
   on the first. The replica that kept its store then took both servers for current: a revoked key
   answered 200 and $4.10 was billed on a $2 key. The number is now above the clock, and it is refused.
 
+Three more rules close what the round alone left open:
+
+- **A process that remembers no generation believes no round it finds.** A lost volume, a first start and
+  `persistence` off all look the same: the store holds no generation. Such a process asks for a round of
+  its own (`fresh`), above every generation the server has seen. On the server the others are on, they
+  join it within a report or two, and until then every virtual key is refused there: about a second,
+  each time such a process starts. On a server the others have left, they never come, and it serves
+  nothing. A generation the store could not take is written again on every report.
+- **A replica follows its address.** Every 3 seconds it dials the address again. If another primary
+  answers there than the one it is connected to, it leaves its connection, although that server still
+  answers. So after a failover that moved the address, every replica is on the new server within seconds,
+  and a revocation made there holds. A copy behind the address is not followed.
+- **Every replica counts.** The state is confirmed by as many replicas as the largest
+  `FIRSTPASS_REPLICAS` any of them wrote back with in the round. While that number is being changed, the
+  replicas that already count fewer do not confirm it without the ones the others still count.
+
+Run against Redis Sentinel on one machine: a primary and its copy, the primary frozen, the copy promoted
+by Sentinel, the address moved, the old primary woken up as a second primary. $2.00 was billed on a $2
+key and a key revoked after the failover was refused by both replicas.
+
 What this does not cover:
 
-- **A process with no memory of the later round.** A pod that starts with an empty store (`persistence`
-  off) and whose address leads to the old primary believes it. Keep the replicas' stores on persistent
-  volumes. The same holds if the store could not be written: the replica logs that.
-- **Replicas that never all reach the new server.** Then the new server is never confirmed and serves no
-  key, and the old one goes on alone. Nothing is spent twice, but a key revoked through the new server is
-  not revoked on the old one. A replica does not leave a healthy server because its address now leads
-  elsewhere. `firstpass key revoke` fails and says so when the server it reached is not confirmed.
+- **Until a replica has followed its address** (up to 3 seconds, longer if the address cannot be dialed),
+  it serves from the server it is on. Nothing is spent twice, because the new server is not confirmed
+  without it, but a key revoked through the new server in that time still works. `firstpass key revoke`
+  fails and says so when the server it reached is not confirmed.
+- **An address that leads to two primaries in turn** (a load balancer over both) has the replicas change
+  sides and refuse keys. One address, one primary.
 - **A call that was already reserved** on the old server ends there. Its replica carries the reservation
   and the cost to wherever it writes back next.
 - **MCP tool lists, pins and sessions** have no generation: a server that was left behind answers with the
@@ -201,15 +220,14 @@ What this does not cover:
 - **Whoever can write to Redis** can set `fp:vk:gen`. A value that is no whole number counts as none. A
   very high one is believed and remembered by the replicas: see the runbook.
 
-**Still: run one Redis, or fence the old primary on failover** (stop it, make it a replica, or set
-`min-replicas-to-write 1` so that a primary without a replica refuses writes). Tested with local servers
-behind one address, not with a managed service or Sentinel.
+**Still: fence the old primary on failover** (stop it, make it a replica, or set `min-replicas-to-write 1`
+so that a primary without a replica refuses writes). Tested with local servers and a local Sentinel
+behind one address, not with a managed service.
 
 ## Limits
 
-- Two primaries are noticed only by a replica that remembers the later round (above).
-- Redis Cluster and Sentinel are not supported: scripts touch keys in several slots, and the address is
-  fixed. Client certificates are not supported.
+- Redis Cluster is not supported: scripts touch keys in several slots. Sentinel is not spoken to: the
+  address has to move with the primary (a virtual IP, a Service, DNS), and the replicas follow it. Client certificates are not supported.
 - `rediss://` is for `FIRSTPASS_REDIS_URL`. The `redis_url` of a challenger and of the caches takes
   `redis://` only.
 - A Redis that may evict any key (`allkeys-*` with a memory limit) is refused, at startup and by every script,

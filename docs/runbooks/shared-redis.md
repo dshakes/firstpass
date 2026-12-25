@@ -43,14 +43,19 @@ virtual key there until **all** replicas have written their part back to it. So 
 ready, waiting for the others, while the others serve, is talking to a different Redis than they are: fix its
 address.
 
-A replica stays on a server that still answers, even after the address moved. `firstpass key revoke` then
-reaches the new server only: it exits 1 with "NOT in force everywhere" and the key is still served. Stop the
-old server or run `CLIENT KILL TYPE normal` on it, wait until `/readyz` answers 200, and revoke again. The
-same message with all replicas on one Redis means one of them is down: every key is refused until it is back.
+A replica dials its address again every 3 seconds and leaves a server that is no longer behind it, even one
+that still answers. Until all have, `firstpass key revoke` exits 1 with "NOT in force everywhere": run it
+again after a few seconds. If it keeps saying so, a replica's address still leads to the old server, or a
+replica is down: every key is refused on the new server until it is back.
 
-That memory is in each replica's store. A pod that starts with an empty store believes whichever server it
-reaches, so keep `persistence` on. On a Redis with replicas, set `min-replicas-to-write 1`: a primary that
-has lost its replicas then refuses writes by itself.
+A pod that starts with an empty store (a lost volume, or `persistence` off) remembers no generation, so it
+believes nothing it finds and asks every replica to write back again. Every virtual key is refused for about
+a second each time such a pod starts. With `persistence` on that happens once per lost volume. On a Redis
+with replicas, set `min-replicas-to-write 1`: a primary that has lost its replicas then refuses writes by
+itself.
+
+While you change `FIRSTPASS_REPLICAS`, the state is confirmed by as many replicas as the largest number
+still in use. If Redis loses its data during the change, keys are refused until the rollout is through.
 
 Keys made about a second before Redis lost its data can be gone. Check `firstpass key list`.
 

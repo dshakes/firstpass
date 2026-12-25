@@ -52,8 +52,9 @@ env: []
 # clear, and anyone on the path can take over virtual keys. If Redis has no TLS, use loopback plus a TLS
 # sidecar, or an encrypted network. For a private CA, mount it and set SSL_CERT_FILE in env.
 # One Redis: no Cluster. On failover, fence the old primary (stop it, demote it, or set
-# min-replicas-to-write 1). A replica that has seen the new one refuses the old one, but only if its
-# store survived: keep persistence on.
+# min-replicas-to-write 1). A replica follows the address to the new primary within seconds and refuses
+# the old one. A pod that starts with an empty store has every replica write back again, and virtual
+# keys are refused for about a second each time: keep persistence on.
 # maxmemory-policy must not be allkeys-*.
 redis:
   # rediss://host:6379/0, without a password. With one, use existingSecret.
