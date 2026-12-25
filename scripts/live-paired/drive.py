@@ -2,6 +2,8 @@
 """Drive MBPP or APPS tasks through a live proxy, stopping at a spend cap.
 
 Usage: FP_BASE=http://127.0.0.1:8080 FP_CAP_USD=5 [FP_MAX_TOKENS=4096] drive.py tasks.jsonl out.jsonl
+FP_SHOWN_TESTS=N shows the model (and so the gate) only the first N asserts of an MBPP task; the rest
+are held out for grade_hidden.py. FP_SAVE_TEXT=1 keeps each answer in out.jsonl.
 Resumable: task ids already in out.jsonl are skipped. Spend is read back from the proxy's own
 /v1/receipts and /v1/experiments, so the cap covers the off-path challenger too.
 """
@@ -15,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 BASE = os.environ["FP_BASE"]
 CAP_USD = float(os.environ["FP_CAP_USD"])  # hard ceiling; all runs together stay under the $30 approval
+SHOWN = int(os.environ["FP_SHOWN_TESTS"]) if "FP_SHOWN_TESTS" in os.environ else None
 rows = [json.loads(l) for l in open(sys.argv[1])]
 out = open(sys.argv[2], "a")
 done = {json.loads(l)["task_id"] for l in open(sys.argv[2])} if out.tell() else set()
@@ -39,7 +42,7 @@ def ask(r):
                   "answer to stdout. Reply with only the Python 3 program in one ```python block.")
     else:  # MBPP: the task's asserts are part of the prompt, as in the standard setup
         prompt = (f"{r['text']}\nYour code must pass these tests:\n<tests>\n"
-                  + "\n".join(r["test_setup_code"].splitlines() + r["test_list"])
+                  + "\n".join(r["test_setup_code"].splitlines() + r["test_list"][:SHOWN])
                   + "\n</tests>\nReply with only the Python code in one ```python block.")
     body = json.dumps(
         {
@@ -60,7 +63,12 @@ def ask(r):
     t = time.time()
     try:
         resp = urllib.request.urlopen(req, timeout=900)
+        text = {}
+        if os.environ.get("FP_SAVE_TEXT"):
+            blocks = json.load(resp).get("content", [])
+            text = {"text": "".join(b.get("text", "") for b in blocks)}
         return {
+            **text,
             "task_id": r["task_id"],
             "status": resp.status,
             "ms": int((time.time() - t) * 1000),
