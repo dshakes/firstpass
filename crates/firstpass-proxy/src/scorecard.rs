@@ -162,6 +162,28 @@ pub enum Verdict {
     SavingQualityMeasured,
 }
 
+/// What the top model cost when it answered a sample of the same requests: a paired challenger
+/// whose ladder is the route's top rung alone. A measurement, unlike `savings.baseline_usd`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct MeasuredTop {
+    /// Routed requests the cost was averaged over.
+    pub routed_requests: u64,
+    /// Mean USD per routed request.
+    pub routed_usd_per_request: f64,
+    /// Requests the top model also answered.
+    pub top_requests: u64,
+    /// Mean USD per request for the top model alone.
+    pub top_usd_per_request: f64,
+}
+
+impl MeasuredTop {
+    /// Routed cost against the top model's, per request: `-0.4` is 40% less.
+    #[must_use]
+    pub fn diff(&self) -> f64 {
+        self.routed_usd_per_request / self.top_usd_per_request - 1.0
+    }
+}
+
 /// Everything on the screen.
 #[derive(Debug, Clone, Serialize)]
 pub struct Scorecard {
@@ -179,6 +201,9 @@ pub struct Scorecard {
     /// estimate priced from each receipt's tokens, not a bill. `cost_not_recorded` counts every
     /// receipt in the window, since none is ever on an enforce route.
     pub savings: SavingsSummary,
+    /// The top model's measured cost, when a paired challenger supplies it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub measured_top: Option<MeasuredTop>,
     /// Enforced answers served by the cheapest rung.
     pub cheapest_rung: Share,
     /// Enforced requests that needed more than one rung.
@@ -241,8 +266,9 @@ impl Scorecard {
             ..cli::summarize_savings(&traces)
         };
         let served_failure = served_failure(&evals);
-        let (verdict, summary) = verdict(requests, enforced, &savings, served_failure);
+        let (verdict, summary) = verdict(requests, enforced, &savings, served_failure, None);
         Self {
+            measured_top: None,
             schema_version: SCHEMA_VERSION,
             since: opts.since,
             route: opts.route,
@@ -281,6 +307,57 @@ impl Scorecard {
         }
     }
 
+    /// Use the measured top-model cost in place of the estimate, where an experiment has one: a
+    /// paired challenger whose ladder is exactly the top rung of its route. Experiments are not
+    /// windowed, so a `--since` scorecard keeps the estimate.
+    #[must_use]
+    pub fn with_measured_top(
+        self,
+        views: &[crate::experiment::ExperimentView],
+        routing: &firstpass_core::config::Config,
+    ) -> Self {
+        if self.since.is_some() || self.enforced == 0 {
+            return self;
+        }
+        let (mut rn, mut rc, mut tn, mut tc) = (0, 0.0, 0, 0.0);
+        for v in views {
+            let top_alone = routing
+                .routes
+                .get(v.route_ix)
+                .and_then(|r| r.ladder.last())
+                .is_some_and(|top| v.challenger_ladder.as_slice() == [top.clone()]);
+            if top_alone && self.route.is_none_or(|r| r as usize == v.route_ix) {
+                rn += v.report.incumbent.requests;
+                rc += v.report.incumbent.cost_usd;
+                tn += v.report.challenger.requests;
+                tc += v.report.challenger.cost_usd;
+            }
+        }
+        if rn == 0 || tn == 0 || tc <= 0.0 {
+            return self;
+        }
+        #[expect(clippy::cast_precision_loss, reason = "counts far below 2^52")]
+        let m = MeasuredTop {
+            routed_requests: rn,
+            routed_usd_per_request: rc / rn as f64,
+            top_requests: tn,
+            top_usd_per_request: tc / tn as f64,
+        };
+        self.measured(m)
+    }
+
+    fn measured(mut self, m: MeasuredTop) -> Self {
+        (self.verdict, self.summary) = verdict(
+            self.requests,
+            self.enforced,
+            &self.savings,
+            self.served_failure,
+            Some(&m),
+        );
+        self.measured_top = Some(m);
+        self
+    }
+
     /// The screen.
     #[must_use]
     pub fn render(&self) -> String {
@@ -313,6 +390,19 @@ impl Scorecard {
                     -100.0 * s.savings_pct
                 ),
             );
+            if let Some(m) = &self.measured_top {
+                row(
+                    "always-top, measured",
+                    format!(
+                        "${:.6} per request against ${:.6} routed ({:+.1}%), over {} requests \
+                         the top model also answered",
+                        m.top_usd_per_request,
+                        m.routed_usd_per_request,
+                        100.0 * m.diff(),
+                        m.top_requests
+                    ),
+                );
+            }
             row("served by bottom rung", self.cheapest_rung.text());
             row("needed escalation", self.escalated.text());
         }
@@ -363,12 +453,14 @@ impl Scorecard {
                 s.breaker_refused, s.breaker_warned, s.budget_refused, s.budget_stopped_early
             ),
         );
-        if self.enforced > 0 && self.savings.baseline_usd > 0.0 {
+        if self.enforced > 0 && self.savings.baseline_usd > 0.0 && self.measured_top.is_none() {
             o.push_str(
                 "\nThe always-top figure is an estimate: the tokens that were served, at the top \
                  model's price. The top model may write shorter or longer answers. To measure it, \
-                 put the top model on the route and this ladder under [route.challenger] with \
-                 mode = \"paired\": both then answer the same requests and `firstpass experiment` shows what each cost per request.\n",
+                 add the top model alone as a paired challenger: under [route.challenger] set \
+                 ladder to the top rung, mode = \"paired\", a small sample_rate and \
+                 max_usd_per_day. It then answers that share of the same requests and this \
+                 screen shows what it cost.\n",
             );
         }
         if self.enforced > 0 && self.served_failure == ServedFailure::Unmeasured {
@@ -437,6 +529,7 @@ fn verdict(
     enforced: u64,
     s: &SavingsSummary,
     failure: ServedFailure,
+    measured: Option<&MeasuredTop>,
 ) -> (Verdict, String) {
     if requests == 0 {
         return (
@@ -465,6 +558,31 @@ fn verdict(
              it does not speak for the rest."
         ),
     };
+    if let Some(m) = measured {
+        let (pct, n) = (100.0 * m.diff(), m.top_requests);
+        return if pct > -0.5 {
+            (
+                Verdict::NotSaving,
+                format!(
+                    "Not saving: routing cost {pct:.0}% more per request than the top model, \
+                     measured on {n} requests it also answered. {quality}"
+                ),
+            )
+        } else {
+            (
+                if failure == ServedFailure::Unmeasured {
+                    Verdict::SavingQualityUnmeasured
+                } else {
+                    Verdict::SavingQualityMeasured
+                },
+                format!(
+                    "Saving {:.0}% per request against the top model, measured on {n} requests \
+                     it also answered. {quality}",
+                    -pct
+                ),
+            )
+        };
+    }
     // No baseline means there was nothing to compare with, which is not a saving.
     if s.savings_usd <= 0.0 || s.baseline_usd <= 0.0 {
         let cost = if s.baseline_usd > 0.0 && s.savings_pct > -0.005 {
@@ -547,6 +665,35 @@ mod tests {
     }
 
     #[test]
+    fn a_measured_top_model_cost_replaces_the_estimate_in_the_headline() {
+        let top = |routed, top| MeasuredTop {
+            routed_requests: 40,
+            routed_usd_per_request: routed,
+            top_requests: 10,
+            top_usd_per_request: top,
+        };
+        // The receipts estimate a 57% saving; the top model, measured, cost only a little more.
+        let c = card(mixed()).measured(top(0.9, 1.0));
+        assert!(
+            c.summary
+                .starts_with("Saving 10% per request against the top model, measured on 10")
+        );
+        let text = c.render();
+        assert!(text.contains(
+            "always-top, measured     $1.000000 per request against $0.900000 routed (-10.0%)"
+        ));
+        assert!(!text.contains("To measure it"));
+        // Measured dearer than the top model: not a saving, whatever the estimate says.
+        let c = card(mixed()).measured(top(1.2, 1.0));
+        assert_eq!(c.verdict, Verdict::NotSaving);
+        assert!(
+            c.summary
+                .starts_with("Not saving: routing cost 20% more per request")
+        );
+        assert!(card(mixed()).render().contains("To measure it"));
+    }
+
+    #[test]
     fn the_saving_is_called_an_estimate_wherever_it_is_printed() {
         let c = card(mixed());
         assert!(
@@ -557,6 +704,7 @@ mod tests {
         assert!(text.contains("always-top estimated at $3.0000"));
         assert!(text.contains("The always-top figure is an estimate"));
         assert!(text.contains("mode = \"paired\""));
+        assert!(!text.contains("always-top, measured"));
         assert!(text.contains("served by bottom rung"));
         // One rung: what was spent is the estimate, which is neither a saving nor "-0% more".
         let one = card(vec![receipt("a", 0, 1.0, 1.0), receipt("b", 0, 1.0, 1.0)]);

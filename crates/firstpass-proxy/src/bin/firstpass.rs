@@ -1187,7 +1187,17 @@ fn cmd_scorecard(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Vec::new()
     };
-    let card = Scorecard::from_traces(traces, &opts);
+    let mut card = Scorecard::from_traces(traces, &opts);
+    // A paired challenger that is the top rung alone gives a measured always-top cost.
+    if let Some(routing) = config.routing.as_ref().filter(|_| db.exists()) {
+        use firstpass_proxy::experiment;
+        let full = store::load_tenant_traces(db, tenant).unwrap_or_default();
+        let deferred = store::load_all_deferred(db).unwrap_or_default();
+        let mut pairs = store::load_all_experiment_pairs(db).unwrap_or_default();
+        pairs.retain(|r| r.tenant == tenant);
+        let reports = experiment::experiments_from_traces(&full, &deferred, &pairs, routing);
+        card = card.with_measured_top(&experiment::views(reports, routing), routing);
+    }
     print_report(args, &config, &card, Scorecard::render)
 }
 
