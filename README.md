@@ -67,7 +67,7 @@ These two gates check structure, not correctness. Add your test suite as a gate 
 | Kubernetes | [Helm chart](deploy/helm/firstpass) |
 | Binaries | [Releases](https://github.com/dshakes/firstpass/releases) |
 
-This README describes v0.12.0 ([CHANGELOG](CHANGELOG.md)). To build from source instead:
+This README describes v0.13.0 ([CHANGELOG](CHANGELOG.md)). To build from source instead:
 
 ```bash
 cargo install --git https://github.com/dshakes/firstpass firstpass-proxy
@@ -221,6 +221,7 @@ It is not a hosted service or a prompt-based classifier.
 - The v0.12.0 release itself: a downloaded binary matches its checksum, and `gh attestation verify` passes for it and for the container image. The SBOM is attached to the release.
 
 **Not verified:**
+- What v0.13.0 adds, against a hosted provider. That includes shared Redis state for several replicas, which has been run against a local Redis 8, Redis 7 and Valkey 8 containers, a local Sentinel failover and a kind cluster, and not against a managed Redis or a cloud cluster. Its known limits are in [ADR 0025](docs/adr/0025-shared-state-for-replicas.md).
 - The other built-in hosts (Groq, DeepSeek, Together, Fireworks, Mistral, OpenRouter, xAI, Cerebras), Azure, Bedrock and Vertex against their live endpoints. Of the local runtimes only Ollama has been run.
 - The Helm chart beyond a local kind cluster. Three replicas have been installed there, with a pod deleted, a scale-down to two, and all three chains exported and verified (`deploy/helm/tests/kind-replicas.sh`). No cloud cluster, load balancer or storage class has been tried.
 - Session-pinning savings on live traffic.

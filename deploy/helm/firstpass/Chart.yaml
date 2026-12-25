@@ -3,7 +3,7 @@ name: firstpass
 description: LLM routing proxy that serves the cheapest model whose answer passes a quality gate
 type: application
 version: 0.1.0
-appVersion: "0.12.0"
+appVersion: "0.13.0"
 home: https://dshakes.github.io/firstpass
 sources:
   - https://github.com/dshakes/firstpass

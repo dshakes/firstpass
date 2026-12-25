@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-25
+
 ### Upgrading
 - **Auditors upgrade before the proxy does.** Nearly every new receipt has `price_sources`. An older
   `firstpass verify` drops fields it does not know before hashing, so it reports the chain as tampered.
