@@ -37,6 +37,10 @@ pub const FOLLOW_EVERY: Duration = Duration::from_secs(3);
 /// A replica silent for this long no longer holds in-flight slots. What it had reserved stays
 /// charged.
 const SILENT_MS: u64 = 15_000;
+/// How long a replica that joined after this process is still counted once it no longer counts
+/// as reporting (`Local::later`): up to [`SILENT_MS`] more than this after its last report. Long enough for a new replica that hangs or is cut off during a rollout;
+/// and the longest that keys are refused for one that is gone without having said so.
+const KEPT: Duration = Duration::from_secs(120);
 
 /// Finished requests reported to Redis in one call.
 const BATCH: usize = 200;
@@ -613,16 +617,23 @@ end
 for i=2,4 do redis.call('DEL',U..s(day-i)) end
 -- How many replicas this one counts now, and how many it was told. `most`: the largest number that
 -- one in this round counts, which is how many confirm the state. `told`: the largest that one which
--- still reports here was told.
+-- still reports here was told. `seen`: each of those as `replica=process=number`, and `bye`: the
+-- processes that said they were stopping, as `replica=process`. The caller keeps the number of a
+-- process that joined after it for longer (`Local::later`).
 redis.call('HSET','fp:vk:ready','of:'..o,s(count(ARGV[5])),'own:'..o,s(count(ARGV[6])))
-local most,told=0,0
+local most,told,seen,bye=0,0,{},{}
 for f,v in pairs(all('fp:vk:ready')) do
   local w=string.match(f,'^of:(%d+)$')
   if w and wrote(w) then most=math.max(most,count(v)) end
   w=string.match(f,'^own:(%d+)$')
   local b=w and wrote(w) and redis.call('HGET','fp:vk:beat',w)
-  if b and age(b)<=silent then told=math.max(told,count(v)) end
+  if b and age(b)<=silent then
+    told=math.max(told,count(v))
+    local p=redis.call('HGET','fp:vk:owner',w)
+    if p then seen[#seen+1]=w..'='..string.sub(p,#run+2)..'='..s(count(v)) end
+  end
 end
+for r,p in pairs(all('fp:vk:bye')) do bye[#bye+1]=r..'='..p end
 local missing={}
 if not ready() then
   for i=0,most-1 do
@@ -635,7 +646,14 @@ if not ready() then
   end
 end
 return {'ok',s(ms),s(day),redis.call('GET','fp:vk:ver') or '0',ready() and '1' or '0',
-  table.concat(missing,', '),s(told)}
+  table.concat(missing,', '),s(told),table.concat(seen,';'),table.concat(bye,';')}
+";
+
+/// `replica process`: this process is stopping. The others then stop counting a larger number they
+/// keep because of it ([`Local::later`]). Said by the process that holds the replica's identity.
+const BYE: &str = r"
+if not who(ARGV[1],ARGV[2]) then redis.call('HSET','fp:vk:bye',ARGV[1],ARGV[2]) end
+return {'ok'}
 ";
 
 /// `replica process replicas boot|live state deadline-ms join|open|fresh`: write back what this
@@ -867,6 +885,12 @@ struct Local {
     /// A larger number of replicas than this one was told, and when one that was told it last
     /// reported.
     heard: Option<(u64, Instant)>,
+    /// Replica -> its process and the larger number it was told, for each that joined after this
+    /// process. It was started when this one already ran, so its number is the newer one: the
+    /// number is being raised, and that replica is new, not one that was scaled away. So it is
+    /// kept for [`KEPT`] after that process last reported, not for 30 seconds, unless it says it
+    /// is stopping or another process reports as that replica.
+    later: HashMap<String, (String, u64, Instant)>,
 }
 
 impl Local {
@@ -950,8 +974,12 @@ pub struct Cluster {
     /// `FIRSTPASS_REPLICAS` is being raised, the ones still told the smaller number then wait that
     /// long for the new one after Redis lost its data. While it is being lowered they wait that
     /// long for one that is gone, and no longer.
-    // ponytail: in memory and for 15 seconds. Persist it if a new replica's first minutes ever
-    // matter more than that.
+    ///
+    /// A number heard from a replica that joined after this process is kept for longer
+    /// ([`Local::later`]): two minutes after it last reported, unless it says it is stopping or
+    /// another process reports as that replica.
+    // ponytail: in memory. A process that restarts forgets it, and hears it again only from a
+    // process that joined after its restart.
     counted: AtomicU64,
     /// What of `seen` the store holds: less after a write that failed, which is tried again.
     saved: AtomicU64,
@@ -1169,6 +1197,8 @@ impl Cluster {
             self.wake.notify_one();
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        // Stopping on purpose: nobody has to keep waiting for this process.
+        let _ = self.call(BYE, &[&self.ordinal, &self.process]).await;
     }
 
     /// On its own, so that an address that takes its time holds up no report and no settlement.
@@ -1331,14 +1361,44 @@ impl Cluster {
         };
         let out = beat(copied).await?;
         let told: u64 = out.get(6).and_then(|n| n.parse().ok()).unwrap_or(0);
+        let list = |i: usize| out.get(i).map_or("", String::as_str).split(';');
         let counted = {
             let mut l = self.lock();
+            for one in list(7) {
+                let mut part = one.split('=');
+                let (Some(replica), Some(process), Some(n)) =
+                    (part.next(), part.next(), part.next())
+                else {
+                    continue;
+                };
+                let n: u64 = n.parse().unwrap_or(0);
+                if replica == self.ordinal {
+                    continue;
+                }
+                if process > self.process.as_str() && n > u64::from(self.of) {
+                    let kept = (process.to_owned(), n.min(MOST_REPLICAS), Instant::now());
+                    l.later.insert(replica.to_owned(), kept);
+                } else if l.later.get(replica).is_some_and(|(p, ..)| p != process) {
+                    // Another process is that replica now, with a number that is not kept.
+                    l.later.remove(replica);
+                }
+            }
+            for one in list(8) {
+                if let Some((replica, process)) = one.split_once('=')
+                    && l.later.get(replica).is_some_and(|(p, ..)| p == process)
+                {
+                    l.later.remove(replica);
+                }
+            }
+            // A goodbye can be lost (a process killed, Redis away): nobody is waited for for ever.
+            l.later.retain(|_, (.., at)| at.elapsed() <= KEPT);
             if told > u64::from(self.of) {
                 l.heard = Some((told.min(MOST_REPLICAS), Instant::now()));
             }
             let lasts = Duration::from_millis(SILENT_MS);
             l.heard = l.heard.filter(|(_, at)| at.elapsed() <= lasts);
-            l.heard.map_or(self.of.into(), |(n, _)| n)
+            let later = l.later.values().map(|(_, n, _)| *n).max().unwrap_or(0);
+            l.heard.map_or(self.of.into(), |(n, _)| n).max(later)
         };
         self.counted.store(counted, Ordering::Release);
         *waiting_for = out.get(5).cloned().unwrap_or_default();

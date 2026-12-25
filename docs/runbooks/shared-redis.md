@@ -59,7 +59,26 @@ While `FIRSTPASS_REPLICAS` is being changed, each pod counts the largest number 
 up to about 30 seconds after that pod last reported (time Redis was away does not count). So if Redis loses
 its data during a scale-up, the old pods wait that long for the new one; during a scale-down, keys are
 refused for up to about 16 seconds and then served. A new pod that had not reported yet, or that stays
-silent longer, is not waited for, and a spend cap can then be exceeded by what that pod had spent.
+silent longer, used to be forgotten after about 30 seconds. A pod that started after the ones that heard of
+it is now counted for about two minutes after its last report (up to 2 minutes 15 seconds, and here time
+Redis was away does count), unless it said it was stopping or was replaced.
+What is left: a new pod the others have not yet heard of (they report every second), one they heard of
+before they were themselves restarted with the old number, one that is down for a restart, and one silent
+for more than two minutes are not waited for, and a spend cap can then be exceeded by what that pod had spent.
+
+The other side of it: if a new pod is gone without having said so (it failed at start, was killed, had
+requests open for longer than its grace period, or was stopped while Redis was away) and the state has to
+be confirmed again within those two minutes (Redis lost its data, or a pod started with an empty store),
+every virtual key is refused until they are over: 122 seconds at the longest, measured from Redis coming
+back.
+
+One case does not end by itself, and is older than this: two pods leave (a scale-down by two, or a scale-up
+by two that is rolled back) and Redis loses its data between the two stops. The one that stopped last has
+written back and is still counted, and the round waits for the other. Restarting the pods that stayed does
+not help. In the run, what ended it was Redis losing its data once more, after which the pods that stayed
+confirmed the state between themselves in a second. Avoid it by not restarting Redis during such a rollout.
+The log names the replica that is waited for; `/readyz` says only that the shared store waits for another
+replica.
 **Do not change `FIRSTPASS_REPLICAS` while Redis is failing over or restarting**, and let the rollout
 finish first: with two primaries and pods told different numbers, both servers can serve and
 `firstpass key revoke` can exit 0 while a pod on the old server still admits the key.

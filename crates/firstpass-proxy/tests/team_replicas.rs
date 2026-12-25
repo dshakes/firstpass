@@ -189,6 +189,12 @@ impl Drop for Redis {
     }
 }
 
+/// Stop a replica as a rollout does: SIGTERM, and wait for it to exit.
+fn leave(mut r: Replica) {
+    signal(&r.proc, "-TERM");
+    let _ = r.proc.wait();
+}
+
 fn signal(proc: &Child, signal: &str) {
     let pid = proc.id().to_string();
     let sent = Command::new("kill").args([signal, &pid]).status().unwrap();
@@ -1575,7 +1581,9 @@ async fn replicas_told_a_smaller_number_wait_for_the_one_they_have_heard_of() {
         return;
     };
     let three = [("FIRSTPASS_REPLICAS", "3")];
-    let (a, b, c) = tokio::join!(t.replica(0), t.replica(1), t.replica_with(2, &three));
+    // The new replica joins after the others, as in a rollout.
+    let (a, b) = tokio::join!(t.replica(0), t.replica(1));
+    let c = t.replica_with(2, &three).await;
     t.team_budget(1000.0);
     let key = t.new_key("--daily-usd 1");
     a.until(&key, 200, SOON).await;
@@ -1597,6 +1605,145 @@ async fn replicas_told_a_smaller_number_wait_for_the_one_they_have_heard_of() {
     assert!((t.provider.usd() - 1.0).abs() < 1e-9);
 }
 
+/// `FIRSTPASS_REPLICAS` is being raised from 2 to 3. The new replica spends, then hangs for longer
+/// than a replica may be silent, and only then Redis comes back empty. The other two still wait
+/// for it: it joined after them, so it is new and not one that was scaled away. (They used to
+/// forget it after about 30 seconds and confirm the state without its spend.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_replica_that_was_silent_for_long_is_still_waited_for() {
+    let Some(mut t) = Team::new().await else {
+        return;
+    };
+    let three = [("FIRSTPASS_REPLICAS", "3")];
+    let (a, b) = tokio::join!(t.replica(0), t.replica(1));
+    let c = t.replica_with(2, &three).await;
+    t.team_budget(1000.0);
+    let key = t.new_key("--daily-usd 1");
+    for r in [&a, &b, &c] {
+        r.until(&key, 200, SOON).await;
+    }
+    assert_eq!(c.send(&key, 8).await[&200], 8);
+    tokio::time::sleep(3 * firstpass_proxy::shared::SYNC_EVERY).await;
+    signal(&c.proc, "-STOP");
+    tokio::time::sleep(Duration::from_secs(35)).await;
+    t.redis.kill();
+    t.redis.up().await;
+    tokio::time::sleep(5 * firstpass_proxy::shared::SYNC_EVERY).await;
+    let (x, y) = tokio::join!(a.send(&key, 10), b.send(&key, 10));
+    assert_eq!((x.get(&200), y.get(&200)), (None, None), "without fp-2");
+    signal(&c.proc, "-CONT");
+    a.until(&key, 200, SOON).await;
+    let (x, y) = tokio::join!(a.send(&key, 10), b.send(&key, 10));
+    assert_eq!(x.get(&200).unwrap_or(&0) + y.get(&200).unwrap_or(&0), 2);
+    assert!((t.provider.usd() - 1.0).abs() < 1e-9);
+}
+
+/// A new replica, told 3, joins and exits at once (its port is taken), and the scale-up is rolled
+/// back. It said no goodbye. Redis loses its data soon after. The two that stay wait for it for as
+/// long as a replica that joined later is kept, two minutes after its last report, and then go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_replica_that_never_started_is_not_waited_for_for_ever() {
+    let Some(mut t) = Team::new().await else {
+        return;
+    };
+    let (a, b) = tokio::join!(t.replica(0), t.replica(1));
+    t.team_budget(1000.0);
+    let key = t.new_key("");
+    a.until(&key, 200, SOON).await;
+    b.until(&key, 200, SOON).await;
+    t.until_copied(1).await;
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut c = t.command(&["up"], 2);
+    c.env("FIRSTPASS_REPLICAS", "3")
+        .env("FIRSTPASS_BIND", taken.local_addr().unwrap().to_string());
+    assert!(!c.output().unwrap().status.success());
+    tokio::time::sleep(Duration::from_secs(45)).await;
+    t.redis.kill();
+    t.redis.up().await;
+    tokio::time::sleep(5 * firstpass_proxy::shared::SYNC_EVERY).await;
+    assert_eq!(
+        a.status(&key).await,
+        503,
+        "it joined after them, 45 seconds ago"
+    );
+    a.until(&key, 200, Duration::from_secs(100)).await;
+    b.until(&key, 200, SOON).await;
+}
+
+/// A scale-up that is rolled back: the new replica, told 3, joins last and is taken away again. The
+/// two that stay heard of it and are not restarted. They do not go on waiting for it: it said it
+/// was stopping. Neither when Redis loses its data later, nor when one of them comes back with an
+/// empty store, which asks everyone to confirm the state again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_replica_that_left_is_not_waited_for() {
+    let Some(mut t) = Team::new().await else {
+        return;
+    };
+    let three = [("FIRSTPASS_REPLICAS", "3")];
+    let (a, b) = tokio::join!(t.replica(0), t.replica(1));
+    let c = t.replica_with(2, &three).await;
+    t.team_budget(1000.0);
+    let key = t.new_key("");
+    for r in [&a, &b, &c] {
+        r.until(&key, 200, SOON).await;
+    }
+    t.until_copied(1).await;
+    tokio::time::sleep(3 * firstpass_proxy::shared::SYNC_EVERY).await;
+    leave(c);
+    // Longer than a number is kept that was only heard for a while.
+    tokio::time::sleep(Duration::from_secs(35)).await;
+    t.redis.kill();
+    t.redis.up().await;
+    a.until(&key, 200, SOON).await;
+    b.until(&key, 200, SOON).await;
+    drop(a);
+    for end in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{end}", t.db(0).display()));
+    }
+    let a = t.replica(0).await;
+    a.until(&key, 200, SOON).await;
+    b.until(&key, 200, SOON).await;
+}
+
+/// A scale-down from 3 to 2 in which replica 0, still told 3, crashes and restarts after replica 1
+/// was restarted told 2: replica 1 then hears 3 from a process that joined after it. When replica
+/// 0 gets its turn and comes back told 2, replica 1 forgets that number, and a later loss of Redis's
+/// data does not leave the two waiting for a third.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_during_a_scale_down_does_not_refuse_for_ever() {
+    let Some(mut t) = Team::new().await else {
+        return;
+    };
+    let three = [("FIRSTPASS_REPLICAS", "3")];
+    let (a, b, c) = tokio::join!(
+        t.replica_with(0, &three),
+        t.replica_with(1, &three),
+        t.replica_with(2, &three)
+    );
+    t.team_budget(1000.0);
+    let key = t.new_key("");
+    for r in [&a, &b, &c] {
+        r.until(&key, 200, SOON).await;
+    }
+    t.until_copied(1).await;
+    leave(c);
+    leave(b);
+    let b = t.replica(1).await;
+    b.until(&key, 200, SOON).await;
+    drop(a); // a crash
+    let a = t.replica_with(0, &three).await; // restarted from the old pod spec
+    a.until(&key, 200, SOON).await;
+    tokio::time::sleep(3 * firstpass_proxy::shared::SYNC_EVERY).await;
+    drop(a); // killed, so that it is the new process and not a goodbye that makes fp-1 forget
+    let a = t.replica(0).await;
+    a.until(&key, 200, SOON).await;
+    tokio::time::sleep(Duration::from_secs(35)).await;
+    t.redis.kill();
+    t.redis.up().await;
+    a.until(&key, 200, SOON).await;
+    b.until(&key, 200, SOON).await;
+}
+
 /// `FIRSTPASS_REPLICAS` was lowered from 3 to 2 and the third replica stopped a moment ago, when
 /// Redis loses its data. The two that are left have heard of three. They wait for the third as
 /// long as a replica may be silent, and then go on without it.
@@ -1606,7 +1753,9 @@ async fn replicas_do_not_wait_for_ever_for_one_that_was_scaled_away() {
         return;
     };
     let three = [("FIRSTPASS_REPLICAS", "3")];
-    let (a, b, c) = tokio::join!(t.replica(0), t.replica(1), t.replica_with(2, &three));
+    // The one still told 3 is the oldest process: the others were restarted with the new number.
+    let c = t.replica_with(2, &three).await;
+    let (a, b) = tokio::join!(t.replica(0), t.replica(1));
     t.team_budget(1000.0);
     let key = t.new_key("");
     a.until(&key, 200, SOON).await;
@@ -1631,7 +1780,9 @@ async fn a_long_outage_does_not_make_replicas_forget_the_one_they_heard_of() {
         return;
     };
     let three = [("FIRSTPASS_REPLICAS", "3")];
-    let (a, b, c) = tokio::join!(t.replica(0), t.replica(1), t.replica_with(2, &three));
+    // The new replica joins after the others, as in a rollout.
+    let (a, b) = tokio::join!(t.replica(0), t.replica(1));
+    let c = t.replica_with(2, &three).await;
     t.team_budget(1000.0);
     let key = t.new_key("--daily-usd 1");
     for r in [&a, &b, &c] {
