@@ -2,6 +2,7 @@
 """APPS gate: run the candidate on each stdin case in a no-network container, compare stdout."""
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -47,6 +48,9 @@ try:
             "docker",
             "run",
             "--rm",
+            "--init",
+            "--name",
+            f"fp-apps-{os.getpid()}",
             "-i",
             "--network",
             "none",
@@ -71,6 +75,7 @@ try:
     )
     got = json.loads(r.stdout)
 except Exception as e:
+    subprocess.run(["docker", "kill", f"fp-apps-{os.getpid()}"], capture_output=True)
     print(
         json.dumps(
             {"verdict": "fail", "score": 0.0, "reason": f"harness: {type(e).__name__}"}

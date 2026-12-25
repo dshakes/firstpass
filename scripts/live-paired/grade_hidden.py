@@ -36,7 +36,7 @@ def grade(row):
     src = "\n".join([code, "", t["test_setup_code"], *held, "print('FP_OK')", ""])
     try:
         r = subprocess.run(
-            ["docker", "run", "--rm", "-i", "--network", "none", "--memory", "256m",
+            ["docker", "run", "--rm", "--init", "-i", "--network", "none", "--memory", "256m",
              "--pids-limit", "64", "--cap-drop", "ALL", "--read-only", "--user", "65534",
              "python:3.12-alpine", "timeout", "10", "python", "-"],
             input=src, capture_output=True, text=True, timeout=60,

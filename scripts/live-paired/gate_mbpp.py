@@ -30,6 +30,7 @@ try:
             "docker",
             "run",
             "--rm",
+            "--init",  # as PID 1 the test would ignore the signal from `timeout` and run for ever
             "-i",
             "--network",
             "none",

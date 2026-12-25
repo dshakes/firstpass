@@ -269,10 +269,16 @@ def main() -> None:
                 shutil.copy2(src, dst)
 
         if args.docker:
+            # Named so a timeout can stop it: killing the docker client leaves the container
+            # running. --init so the tests are not PID 1, which ignores signals it does not handle.
+            container = f"firstpass-gate-{os.getpid()}"
             run = [
                 "docker",
                 "run",
                 "--rm",
+                "--init",
+                "--name",
+                container,
                 "--network",
                 "none",
                 "-v",
@@ -296,6 +302,8 @@ def main() -> None:
         except FileNotFoundError:
             emit(ABSTAIN, reason=f"runner not found: {run[0]}")
         except subprocess.TimeoutExpired:
+            if args.docker:
+                subprocess.run(["docker", "kill", container], capture_output=True, check=False)
             emit(ABSTAIN, reason=f"runner exceeded {args.timeout}s")
         except OSError as e:
             emit(ABSTAIN, reason=f"runner failed to start: {e}")

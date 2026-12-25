@@ -8,6 +8,11 @@
   on the sampled requests (`measured_top` in `--json`). Checked live on 40 requests: the estimate said
   71% saved, the measurement 50%.
 
+### Fixed
+- **`scripts/gates/run-tests.py --docker` left a container running for ever when the tests timed out.**
+  The timeout killed the docker client, not the container, and a test at PID 1 ignored the signal. The
+  container is now named, started with `--init`, and killed on timeout.
+
 ### Changed
 - **A saving is now called an estimate wherever it is printed** (`scorecard`, `savings`, `demo`, `kiosk`).
   The always-top figure prices the served tokens at the top model's rate. In a paired live run it was 42%
