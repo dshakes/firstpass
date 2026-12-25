@@ -1,0 +1,66 @@
+# Live paired run: a gemini-3.1-flash-lite -> gemini-3.1-pro-preview ladder against gemini-3.1-pro-preview alone, graded on a test the model never saw
+# date: 2026-12-25 · binary: release build of main at 31ccde6 (the v0.13.0 proxy code plus the scorecard wording of #322)
+# requests arrive in the Anthropic Messages dialect; the proxy translates them for the rung's vendor
+# provider: Google Gemini API, live · ONE run per arm, two runs · max_tokens 8192 (at 2048 the pro model's thinking cut answers off) · total spend $9.80
+# tasks: the same 500 MBPP tasks as mbpp-live-paired-opus-v0.13.0.txt (seed 20261225)
+# prompt: the task text and the first two of its three asserts (FP_SHOWN_TESTS=2)
+# gate: those two asserts, in a no-network container (scripts/live-paired/gate_mbpp.py)
+# outcome: the held-out third assert plus any challenge asserts, run on the served answer
+#          (scripts/live-paired/grade_hidden.py), then posted to /v1/feedback as `hidden-tests`
+# arms: gladder = google/gemini-3.1-flash-lite -> google/gemini-3.1-pro-preview ($0.25/$1.50 and $2/$12); gtop = the pro model alone, same gate
+# per-task outcomes: mbpp-live-paired-gemini-v0.13.0.jsonl
+#
+# Result: on the 431 tasks both arms completed, the ladder cost 75% less than the pro model alone (95% CI
+# 68% to 82%) and solved 1.4 points fewer (CI -3.0 to +0.2, not significant).
+#
+# Limits: one dataset of short coding tasks, one day. The held-out check is one assert per task.
+# One run per arm. The top-model run reached its own [budget] per_day_usd = 8.0 cap and the proxy refused
+# its last 69 tasks with HTTP 402; those 69 are left out of both arms, so the comparison is on 431 tasks.
+# The receipts' always-top estimate was 71% below the measured spend: the pro model averaged 1,501
+# output tokens a call (thinking included) against the ladder's 391.
+
+# 69 tasks left out of every row below: the top-model run was refused them (HTTP 402) when its [budget] day cap was reached
+## per run
+run        held-out pass     spend  $/success  receipts baseline  first pass  escalated  out tokens/call  truncated
+gladder1    409/431  94.9%    1.9419    0.00475             2.2780         384         47              391          2
+gtop1       415/431  96.3%    7.8561    0.01893             7.8561         423          8             1501          5
+
+## served answers by how they were served, and whether they passed the held-out assert
+gladder1    15  gemini-3.1-flash-lite    first_pass           fail
+gladder1   369  gemini-3.1-flash-lite    first_pass           pass
+gladder1     5  gemini-3.1-pro-preview   best_attempt         fail
+gladder1     2  gemini-3.1-pro-preview   escalated_gate_fail  fail
+gladder1    40  gemini-3.1-pro-preview   escalated_gate_fail  pass
+gtop1        8  gemini-3.1-pro-preview   best_attempt         fail
+gtop1        8  gemini-3.1-pro-preview   first_pass           fail
+gtop1      415  gemini-3.1-pro-preview   first_pass           pass
+
+## the receipts' always-top estimate against the measured always-top spend
+run 1: ladder spent $1.9419; receipts estimate always-top at $2.2780 (saving 14.8%); the top model alone actually cost $7.8561 (estimate -71.0% off; real difference -75.3%)
+
+## ladder against the top model alone, 431 tasks, runs averaged per task, paired bootstrap over tasks (5000 resamples, seed 7)
+held-out success, ladder minus top       -0.0139   95% CI [-0.0302, +0.0023]
+spend, ladder / top - 1                  -0.7528   95% CI [-0.8169, -0.6840]
+cost per success, ladder / top - 1       -0.7492   95% CI [-0.8141, -0.6805]
+
+## firstpass.toml (ladder arm; the top-model arm has only the last rung)
+[[provider]]
+id = "google"
+dialect = "gemini"
+base_url = "https://generativelanguage.googleapis.com"
+api_key_env = "GEMINI_API_KEY"
+
+[[route]]
+match  = {}
+mode   = "enforce"
+ladder = ["google/gemini-3.1-flash-lite", "google/gemini-3.1-pro-preview"]
+gates  = ["tests"]
+deferred_gates = ["hidden-tests"]
+
+[[gate]]
+id  = "tests"
+cmd = ["python3", "scripts/live-paired/gate_mbpp.py"]
+
+[budget]
+per_day_usd  = 4.0
+on_exhausted = "error"
