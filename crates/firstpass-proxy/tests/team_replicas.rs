@@ -109,8 +109,12 @@ impl Redis {
         self.proc = Some(proc);
     }
 
-    /// Become a copy of `of`, and wait until it is one.
+    /// Become a copy of `of`, and wait until it is one. Not in a container, which cannot reach
+    /// the other one's port: there it stays empty.
     async fn copy_of(&self, of: &Redis) {
+        if self.image.is_some() {
+            return;
+        }
         let port = of.port.to_string();
         let set: String = self
             .query("REPLICAOF", &["127.0.0.1", &port])
@@ -121,7 +125,9 @@ impl Redis {
             let info = self.query::<String>("INFO", &["replication"]).await;
             info.unwrap().contains("master_link_status:up")
         };
+        let until = Instant::now() + SOON;
         while !synced().await {
+            assert!(Instant::now() < until, "no copy of port {port}");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
@@ -425,7 +431,7 @@ impl Team {
     }
 
     /// Revoke `key` through replica `ordinal`, and again until every replica has it on disk. The
-    /// command waits four seconds for that, which a busy machine may not manage at the first try.
+    /// command waits eight seconds for that, which a busy machine may not manage at the first try.
     async fn revoke(&self, ordinal: u32, key: &str) {
         let until = Instant::now() + SOON;
         loop {
@@ -1491,19 +1497,14 @@ async fn replicas_follow_the_address_away_from_a_server_that_still_answers() {
         .await
         .unwrap();
     to.store(second.port.into(), Ordering::SeqCst);
-    let out = t.key(0, &format!("revoke {}", key.split('.').next().unwrap()));
-    // Said at once or not, depending on whether they had moved yet; never wrongly.
-    if out.status.success() {
-        assert_eq!(a.status(&key).await, 401, "{}", text(&out));
-    } else {
-        assert!(
-            text(&out).contains("NOT known to be in force"),
-            "{}",
-            text(&out)
-        );
+    // The command waits for them to arrive. Once it says the key is revoked, it is, everywhere.
+    let id = key.split('.').next().unwrap();
+    let until = Instant::now() + SOON;
+    while !t.key(0, &format!("revoke {id}")).status.success() {
+        assert!(Instant::now() < until, "never in force");
     }
-    a.until(&key, 401, SOON).await;
-    b.until(&key, 401, SOON).await;
+    assert_eq!(a.status(&key).await, 401);
+    assert_eq!(b.status(&key).await, 401);
 }
 
 /// A server that every replica has left goes on calling its state confirmed. A revocation that
@@ -1563,6 +1564,126 @@ async fn an_address_that_hangs_holds_up_no_settlement() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     hung.freeze(false);
+}
+
+/// `FIRSTPASS_REPLICAS` is being raised from 2 to 3: two replicas are still told 2, the new one 3.
+/// The new one spends, hangs, and Redis comes back empty. The other two have heard of it and do
+/// not confirm the state between themselves: its spend would be missing.
+#[tokio::test(flavor = "multi_thread")]
+async fn replicas_told_a_smaller_number_wait_for_the_one_they_have_heard_of() {
+    let Some(mut t) = Team::new().await else {
+        return;
+    };
+    let three = [("FIRSTPASS_REPLICAS", "3")];
+    let (a, b, c) = tokio::join!(t.replica(0), t.replica(1), t.replica_with(2, &three));
+    t.team_budget(1000.0);
+    let key = t.new_key("--daily-usd 1");
+    a.until(&key, 200, SOON).await;
+    b.until(&key, 200, SOON).await;
+    c.until(&key, 200, SOON).await;
+    assert_eq!(c.send(&key, 8).await[&200], 8);
+    // Longer than it takes the others to hear of it.
+    tokio::time::sleep(3 * firstpass_proxy::shared::SYNC_EVERY).await;
+    signal(&c.proc, "-STOP");
+    t.redis.kill();
+    t.redis.up().await;
+    tokio::time::sleep(5 * firstpass_proxy::shared::SYNC_EVERY).await;
+    let (x, y) = tokio::join!(a.send(&key, 10), b.send(&key, 10));
+    assert_eq!((x.get(&200), y.get(&200)), (None, None), "without fp-2");
+    signal(&c.proc, "-CONT");
+    a.until(&key, 200, SOON).await;
+    let (x, y) = tokio::join!(a.send(&key, 10), b.send(&key, 10));
+    assert_eq!(x.get(&200).unwrap_or(&0) + y.get(&200).unwrap_or(&0), 2);
+    assert!((t.provider.usd() - 1.0).abs() < 1e-9);
+}
+
+/// `FIRSTPASS_REPLICAS` was lowered from 3 to 2 and the third replica stopped a moment ago, when
+/// Redis loses its data. The two that are left have heard of three. They wait for the third as
+/// long as a replica may be silent, and then go on without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn replicas_do_not_wait_for_ever_for_one_that_was_scaled_away() {
+    let Some(mut t) = Team::new().await else {
+        return;
+    };
+    let three = [("FIRSTPASS_REPLICAS", "3")];
+    let (a, b, c) = tokio::join!(t.replica(0), t.replica(1), t.replica_with(2, &three));
+    t.team_budget(1000.0);
+    let key = t.new_key("");
+    a.until(&key, 200, SOON).await;
+    b.until(&key, 200, SOON).await;
+    c.until(&key, 200, SOON).await;
+    tokio::time::sleep(3 * firstpass_proxy::shared::SYNC_EVERY).await;
+    drop(c);
+    t.redis.kill();
+    t.redis.up().await;
+    tokio::time::sleep(5 * firstpass_proxy::shared::SYNC_EVERY).await;
+    assert_eq!(a.status(&key).await, 503, "it was heard of a moment ago");
+    a.until(&key, 200, Duration::from_secs(40)).await;
+    b.until(&key, 200, SOON).await;
+}
+
+/// `FIRSTPASS_REPLICAS` is being raised: the new replica was told 3, the others 2. Redis is away
+/// for longer than they remember what they heard, and comes back empty while the new one hangs.
+/// They still wait for it: nobody could report while the server was away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_outage_does_not_make_replicas_forget_the_one_they_heard_of() {
+    let Some(mut t) = Team::new().await else {
+        return;
+    };
+    let three = [("FIRSTPASS_REPLICAS", "3")];
+    let (a, b, c) = tokio::join!(t.replica(0), t.replica(1), t.replica_with(2, &three));
+    t.team_budget(1000.0);
+    let key = t.new_key("--daily-usd 1");
+    for r in [&a, &b, &c] {
+        r.until(&key, 200, SOON).await;
+    }
+    t.until_copied(1).await;
+    c.send(&key, 5).await;
+    tokio::time::sleep(3 * firstpass_proxy::shared::SYNC_EVERY).await;
+    t.redis.kill();
+    tokio::time::sleep(Duration::from_secs(19)).await;
+    signal(&c.proc, "-STOP");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    t.redis.up().await;
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(3) {
+        tokio::join!(a.send(&key, 4), b.send(&key, 4));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    signal(&c.proc, "-CONT");
+    tokio::time::sleep(5 * firstpass_proxy::shared::SYNC_EVERY).await;
+    tokio::join!(a.send(&key, 10), b.send(&key, 10), c.send(&key, 10));
+    assert!(t.provider.usd() < 1.005, "billed ${}", t.provider.usd());
+}
+
+/// A replica writes back on the new server, is lost with its volume, and starts again where its
+/// address leads: the old server, where the other one still reports. It remembers nothing of the new
+/// server. Then the other one moves there. The new server holds the lost process's write-back, and
+/// must not be completed by the one that arrives: both servers would serve, each with a full cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_predecessors_write_back_does_not_confirm_another_server() {
+    let Some((two, a, b)) = TwoServers::new().await else {
+        return;
+    };
+    let (t, key) = (&two.t, &two.key);
+    let probe = t.new_key("");
+    assert_eq!(a.send(key, 4).await[&200], 4);
+    two.lead(1, true).await;
+    two.until_written(1, true).await;
+    drop(b);
+    for end in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{end}", t.db(1).display()));
+    }
+    let way = Arc::new(AtomicU64::new(t.redis.port.into()));
+    let url = switchboard(Arc::clone(&way)).await;
+    let b = t.replica_with(1, &[("FIRSTPASS_REDIS_URL", &url)]).await;
+    b.until(&probe, 200, SOON).await;
+    a.until(&probe, 200, SOON).await;
+    two.lead(0, true).await;
+    tokio::time::sleep(5 * firstpass_proxy::shared::SYNC_EVERY).await;
+    let (x, y) = tokio::join!(a.send(key, 30), b.send(key, 30));
+    assert_eq!(x.get(&200), None, "the new server, without the other");
+    assert_eq!(y.get(&200).copied().unwrap_or(0), 16);
 }
 
 /// A replica that lost its volume starts where its address leads, which is the server the others

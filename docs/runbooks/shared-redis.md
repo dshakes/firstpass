@@ -44,23 +44,31 @@ ready, waiting for the others, while the others serve, is talking to a different
 address.
 
 A replica dials its address again every 3 seconds and leaves a server that is no longer behind it, even one
-that still answers. Until all have, `firstpass key revoke` exits 1 with "NOT known to be in force": run it
-again after a few seconds. If it keeps saying so, a replica's address still leads to the old server, or a
+that still answers. `firstpass key revoke` waits for that; if it still exits 1 with "NOT known to be in
+force", run it again. If it keeps saying so, a replica's address still leads to the old server, or a
 replica is down: every key is refused on the new server until it is back.
 
 A pod that starts with an empty store (a lost volume, or `persistence` off) remembers no generation, so it
 believes nothing it finds and asks every replica to write back again. Every virtual key is refused for up to
 about a second each time such a pod starts, and **until every replica is up if one is down at that moment**.
-With `persistence` on that takes a lost volume; with it off, every restart does it. On a Redis
-with replicas, set `min-replicas-to-write 1`: a primary that has lost its replicas then refuses writes by
-itself.
+If that one is gone for good, see "A replica is gone for good" below. With `persistence` on this takes a
+lost volume; with it off, every restart does it. On a Redis with replicas, set `min-replicas-to-write 1`:
+a primary that has lost its replicas then refuses writes by itself.
 
-Do not restart Redis while you change `FIRSTPASS_REPLICAS`. If it loses its data then, the replicas still
-told the smaller number confirm the state without the new one, and what the new one spent today is missing
-until it writes back.
+While `FIRSTPASS_REPLICAS` is being changed, each pod counts the largest number another pod was told, for
+up to about 30 seconds after that pod last reported (time Redis was away does not count). So if Redis loses
+its data during a scale-up, the old pods wait that long for the new one; during a scale-down, keys are
+refused for up to about 16 seconds and then served. A new pod that had not reported yet, or that stays
+silent longer, is not waited for, and a spend cap can then be exceeded by what that pod had spent.
+**Do not change `FIRSTPASS_REPLICAS` while Redis is failing over or restarting**, and let the rollout
+finish first: with two primaries and pods told different numbers, both servers can serve and
+`firstpass key revoke` can exit 0 while a pod on the old server still admits the key.
 
-`firstpass key revoke` exits 1 unless every replica that reports to the Redis it reached has saved the
-revocation. With no replica running that is expected: the revocation is in Redis and holds when they start.
+Keep the clocks of the Redis servers synchronized: a server whose clock is far ahead is not recognised as
+left behind.
+
+`firstpass key revoke` waits up to 8 seconds and exits 1 unless every replica that reports to the Redis it
+reached has saved the revocation. Once it exits 0 the key is refused everywhere, provided every pod was told the same `FIRSTPASS_REPLICAS`. With no replica running that is expected: the revocation is in Redis and holds when they start.
 
 Keys made about a second before Redis lost its data can be gone. Check `firstpass key list`.
 
