@@ -368,8 +368,7 @@ impl Scorecard {
                 "\nThe always-top figure is an estimate: the tokens that were served, at the top \
                  model's price. The top model may write shorter or longer answers. To measure it, \
                  put the top model on the route and this ladder under [route.challenger] with \
-                 mode = \"paired\": both then answer the same requests and GET /v1/experiments \
-                 gives what each cost.\n",
+                 mode = \"paired\": both then answer the same requests and `firstpass experiment` shows what each cost per request.\n",
             );
         }
         if self.enforced > 0 && self.served_failure == ServedFailure::Unmeasured {
