@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+- **A saving is now called an estimate wherever it is printed** (`scorecard`, `savings`, `demo`, `kiosk`).
+  The always-top figure prices the served tokens at the top model's rate. In a paired live run it was 42%
+  and 45% above what the top model actually cost, and a printed saving of 27% to 31% was really none
+  (`docs/benchmarks/mbpp-live-paired-hidden-v0.13.0.txt`). Receipt fields and `--json` output are unchanged.
+- `firstpass scorecard`: the row "served by cheapest rung" is "served by bottom rung", and a route with
+  nothing to compare no longer says "-0% more".
+
 ## [0.13.0] - 2026-12-25
 
 ### Upgrading

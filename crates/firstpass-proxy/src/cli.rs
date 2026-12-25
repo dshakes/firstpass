@@ -1463,7 +1463,7 @@ pub fn format_savings(s: &SavingsSummary) -> String {
         return "no traces recorded yet — route some traffic through the proxy first".to_owned();
     }
     let mut out = format!(
-        "traces: {} ({} enforce)\nspent:    ${:.4}  (gates ${:.4})\nbaseline: ${:.4}  (always top rung)\nsavings:  ${:.4}  ({:.1}%)",
+        "traces: {} ({} enforce)\nspent:    ${:.4}  (gates ${:.4})\nbaseline: ${:.4}  (always top rung, estimated from the served tokens)\nsavings:  ${:.4}  ({:.1}%)",
         s.traces,
         s.enforce_traces,
         s.spent_usd,
