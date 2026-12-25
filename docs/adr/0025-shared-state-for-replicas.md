@@ -216,6 +216,23 @@ Three more rules close what the round alone left open:
   that is gone and then go on (measured: refused for 15.8 seconds when Redis lost its data 1 or 5
   seconds after the replica stopped, 10.8 seconds at 20, 1.8 seconds at 32; without the limit, for
   ever).
+- **A replica that joined later is counted for two minutes.** Process names are ordered by when
+  they joined. A larger number heard from a replica whose process joined after this one is kept for
+  two minutes after that process stopped counting as reporting (so up to 2 minutes 15 seconds after
+  its last report), not for 30 seconds. Time that Redis is away counts, unlike for the 30 seconds:
+  after an outage of two minutes only those are left. The reason for keeping it: it was started with a newer
+  number, so the number is being raised and it is not one that was scaled away. It is dropped
+  sooner when that process says it is stopping (after SIGTERM, once its open requests are done) or
+  when another process reports as that replica. Run: the new replica spent $1 of a $1 key, hung for
+  35 seconds, and Redis came back empty; the two still told the smaller number refused the key until
+  it returned. Before, they served it 10 more times. With two servers, the two told 2 moving and the
+  one told 3 (joined last) staying: $2.00 billed on a $2 key, where it was $4.00.
+  The cost: a new replica that is gone without having said so is waited for, when the state has to
+  be confirmed again within those two minutes, until they are over. Without saying so go one that
+  exits at start, one that is killed, one whose open requests outlast its grace period, and one
+  stopped while Redis was away. Run: a new replica joined and exited at once, Redis lost its data 45
+  seconds later, and the key was refused for 90 seconds, where it was 1.3. The longest measured,
+  from Redis coming back: 122 seconds, where it was 17.
 
 Run against Redis Sentinel on one machine: a primary and its copy, the primary frozen, the copy promoted
 by Sentinel, the address moved, the old primary woken up as a second primary. $2.00 was billed on a $2
@@ -232,12 +249,25 @@ What this does not cover:
   number that move to a new server forget, after the time above, a replica told the larger number that
   stayed on the old one. The new server is then confirmed without it and both serve. Measured: $4.00
   billed on a $2 key, and `key revoke` exited 0 while the replica on the old server answered 200. Do not
-  change `FIRSTPASS_REPLICAS` during a failover, and finish the rollout before the next one.
-- **A new replica that the others have not heard of, or not for 15 seconds.** While
-  `FIRSTPASS_REPLICAS` is being raised, a replica told the larger number that has not yet written back,
-  or that was silent for longer than the time above before Redis lost its data, or stays silent longer
-  than that after it, is not waited for by the ones still
-  told the smaller number. What it spent today is missing until it writes back.
+  change `FIRSTPASS_REPLICAS` during a failover, and finish the rollout before the next one. (A
+  replica that joined after the ones that moved is counted for two minutes, see above: $2.00 in that
+  time. One that joined before them, or that has been silent for longer, is forgotten: $4.00, and
+  `key revoke` exits 0 while it answers 200.)
+- **A new replica that the others have not heard of yet.** While `FIRSTPASS_REPLICAS` is being
+  raised, a replica told the larger number that has not yet written back, or that the others have
+  not heard of in a report (they report every second), is not waited for by the ones still told
+  the smaller number if Redis loses its data in that moment. Nor is it by a process that has
+  restarted, still told the smaller number, after the new one joined: to that process the new one
+  is the older, and is kept only for the 30 seconds above (run: both older replicas restarted, the
+  new one hung for 35 seconds, Redis came back empty, $1.80 billed on a $1 key, as before this
+  change). Nor is one that is down for an ordinary restart for longer than that, or silent for more
+  than two minutes. What it spent today is missing until it writes back.
+- **Two replicas that leave, with Redis losing its data in between.** Not new, and not changed by
+  the above. One of them writes back in the new round and is then stopped; its number stays in the
+  round, which then waits for the other, which never comes. Run: a scale-up from 2 to 4 rolled
+  back, and a scale-down from 4 to 2, with the loss between the two stops: every key was still
+  refused after 170 seconds and more. Restarting the replicas that stayed did not end it; Redis
+  losing its data once more did (1 second). The window is the time between the two stops.
 - **Clocks.** A new generation is above the clock of the server it is made on. A server whose clock is
   far ahead of the others' makes generations that a later round elsewhere does not exceed, and is then
   not seen as left behind. Keep the Redis servers' clocks synchronized.

@@ -9,6 +9,13 @@
   71% saved, the measurement 50%.
 
 ### Fixed
+- **Shared Redis: a new replica is counted for two minutes after its last report, not 30 seconds.** While
+  `FIRSTPASS_REPLICAS` is being raised, the replicas still told the smaller number wait that long for one
+  that joined after them, unless it said it was stopping or was replaced. Before, a new replica that hung
+  for 35 seconds and a Redis that then lost its data let a $1 key be served 10 more times; and with two
+  Redis primaries during a scale-up, $4.00 was billed on a $2 key where it is now $2.00. The cost: a new
+  pod that is gone without saying so can have keys refused for up to two minutes if Redis loses its data
+  in that time (`docs/runbooks/shared-redis.md`).
 - **`scripts/gates/run-tests.py --docker` left a container running for ever when the tests timed out.**
   The timeout killed the docker client, not the container, and a test at PID 1 ignored the signal. The
   container is now named, started with `--init`, and killed on timeout.
