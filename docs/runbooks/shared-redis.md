@@ -75,8 +75,28 @@ back.
 One case does not end by itself, and is older than this: two pods leave (a scale-down by two, or a scale-up
 by two that is rolled back) and Redis loses its data between the two stops. The one that stopped last has
 written back and is still counted, and the round waits for the other. Restarting the pods that stayed does
-not help. In the run, what ended it was Redis losing its data once more, after which the pods that stayed
-confirmed the state between themselves in a second. Avoid it by not restarting Redis during such a rollout.
+not help. It is not ended automatically, on purpose: from Redis, a pod that left cannot be told from one
+that hangs and has spent, and two attempts to guess let a $1 key be billed $1.60.
+
+When you know the pods are gone, say so, naming **every** ordinal that left, not only the one the log
+names (the log names the one that never wrote back; the one that holds the round open is the one that did):
+
+```
+firstpass key forget-replica 2 3
+```
+
+Before you run it, check that every pod that is meant to exist is `Running` and ready. This is the step
+that replaces the wait, and the wait is what protects a spend cap: if another pod hangs with spend it has
+not written back, keys are served without it once it has been silent for two minutes. Run: a $1 key was
+billed $1.60 that way. After Redis lost its data the command cannot see whether a pod is alive (the
+heartbeats went with the data), so a pod you name is taken at your word.
+
+It changes nothing and names the pod if one of them has reported in the last 15 seconds; a pod that was
+just stopped is refused for that long. Keys are then served about 30 seconds after the last pod stopped if
+the others read its goodbye, and up to about two minutes after the command if a pod was killed or its
+goodbye was lost (measured: 15 s, 101 s and 120 s after the command). What a forgotten pod had spent today
+is not restored, so a daily cap can be exceeded by that much: the same as for a replica that is gone for
+good.
 The log names the replica that is waited for; `/readyz` says only that the shared store waits for another
 replica.
 **Do not change `FIRSTPASS_REPLICAS` while Redis is failing over or restarting**, and let the rollout

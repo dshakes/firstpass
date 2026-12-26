@@ -266,8 +266,15 @@ What this does not cover:
   the above. One of them writes back in the new round and is then stopped; its number stays in the
   round, which then waits for the other, which never comes. Run: a scale-up from 2 to 4 rolled
   back, and a scale-down from 4 to 2, with the loss between the two stops: every key was still
-  refused after 170 seconds and more. Restarting the replicas that stayed did not end it; Redis
-  losing its data once more did (1 second). The window is the time between the two stops.
+  refused after 170 seconds and more. Restarting the replicas that stayed did not end it. The
+  window is the time between the two stops. It is ended by an operator, not automatically:
+  `firstpass key forget-replica <ordinal>...` takes replicas that are gone out of the round
+  (all or none; refused if one of them has reported in the last 15 seconds, which after a data
+  loss says nothing about a replica that has not written back). It is the operator who then vouches
+  that no other replica hangs: run with one that did, a $1 key was billed $1.60. Two automatic rules were built and
+  withdrawn after being run: counting a replica's number only while it reports, and skipping one
+  that said it was stopping. Each billed $1.60 on a $1 key where waiting billed $1.00, because a
+  replica that left cannot be told from one that hangs, nor a restart from a rollback.
 - **Clocks.** A new generation is above the clock of the server it is made on. A server whose clock is
   far ahead of the others' makes generations that a later round elsewhere does not exceed, and is then
   not seen as left behind. Keep the Redis servers' clocks synchronized.

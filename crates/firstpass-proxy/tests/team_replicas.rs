@@ -1670,6 +1670,96 @@ async fn a_new_replica_that_never_started_is_not_waited_for_for_ever() {
     b.until(&key, 200, SOON).await;
 }
 
+/// Two replicas leave and Redis loses its data between the two stops: a scale-up from 2 to 4 that
+/// is rolled back. The one that stopped last wrote back, counting 4, and the round waits for the
+/// other without end: from Redis, one that left cannot be told from one that hangs. An operator
+/// who knows they are gone says so. One that still reports cannot be forgotten.
+#[tokio::test(flavor = "multi_thread")]
+async fn replicas_that_left_around_a_loss_of_data_can_be_forgotten() {
+    let Some(mut t) = Team::new().await else {
+        return;
+    };
+    let four = [("FIRSTPASS_REPLICAS", "4")];
+    let (a, b) = tokio::join!(t.replica(0), t.replica(1));
+    let (c, d) = tokio::join!(t.replica_with(2, &four), t.replica_with(3, &four));
+    t.team_budget(1000.0);
+    let key = t.new_key("");
+    for r in [&a, &b, &c, &d] {
+        r.until(&key, 200, SOON).await;
+    }
+    t.until_copied(1).await;
+    tokio::time::sleep(3 * firstpass_proxy::shared::SYNC_EVERY).await;
+    leave(d);
+    tokio::time::sleep(3 * firstpass_proxy::shared::SYNC_EVERY).await;
+    t.redis.kill();
+    t.redis.up().await;
+    tokio::time::sleep(Duration::from_secs(5)).await; // fp-2 writes back, counting 4
+    let o = t.key(0, "forget-replica 3 2");
+    assert!(!o.status.success(), "fp-2 is running: {}", text(&o));
+    leave(c);
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    assert_eq!(a.status(&key).await, 503, "nobody said that they are gone");
+    let o = t.key(0, "forget-replica 2 3");
+    assert!(o.status.success(), "{}", text(&o));
+    a.until(&key, 200, Duration::from_secs(10)).await;
+    b.until(&key, 200, Duration::from_secs(10)).await;
+}
+
+/// A forgotten replica that was killed with a call open: its slot is freed as for any silent one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_slot_of_a_forgotten_replica_is_freed() {
+    let t = team!();
+    let [a, b] = t.pair().await;
+    t.team_budget(1000.0);
+    let key = t.new_key("--max-inflight 1");
+    b.until(&key, 200, SOON).await;
+    let open = tokio::spawn(a.request(&key, 600, "never answered").send());
+    t.provider.has_a_call().await;
+    assert_eq!(b.status(&key).await, 402, "the one slot is taken");
+    drop(a);
+    assert!(open.await.unwrap().is_err());
+    // As early as it is accepted, which is when the others are about to free the slot.
+    while !t.key(1, "forget-replica 0").status.success() {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    b.until(&key, 200, Duration::from_secs(20)).await;
+}
+
+/// Why that is not done without an operator: fp-2 has spent, hangs, and Redis loses its data. fp-3
+/// writes back, counting 4, and is then stopped in the ordinary way. fp-2 is still waited for:
+/// without what it spent the key would be served past its cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_that_hangs_is_waited_for_when_the_one_that_counted_it_leaves() {
+    let Some(mut t) = Team::new().await else {
+        return;
+    };
+    let four = [("FIRSTPASS_REPLICAS", "4")];
+    let (c, d) = tokio::join!(t.replica_with(2, &four), t.replica_with(3, &four));
+    let (a, b) = tokio::join!(t.replica(0), t.replica(1));
+    t.team_budget(1000.0);
+    let key = t.new_key("--daily-usd 1");
+    for r in [&a, &b, &c, &d] {
+        r.until(&key, 200, SOON).await;
+    }
+    t.until_copied(1).await;
+    let before = t.provider.usd();
+    assert_eq!(c.send(&key, 6).await[&200], 6);
+    tokio::time::sleep(3 * firstpass_proxy::shared::SYNC_EVERY).await;
+    signal(&c.proc, "-STOP");
+    t.redis.kill();
+    t.redis.up().await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    leave(d);
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    assert_eq!(a.status(&key).await, 503, "fp-2 is alive and has spent");
+    assert_eq!(b.status(&key).await, 503);
+    signal(&c.proc, "-CONT");
+    a.until(&key, 200, SOON).await;
+    let _ = tokio::join!(a.send(&key, 10), b.send(&key, 10));
+    let billed = t.provider.usd() - before;
+    assert!(billed < 1.0 + 1e-6, "billed ${billed:.2} on a $1 key");
+}
+
 /// A scale-up that is rolled back: the new replica, told 3, joins last and is taken away again. The
 /// two that stay heard of it and are not restarted. They do not go on waiting for it: it said it
 /// was stopping. Neither when Redis loses its data later, nor when one of them comes back with an

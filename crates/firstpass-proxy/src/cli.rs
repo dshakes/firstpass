@@ -1549,6 +1549,7 @@ USAGE:
     firstpass key create --tenant T --daily-usd X [--rps N] [--max-inflight N]
                          [--models a,b*] [--expires 30d|12h] [--label S]
     firstpass key revoke <key_id>
+    firstpass key forget-replica <ordinal>...   (shared Redis: a replica that is gone for good)
     firstpass key list [--tenant T] [--json]
     firstpass key import      (copy this store's keys and teams into the shared store)
 
@@ -1585,6 +1586,12 @@ pub enum KeyCliError {
     /// The shared store took the revocation, but not every replica is on that store.
     #[error("{0}")]
     NotInForce(String),
+    /// `forget-replica` named a replica that reports.
+    #[error(
+        "replica {0} has reported in the last 15 seconds, so nothing was changed for any of them. \
+         If it has stopped, wait 15 seconds and run this again; if it is running, stop it first"
+    )]
+    StillReports(String),
 }
 
 fn usage<T>(msg: impl Into<String>) -> Result<T, KeyCliError> {
@@ -1836,6 +1843,28 @@ pub async fn key_run(
                      keep it now.\n",
                     created.key_id, new.tenant
                 ),
+            })
+        }
+        "forget-replica" => {
+            let (pos, _) = split_flags(rest, &[], &[])?;
+            let KeyHome::Shared { url, .. } = home else {
+                return Err(KeyCliError::Refused(
+                    "forget-replica is for replicas that share a Redis: set FIRSTPASS_REDIS_URL",
+                ));
+            };
+            if pos.is_empty() {
+                return usage("forget-replica takes <ordinal>...");
+            }
+            let ordinals = (pos.iter().map(|o| parse_num::<u32>("<ordinal>", o)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let admin = KeyHome::admin(url).await?;
+            if let Some(o) = (admin.forget_replicas(&ordinals).await).map_err(vk::VkError::from)? {
+                return Err(KeyCliError::StillReports(o));
+            }
+            let list = pos.join(", ");
+            Ok(KeyOutput {
+                stdout: format!("no longer waited for: {list}\n"),
+                ..KeyOutput::default()
             })
         }
         "revoke" => {

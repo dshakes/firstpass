@@ -772,6 +772,23 @@ return {'ok',s(ms),s(day),redis.call('GET','fp:vk:ver') or '0',ready() and '1' o
   cjson.encode({keys=all('fp:vk:keys'),revoked=all('fp:vk:revoked'),teams=all('fp:vk:teams'),used=used})}
 ";
 
+/// `replica...`: take replicas that are gone out of the round, so that they are not waited for and
+/// the number they counted no longer holds the round open. What they had spent today is not
+/// restored. All or none: refused, naming it, if one of them reports, since that one is running.
+/// The heartbeat stays: it is how the others free the slots of calls it had open.
+const FORGET: &str = r"
+for _,o in ipairs(ARGV) do
+  local b=redis.call('HGET','fp:vk:beat',o)
+  local at=b and tonumber(string.match(b,'^(%d+)|'))
+  if at and ms-at<=SILENT then return {'reports',o} end
+end
+for _,o in ipairs(ARGV) do
+  redis.call('HDEL','fp:vk:ready',o,'of:'..o,'own:'..o)
+  redis.call('HDEL','fp:vk:owner',o)
+end
+return {'ok'}
+";
+
 const SET_TEAM: &str = r"
 redis.call('HSET','fp:vk:teams',ARGV[1],ARGV[2])
 return {'ok',tostring(redis.call('INCR','fp:vk:ver'))}
@@ -824,7 +841,7 @@ async fn call_as(
     script: &str,
     args: &[&str],
 ) -> Result<Vec<String>, SharedError> {
-    let script = format!("local SEEN={seen}\n{PRELUDE}{script}");
+    let script = format!("local SEEN,SILENT={seen},{SILENT_MS}\n{PRELUDE}{script}");
     let out = conn.eval(&script, args).await?;
     match out.first().map(String::as_str) {
         Some("restoring") => Err(SharedError::Restoring),
@@ -1632,6 +1649,19 @@ impl Admin {
         crate::vk::check_team_budget(team, usd)?;
         call(&self.0, SET_TEAM, &[team, &usd.to_string()]).await?;
         Ok(())
+    }
+
+    /// Take replicas that are gone for good out of the round that restores the state after Redis
+    /// lost it. `Some(ordinal)`: that one has reported in the last 15 seconds, so nothing was
+    /// done for any of them.
+    ///
+    /// # Errors
+    /// When Redis does not answer.
+    pub async fn forget_replicas(&self, ordinals: &[u32]) -> Result<Option<String>, SharedError> {
+        let names: Vec<String> = ordinals.iter().map(u32::to_string).collect();
+        let args: Vec<&str> = names.iter().map(String::as_str).collect();
+        let out = call(&self.0, FORGET, &args).await?;
+        Ok((out[0] != "ok").then(|| out.get(1).cloned().unwrap_or_default()))
     }
 
     /// Create a key.
