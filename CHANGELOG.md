@@ -3,6 +3,14 @@
 ## [Unreleased]
 
 ### Added
+
+- **`firstpass key forget-replica <ordinal>...`** for shared Redis. If two pods leave (a scale-down by two,
+  or a rolled-back scale-up) and Redis loses its data between the two stops, every virtual key is refused
+  until someone says those pods are gone; this says it, for every ordinal that left. It refuses if one of
+  them still reports. Check first that the pods that remain are all ready: it replaces the wait that
+  protects a spend cap. Not automatic
+  on purpose: the two automatic rules that were tried billed $1.60 on a $1 key
+  (`docs/runbooks/shared-redis.md`).
 - **`firstpass scorecard` measures the saving when it can.** Add the route's top rung alone as a paired
   challenger and the headline and a new `always-top, measured` row use what the top model actually cost
   on the sampled requests (`measured_top` in `--json`). Checked live on 40 requests: the estimate said

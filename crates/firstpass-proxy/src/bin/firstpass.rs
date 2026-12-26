@@ -233,7 +233,7 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
             "firstpass modes\n\nList routing-mode profiles, what each sets, and honest tradeoffs.",
         ),
         "key" => Some(
-            "firstpass key team-budget|create|revoke|list|import [flags]\n\
+            "firstpass key team-budget|create|revoke|list|import|forget-replica [flags]\n\
              \n\
              Virtual keys (operator-only). Run `firstpass key` for subcommand usage.",
         ),
